@@ -1,0 +1,58 @@
+# The organisation's own (not upstream's): an image of every pull request of this repository, or of any ref on demand,
+# and a stage of the pull request in infra's cluster (llm-router-org/infra docs/stage.md "Router pull requests").
+# Upstream's workflows wait on its owner's runner and are disabled here. Both are infra's shared workflows, as
+# health-service's: image.yml builds the Dockerfile on the organisation's build runner (no smoke script here: the
+# stage's own deploy is the check) and pushes vsellm.cr.cloud.ru/auto_ai_router:sha-<commit>-<run>-<attempt>, which a
+# stage names registry.vsellm.ru/auto_ai_router:...@sha256:... (the nodes' private registry; infra tf/registry.ts);
+# the push key is infra's (github/secrets.ts). A pull request's image is its merge result's, as infra's own stages
+# test, and its tag a CI tag, which infra's weekly prune deletes once ten newer builds of this repository exist
+# (infra docs/registry.md "Pruning"). Then stage-dispatch.yml tells infra's `stage` workflow (a `repository_dispatch`,
+# with the automerge App's token: the organisation's AUTOMERGE_APP_CLIENT_ID and AUTOMERGE_APP_PRIVATE_KEY), which
+# deploys the stage and writes the pull request's deployment box and comment; closing the pull request tells it to
+# destroy. An image on demand is only pushed: its summary names it, for a draft infra pull request.
+#
+#   gh workflow run stage.yml -R llm-router-org/auto_ai_router -f ref=<branch or commit>
+name: stage
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: The branch or commit to build
+        required: true
+permissions: {}
+concurrency:
+  # one run per pull request (or ref on demand), the newest: a push or the close cancels the build and the stage still
+  # on their way
+  group: stage-${{ github.event.pull_request.number || inputs.ref }}
+  cancel-in-progress: true
+jobs:
+  image:
+    if: github.event.action != 'closed'
+    uses: llm-router-org/infra/.github/workflows/image.yml@master
+    with:
+      image: auto_ai_router
+      ref: ${{ inputs.ref }}
+      push: true
+      smoke: ""
+      # the Dockerfile's ARGs, the version the router reports; on demand the ref as given
+      build-args: |
+        VERSION=dev
+        COMMIT=${{ inputs.ref || github.sha }}
+    secrets: inherit
+    permissions:
+      contents: read
+  stage:
+    needs: image
+    if: github.event_name == 'pull_request' && github.event.action != 'closed'
+    uses: llm-router-org/infra/.github/workflows/stage-dispatch.yml@master
+    with:
+      image: ${{ needs.image.outputs.image }}
+    secrets: inherit
+  unstage:
+    if: github.event_name == 'pull_request' && github.event.action == 'closed'
+    uses: llm-router-org/infra/.github/workflows/stage-dispatch.yml@master
+    with:
+      action: destroy
+    secrets: inherit
