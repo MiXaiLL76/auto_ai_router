@@ -25,3 +25,17 @@ func TestRedactURLForLog(t *testing.T) {
 		t.Fatal("original upstream URL was changed")
 	}
 }
+
+func TestRedactURLQueryForLog(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://user:pass@cdn.example.com/a.pdf?X-Amz-Credential=AKIA&X-Amz-Signature=SECRET#page=2": "https://cdn.example.com/a.pdf?[REDACTED]",
+		"https://acc.blob.core.windows.net/c/a.pdf?sv=2024&sig=SECRET":                                "https://acc.blob.core.windows.net/c/a.pdf?[REDACTED]",
+		"https://example.com/a.pdf":                "https://example.com/a.pdf",
+		"http://[::1":                              "[unparseable URL]",
+		"data:application/pdf;base64,JVBERi0xLjQK": "data:[REDACTED]",
+	} {
+		if got := RedactURLQueryForLog(raw); got != want {
+			t.Fatalf("RedactURLQueryForLog(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}

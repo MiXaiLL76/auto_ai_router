@@ -4,6 +4,7 @@ package vertex
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	converterutil "github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
@@ -20,9 +21,9 @@ func extractTextContent(content interface{}) string {
 }
 
 // convertContentToParts converts OpenAI content format to genai.Part slice.
-// The only error case is a block whose content is unusable on its own terms
-// (currently: an inline data: URL payload too large to forward) — malformed
-// or unrecognized blocks are still skipped silently, as before.
+// A block the router cannot forward as sent (an oversized or invalid inline
+// payload, a refused URL, a document without a usable source) is an error;
+// other unusable or unrecognized blocks are skipped silently.
 func convertContentToParts(content interface{}) ([]*genai.Part, error) {
 	switch c := content.(type) {
 	case string:
@@ -142,24 +143,58 @@ func convertContentToParts(content interface{}) ([]*genai.Part, error) {
 				if !ok {
 					return nil, nil
 				}
-				fileID, ok := fileObj["file_id"].(string)
-				if !ok {
-					return nil, nil
-				}
-
-				// Try to parse as data URL first, then as regular URL
-				part, err := parseDataURLToPart(fileID)
-				if err != nil {
-					return nil, err
-				}
-				if part == nil {
-					// If not a data URL, treat as regular URL (http/https)
-					part, err = parseURLToPart(fileID, fileObj, "file.file_id")
+				// A usable file_id wins over file_data.
+				if fileID, _ := fileObj["file_id"].(string); fileID != "" {
+					// Try to parse as data URL first, then as regular URL
+					part, err := parseDataURLToPart(fileID)
 					if err != nil {
 						return nil, err
 					}
+					if part == nil {
+						// If not a data URL, treat as regular URL (http/https)
+						part, err = parseURLToPart(fileID, fileObj, "file.file_id")
+						if err != nil {
+							return nil, err
+						}
+					}
+					if part != nil {
+						return part, nil
+					}
 				}
-				return part, nil
+				// OpenAI reads a file_data that is not a string, null included, as absent.
+				if fileData, ok := fileObj["file_data"].(string); ok {
+					return FileDataPart(fileData, "file.file_data")
+				}
+				return nil, nil
+			},
+			// The router's PDF part (docs/getting-started/api.md, "PDF documents").
+			"document": func(block map[string]interface{}) (*genai.Part, error) {
+				source, _ := block["source"].(map[string]interface{})
+				switch source["type"] {
+				case "base64":
+					// A base64 document is a PDF, as in the Anthropic format.
+					if source["media_type"] != "application/pdf" {
+						return nil, converterutil.NewRequestValidationError("document.source.media_type", "document media_type must be application/pdf")
+					}
+					data, _ := source["data"].(string)
+					return inlineBase64Part(data, "application/pdf", "document.source.data")
+				case "url":
+					url, _ := source["url"].(string)
+					part, err := parseURLToPart(url, map[string]interface{}{"format": "application/pdf"}, "document.source.url")
+					var imageErr *converterutil.ImageError
+					if errors.As(err, &imageErr) && imageErr.Reason == converterutil.ImageErrorURLNotAllowed {
+						return nil, converterutil.NewRequestValidationError("document.source.url", "document URL is not allowed: use a public https:// URL or a gs:// URI")
+					}
+					if err != nil {
+						return nil, err
+					}
+					if part == nil {
+						return nil, converterutil.NewRequestValidationError("document.source.url", "unsupported URL: use a public https:// URL or a gs:// URI")
+					}
+					return part, nil
+				default:
+					return nil, converterutil.NewRequestValidationError("document.source.type", "unsupported document source type")
+				}
 			},
 		}
 

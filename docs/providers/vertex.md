@@ -71,7 +71,7 @@ Requests are distributed across credentials using round-robin. See [Load Balanci
 
 ## Responses API
 
-Vertex AI is fully supported via the [Responses API](../advanced/responses.md). Requests are converted natively to the Vertex AI GenerateContent API — no Chat Completions intermediate format is used.
+Vertex AI is fully supported via the [Responses API](../advanced/responses.md). By default, requests are converted natively to the Vertex AI GenerateContent API — no Chat Completions intermediate format is used. A model with `passthrough_responses: false` goes through Chat Completions.
 
 Supported features: streaming, `store` / `previous_response_id` multi-turn, tools, thinking/reasoning.
 
@@ -394,14 +394,16 @@ For Gemini 2.5, `budget_tokens` is passed directly as `ThinkingBudget`. For Gemi
 
 The router supports multi-modal input:
 
-| Content Type   | Format                                                                     | Example                   |
-| -------------- | -------------------------------------------------------------------------- | ------------------------- |
-| Text           | string or `{"type": "text"}` block                                         | Standard text messages    |
-| Image (URL)    | `{"type": "image_url", "image_url": {"url": "https://..."}}`               | HTTP, HTTPS, `gs://` URLs |
-| Image (inline) | `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` | Base64 encoded            |
-| Audio          | `{"type": "input_audio", "input_audio": {"data": "...", "format": "wav"}}` | Base64 encoded audio      |
-| Video          | `{"type": "video_url", "video_url": {"url": "https://..."}}`               | HTTP, HTTPS, `gs://` URLs |
-| File           | `{"type": "file", "file": {"file_id": "gs://bucket/path"}}`                | Cloud Storage or URLs     |
+| Content Type   | Format                                                                                            | Example                                                                       |
+| -------------- | ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| Text           | string or `{"type": "text"}` block                                                                | Standard text messages                                                        |
+| Image (URL)    | `{"type": "image_url", "image_url": {"url": "https://..."}}`                                      | HTTP, HTTPS, `gs://` URLs                                                     |
+| Image (inline) | `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}`                        | Base64 encoded                                                                |
+| Audio          | `{"type": "input_audio", "input_audio": {"data": "...", "format": "wav"}}`                        | Base64 encoded audio                                                          |
+| Video          | `{"type": "video_url", "video_url": {"url": "https://..."}}`                                      | HTTP, HTTPS, `gs://` URLs                                                     |
+| File (inline)  | `{"type": "file", "file": {"file_data": "data:application/pdf;base64,...", "filename": "a.pdf"}}` | base64 `data:` URL                                                            |
+| File (link)    | `{"type": "file", "file": {"file_id": "gs://bucket/path"}}`                                       | Cloud Storage or URLs; used before `file_data` when both are set              |
+| PDF document   | `{"type": "document", "source": {"type": "url", "url": "https://..."}}`                           | [PDF `document` part](../getting-started/api.md#pdf-documents), base64 or URL |
 
 Supported MIME types:
 
@@ -515,7 +517,7 @@ The router also supports the dedicated Imagen API endpoint for image generation 
 
 `/v1/embeddings` works with `vertex-ai` and `gemini` credentials. Text-only models (`gemini-embedding-001`, `text-embedding-*`) take the usual OpenAI input: a string or an array of strings.
 
-Gemini Embedding 2 (`gemini-embedding-2`, `gemini-embedding-2-preview`) is multimodal. Every item of `input` gives one vector (`data[i].index` is the item's position). An item is a string, a content part in the same shape as in chat (see [Content Types](#content-types)), or an array of strings and parts that are embedded together as **one** vector:
+Gemini Embedding 2 (`gemini-embedding-2`, `gemini-embedding-2-preview`) is multimodal. Every item of `input` gives one vector (`data[i].index` is the item's position). An item is a string, a content part in the same shape as in chat (see [Content Types](#content-types); a PDF goes as a `file` part, not a `document` part), or an array of strings and parts that are embedded together as **one** vector:
 
 ```python
 client.embeddings.create(
