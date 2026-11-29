@@ -58,8 +58,8 @@ func TestClientFacingCost(t *testing.T) {
 				OutputCostPerToken: 0.000002,
 			},
 			TokenInfo: &litellmmodels.TokenInfo{
-				CostMarginConfigs: []litellmmodels.CostMarginConfig{
-					{"global": litellmmodels.CostMargin{Percentage: 0.1}},
+				CostMarginLayers: []litellmmodels.CostMarginLayer{
+					{Providers: litellmmodels.CostMarginConfig{"global": {Percentage: 0.1}}},
 				},
 			},
 		}
@@ -81,8 +81,8 @@ func TestClientFacingCost(t *testing.T) {
 				OutputCostPerToken: 0,
 			},
 			TokenInfo: &litellmmodels.TokenInfo{
-				CostMarginConfigs: []litellmmodels.CostMarginConfig{
-					{"global": litellmmodels.CostMargin{FixedAmount: 0.01}},
+				CostMarginLayers: []litellmmodels.CostMarginLayer{
+					{Providers: litellmmodels.CostMarginConfig{"global": {FixedAmount: 0.01}}},
 				},
 			},
 		}

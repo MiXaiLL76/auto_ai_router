@@ -321,13 +321,19 @@ The provider's own cost of the request (xAI `usage.cost_in_usd_ticks` / `cost_in
 
 ### Cost margin
 
-AIR can add a [LiteLLM-style margin](https://docs.litellm.ai/docs/proxy/provider_margins) to the calculated cost. It is off by default: enable it with `litellm_db.enable_cost_margin: true`, otherwise `cost_margin_config` is ignored and the raw cost is billed. The margin is set in `metadata.cost_margin_config`: keys are AIR credential types (`openai`, `vertex-ai`, ...) or `global`, values are a fraction (`0.10` = 10%) or `{"percentage": 0.10, "fixed_amount": 0.001}` (USD per request).
+AIR can add a [LiteLLM-style margin](https://docs.litellm.ai/docs/proxy/provider_margins) to the calculated cost. It is off by default: enable it with `litellm_db.enable_cost_margin: true`, otherwise `cost_margin_config` and `model_cost_margin_config` are ignored and the raw cost is billed. The margin is set in `metadata.cost_margin_config`: keys are AIR credential types (`openai`, `vertex-ai`, ...) or `global`, values are a fraction (`0.10` = 10%) or `{"percentage": 0.10, "fixed_amount": 0.001}` (USD per request).
 
 ```json
 {"cost_margin_config": {"global": 0.05, "openai": {"percentage": 0.1, "fixed_amount": 0.001}}}
 ```
 
-The first layer that has the provider or `global` wins; missing entities are skipped:
+A holder can also set a margin on a single model in `metadata.model_cost_margin_config`: keys are model names, values use the same format. The requested name is looked up first, then the canonical model of a public model alias, then the model it routes to, so a model's margin also applies to a request through its alias unless the alias has its own entry.
+
+```json
+{"cost_margin_config": {"global": 0.20}, "model_cost_margin_config": {"gpt-4o": 0.05}}
+```
+
+Within a layer the model wins over the provider, and the provider over `global`. The first layer that has the model, the provider or `global` wins; missing entities are skipped:
 
 | Key          | Layers                           |
 | ------------ | -------------------------------- |

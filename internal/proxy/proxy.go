@@ -451,7 +451,7 @@ type RequestLogContext struct {
 	// carries only the last step's).
 	DeepSeekToolUsage  *converter.TokenUsage
 	PublicModelID      string      // Client-facing model before alias resolution
-	CanonicalModelID   string      // Organization canonical public model after scoped admission
+	CanonicalModelID   string      // Canonical public model: the target of a public model alias, or the organization's after scoped admission
 	ModelID            string      // Model alias name (what client requested)
 	PublicAliasID      string      // Client-requested name when it was a public model alias (LiteLLM model_group_alias); ModelID then holds its target
 	RealModelID        string      // Real model name sent to provider (for price lookup; equals ModelID if no alias)

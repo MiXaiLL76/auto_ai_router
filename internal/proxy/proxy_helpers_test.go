@@ -92,8 +92,8 @@ func TestIsClientDisconnectError(t *testing.T) {
 }
 
 func TestRequestLogContextApplyCostMargin(t *testing.T) {
-	tokenInfo := &litellmdb.TokenInfo{CostMarginConfigs: []dbmodels.CostMarginConfig{
-		{"openai": {Percentage: 0.2, FixedAmount: 0.5}},
+	tokenInfo := &litellmdb.TokenInfo{CostMarginLayers: []dbmodels.CostMarginLayer{
+		{Providers: dbmodels.CostMarginConfig{"openai": {Percentage: 0.2, FixedAmount: 0.5}}},
 	}}
 	openai := &config.CredentialConfig{Type: config.ProviderTypeOpenAI}
 	anthropic := &config.CredentialConfig{Type: config.ProviderTypeAnthropic}
@@ -117,6 +117,33 @@ func TestRequestLogContextApplyCostMargin(t *testing.T) {
 			logCtx.applyCostMargin(costs)
 			assert.InDelta(t, tt.wantTotal, costs.TotalCost, 1e-9)
 			assert.InDelta(t, tt.wantMargin, costs.MarginTotalAmount, 1e-9)
+		})
+	}
+}
+
+func TestRequestLogContextApplyCostMargin_ByModel(t *testing.T) {
+	tokenInfo := &litellmdb.TokenInfo{CostMarginLayers: []dbmodels.CostMarginLayer{{
+		Providers: dbmodels.CostMarginConfig{"global": {Percentage: 0.2}},
+		Models:    dbmodels.CostMarginConfig{"m1": {Percentage: 0.05}, "alias-of-m1": {Percentage: 0.1}},
+	}}}
+
+	tests := []struct {
+		name               string
+		requested, modelID string
+		wantMargin         float64
+	}{
+		{"requested model", "m1", "m1", 0.05},
+		{"alias with its own entry", "alias-of-m1", "m1", 0.1},
+		{"alias without one follows its model", "plain-alias", "m1", 0.05},
+		{"other model", "m2", "m2", 0.2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			costs := &converter.TokenCosts{TotalCost: 1}
+			logCtx := &RequestLogContext{TokenInfo: tokenInfo, PublicModelID: tt.requested, ModelID: tt.modelID}
+			logCtx.applyCostMargin(costs)
+			assert.InDelta(t, 1+tt.wantMargin, costs.TotalCost, 1e-9)
+			assert.InDelta(t, tt.wantMargin, costs.MarginPercent, 1e-9)
 		})
 	}
 }

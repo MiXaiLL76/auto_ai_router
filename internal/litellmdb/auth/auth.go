@@ -27,7 +27,8 @@ type Authenticator struct {
 	cache  *Cache
 	logger *slog.Logger
 
-	// costMarginEnabled gates loading cost_margin_config (see costMarginConfigs)
+	// costMarginEnabled gates loading cost_margin_config and
+	// model_cost_margin_config (see costMarginLayers)
 	costMarginEnabled    bool
 	budgetWindowsEnabled bool
 
@@ -44,8 +45,9 @@ func NewAuthenticator(pool *connection.ConnectionPool, cache *Cache, logger *slo
 	}
 }
 
-// WithCostMargin enables applying metadata.cost_margin_config. When disabled
-// TokenInfo.CostMarginConfigs stays empty, so no margin is ever added.
+// WithCostMargin enables applying metadata.cost_margin_config and
+// metadata.model_cost_margin_config. When disabled TokenInfo.CostMarginLayers
+// stays empty, so no margin is ever added.
 func (a *Authenticator) WithCostMargin(enabled bool) *Authenticator {
 	a.costMarginEnabled = enabled
 	return a
@@ -452,7 +454,7 @@ func (a *Authenticator) tokenFromRow(row pgx.Row, hashedToken string) (*models.T
 	info.OrgMemberRPMLimit = orgMemberRPMLimit
 
 	// Set cost margin layers (key -> team -> org, or key -> user for a personal key)
-	info.CostMarginConfigs = a.costMarginConfigs(&info, tokenMetadata, userMetadata, teamMetadata, orgMetadata)
+	info.CostMarginLayers = a.costMarginLayers(&info, tokenMetadata, userMetadata, teamMetadata, orgMetadata)
 
 	a.logger.Debug("Token loaded with full hierarchy",
 		"token_prefix", security.MaskToken(hashedToken),
@@ -555,58 +557,71 @@ func isUndefinedTable(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "42P01"
 }
 
-// costMarginConfigs collects the cost_margin_config layers in priority order.
-// The key comes first. A team or organization key then bills the team and its
-// organization, a personal key (no team, no organization) bills the user, the
-// same split budgetLevels uses. Parsing is best-effort: a config AIR does not
-// understand must not fail authentication.
-func (a *Authenticator) costMarginConfigs(info *models.TokenInfo, keyMetadata, userMetadata, teamMetadata, orgMetadata []byte) []models.CostMarginConfig {
+// costMarginLayers collects the cost_margin_config and model_cost_margin_config
+// layers in priority order. The key comes first. A team or organization key
+// then bills the team and its organization, a personal key (no team, no
+// organization) bills the user, the same split budgetLevels uses. Parsing is
+// best-effort: a config AIR does not understand must not fail authentication.
+func (a *Authenticator) costMarginLayers(info *models.TokenInfo, keyMetadata, userMetadata, teamMetadata, orgMetadata []byte) []models.CostMarginLayer {
 	if !a.costMarginEnabled {
 		return nil
 	}
 	type layer struct {
-		level string
-		raw   []byte
+		level    string
+		metadata []byte
 	}
-	layers := []layer{{"key", metadataCostMarginConfig(keyMetadata)}}
+	layers := []layer{{"key", keyMetadata}}
 	switch {
 	case info.TeamID != "":
 		layers = append(layers,
-			layer{"team", metadataCostMarginConfig(teamMetadata)},
-			layer{"organization", metadataCostMarginConfig(orgMetadata)},
+			layer{"team", teamMetadata},
+			layer{"organization", orgMetadata},
 		)
 	case info.OrganizationID != "":
-		layers = append(layers, layer{"organization", metadataCostMarginConfig(orgMetadata)})
+		layers = append(layers, layer{"organization", orgMetadata})
 	default:
-		layers = append(layers, layer{"user", metadataCostMarginConfig(userMetadata)})
+		layers = append(layers, layer{"user", userMetadata})
 	}
 
-	var configs []models.CostMarginConfig
+	var result []models.CostMarginLayer
 	for _, layer := range layers {
-		cfg, err := models.ParseCostMarginConfig(layer.raw)
-		if err != nil {
-			a.logger.Warn("cost_margin_config has unexpected structure, ignoring the unusable parts",
-				"level", layer.level,
-				"token_prefix", security.MaskToken(info.Token),
-				"error", err,
-			)
+		byProvider, byModel := metadataCostMarginConfigs(layer.metadata)
+		parsed := models.CostMarginLayer{
+			Providers: a.parseCostMarginConfig(info, layer.level, "cost_margin_config", byProvider),
+			Models:    a.parseCostMarginConfig(info, layer.level, "model_cost_margin_config", byModel),
 		}
-		if len(cfg) > 0 {
-			configs = append(configs, cfg)
+		if len(parsed.Providers) > 0 || len(parsed.Models) > 0 {
+			result = append(result, parsed)
 		}
 	}
-	return configs
+	return result
 }
 
-// metadataCostMarginConfig extracts cost_margin_config from a LiteLLM metadata column.
-func metadataCostMarginConfig(raw []byte) []byte {
+// metadataCostMarginConfigs extracts cost_margin_config and
+// model_cost_margin_config from a LiteLLM metadata column.
+func metadataCostMarginConfigs(raw []byte) (byProvider, byModel json.RawMessage) {
 	var metadata struct {
-		CostMarginConfig json.RawMessage `json:"cost_margin_config"`
+		CostMarginConfig      json.RawMessage `json:"cost_margin_config"`
+		ModelCostMarginConfig json.RawMessage `json:"model_cost_margin_config"`
 	}
 	if err := json.Unmarshal(raw, &metadata); err != nil {
-		return nil
+		return nil, nil
 	}
-	return metadata.CostMarginConfig
+	return metadata.CostMarginConfig, metadata.ModelCostMarginConfig
+}
+
+// parseCostMarginConfig parses one margin field of a LiteLLM metadata column,
+// warning about the parts it ignores.
+func (a *Authenticator) parseCostMarginConfig(info *models.TokenInfo, level, field string, raw json.RawMessage) models.CostMarginConfig {
+	cfg, err := models.ParseCostMarginConfig(raw)
+	if err != nil {
+		a.logger.Warn(field+" has unexpected structure, ignoring the unusable parts",
+			"level", level,
+			"token_prefix", security.MaskToken(info.Token),
+			"error", err,
+		)
+	}
+	return cfg
 }
 
 func decodeMetadata(raw []byte) map[string]interface{} {

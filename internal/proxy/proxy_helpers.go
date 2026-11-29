@@ -820,14 +820,17 @@ func (logCtx *RequestLogContext) applyWebSearchUsageDefaults(status string) {
 }
 
 // applyCostMargin adds the cost_margin_config markup of the key's hierarchy
-// (see TokenInfo.CostMargin) for the selected credential's provider on top of
-// already calculated costs, the same way litellm.cost_calculator._apply_cost_margin does.
+// (see TokenInfo.CostMargin) for the requested model and the selected
+// credential's provider on top of already calculated costs, the same way
+// litellm.cost_calculator._apply_cost_margin does. The model is matched by the
+// requested name, then by the models it resolves to, so a model's margin also
+// applies to a request through its alias.
 func (logCtx *RequestLogContext) applyCostMargin(costs *converter.TokenCosts) {
 	var provider config.ProviderType
 	if logCtx.Credential != nil {
 		provider = logCtx.Credential.Type
 	}
-	margin, ok := logCtx.TokenInfo.CostMargin(string(provider))
+	margin, ok := logCtx.TokenInfo.CostMargin(string(provider), logCtx.PublicModelID, logCtx.CanonicalModelID, logCtx.ModelID)
 	if !ok {
 		return
 	}
