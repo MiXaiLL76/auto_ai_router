@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -70,15 +71,25 @@ func forcedStreamBlocker(body []byte) string {
 	if err := json.Unmarshal(body, &req); err != nil {
 		return ""
 	}
-	var bestOf float64
-	if json.Unmarshal(req.BestOf, &bestOf) == nil && bestOf > 1 {
+	// A loosely typed client sends the value as a string ("3", "true"), which
+	// the provider coerces: it counts as the number or the boolean it spells.
+	if bestOf, err := strconv.ParseFloat(forcedStreamScalar(req.BestOf), 64); err == nil && bestOf > 1 {
 		return "best_of"
 	}
-	var beam bool
-	if json.Unmarshal(req.UseBeamSearch, &beam) == nil && beam {
+	if beam, err := strconv.ParseBool(forcedStreamScalar(req.UseBeamSearch)); err == nil && beam {
 		return "use_beam_search"
 	}
 	return ""
+}
+
+// forcedStreamScalar returns the text of a JSON number, boolean or string
+// value: the string's content for a string, raw as it is otherwise.
+func forcedStreamScalar(raw json.RawMessage) string {
+	var s string
+	if len(raw) > 0 && raw[0] == '"' && json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	return string(bytes.TrimSpace(raw))
 }
 
 // forcedStreamOptions is how a non-streamed request is rewritten into a
@@ -107,11 +118,13 @@ func forcedStreamRequestBody(body []byte, opts forcedStreamOptions) (out []byte,
 	})
 }
 
-// streamReadDeadline bounds the read of a forced stream by request_timeout:
+// streamReadDeadline bounds the read of an upstream body by request_timeout:
 // when it passes, the body is closed, which ends the read. The client waits
 // for the whole answer, so a hung upstream must fail the attempt (and let the
 // next credential try) instead of holding the request until the client
-// leaves.
+// leaves. It is the one implementation of that bound: the forced streams end
+// it with stop, the non-streamed body read and the stream-start peek
+// (proxy.go) with disarm.
 type streamReadDeadline struct {
 	timer   *time.Timer
 	timeout time.Duration
@@ -135,40 +148,46 @@ func startStreamReadDeadline(body io.Closer, timeout time.Duration) *streamReadD
 // deadline's own when it fired. A body closed mid-read may read as a clean
 // EOF, so the flag, not the read error, tells a timed-out read.
 func (d *streamReadDeadline) stop(readErr error) error {
-	if d.timer != nil {
-		d.timer.Stop()
-	}
+	d.disarm()
 	if d.fired.Load() {
 		return fmt.Errorf("forced stream: upstream stream exceeded request_timeout %s: %w", d.timeout, context.DeadlineExceeded)
 	}
 	return readErr
 }
 
-// drainForcedStream reads r to its end and hands every chunk to onChunk (the
-// chunk is only valid during the call). It stamps the request's TTFT on the
-// first real content delta, with the scanner the live streaming path uses.
-// overflow is true when the stream is larger than max_response_body_size: the
-// chunk that crossed the limit is not handed over and the read stops. err is
-// the read error, nil for a stream that ended (EOF).
-func (p *Proxy) drainForcedStream(r io.Reader, logCtx *RequestLogContext, onChunk func(chunk []byte)) (overflow bool, err error) {
-	var ttftScan ttftScanState
-	ttftPending := logCtx != nil && logCtx.CompletionStartTime.IsZero()
-	readBuf := make([]byte, 8192)
+// disarm ends the deadline and leaves the read's own error to the caller.
+func (d *streamReadDeadline) disarm() {
+	if d.timer != nil {
+		d.timer.Stop()
+	}
+}
+
+// closerFunc is a close function as an io.Closer.
+type closerFunc func()
+
+func (f closerFunc) Close() error {
+	f()
+	return nil
+}
+
+// drainStream is the one read loop of a forced stream: it reads r to its end
+// and hands every chunk to onChunk (the chunk is only valid during the call),
+// which stops the read by returning false. overflow is true when more than
+// limit bytes were read (limit <= 0 = no limit): the chunk that crossed the
+// limit is not handed over and the read stops. err is the read error, nil for
+// a stream that ended (EOF) or that onChunk stopped.
+func drainStream(r io.Reader, limit int64, onChunk func(chunk []byte) bool) (overflow bool, err error) {
+	readBuf := make([]byte, 32*1024)
 	var size int64
 	for {
 		n, readErr := r.Read(readBuf)
 		if n > 0 {
-			chunk := readBuf[:n]
 			size += int64(n)
-			if size > p.maxResponseBodySize {
+			if limit > 0 && size > limit {
 				return true, nil
 			}
-			if onChunk != nil {
-				onChunk(chunk)
-			}
-			if ttftPending && ttftScan.observe(chunk) {
-				logCtx.markFirstToken()
-				ttftPending = false
+			if onChunk != nil && !onChunk(readBuf[:n]) {
+				return false, nil
 			}
 		}
 		if readErr != nil {
@@ -180,20 +199,62 @@ func (p *Proxy) drainForcedStream(r io.Reader, logCtx *RequestLogContext, onChun
 	}
 }
 
+// drainForcedStream reads r to its end (drainStream, within
+// max_response_body_size) and hands every chunk to onChunk. It stamps the
+// request's TTFT on the first real content delta, with the scanner the live
+// streaming path uses.
+func (p *Proxy) drainForcedStream(r io.Reader, logCtx *RequestLogContext, onChunk func(chunk []byte)) (overflow bool, err error) {
+	var ttftScan ttftScanState
+	ttftPending := logCtx != nil && logCtx.CompletionStartTime.IsZero()
+	return drainStream(r, p.maxResponseBodySize, func(chunk []byte) bool {
+		if onChunk != nil {
+			onChunk(chunk)
+		}
+		if ttftPending && ttftScan.observe(chunk) {
+			logCtx.markFirstToken()
+			ttftPending = false
+		}
+		return true
+	})
+}
+
+// forcedStreamComplete reports whether a forced stream carried the whole
+// answer: a finish_reason for every choice, or its [DONE]. A stream that
+// ended without either was cut short on its way (errForcedStreamTruncated).
+//
+// doneSynthesized says the [DONE] is not the provider's: a provider converter
+// (Vertex / Gemini, Anthropic, Bedrock, Responses to chat) writes it itself
+// when the provider's stream ends, a cut one included, so there only the
+// finish_reason, which the converter takes from the provider's terminal
+// event, proves the answer is whole.
+func forcedStreamComplete[C any](choices map[int]*C, finished func(*C) bool, sawDone, doneSynthesized bool) bool {
+	if sawDone && !doneSynthesized {
+		return true
+	}
+	for _, c := range choices {
+		if !finished(c) {
+			return false
+		}
+	}
+	return len(choices) > 0
+}
+
 // reassembleForcedStream rebuilds the non-streamed body of a forced stream:
 // a chat.completion from chat.completion.chunk events, or, for the legacy
 // /v1/completions (completions), a text_completion. It returns
 // errForcedStreamEmpty when there is nothing to rebuild (or the stream
 // carried an error event), and errForcedStreamTruncated when the stream
-// ended before the answer was complete.
-func reassembleForcedStream(stream []byte, completions bool) ([]byte, error) {
+// ended before the answer was complete. doneSynthesized: the stream went
+// through a provider converter, whose [DONE] proves nothing (see
+// forcedStreamComplete).
+func reassembleForcedStream(stream []byte, completions, doneSynthesized bool) ([]byte, error) {
 	if completions {
 		agg := newCompletionsStreamAggregator()
 		agg.consume(stream)
 		if len(agg.choices) == 0 {
 			return nil, errForcedStreamEmpty
 		}
-		if !agg.complete() {
+		if !agg.complete(doneSynthesized) {
 			return nil, errForcedStreamTruncated
 		}
 		if agg.id == "" {
@@ -205,7 +266,7 @@ func reassembleForcedStream(stream []byte, completions bool) ([]byte, error) {
 	if err := agg.consume(bytes.NewReader(stream), 0); err != nil || agg.errStatus != 0 || len(agg.choices) == 0 {
 		return nil, errForcedStreamEmpty
 	}
-	if !agg.complete() {
+	if !agg.complete(doneSynthesized) {
 		return nil, errForcedStreamTruncated
 	}
 	if agg.id == "" {
@@ -214,13 +275,12 @@ func reassembleForcedStream(stream []byte, completions bool) ([]byte, error) {
 	return agg.completion()
 }
 
-// reassembleChatCompletion folds an OpenAI Chat-Completions SSE body (as
-// produced by the provider converters after conv.StreamTo) into a single
-// Chat-Completions non-stream JSON body. Returns nil when nothing
-// reassemblable was found, the stream carried an error event, or it ended
-// before the answer was complete.
+// reassembleChatCompletion folds an OpenAI Chat-Completions SSE body, as an
+// OpenAI-wire provider sent it, into a single Chat-Completions non-stream
+// JSON body. Returns nil when nothing reassemblable was found, the stream
+// carried an error event, or it ended before the answer was complete.
 func reassembleChatCompletion(stream []byte) []byte {
-	b, err := reassembleForcedStream(stream, false)
+	b, err := reassembleForcedStream(stream, false, false)
 	if err != nil {
 		return nil
 	}
@@ -230,7 +290,7 @@ func reassembleChatCompletion(stream []byte) []byte {
 // reassembleCompletions is reassembleChatCompletion for a legacy OpenAI
 // Completions SSE body (choices[].text, object "text_completion").
 func reassembleCompletions(stream []byte) []byte {
-	b, err := reassembleForcedStream(stream, true)
+	b, err := reassembleForcedStream(stream, true, false)
 	if err != nil {
 		return nil
 	}
@@ -285,11 +345,9 @@ func (a *completionsStreamAggregator) consume(stream []byte) {
 		} else {
 			line, stream = stream, nil
 		}
-		if sse.IsDone(line) {
+		if payload, done := sse.LineData(line); done {
 			a.sawDone = true
-			continue
-		}
-		if payload, ok := sse.LinePayload(line); ok {
+		} else if payload != nil {
 			a.add(payload)
 		}
 	}
@@ -353,18 +411,10 @@ func (a *completionsStreamAggregator) add(payload []byte) {
 	}
 }
 
-// complete reports whether the stream carried the whole answer: its [DONE],
-// or a finish_reason for every choice.
-func (a *completionsStreamAggregator) complete() bool {
-	if a.sawDone {
-		return true
-	}
-	for _, c := range a.choices {
-		if c.finishReason == nil {
-			return false
-		}
-	}
-	return len(a.choices) > 0
+// complete reports whether the stream carried the whole answer (see
+// forcedStreamComplete).
+func (a *completionsStreamAggregator) complete(doneSynthesized bool) bool {
+	return forcedStreamComplete(a.choices, func(c *aggCompletionsChoice) bool { return c.finishReason != nil }, a.sawDone, doneSynthesized)
 }
 
 // completion returns the rebuilt text_completion body.

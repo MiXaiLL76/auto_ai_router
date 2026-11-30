@@ -51,6 +51,9 @@ type vertexStreamAccumulator struct {
 
 	// Finish reason (string); CONTINUATION until the next upstream request answers
 	finishReason string
+	// terminalSeen: the stream reached its end as the provider marks it ([DONE],
+	// or a prompt refused before any candidate). A finishReason marks it too.
+	terminalSeen bool
 
 	// SSE state
 	headerEmitted        bool
@@ -119,6 +122,7 @@ func TransformVertexStreamToResponses(
 
 		data := strings.TrimPrefix(line, "data: ")
 		if data == "[DONE]" {
+			acc.terminalSeen = true
 			break
 		}
 
@@ -133,6 +137,9 @@ func TransformVertexStreamToResponses(
 		}
 
 		acc.toolUse.Add(chunk.Candidates, chunk.ModelVersion)
+		if chunk.PromptFeedback != nil {
+			acc.terminalSeen = true
+		}
 		if len(chunk.Candidates) == 0 {
 			continue
 		}
@@ -161,7 +168,9 @@ func TransformVertexStreamToResponses(
 	}
 
 	if onComplete != nil {
-		onComplete(buildVertexCompletedResponse(acc))
+		final := buildVertexCompletedResponse(acc)
+		final.StreamCut = acc.finishReason == "" && !acc.terminalSeen
+		onComplete(final)
 	}
 
 	return nil

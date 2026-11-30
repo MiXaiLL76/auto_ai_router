@@ -177,7 +177,7 @@ func (p *Proxy) attemptSimulatedNonStream(
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		transformer := p.simulatedTransformer(prepared, cred, conv, publicModel)
+		transformer, _ := p.simulatedTransformer(prepared, cred, conv, publicModel)
 		err := transformer(providerReader, modelID, &tokenCapturingWriter{
 			writer:     pw,
 			tokens:     &totalTokens,
@@ -222,6 +222,9 @@ func (p *Proxy) attemptSimulatedNonStream(
 	)
 	var streamBuf bytes.Buffer
 	streamBuf.Grow(64 * 1024)
+	// A converter writes the stream's [DONE] itself, a cut stream's too: there
+	// only a finish_reason proves the answer whole (forcedStreamComplete).
+	_, doneSynthesized := p.simulatedTransformer(prepared, cred, conv, publicModel)
 	// request_timeout bounds the read, as it bounds the body read of a
 	// non-streamed reply: a hung upstream fails the attempt.
 	deadline := startStreamReadDeadline(resp.Body, p.requestTimeout)
@@ -293,7 +296,7 @@ func (p *Proxy) attemptSimulatedNonStream(
 		// Legacy /v1/completions: the upstream stream is choices[].text, not
 		// choices[].delta.content, so it assembles into text_completion JSON.
 		var reassembleErr error
-		reassembledBody, reassembleErr = reassembleForcedStream(streamBuf.Bytes(), prepared.completionsPath)
+		reassembledBody, reassembleErr = reassembleForcedStream(streamBuf.Bytes(), prepared.completionsPath, doneSynthesized)
 		if reassembleErr != nil {
 			reassembledBody = nil
 			streamErr = fmt.Errorf("simulated non-stream response: %w", reassembleErr)
@@ -1085,6 +1088,12 @@ func (p *Proxy) attemptSimulatedNativeNonStream(
 	} else if captured == nil {
 		streamErr = fmt.Errorf("simulated native non-stream response: converter produced no terminal Responses object")
 		markStreamFailure(logCtx, streamErr)
+	} else if captured.StreamCut {
+		// The provider's stream ended cleanly but before its terminal event:
+		// the same failure as a connection dropped mid-stream, as on the
+		// chat-shaped path (attemptSimulatedNonStream).
+		streamErr = fmt.Errorf("simulated native non-stream response: %w", errForcedStreamTruncated)
+		markStreamFailure(logCtx, streamErr)
 	}
 
 	if !clientAborted {
@@ -1098,8 +1107,9 @@ func (p *Proxy) attemptSimulatedNativeNonStream(
 		completionEstimate: completion.TokenCount(),
 		streamErr:          streamErr,
 		// The only retryable shape: a genuine transport break, same rule as
-		// attemptSimulatedNonStream (see its doc comment).
-		transportFailure: readErrForResolve != nil,
+		// attemptSimulatedNonStream (see its doc comment). A stream that ended
+		// early without a transport error is the same break.
+		transportFailure: readErrForResolve != nil || errors.Is(streamErr, errForcedStreamTruncated),
 		clientAborted:    clientAborted,
 		// A classifiable terminal error event keeps its real status: the
 		// client must be able to tell a rate limit (429) from an outage.
@@ -2228,12 +2238,14 @@ func streamingProviderLabel(cred *config.CredentialConfig, convertedMessages boo
 // converters can fold a raw error message into delta.content, which the
 // output-side sanitizer never sees), OpenAI-compatible providers are passed
 // through unchanged, everything else goes through the provider converter.
+// converted is true for a stream a converter rewrites: its [DONE] is then the
+// converter's own, not the provider's (see forcedStreamComplete).
 func (p *Proxy) simulatedTransformer(
 	prepared *orchestratedRequest,
 	cred *config.CredentialConfig,
 	conv *converter.ProviderConverter,
 	publicModel string,
-) func(io.Reader, string, io.Writer) error {
+) (transform func(io.Reader, string, io.Writer) error, converted bool) {
 	identity := func(r io.Reader, _ string, w io.Writer) error {
 		_, err := io.Copy(w, r)
 		return err
@@ -2247,7 +2259,7 @@ func (p *Proxy) simulatedTransformer(
 	}
 
 	if prepared.convertedMessages && conv.IsPassthrough() {
-		return identity
+		return identity, false
 	}
 	// convertedToResponses (responses_only): the client called /v1/chat/completions,
 	// the outbound body was converted to Responses shape and the upstream answers
@@ -2257,14 +2269,14 @@ func (p *Proxy) simulatedTransformer(
 	if prepared.convertedToResponses {
 		return func(r io.Reader, _ string, w io.Writer) error {
 			return responses.TransformResponsesStreamToChat(r, publicModel, w)
-		}
+		}, true
 	}
 	switch cred.EffectiveProviderType() {
 	case config.ProviderTypeVertexAI, config.ProviderTypeGemini, config.ProviderTypeBedrock:
-		return streamTo
+		return streamTo, true
 	case config.ProviderTypeAnthropic, config.ProviderTypeCometAPI, config.ProviderTypeProMan:
-		return anthropicStreamTo
+		return anthropicStreamTo, true
 	default:
-		return identity
+		return identity, false
 	}
 }

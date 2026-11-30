@@ -139,9 +139,9 @@ func (a *chatStreamAggregator) consume(r io.Reader, limit int64) error {
 		if limit > 0 && read > limit {
 			return ErrResponseBodyTooLarge
 		}
-		if sse.IsDone(line) {
+		if payload, done := sse.LineData(line); done {
 			a.sawDone = true
-		} else if payload, ok := sse.LinePayload(line); ok {
+		} else if payload != nil {
 			a.add(payload)
 			if a.errStatus != 0 {
 				return nil
@@ -346,19 +346,10 @@ func chatStreamErrorStatus(chunk *aggStreamChunk, payload []byte) (int, bool) {
 	return statusCodeFromProviderStreamError(string(payload)), true
 }
 
-// complete reports whether the stream carried the whole answer: its [DONE],
-// or a finish_reason for every choice. A stream that ended without either
-// was cut short on its way (see errForcedStreamTruncated).
-func (a *chatStreamAggregator) complete() bool {
-	if a.sawDone {
-		return true
-	}
-	for _, c := range a.choices {
-		if c.finishReason == nil {
-			return false
-		}
-	}
-	return len(a.choices) > 0
+// complete reports whether the stream carried the whole answer (see
+// forcedStreamComplete).
+func (a *chatStreamAggregator) complete(doneSynthesized bool) bool {
+	return forcedStreamComplete(a.choices, func(c *aggChoice) bool { return c.finishReason != nil }, a.sawDone, doneSynthesized)
 }
 
 // choice0 returns choice 0, the one the loop gate watches; nil when the

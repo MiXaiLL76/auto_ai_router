@@ -66,22 +66,34 @@ func SplitPayloads(chunk []byte, dst [][]byte) [][]byte {
 // "data:" with surrounding whitespace trimmed, a sub-slice of line. ok is
 // false for any other line, an empty payload and the [DONE] sentinel.
 func LinePayload(line []byte) ([]byte, bool) {
-	payload, ok := bytes.CutPrefix(bytes.TrimSpace(line), dataPrefix)
-	if !ok {
-		return nil, false
-	}
-	payload = bytes.TrimSpace(payload)
-	if len(payload) == 0 || bytes.Equal(payload, doneSentinel) {
-		return nil, false
-	}
-	return payload, true
+	payload, done := LineData(line)
+	return payload, payload != nil && !done
 }
 
 // IsDone reports whether line is the "data: [DONE]" sentinel that ends an
 // OpenAI-style stream.
 func IsDone(line []byte) bool {
+	_, done := LineData(line)
+	return done
+}
+
+// LineData reads one SSE line once, for a caller that needs both answers
+// LinePayload and IsDone give: payload is the data payload (a sub-slice of
+// line), nil for a line that carries none; done is true for the [DONE]
+// sentinel, whose payload is nil.
+func LineData(line []byte) (payload []byte, done bool) {
 	payload, ok := bytes.CutPrefix(bytes.TrimSpace(line), dataPrefix)
-	return ok && bytes.Equal(bytes.TrimSpace(payload), doneSentinel)
+	if !ok {
+		return nil, false
+	}
+	payload = bytes.TrimSpace(payload)
+	if len(payload) == 0 {
+		return nil, false
+	}
+	if bytes.Equal(payload, doneSentinel) {
+		return nil, true
+	}
+	return payload, false
 }
 
 // LastPayload returns the last data payload of a buffered stream, which the

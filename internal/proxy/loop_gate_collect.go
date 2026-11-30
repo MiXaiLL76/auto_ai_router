@@ -164,7 +164,7 @@ func (p *Proxy) collectLoopGateStream(ctx context.Context, logCtx *RequestLogCon
 			// all) is a failed attempt, not an empty answer.
 			err = fmt.Errorf("loop gate: upstream stream carried no chat completion chunk: %w", io.ErrUnexpectedEOF)
 		}
-		if err == nil && agg.errStatus == 0 && o.cut == nil && !agg.complete() {
+		if err == nil && agg.errStatus == 0 && o.cut == nil && !agg.complete(false) {
 			// The stream ended on its own (the gate did not cut it) before the
 			// answer was complete: a failed attempt, not a short answer.
 			err = errForcedStreamTruncated
@@ -259,26 +259,15 @@ func (p *Proxy) consumeLoopGateAttempt(agg *chatStreamAggregator, o *loopGateObs
 	return deadline.stop(drainLoopGateAttempt(agg, o.wrap(body), p.maxResponseBodySize))
 }
 
-// drainLoopGateAttempt reads r to the end, or to the error event agg kept. A
-// read error is returned as is, and ErrResponseBodyTooLarge once more than
-// limit bytes were read (limit <= 0 = no limit).
+// drainLoopGateAttempt reads r (drainStream) to the end, or to the error
+// event agg kept. A read error is returned as is, and ErrResponseBodyTooLarge
+// once more than limit bytes were read (limit <= 0 = no limit).
 func drainLoopGateAttempt(agg *chatStreamAggregator, r io.Reader, limit int64) error {
-	buf := make([]byte, 32*1024)
-	var read int64
-	for agg.errStatus == 0 {
-		n, err := r.Read(buf)
-		read += int64(n)
-		if limit > 0 && read > limit {
-			return ErrResponseBodyTooLarge
-		}
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
+	overflow, err := drainStream(r, limit, func([]byte) bool { return agg.errStatus == 0 })
+	if overflow {
+		return ErrResponseBodyTooLarge
 	}
-	return nil
+	return err
 }
 
 // loopGateBestAttempt trims the looped tail off every cut attempt (one round

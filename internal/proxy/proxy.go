@@ -3115,9 +3115,9 @@ dispatch:
 		if isStreamingResp && cred.Type != config.ProviderTypeBedrock &&
 			resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
 			currentCloseBody := closeBody // capture for timer closure
-			peekTimer := time.AfterFunc(p.requestTimeout, func() { currentCloseBody() })
+			peekDeadline := startStreamReadDeadline(closerFunc(currentCloseBody), p.requestTimeout)
 			payload := peekStreamStartError(resp)
-			peekTimer.Stop()
+			peekDeadline.disarm()
 			if payload != "" {
 				status := statusCodeFromProviderStreamError(payload)
 				if retry, reason := ShouldRetryWithFallback(status, []byte(payload)); retry {
@@ -3160,10 +3160,10 @@ dispatch:
 
 		// Read response body (non-streaming)
 		currentCloseBody := closeBody // capture for timer closure
-		bodyReadTimer := time.AfterFunc(p.requestTimeout, func() { currentCloseBody() })
+		bodyReadDeadline := startStreamReadDeadline(closerFunc(currentCloseBody), p.requestTimeout)
 		var readErr error
 		responseBody, readErr = p.readLimitedResponseBody(resp.Body)
-		bodyReadTimer.Stop()
+		bodyReadDeadline.disarm()
 		if readErr != nil {
 			closeBody()
 			p.recordBanSignal(cred, modelID, resp.StatusCode)

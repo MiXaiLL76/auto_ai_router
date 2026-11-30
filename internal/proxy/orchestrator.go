@@ -674,6 +674,15 @@ func (p *Proxy) applyForceStream(req credentialPreparedRequest, streaming bool, 
 		// stream:true would hand a non-streaming client raw SSE.
 		return req
 	}
+	if blocker := forcedStreamBlocker(req.body); blocker != "" {
+		// The provider refuses this option with stream:true (or silently does
+		// not stream): the request worked non-streamed, so it goes as the
+		// client sent it and only misses the TTFT. Checked before every
+		// branch that forces a stream, the Responses ones included.
+		p.logger.DebugContext(r.Context(), "Request not forced to stream upstream",
+			"credential", cred.Name, "path", req.path, "model", req.realModelID, "option", blocker)
+		return req
+	}
 	if req.nativeResponses {
 		// Native Responses (Anthropic, Vertex): forcing stream:true on the
 		// Responses-shaped body makes the provider converter emit the
@@ -700,14 +709,6 @@ func (p *Proxy) applyForceStream(req credentialPreparedRequest, streaming bool, 
 		req.forcedPassthroughNonStream = true
 		p.logger.DebugContext(r.Context(), "Forced streaming upstream for non-streaming passthrough Responses request",
 			"credential", cred.Name, "path", req.path, "model", req.realModelID)
-		return req
-	}
-	if blocker := forcedStreamBlocker(req.body); blocker != "" {
-		// The provider refuses this option with stream:true (or silently does
-		// not stream): the request worked non-streamed, so it goes as the
-		// client sent it and only misses the TTFT.
-		p.logger.DebugContext(r.Context(), "Request not forced to stream upstream",
-			"credential", cred.Name, "path", req.path, "model", req.realModelID, "option", blocker)
 		return req
 	}
 	// OpenAI-wire bodies (chat completions and the legacy completions)

@@ -88,35 +88,36 @@ func TestReassembleForcedStream_Completeness(t *testing.T) {
 	finish := `{"id":"c1","object":"chat.completion.chunk","created":1,"model":"glm","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`
 
 	// Ended by a clean EOF mid-answer: no finish_reason, no [DONE].
-	_, err := reassembleForcedStream([]byte(forcedSSE(text)), false)
+	_, err := reassembleForcedStream([]byte(forcedSSE(text)), false, false)
 	require.ErrorIs(t, err, errForcedStreamTruncated)
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	assert.Nil(t, reassembleChatCompletion([]byte(forcedSSE(text))))
 
 	// A finish_reason for every choice is a complete answer without [DONE].
-	body, err := reassembleForcedStream([]byte(forcedSSE(text, finish)), false)
+	body, err := reassembleForcedStream([]byte(forcedSSE(text, finish)), false, false)
 	require.NoError(t, err)
 	assert.Contains(t, string(body), `"finish_reason":"stop"`)
 
-	// [DONE] is a complete answer even without a finish_reason: a provider
-	// converter always closes its stream with it.
-	body, err = reassembleForcedStream([]byte(forcedSSE(text)+"data: [DONE]\n\n"), false)
+	// The provider's own [DONE] is a complete answer even without a
+	// finish_reason (a converter's is not: see
+	// TestReassembleForcedStream_SynthesizedDoneProvesNothing).
+	body, err = reassembleForcedStream([]byte(forcedSSE(text)+"data: [DONE]\n\n"), false, false)
 	require.NoError(t, err)
 	assert.Contains(t, string(body), "The answer is")
 
 	// Two choices, one of them never finished.
 	second := `{"id":"c1","choices":[{"index":1,"delta":{"content":"other"},"finish_reason":null}]}`
-	_, err = reassembleForcedStream([]byte(forcedSSE(text, second, finish)), false)
+	_, err = reassembleForcedStream([]byte(forcedSSE(text, second, finish)), false, false)
 	require.ErrorIs(t, err, errForcedStreamTruncated)
 
 	// Nothing at all is an empty stream, not a truncated one.
-	_, err = reassembleForcedStream([]byte("data: [DONE]\n\n"), false)
+	_, err = reassembleForcedStream([]byte("data: [DONE]\n\n"), false, false)
 	require.ErrorIs(t, err, errForcedStreamEmpty)
-	_, err = reassembleForcedStream(nil, true)
+	_, err = reassembleForcedStream(nil, true, false)
 	require.ErrorIs(t, err, errForcedStreamEmpty)
 
 	// The legacy completions shape follows the same rule.
-	_, err = reassembleForcedStream([]byte(forcedSSE(`{"id":"cmpl-1","choices":[{"index":0,"text":"Hel"}]}`)), true)
+	_, err = reassembleForcedStream([]byte(forcedSSE(`{"id":"cmpl-1","choices":[{"index":0,"text":"Hel"}]}`)), true, false)
 	require.ErrorIs(t, err, errForcedStreamTruncated)
 	assert.Nil(t, reassembleCompletions([]byte(forcedSSE(`{"id":"cmpl-1","choices":[{"index":0,"text":"Hel"}]}`))))
 }

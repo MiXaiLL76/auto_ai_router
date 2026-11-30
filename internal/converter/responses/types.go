@@ -418,6 +418,13 @@ type Response struct {
 	Model     string `json:"model"`
 	Status    string `json:"status"` // "completed","failed","incomplete","in_progress","cancelled","queued"
 
+	// StreamCut is set on the Response a provider stream converter hands to
+	// its onComplete callback when the provider's stream ended (cleanly, no
+	// read error) before its terminal event: the Response holds only what
+	// arrived, whatever Status says. A caller that owes its client the whole
+	// answer (force_stream_for_ttft) must fail the attempt. Never serialized.
+	StreamCut bool `json:"-"`
+
 	// Nullable required fields
 	CompletedAt        *int64             `json:"completed_at"`
 	IncompleteDetails  *IncompleteDetails `json:"incomplete_details"`
