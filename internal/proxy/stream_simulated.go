@@ -38,34 +38,18 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/proxy/modelutils"
 )
 
-// simulatedNonStreamSupported reports whether force_stream_for_ttft can serve
-// this request: the response must be reassemblable into the non-stream JSON the
-// client expects. Chat-shaped requests are reassembled via reassembleChatCompletion
-// (handleSimulatedNonStream); native Responses requests are reassembled from the
-// ProviderResponses converter's terminal Response (handleSimulatedNativeNonStream);
-// convertedResponses (responses_only) streams Responses-SSE that is first
-// transformed to Chat-SSE (TransformResponsesStreamToChat) and then reassembled
-// by the same chat-shaped handler. Passthrough Responses API requests remain
-// excluded from the chat-shaped path (they take handleSimulatedPassthroughNonStream).
-func (p *Proxy) simulatedNonStreamSupported(prepared *orchestratedRequest) bool {
-	return !prepared.nativeResponses && !prepared.passthroughResponses
-}
-
-// simulatedNonStreamAttemptResult carries what one attemptSimulatedNonStream
-// call decided about a single upstream response: either enough to finish
-// successfully (finalChatBody and friends) or enough to classify a failure
-// (streamErr, already passed to markStreamFailure). The retry loop acts on
-// three failure shapes, none of which has committed anything to the client:
-// a genuine transport break (transportFailure), a content-free 2xx stream
-// (emptyStream), and a terminal error event whose status the retry policy
-// classifies as retryable (retryableStatus). Overflow stays non-retryable.
+// simulatedNonStreamAttemptResult holds one buffered provider attempt and its client-facing outcome.
 type simulatedNonStreamAttemptResult struct {
-	finalChatBody     []byte
-	conv              *converter.ProviderConverter
-	providerLabel     string
-	tokenUsageOptions converter.TokenUsageExtractionOptions
-	logTokens         int
-	lastChunk         []byte
+	finalChatBody       []byte
+	captured            *responses.Response
+	responsesBody       []byte
+	completedEvent      []byte
+	completedEventParse *finalChunkParse
+	conv                *converter.ProviderConverter
+	providerLabel       string
+	tokenUsageOptions   converter.TokenUsageExtractionOptions
+	logTokens           int
+	lastChunk           []byte
 	// completionEstimate is the local count of the answer text actually streamed
 	// (finalizeStreamingLog's fallbackCompletion). logTokens is the rate limiter's
 	// request-shaped total and cannot stand in for it: using it as the fallback
@@ -82,18 +66,6 @@ type simulatedNonStreamAttemptResult struct {
 	// because simulatedFailureStatus cannot see the request context.
 	clientAborted bool
 
-	// retryableStatus is set when the upstream answered 2xx but the stream
-	// carried a terminal error event whose classified status the retry policy
-	// treats as retryable (a 429 rate limit, a 5xx, ...) — the same status a
-	// non-streaming request would have received as an HTTP error and retried
-	// on. The stream itself committed nothing, so the loop replays it on the
-	// next credential instead of surfacing a generic 502 built from a body-less
-	// stream. retryablePayload is that event's raw JSON, kept so the final
-	// outcome (when no credential is left) can surface the real status and body
-	// rather than a masked 502.
-	retryableStatus  int
-	retryablePayload string
-
 	// emptyStream is true when the upstream answered 2xx and closed the stream
 	// without a single content chunk (EOF, no terminal error event). A live
 	// model response always carries at least a finish chunk, so an entirely
@@ -103,23 +75,9 @@ type simulatedNonStreamAttemptResult struct {
 	// the retry is transparent.
 	emptyStream bool
 
-	// httpStatus > 0 means a retried credential answered with an HTTP error
-	// (429/5xx/...), not a stream, and that status is the terminal outcome:
-	// the client gets its masked body and status, exactly as the main retry
-	// loop surfaces a non-retryable upstream error. httpBody is the raw
-	// provider body used to build that masked response.
+	// The provider error from an HTTP response or a terminal stream event.
 	httpStatus int
 	httpBody   []byte
-
-	// terminalStatus > 0 means the upstream answered 2xx but the stream carried
-	// a terminal error event the retry policy classifies as NON-retryable -- a
-	// content-policy refusal being the case this exists for. Every credential
-	// would refuse the same prompt, so the loop must stop immediately instead of
-	// replaying it (which only multiplies latency), and the client must receive
-	// this real status (e.g. a 400) with a masked body rather than a generic 502
-	// built from a body-less stream. terminalPayload is that event's raw JSON.
-	terminalStatus  int
-	terminalPayload string
 }
 
 // attemptSimulatedNonStream drains and reassembles one upstream SSE response
@@ -250,20 +208,8 @@ func (p *Proxy) attemptSimulatedNonStream(
 
 	var streamErr error
 	var reassembledBody []byte
-	// A 2xx stream whose terminal event is a provider error carries that error
-	// only in the body (there is no HTTP status to classify), so the status the
-	// retry policy would have seen for the same failure non-streamed is derived
-	// from the captured event here.
-	var retryableStatus int
-	var retryablePayload string
-	// terminalStatus is the same derivation for a terminal error event the retry
-	// policy classifies as NON-retryable (a content-policy refusal, a
-	// request-fault 400): every credential would answer identically, so the loop
-	// must not replay it, and the client must get that real status (a 400 with a
-	// masked content-policy message) rather than a generic 502 built from a
-	// body-less stream.
-	var terminalStatus int
-	var terminalPayload string
+	var classifiedStatus int
+	var classifiedPayload []byte
 	var emptyStream bool
 	var truncated bool
 	// clientAborted records that this attempt's failure was the client going
@@ -280,13 +226,9 @@ func (p *Proxy) attemptSimulatedNonStream(
 		// stay a retryable transport failure, so it must not match here.
 		clientAborted = isClientCanceledTransportError(logCtx.Request, streamErr)
 		if payload := logCtx.ErrorBodyRaw; payload != "" {
-			status := statusCodeFromProviderStreamError(payload)
-			if retry, _ := ShouldRetryWithFallback(status, []byte(payload)); retry {
-				retryableStatus = status
-				retryablePayload = payload
-			} else if status >= http.StatusBadRequest {
-				terminalStatus = status
-				terminalPayload = payload
+			if status := statusCodeFromProviderStreamError(payload); status >= http.StatusBadRequest {
+				classifiedStatus = status
+				classifiedPayload = []byte(payload)
 			}
 		}
 	} else if overflow {
@@ -331,16 +273,33 @@ func (p *Proxy) attemptSimulatedNonStream(
 		// failure that stays non-retryable (a retry would hit the same size).
 		// A stream that ended early without a transport error is the same break.
 		transportFailure: readErrForResolve != nil || truncated,
-		// A terminal error event the retry policy classifies as retryable (429,
-		// 5xx, ...) is replayed on the next credential too: nothing reached the
-		// client, so the retry is transparent, and surfacing a generic 502 for a
-		// provider-side 429/500 would hide the real cause.
-		retryableStatus:  retryableStatus,
-		retryablePayload: retryablePayload,
-		// The mirror image: a non-retryable classified event (content policy)
-		// is the terminal outcome, surfaced with its real status instead of a 502.
-		terminalStatus:  terminalStatus,
-		terminalPayload: terminalPayload,
+		httpStatus:       classifiedStatus,
+		httpBody:         classifiedPayload,
+	}
+}
+
+// readSimulatedResponse uses the wire format selected for the current credential.
+func (p *Proxy) readSimulatedResponse(
+	resp *http.Response,
+	prepared *orchestratedRequest,
+	cred *config.CredentialConfig,
+	provResponses responses.ProviderResponses,
+	modelID string,
+	logCtx *RequestLogContext,
+) simulatedNonStreamAttemptResult {
+	switch {
+	case prepared.nativeResponses:
+		if provResponses == nil {
+			err := errors.New("native Responses converter unavailable")
+			markStreamFailure(logCtx, err)
+			logCtx.markAttemptFailed(cred.Name, err)
+			return simulatedNonStreamAttemptResult{streamErr: err, providerLabel: "native_responses"}
+		}
+		return p.attemptSimulatedNativeNonStream(resp, prepared, cred, provResponses, modelID, logCtx)
+	case prepared.passthroughResponses:
+		return p.attemptSimulatedPassthroughNonStream(resp, cred, modelID, logCtx)
+	default:
+		return p.attemptSimulatedNonStream(resp, prepared, cred, modelID, logCtx)
 	}
 }
 
@@ -367,6 +326,7 @@ func (p *Proxy) handleSimulatedNonStream(
 	resp *http.Response,
 	prepared *orchestratedRequest,
 	cred *config.CredentialConfig,
+	provResponses responses.ProviderResponses,
 	modelID, realModelID string,
 	logCtx *RequestLogContext,
 	saveResponseFn func(*responses.Response),
@@ -433,22 +393,7 @@ func (p *Proxy) handleSimulatedNonStream(
 			requestBody = nextReq.body
 			realModelID = nextReq.realModelID
 			r.URL.Path = nextReq.path
-			prepared.body = nextReq.body
-			prepared.proxyBody = nextReq.proxyBody
-			prepared.proxyPath = nextReq.proxyPath
-			prepared.realModelID = nextReq.realModelID
-			prepared.convertedResp = nextReq.convertedResp
-			prepared.convertedMessages = nextReq.convertedMessages
-			prepared.convertedToResponses = nextReq.convertedToResponses
-			prepared.passthroughResponses = nextReq.passthroughResponses
-			prepared.passthroughMessages = nextReq.passthroughMessages
-			prepared.nativeResponses = nextReq.nativeResponses
-			prepared.forcedNativeNonStream = nextReq.forcedNativeNonStream
-			prepared.forcedPassthroughNonStream = nextReq.forcedPassthroughNonStream
-			prepared.forcedChatNonStream = nextReq.forcedChatNonStream
-			prepared.completionsPath = nextReq.completionsPath
-			prepared.messagesMetadata = nextReq.messagesMetadata
-			prepared.cacheControlOutcome = nextReq.cacheControlOutcome
+			prepared.useCredential(cred, nextReq)
 			logCtx.RealModelID = realModelID
 			retryReason := simulatedRetryReason(result.httpStatus, result.emptyStream)
 			httputil.AttemptsFrom(r.Context()).Next(httputil.AttemptRetry, string(retryReason))
@@ -479,6 +424,11 @@ func (p *Proxy) handleSimulatedNonStream(
 				targetURL = sendOutcome.targetURL
 			}
 			providerLabel := streamingProviderLabel(cred, prepared.convertedMessages)
+			if prepared.nativeResponses {
+				providerLabel = "native_responses"
+			} else if prepared.passthroughResponses {
+				providerLabel = "openai"
+			}
 			if isClientGone {
 				markStreamFailure(logCtx, sendErr)
 				result = simulatedNonStreamAttemptResult{streamErr: sendErr, providerLabel: providerLabel}
@@ -566,9 +516,10 @@ func (p *Proxy) handleSimulatedNonStream(
 				break
 			}
 			resp = sendOutcome.resp
+			provResponses = sendOutcome.provResponses
 		}
 
-		result = p.attemptSimulatedNonStream(resp, prepared, cred, modelID, logCtx)
+		result = p.readSimulatedResponse(resp, prepared, cred, provResponses, modelID, logCtx)
 		if result.streamErr == nil {
 			break
 		}
@@ -580,46 +531,20 @@ func (p *Proxy) handleSimulatedNonStream(
 		if result.clientAborted {
 			break
 		}
-		// A 2xx stream whose terminal event the retry policy classifies as
-		// NON-retryable (a content-policy refusal): every credential refuses the
-		// same prompt, so replaying it only multiplies the delay. Surface the
-		// real classified status (400 for content policy) with a masked body as
-		// the terminal outcome, exactly as the main loop surfaces a
-		// non-retryable upstream error, instead of a generic 502.
-		if result.terminalStatus >= http.StatusBadRequest {
-			status := result.terminalStatus
-			body := []byte(result.terminalPayload)
-			p.logger.WarnContext(r.Context(), "Provider stream carried a non-retryable error event, returning it to the client",
-				"error_code", status, "credential", cred.Name, "model", modelID,
-				"attempt", attempt+1)
+		if result.httpStatus >= http.StatusBadRequest {
+			_ = resp.Body.Close()
 			resp = nil
 			result = simulatedNonStreamAttemptResult{
-				httpStatus:    status,
-				httpBody:      body,
+				httpStatus:    result.httpStatus,
+				httpBody:      result.httpBody,
 				providerLabel: result.providerLabel,
 			}
-			break
-		}
-		// A 2xx stream whose terminal event the retry policy classifies as
-		// retryable (429/5xx/...): nothing reached the client, so replay it on
-		// the next credential. Keep the classified status/body as the terminal
-		// outcome, so when no credential is left the client gets the real
-		// provider error instead of a generic 502 built from a body-less stream.
-		if result.retryableStatus > 0 {
-			status := result.retryableStatus
-			body := []byte(result.retryablePayload)
-			p.recordBanSignal(cred, modelID, status)
-			p.reportHealth(string(cred.Type), cred.Name, modelID, status, 0)
+			if retry, _ := ShouldRetryWithFallback(result.httpStatus, result.httpBody); !retry {
+				break
+			}
+			p.recordBanSignal(cred, modelID, result.httpStatus)
+			p.reportHealth(string(cred.Type), cred.Name, modelID, result.httpStatus, 0)
 			p.metrics.RecordCredentialAttemptError(cred.Name)
-			p.logger.WarnContext(r.Context(), "Provider stream carried a retryable error event, will retry",
-				"error_code", status, "credential", cred.Name, "model", modelID,
-				"attempt", attempt+1, "max_attempts", p.maxProviderRetries+1)
-			resp = nil
-			result = simulatedNonStreamAttemptResult{
-				httpStatus:    status,
-				httpBody:      body,
-				providerLabel: result.providerLabel,
-			}
 			continue
 		}
 		if !result.transportFailure && !result.emptyStream {
@@ -770,6 +695,7 @@ func (p *Proxy) finishSimulatedNonStream(
 		p.ensureRetryAfterOn429(w, result.httpStatus, nil, modelID, logCtx.Scope)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(clientBody)))
+		applyCredentialResponseHeaders(w, cred)
 		w.WriteHeader(result.httpStatus)
 		_, _ = w.Write(clientBody)
 		logCtx.Status = "failure"
@@ -806,7 +732,7 @@ func (p *Proxy) finishSimulatedNonStream(
 		p.setPromptTokensEstimate(logCtx, requestBody, realModelID)
 		failureStatus := simulatedFailureStatus(result.streamErr)
 		p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, failureStatus, !tokenUsageOptions.AudioInputIncludesCachedAudio)
-		p.writeSimulatedError(w, logCtx, failureStatus, targetURL)
+		p.writeSimulatedError(w, cred, logCtx, failureStatus, targetURL)
 		return
 	}
 
@@ -815,6 +741,15 @@ func (p *Proxy) finishSimulatedNonStream(
 		if modelID != "" {
 			p.rateLimiter.ConsumeModelTokens(cred.Name, modelID, logTokens)
 		}
+	}
+
+	switch {
+	case result.captured != nil:
+		p.finishSimulatedNativeNonStream(w, r, resp, prepared, cred, modelID, realModelID, logCtx, saveResponseFn, targetURL, requestBody, result)
+		return
+	case result.responsesBody != nil:
+		p.finishSimulatedPassthroughNonStream(w, r, resp, prepared, cred, modelID, realModelID, logCtx, saveResponseFn, requestBody, result)
+		return
 	}
 
 	conv := result.conv
@@ -937,47 +872,7 @@ func (p *Proxy) finishSimulatedNonStream(
 	p.writeSimulatedBody(w, r, resp, cred, modelID, logCtx, finalBody)
 }
 
-// simulatedNativeNonStreamAttemptResult is attemptSimulatedNativeNonStream's
-// counterpart to simulatedNonStreamAttemptResult: captured carries the
-// provider converter's terminal Response object on success. httpStatus/
-// httpBody mirror the chat-shaped result's contract -- set when a retried
-// credential answered with an HTTP error instead of a stream.
-type simulatedNativeNonStreamAttemptResult struct {
-	captured  *responses.Response
-	logTokens int
-	lastChunk []byte
-	// completionEstimate is the local answer-text count handed to
-	// finalizeStreamingLog; see simulatedNonStreamAttemptResult.completionEstimate.
-	completionEstimate int
-
-	streamErr        error
-	transportFailure bool
-	// clientAborted is true when the failure was the client disconnecting, not
-	// the provider -- see simulatedNonStreamAttemptResult.clientAborted.
-	clientAborted bool
-
-	httpStatus int
-	httpBody   []byte
-
-	// classifiedStatus is the status derived from the provider's terminal
-	// error event (a 429 rate limit, a 400 content-policy refusal, ...),
-	// when that event could be classified at all. 0 means "not classifiable",
-	// and the outcome stays the generic 502 of simulatedFailureStatus.
-	//
-	// A native Responses provider (e.g. Azure's /v1/responses) answers a
-	// rate-limited request with HTTP 200 and a terminal error event carrying
-	// type "too_many_requests" / code "rate_limit_exceeded". Without this
-	// the client got a bare 502 that blames the provider for being broken,
-	// instead of the 429 it could have backed off from.
-	classifiedStatus  int
-	classifiedPayload []byte
-}
-
-// attemptSimulatedNativeNonStream drains one provider SSE response for the
-// native-Responses force_stream_for_ttft path, without writing anything to
-// the client or finalizing the spend log -- the retryable half of what
-// handleSimulatedNativeNonStream used to do in a single pass. Closing
-// resp.Body remains the caller's responsibility.
+// attemptSimulatedNativeNonStream captures the terminal Responses object produced by the provider converter.
 func (p *Proxy) attemptSimulatedNativeNonStream(
 	resp *http.Response,
 	prepared *orchestratedRequest,
@@ -985,7 +880,7 @@ func (p *Proxy) attemptSimulatedNativeNonStream(
 	provResponses responses.ProviderResponses,
 	modelID string,
 	logCtx *RequestLogContext,
-) simulatedNativeNonStreamAttemptResult {
+) simulatedNonStreamAttemptResult {
 	publicModel := clientVisibleResponseModel(logCtx, modelID)
 	tokenUsageOptions := tokenUsageExtractionOptionsForResponse(cred, resp.Header)
 	providerLabel := "native_responses"
@@ -1100,7 +995,8 @@ func (p *Proxy) attemptSimulatedNativeNonStream(
 		logCtx.markAttemptFailed(cred.Name, streamErr)
 	}
 
-	return simulatedNativeNonStreamAttemptResult{
+	return simulatedNonStreamAttemptResult{
+		providerLabel:      "native_responses",
 		captured:           captured,
 		logTokens:          logTokens,
 		lastChunk:          lastChunk,
@@ -1113,237 +1009,11 @@ func (p *Proxy) attemptSimulatedNativeNonStream(
 		clientAborted:    clientAborted,
 		// A classifiable terminal error event keeps its real status: the
 		// client must be able to tell a rate limit (429) from an outage.
-		classifiedStatus:  classifiedStatus,
-		classifiedPayload: classifiedPayload,
+		httpStatus: classifiedStatus,
+		httpBody:   classifiedPayload,
 	}
 }
 
-// handleSimulatedNativeNonStream consumes a provider SSE response that was
-// produced because applyForceStream forced a native-Responses request (Anthropic,
-// Vertex) to stream upstream for a client that asked for a non-streaming
-// response. Unlike the chat-shaped path, there is no Chat-Completions SSE to
-// reassemble: the ProviderResponses converter's StreamTo already folds the
-// provider stream into the terminal *responses.Response via its onComplete
-// callback. This handler just captures that Response, measures TTFT from the
-// first real content delta (the same detector the live streaming path uses),
-// and writes the non-stream Responses JSON to the client. It owns the whole
-// client-facing outcome: headers, compression, spend logging and the TTFT
-// metric. The caller must return immediately afterwards.
-//
-// Retries on a genuine mid-stream transport break or a retried credential's
-// HTTP error, exactly like handleSimulatedNonStream (see its doc comment) --
-// the two handlers were split out of one single-pass function together and
-// share the same retry contract, just with a native Responses object instead
-// of a Chat-Completions body to carry between attempt and finish.
-func (p *Proxy) handleSimulatedNativeNonStream(
-	w http.ResponseWriter,
-	r *http.Request,
-	resp *http.Response,
-	prepared *orchestratedRequest,
-	cred *config.CredentialConfig,
-	provResponses responses.ProviderResponses,
-	modelID, realModelID string,
-	logCtx *RequestLogContext,
-	saveResponseFn func(*responses.Response),
-	targetURL string,
-	requestBody []byte,
-	streaming, isEmbeddings, isImageEdit bool,
-	start time.Time,
-	triedCreds, attemptedCreds map[string]bool,
-) {
-	var embedFanOutReplies embedContentFanOutReplies
-	// rateLimitExhausted: the credential cascade ran out because every
-	// candidate was rate limited, not because there was no candidate --
-	// the outcome is a 429 with a Retry-After, not a 502.
-	var rateLimitExhausted bool
-	var result simulatedNativeNonStreamAttemptResult
-
-	for attempt := 0; attempt <= p.maxProviderRetries; attempt++ {
-		lastOutcome := resetSimulatedAttemptState(logCtx)
-
-		if attempt > 0 {
-			nextCred, nextReq, ready, rateLimited, prepFault := p.nextRetryCredential(
-				r, logCtx, modelID, cred, prepared, streaming, attempt, triedCreds, attemptedCreds,
-			)
-			if prepFault != nil {
-				// The request itself is at fault: no other credential can
-				// accept it either, so the client gets the classified error
-				// instead of the transport failure that triggered the retry.
-				writeClientRequestFault(w, logCtx, prepFault)
-				return
-			}
-			if !ready {
-				// Every candidate was rate limited (not "no candidate at
-				// all"): remember it so the outcome is a 429 with a
-				// Retry-After instead of a 502 that blames the provider.
-				if rateLimited {
-					rateLimitExhausted = true
-				} else {
-					// Nothing follows the last attempt: its outcome is the request's.
-					logCtx.StreamOutcome = lastOutcome
-				}
-				break
-			}
-
-			if resp != nil {
-				if closeErr := resp.Body.Close(); closeErr != nil {
-					p.logger.WarnContext(respCtx(resp), "Failed to close simulated native non-stream response body before retry", "error", closeErr)
-				}
-				resp = nil
-			}
-
-			cred = nextCred
-			triedCreds[cred.Name] = true
-			logCtx.Credential = cred
-			requestBody = nextReq.body
-			realModelID = nextReq.realModelID
-			r.URL.Path = nextReq.path
-			prepared.body = nextReq.body
-			prepared.proxyBody = nextReq.proxyBody
-			prepared.proxyPath = nextReq.proxyPath
-			prepared.realModelID = nextReq.realModelID
-			prepared.convertedResp = nextReq.convertedResp
-			prepared.convertedMessages = nextReq.convertedMessages
-			prepared.convertedToResponses = nextReq.convertedToResponses
-			prepared.passthroughResponses = nextReq.passthroughResponses
-			prepared.passthroughMessages = nextReq.passthroughMessages
-			prepared.nativeResponses = nextReq.nativeResponses
-			prepared.forcedNativeNonStream = nextReq.forcedNativeNonStream
-			prepared.forcedPassthroughNonStream = nextReq.forcedPassthroughNonStream
-			prepared.forcedChatNonStream = nextReq.forcedChatNonStream
-			prepared.completionsPath = nextReq.completionsPath
-			prepared.messagesMetadata = nextReq.messagesMetadata
-			prepared.cacheControlOutcome = nextReq.cacheControlOutcome
-			logCtx.RealModelID = realModelID
-			retryReason := simulatedRetryReason(result.httpStatus, false)
-			httputil.AttemptsFrom(r.Context()).Next(httputil.AttemptRetry, string(retryReason))
-
-			p.logger.InfoContext(r.Context(), "Retrying simulated native non-stream with next credential",
-				"credential", cred.Name, "model", modelID,
-				"attempt", attempt+1, "max_attempts", p.maxProviderRetries+1,
-				"retry_reason", retryReason, "prior_error", result.streamErr)
-
-			time.Sleep(time.Duration(rand.IntN(50)) * time.Millisecond)
-
-			sendOutcome, done, isClientGone, shouldRetry, _, sendErr := p.sendToCredential(
-				r, w, logCtx, cred, prepared, modelID, realModelID, requestBody, streaming, isEmbeddings, isImageEdit,
-				attempt, start, attemptedCreds, &embedFanOutReplies,
-			)
-			if done {
-				return
-			}
-			if sendOutcome.targetURL != "" {
-				targetURL = sendOutcome.targetURL
-			}
-			if isClientGone {
-				markStreamFailure(logCtx, sendErr)
-				result = simulatedNativeNonStreamAttemptResult{streamErr: sendErr}
-				break
-			}
-			if shouldRetry {
-				// sendToCredential couldn't even get a response from this
-				// credential -- nothing to reassemble, try the next one.
-				markStreamFailure(logCtx, sendErr)
-				keptStatus, keptBody := result.httpStatus, result.httpBody
-				result = simulatedNativeNonStreamAttemptResult{streamErr: sendErr, transportFailure: true}
-				if isRequestScopedStatus(keptStatus) {
-					result.httpStatus, result.httpBody = keptStatus, keptBody
-				}
-				continue
-			}
-			if sendOutcome.resp != nil && sendOutcome.resp.StatusCode >= http.StatusBadRequest {
-				httpResp := sendOutcome.resp
-				errBody, readErr := p.readLimitedResponseBody(httpResp.Body)
-				_ = httpResp.Body.Close()
-				p.recordBanSignal(cred, modelID, httpResp.StatusCode)
-				p.reportHealth(string(cred.Type), cred.Name, modelID, httpResp.StatusCode,
-					httputil.RetryAfterSeconds(httpResp.Header.Get("Retry-After")))
-				p.metrics.RecordCredentialAttemptError(cred.Name)
-				if readErr != nil {
-					p.logger.WarnContext(r.Context(), "Failed to read retried credential's error body, will retry",
-						"credential", cred.Name, "model", modelID, "status", httpResp.StatusCode,
-						"error", readErr, "attempt", attempt+1)
-					markStreamFailure(logCtx, readErr)
-					result = simulatedNativeNonStreamAttemptResult{streamErr: readErr, transportFailure: true}
-					resp = nil
-					continue
-				}
-				if retry, reason := p.shouldRetry(cred, httpResp.StatusCode, errBody); retry {
-					p.logger.WarnContext(r.Context(), "Retried credential returned retryable error, will retry",
-						"error_code", httpResp.StatusCode, "credential", cred.Name, "reason", reason,
-						"model", modelID, "attempt", attempt+1, "max_attempts", p.maxProviderRetries+1)
-					markStreamFailure(logCtx, fmt.Errorf("simulated retry: upstream %d", httpResp.StatusCode))
-					resp = nil
-					result = simulatedNativeNonStreamAttemptResult{httpStatus: httpResp.StatusCode, httpBody: errBody}
-					continue
-				}
-				resp = nil
-				result = simulatedNativeNonStreamAttemptResult{httpStatus: httpResp.StatusCode, httpBody: errBody}
-				break
-			}
-			resp = sendOutcome.resp
-			provResponses = sendOutcome.provResponses
-		}
-
-		result = p.attemptSimulatedNativeNonStream(resp, prepared, cred, provResponses, modelID, logCtx)
-		// Client went away: stop without blaming the credential or retrying
-		// against a dead context; finishSimulatedNativeNonStream surfaces 499.
-		if result.clientAborted {
-			break
-		}
-		// A 2xx stream whose terminal error event classifies to a real status
-		// (a 429 rate limit, a 400 content-policy refusal): nothing reached
-		// the client, so a retryable one is replayed on the next credential,
-		// and the status is kept as the terminal outcome so the client gets
-		// the provider's real status instead of a blanket 502. Same contract
-		// as the chat-shaped sibling (see handleSimulatedNonStream).
-		if result.classifiedStatus >= http.StatusBadRequest {
-			status := result.classifiedStatus
-			body := result.classifiedPayload
-			if retry, _ := ShouldRetryWithFallback(status, body); retry {
-				p.recordBanSignal(cred, modelID, status)
-				p.reportHealth(string(cred.Type), cred.Name, modelID, status, 0)
-				p.metrics.RecordCredentialAttemptError(cred.Name)
-				p.logger.WarnContext(r.Context(), "Provider stream carried a retryable error event, will retry",
-					"error_code", status, "credential", cred.Name, "model", modelID,
-					"attempt", attempt+1, "max_attempts", p.maxProviderRetries+1)
-				resp = nil
-				result = simulatedNativeNonStreamAttemptResult{
-					httpStatus:        status,
-					httpBody:          body,
-					classifiedStatus:  status,
-					classifiedPayload: body,
-				}
-				continue
-			}
-			p.logger.WarnContext(r.Context(), "Provider stream carried a non-retryable error event, returning it to the client",
-				"error_code", status, "credential", cred.Name, "model", modelID,
-				"attempt", attempt+1)
-			resp = nil
-			result = simulatedNativeNonStreamAttemptResult{
-				httpStatus:        status,
-				httpBody:          body,
-				classifiedStatus:  status,
-				classifiedPayload: body,
-			}
-			break
-		}
-		if result.streamErr == nil || !result.transportFailure {
-			break
-		}
-		p.recordBanSignal(cred, modelID, http.StatusBadGateway)
-		p.reportHealth(string(cred.Type), cred.Name, modelID, http.StatusBadGateway, 0)
-		p.metrics.RecordCredentialAttemptError(cred.Name)
-	}
-
-	p.finishSimulatedNativeNonStream(w, r, resp, prepared, cred, modelID, realModelID, logCtx, saveResponseFn, targetURL, requestBody, result, rateLimitExhausted)
-}
-
-// finishSimulatedNativeNonStream writes the client-facing outcome of a
-// (possibly retried) simulated native non-stream attempt -- the tail half of
-// what handleSimulatedNativeNonStream used to do in a single pass. realModelID/
-// requestBody are the values the attempt that actually produced result sent
-// upstream (reassigned on each retry, same as the chat-shaped handler).
 func (p *Proxy) finishSimulatedNativeNonStream(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -1355,92 +1025,11 @@ func (p *Proxy) finishSimulatedNativeNonStream(
 	saveResponseFn func(*responses.Response),
 	targetURL string,
 	requestBody []byte,
-	result simulatedNativeNonStreamAttemptResult,
-	rateLimitExhausted bool,
+	result simulatedNonStreamAttemptResult,
 ) {
-	if resp != nil {
-		defer func() {
-			if closeErr := resp.Body.Close(); closeErr != nil {
-				p.logger.WarnContext(respCtx(resp), "Failed to close simulated native non-stream response body", "error", closeErr)
-			}
-		}()
-	}
-
-	const providerLabel = "native_responses"
-	logTokens := result.logTokens
-	lastChunk := result.lastChunk
 	completionEstimate := result.completionEstimate
-
-	// Every candidate was rate limited: 429 with a Retry-After, not a 502
-	// (see finishSimulatedNonStream).
-	if rateLimitExhausted {
-		p.writeSimulatedRateLimited(w, r, logCtx, cred, modelID, providerLabel, targetURL, completionEstimate, lastChunk, true)
-		return
-	}
-
-	// A retried credential answered with an HTTP error, not a stream -- same
-	// contract as finishSimulatedNonStream's httpStatus branch (see its doc
-	// comment): surface the real status/body instead of a generic 502.
-	if result.httpStatus >= http.StatusBadRequest {
-		p.logger.ErrorContext(respCtx(resp), "Simulated native non-stream retry ended on an upstream error",
-			"credential", cred.Name, "provider", providerLabel, "model", modelID,
-			"error_code", result.httpStatus, "request_id", logCtx.RequestID)
-		p.setPromptTokensEstimate(logCtx, requestBody, realModelID)
-		logCtx.ErrorMsg = classifiedErrorMessage(result.httpStatus, result.httpBody)
-		logCtx.ErrorBodyRaw = extractErrorBodyRaw(result.httpBody)
-		logCtx.TargetURL = targetURL
-		// ClientResponseBody must be recomputed (masked) before
-		// finalizeStreamingLog publishes the spend/raw-body row -- see the
-		// comment on the equivalent line in finishSimulatedNonStream. A
-		// terminal stream error may have already stamped it with the
-		// provider's raw payload under the live-streaming assumption, which
-		// does not hold here: nothing has reached the client yet.
-		clientBody, _, _ := clientResponseBodyForCredential(result.httpStatus, result.httpBody, cred, modelID, logCtx.RequestID)
-		logCtx.ClientResponseBody = string(clientBody)
-		p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, result.httpStatus, true)
-		p.ensureRetryAfterOn429(w, result.httpStatus, nil, modelID, logCtx.Scope)
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(clientBody)))
-		w.WriteHeader(result.httpStatus)
-		_, _ = w.Write(clientBody)
-		logCtx.Status = "failure"
-		logCtx.HTTPStatus = result.httpStatus
-		return
-	}
-
-	if result.clientAborted {
-		// Client disconnected mid-stream: 499, not a 502 (see finishSimulatedNonStream).
-		p.logger.DebugContext(respCtx(resp), "Simulated native non-stream response aborted: client disconnected",
-			"credential", cred.Name, "provider", providerLabel, "model", modelID,
-			"error", result.streamErr, "request_id", logCtx.RequestID)
-		p.setPromptTokensEstimate(logCtx, requestBody, realModelID)
-		logCtx.ErrorMsg = "Client disconnected before a response was received"
-		logCtx.ErrorOrigin = ErrorOriginClientCanceled
-		logCtx.TargetURL = targetURL
-		p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, StatusClientClosedRequest, true)
-		logCtx.Status = "failure"
-		logCtx.HTTPStatus = StatusClientClosedRequest
-		WriteErrorClientClosed(w, logCtx.ErrorMsg)
-		return
-	}
-
-	if result.streamErr != nil {
-		p.logger.ErrorContext(respCtx(resp), "Simulated native non-stream response failed",
-			"credential", cred.Name, "provider", providerLabel, "model", modelID,
-			"error", result.streamErr, "request_id", logCtx.RequestID)
-		p.setPromptTokensEstimate(logCtx, requestBody, realModelID)
-		failureStatus := simulatedFailureStatus(result.streamErr)
-		p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, failureStatus, true)
-		p.writeSimulatedError(w, logCtx, failureStatus, targetURL)
-		return
-	}
-
-	if logTokens > 0 {
-		p.rateLimiter.ConsumeTokens(cred.Name, logTokens)
-		if modelID != "" {
-			p.rateLimiter.ConsumeModelTokens(cred.Name, modelID, logTokens)
-		}
-	}
+	lastChunk := result.lastChunk
+	const providerLabel = "native_responses"
 
 	captured := result.captured
 	publicModel := clientVisibleResponseModel(logCtx, modelID)
@@ -1464,7 +1053,7 @@ func (p *Proxy) finishSimulatedNativeNonStream(
 		p.setPromptTokensEstimate(logCtx, requestBody, realModelID)
 		failureStatus := simulatedFailureStatus(streamErr)
 		p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, failureStatus, true)
-		p.writeSimulatedError(w, logCtx, failureStatus, targetURL)
+		p.writeSimulatedError(w, cred, logCtx, failureStatus, targetURL)
 		return
 	}
 
@@ -1502,58 +1091,13 @@ func (p *Proxy) finishSimulatedNativeNonStream(
 	p.writeSimulatedBody(w, r, resp, cred, modelID, logCtx, finalBody)
 }
 
-// simulatedPassthroughNonStreamAttemptResult is
-// attemptSimulatedPassthroughNonStream's counterpart to
-// simulatedNonStreamAttemptResult: finalBody/completedEvent carry the
-// terminal Responses event's body on success. httpStatus/httpBody mirror the
-// chat-shaped result's contract -- set when a retried credential answered
-// with an HTTP error instead of a stream.
-type simulatedPassthroughNonStreamAttemptResult struct {
-	finalBody      []byte
-	completedEvent []byte
-	// What finalizeStreamingLog reads from completedEvent.
-	completedEventParse *finalChunkParse
-	logTokens           int
-	lastChunk           []byte
-	// completionEstimate is the local answer-text count handed to
-	// finalizeStreamingLog; see simulatedNonStreamAttemptResult.completionEstimate.
-	completionEstimate int
-
-	streamErr        error
-	transportFailure bool
-	// clientAborted is true when the failure was the client disconnecting, not
-	// the provider -- see simulatedNonStreamAttemptResult.clientAborted.
-	clientAborted bool
-
-	httpStatus int
-	httpBody   []byte
-
-	// classifiedStatus is the status derived from the provider's terminal
-	// error event (a 429 rate limit, a 400 content-policy refusal, ...),
-	// when that event could be classified at all. 0 means "not classifiable",
-	// and the outcome stays the generic 502 of simulatedFailureStatus.
-	//
-	// A Responses provider (e.g. Azure's /v1/responses) answers a
-	// rate-limited request with HTTP 200 and a terminal error event carrying
-	// type "too_many_requests" / code "rate_limit_exceeded". Without this
-	// the client got a bare 502 that blames the provider for being broken,
-	// instead of the 429 it could have backed off from.
-	classifiedStatus  int
-	classifiedPayload []byte
-}
-
-// attemptSimulatedPassthroughNonStream drains one provider SSE response for
-// the codex/OpenAI passthrough Responses force_stream_for_ttft path, without
-// writing anything to the client or finalizing the spend log -- the
-// retryable half of what handleSimulatedPassthroughNonStream used to do in a
-// single pass. Closing resp.Body remains the caller's responsibility.
+// attemptSimulatedPassthroughNonStream reads the terminal event of a Responses stream.
 func (p *Proxy) attemptSimulatedPassthroughNonStream(
 	resp *http.Response,
-	_ *orchestratedRequest, // unused here: no per-attempt use of prepared (unlike the native/chat-shaped siblings) -- kept for signature symmetry
 	cred *config.CredentialConfig,
 	modelID string,
 	logCtx *RequestLogContext,
-) simulatedPassthroughNonStreamAttemptResult {
+) simulatedNonStreamAttemptResult {
 	tokenUsageOptions := tokenUsageExtractionOptionsForResponse(cred, resp.Header)
 
 	var totalTokens int
@@ -1649,8 +1193,9 @@ func (p *Proxy) attemptSimulatedPassthroughNonStream(
 		logCtx.markAttemptFailed(cred.Name, streamErr)
 	}
 
-	return simulatedPassthroughNonStreamAttemptResult{
-		finalBody:           finalBody,
+	return simulatedNonStreamAttemptResult{
+		providerLabel:       "openai",
+		responsesBody:       finalBody,
 		completedEvent:      completedEvent,
 		completedEventParse: completedEventParse,
 		logTokens:           logTokens,
@@ -1664,230 +1209,11 @@ func (p *Proxy) attemptSimulatedPassthroughNonStream(
 		clientAborted:    clientAborted,
 		// A classifiable terminal error event keeps its real status: the
 		// client must be able to tell a rate limit (429) from an outage.
-		classifiedStatus:  classifiedStatus,
-		classifiedPayload: classifiedPayload,
+		httpStatus: classifiedStatus,
+		httpBody:   classifiedPayload,
 	}
 }
 
-// handleSimulatedPassthroughNonStream consumes a codex/OpenAI passthrough
-// Responses SSE stream that was produced because applyForceStream forced a
-// non-streaming request to stream upstream, and writes the single non-stream
-// Responses JSON the client asked for. Unlike the native path there is no
-// converter: the provider already speaks the Responses wire format, so the
-// terminal response.completed (or .incomplete) event carries the whole final
-// Response object verbatim. TTFT is stamped from the first real content delta
-// with the same detector the live streaming path uses.
-//
-// Retries on a genuine mid-stream transport break or a retried credential's
-// HTTP error, exactly like handleSimulatedNonStream (see its doc comment).
-func (p *Proxy) handleSimulatedPassthroughNonStream(
-	w http.ResponseWriter,
-	r *http.Request,
-	resp *http.Response,
-	prepared *orchestratedRequest,
-	cred *config.CredentialConfig,
-	modelID, realModelID string,
-	logCtx *RequestLogContext,
-	saveResponseFn func(*responses.Response),
-	targetURL string,
-	requestBody []byte,
-	streaming, isEmbeddings, isImageEdit bool,
-	start time.Time,
-	triedCreds, attemptedCreds map[string]bool,
-) {
-	var embedFanOutReplies embedContentFanOutReplies
-	// rateLimitExhausted: the credential cascade ran out because every
-	// candidate was rate limited, not because there was no candidate --
-	// the outcome is a 429 with a Retry-After, not a 502.
-	var rateLimitExhausted bool
-	var result simulatedPassthroughNonStreamAttemptResult
-
-	for attempt := 0; attempt <= p.maxProviderRetries; attempt++ {
-		lastOutcome := resetSimulatedAttemptState(logCtx)
-
-		if attempt > 0 {
-			nextCred, nextReq, ready, rateLimited, prepFault := p.nextRetryCredential(
-				r, logCtx, modelID, cred, prepared, streaming, attempt, triedCreds, attemptedCreds,
-			)
-			if prepFault != nil {
-				// The request itself is at fault: no other credential can
-				// accept it either, so the client gets the classified error
-				// instead of the transport failure that triggered the retry.
-				writeClientRequestFault(w, logCtx, prepFault)
-				return
-			}
-			if !ready {
-				// Every candidate was rate limited (not "no candidate at
-				// all"): remember it so the outcome is a 429 with a
-				// Retry-After instead of a 502 that blames the provider.
-				if rateLimited {
-					rateLimitExhausted = true
-				} else {
-					// Nothing follows the last attempt: its outcome is the request's.
-					logCtx.StreamOutcome = lastOutcome
-				}
-				break
-			}
-
-			if resp != nil {
-				if closeErr := resp.Body.Close(); closeErr != nil {
-					p.logger.WarnContext(respCtx(resp), "Failed to close simulated passthrough non-stream response body before retry", "error", closeErr)
-				}
-				resp = nil
-			}
-
-			cred = nextCred
-			triedCreds[cred.Name] = true
-			logCtx.Credential = cred
-			requestBody = nextReq.body
-			realModelID = nextReq.realModelID
-			r.URL.Path = nextReq.path
-			prepared.body = nextReq.body
-			prepared.proxyBody = nextReq.proxyBody
-			prepared.proxyPath = nextReq.proxyPath
-			prepared.realModelID = nextReq.realModelID
-			prepared.convertedResp = nextReq.convertedResp
-			prepared.convertedMessages = nextReq.convertedMessages
-			prepared.convertedToResponses = nextReq.convertedToResponses
-			prepared.passthroughResponses = nextReq.passthroughResponses
-			prepared.passthroughMessages = nextReq.passthroughMessages
-			prepared.nativeResponses = nextReq.nativeResponses
-			prepared.forcedNativeNonStream = nextReq.forcedNativeNonStream
-			prepared.forcedPassthroughNonStream = nextReq.forcedPassthroughNonStream
-			prepared.forcedChatNonStream = nextReq.forcedChatNonStream
-			prepared.completionsPath = nextReq.completionsPath
-			prepared.messagesMetadata = nextReq.messagesMetadata
-			prepared.cacheControlOutcome = nextReq.cacheControlOutcome
-			logCtx.RealModelID = realModelID
-			retryReason := simulatedRetryReason(result.httpStatus, false)
-			httputil.AttemptsFrom(r.Context()).Next(httputil.AttemptRetry, string(retryReason))
-
-			p.logger.InfoContext(r.Context(), "Retrying simulated passthrough non-stream with next credential",
-				"credential", cred.Name, "model", modelID,
-				"attempt", attempt+1, "max_attempts", p.maxProviderRetries+1,
-				"retry_reason", retryReason, "prior_error", result.streamErr)
-
-			time.Sleep(time.Duration(rand.IntN(50)) * time.Millisecond)
-
-			sendOutcome, done, isClientGone, shouldRetry, _, sendErr := p.sendToCredential(
-				r, w, logCtx, cred, prepared, modelID, realModelID, requestBody, streaming, isEmbeddings, isImageEdit,
-				attempt, start, attemptedCreds, &embedFanOutReplies,
-			)
-			if done {
-				return
-			}
-			if sendOutcome.targetURL != "" {
-				targetURL = sendOutcome.targetURL
-			}
-			if isClientGone {
-				markStreamFailure(logCtx, sendErr)
-				result = simulatedPassthroughNonStreamAttemptResult{streamErr: sendErr}
-				break
-			}
-			if shouldRetry {
-				// sendToCredential couldn't even get a response from this
-				// credential -- nothing to reassemble, try the next one.
-				markStreamFailure(logCtx, sendErr)
-				keptStatus, keptBody := result.httpStatus, result.httpBody
-				result = simulatedPassthroughNonStreamAttemptResult{streamErr: sendErr, transportFailure: true}
-				if isRequestScopedStatus(keptStatus) {
-					result.httpStatus, result.httpBody = keptStatus, keptBody
-				}
-				continue
-			}
-			if sendOutcome.resp != nil && sendOutcome.resp.StatusCode >= http.StatusBadRequest {
-				httpResp := sendOutcome.resp
-				errBody, readErr := p.readLimitedResponseBody(httpResp.Body)
-				_ = httpResp.Body.Close()
-				p.recordBanSignal(cred, modelID, httpResp.StatusCode)
-				p.reportHealth(string(cred.Type), cred.Name, modelID, httpResp.StatusCode,
-					httputil.RetryAfterSeconds(httpResp.Header.Get("Retry-After")))
-				p.metrics.RecordCredentialAttemptError(cred.Name)
-				if readErr != nil {
-					p.logger.WarnContext(r.Context(), "Failed to read retried credential's error body, will retry",
-						"credential", cred.Name, "model", modelID, "status", httpResp.StatusCode,
-						"error", readErr, "attempt", attempt+1)
-					markStreamFailure(logCtx, readErr)
-					result = simulatedPassthroughNonStreamAttemptResult{streamErr: readErr, transportFailure: true}
-					resp = nil
-					continue
-				}
-				if retry, reason := p.shouldRetry(cred, httpResp.StatusCode, errBody); retry {
-					p.logger.WarnContext(r.Context(), "Retried credential returned retryable error, will retry",
-						"error_code", httpResp.StatusCode, "credential", cred.Name, "reason", reason,
-						"model", modelID, "attempt", attempt+1, "max_attempts", p.maxProviderRetries+1)
-					markStreamFailure(logCtx, fmt.Errorf("simulated retry: upstream %d", httpResp.StatusCode))
-					resp = nil
-					result = simulatedPassthroughNonStreamAttemptResult{httpStatus: httpResp.StatusCode, httpBody: errBody}
-					continue
-				}
-				resp = nil
-				result = simulatedPassthroughNonStreamAttemptResult{httpStatus: httpResp.StatusCode, httpBody: errBody}
-				break
-			}
-			resp = sendOutcome.resp
-		}
-
-		result = p.attemptSimulatedPassthroughNonStream(resp, prepared, cred, modelID, logCtx)
-		// Client went away: stop without blaming the credential or retrying
-		// against a dead context; finishSimulatedPassthroughNonStream surfaces 499.
-		if result.clientAborted {
-			break
-		}
-		// A 2xx stream whose terminal error event classifies to a real status
-		// (a 429 rate limit, a 400 content-policy refusal): nothing reached
-		// the client, so a retryable one is replayed on the next credential,
-		// and the status is kept as the terminal outcome so the client gets
-		// the provider's real status instead of a blanket 502. Same contract
-		// as the chat-shaped sibling (see handleSimulatedNonStream).
-		if result.classifiedStatus >= http.StatusBadRequest {
-			status := result.classifiedStatus
-			body := result.classifiedPayload
-			if retry, _ := ShouldRetryWithFallback(status, body); retry {
-				p.recordBanSignal(cred, modelID, status)
-				p.reportHealth(string(cred.Type), cred.Name, modelID, status, 0)
-				p.metrics.RecordCredentialAttemptError(cred.Name)
-				p.logger.WarnContext(r.Context(), "Provider stream carried a retryable error event, will retry",
-					"error_code", status, "credential", cred.Name, "model", modelID,
-					"attempt", attempt+1, "max_attempts", p.maxProviderRetries+1)
-				resp = nil
-				result = simulatedPassthroughNonStreamAttemptResult{
-					httpStatus:        status,
-					httpBody:          body,
-					classifiedStatus:  status,
-					classifiedPayload: body,
-				}
-				continue
-			}
-			p.logger.WarnContext(r.Context(), "Provider stream carried a non-retryable error event, returning it to the client",
-				"error_code", status, "credential", cred.Name, "model", modelID,
-				"attempt", attempt+1)
-			resp = nil
-			result = simulatedPassthroughNonStreamAttemptResult{
-				httpStatus:        status,
-				httpBody:          body,
-				classifiedStatus:  status,
-				classifiedPayload: body,
-			}
-			break
-		}
-		if result.streamErr == nil || !result.transportFailure {
-			break
-		}
-		p.recordBanSignal(cred, modelID, http.StatusBadGateway)
-		p.reportHealth(string(cred.Type), cred.Name, modelID, http.StatusBadGateway, 0)
-		p.metrics.RecordCredentialAttemptError(cred.Name)
-	}
-
-	p.finishSimulatedPassthroughNonStream(w, r, resp, prepared, cred, modelID, realModelID, logCtx, saveResponseFn, targetURL, requestBody, result, rateLimitExhausted)
-}
-
-// finishSimulatedPassthroughNonStream writes the client-facing outcome of a
-// (possibly retried) simulated passthrough non-stream attempt -- the tail
-// half of what handleSimulatedPassthroughNonStream used to do in a single
-// pass. realModelID/requestBody are the values the attempt that actually
-// produced result sent upstream (reassigned on each retry, same as the
-// chat-shaped handler).
 func (p *Proxy) finishSimulatedPassthroughNonStream(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -1897,94 +1223,14 @@ func (p *Proxy) finishSimulatedPassthroughNonStream(
 	modelID, realModelID string,
 	logCtx *RequestLogContext,
 	saveResponseFn func(*responses.Response),
-	targetURL string,
 	requestBody []byte,
-	result simulatedPassthroughNonStreamAttemptResult,
-	rateLimitExhausted bool,
+	result simulatedNonStreamAttemptResult,
 ) {
-	if resp != nil {
-		defer func() {
-			if closeErr := resp.Body.Close(); closeErr != nil {
-				p.logger.WarnContext(respCtx(resp), "Failed to close simulated passthrough non-stream response body", "error", closeErr)
-			}
-		}()
-	}
-
-	const providerLabel = "openai"
-	logTokens := result.logTokens
-	lastChunk := result.lastChunk
 	completionEstimate := result.completionEstimate
-
-	// Every candidate was rate limited: 429 with a Retry-After, not a 502
-	// (see finishSimulatedNonStream).
-	if rateLimitExhausted {
-		p.writeSimulatedRateLimited(w, r, logCtx, cred, modelID, providerLabel, targetURL, completionEstimate, lastChunk, true)
-		return
-	}
-
-	if result.httpStatus >= http.StatusBadRequest {
-		p.logger.ErrorContext(respCtx(resp), "Simulated passthrough non-stream retry ended on an upstream error",
-			"credential", cred.Name, "model", modelID,
-			"error_code", result.httpStatus, "request_id", logCtx.RequestID)
-		p.setPromptTokensEstimate(logCtx, requestBody, realModelID)
-		logCtx.ErrorMsg = classifiedErrorMessage(result.httpStatus, result.httpBody)
-		logCtx.ErrorBodyRaw = extractErrorBodyRaw(result.httpBody)
-		logCtx.TargetURL = targetURL
-		// ClientResponseBody must be recomputed (masked) before
-		// finalizeStreamingLog publishes the spend/raw-body row -- see the
-		// comment on the equivalent line in finishSimulatedNonStream. A
-		// terminal stream error may have already stamped it with the
-		// provider's raw payload under the live-streaming assumption, which
-		// does not hold here: nothing has reached the client yet.
-		clientBody, _, _ := clientResponseBodyForCredential(result.httpStatus, result.httpBody, cred, modelID, logCtx.RequestID)
-		logCtx.ClientResponseBody = string(clientBody)
-		p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, result.httpStatus, true)
-		p.ensureRetryAfterOn429(w, result.httpStatus, nil, modelID, logCtx.Scope)
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(clientBody)))
-		w.WriteHeader(result.httpStatus)
-		_, _ = w.Write(clientBody)
-		logCtx.Status = "failure"
-		logCtx.HTTPStatus = result.httpStatus
-		return
-	}
-
-	if result.clientAborted {
-		// Client disconnected mid-stream: 499, not a 502 (see finishSimulatedNonStream).
-		p.logger.DebugContext(respCtx(resp), "Simulated passthrough non-stream response aborted: client disconnected",
-			"credential", cred.Name, "model", modelID,
-			"error", result.streamErr, "request_id", logCtx.RequestID)
-		p.setPromptTokensEstimate(logCtx, requestBody, realModelID)
-		logCtx.ErrorMsg = "Client disconnected before a response was received"
-		logCtx.ErrorOrigin = ErrorOriginClientCanceled
-		logCtx.TargetURL = targetURL
-		p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, StatusClientClosedRequest, true)
-		logCtx.Status = "failure"
-		logCtx.HTTPStatus = StatusClientClosedRequest
-		WriteErrorClientClosed(w, logCtx.ErrorMsg)
-		return
-	}
-
-	if result.streamErr != nil {
-		p.logger.ErrorContext(respCtx(resp), "Simulated passthrough non-stream response failed",
-			"credential", cred.Name, "model", modelID,
-			"error", result.streamErr, "request_id", logCtx.RequestID)
-		p.setPromptTokensEstimate(logCtx, requestBody, realModelID)
-		failureStatus := simulatedFailureStatus(result.streamErr)
-		p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, failureStatus, true)
-		p.writeSimulatedError(w, logCtx, failureStatus, targetURL)
-		return
-	}
-
-	if logTokens > 0 {
-		p.rateLimiter.ConsumeTokens(cred.Name, logTokens)
-		if modelID != "" {
-			p.rateLimiter.ConsumeModelTokens(cred.Name, modelID, logTokens)
-		}
-	}
+	lastChunk := result.lastChunk
 
 	publicModel := clientVisibleResponseModel(logCtx, modelID)
-	finalBody := result.finalBody
+	finalBody := result.responsesBody
 
 	// Enrich with request-echoed metadata and persist, mirroring the plain
 	// passthrough non-stream branch.
@@ -2163,7 +1409,8 @@ func resetSimulatedAttemptState(logCtx *RequestLogContext) (outcome string) {
 
 // writeSimulatedError writes a masked JSON error for a failed simulated
 // non-stream response (stream-level provider error or reassembly failure).
-func (p *Proxy) writeSimulatedError(w http.ResponseWriter, logCtx *RequestLogContext, statusCode int, targetURL string) {
+func (p *Proxy) writeSimulatedError(w http.ResponseWriter, cred *config.CredentialConfig, logCtx *RequestLogContext, statusCode int, targetURL string) {
+	applyCredentialResponseHeaders(w, cred)
 	body := maskedUpstreamErrorBody(statusCode, logCtx.RequestID)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))

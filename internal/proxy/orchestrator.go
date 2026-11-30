@@ -58,12 +58,12 @@ type orchestratedRequest struct {
 	// native-Responses upstream request to stream:true for a client that asked
 	// for a non-streaming response. The response path then consumes the
 	// provider SSE and reassembles it into the non-stream JSON the client
-	// expects (see handleSimulatedNativeNonStream).
+	// expects (see handleSimulatedNonStream).
 	forcedNativeNonStream bool
 	// forcedPassthroughNonStream is the same idea for codex/OpenAI passthrough
 	// Responses requests: the upstream SSE is already Responses-shaped, so the
 	// terminal response.completed event is written back as non-stream JSON (see
-	// handleSimulatedPassthroughNonStream).
+	// handleSimulatedNonStream).
 	forcedPassthroughNonStream bool
 	// forcedChatNonStream is true when force_stream_for_ttft forced a
 	// chat-shaped request to stream upstream. The response path reassembles it
@@ -691,7 +691,7 @@ func (p *Proxy) applyForceStream(req credentialPreparedRequest, streaming bool, 
 		// at the converter call site, which reads forcedNativeNonStream. The
 		// provider SSE is then folded back into a single non-stream JSON via
 		// ProviderResponses.StreamTo's onComplete callback (see
-		// handleSimulatedNativeNonStream).
+		// handleSimulatedNonStream).
 		req.rewriteStreamBodies(setStreamTrue)
 		req.forcedNativeNonStream = true
 		p.logger.DebugContext(r.Context(), "Forced streaming upstream for non-streaming native Responses request",
@@ -703,7 +703,7 @@ func (p *Proxy) applyForceStream(req credentialPreparedRequest, streaming bool, 
 		// Responses wire format natively, so forcing stream:true is a plain
 		// body flag and the SSE it returns is already Responses-shaped — the
 		// terminal response.completed event carries the whole final Response,
-		// which handleSimulatedPassthroughNonStream writes back as non-stream
+		// which handleSimulatedNonStream writes back as non-stream
 		// JSON (no converter round-trip needed).
 		req.rewriteStreamBodies(setStreamTrue)
 		req.forcedPassthroughNonStream = true

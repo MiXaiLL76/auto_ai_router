@@ -264,7 +264,7 @@ func TestHandleSimulatedNonStream_RetryIsTheNextAttempt(t *testing.T) {
 	cred := &config.CredentialConfig{Name: "primary", Type: config.ProviderTypeOpenAI, BaseURL: "http://primary.invalid"}
 	w := httptest.NewRecorder()
 
-	prx.handleSimulatedNonStream(w, req, resp, &orchestratedRequest{streaming: false}, cred, "gpt-4o", "gpt-4o",
+	prx.handleSimulatedNonStream(w, req, resp, &orchestratedRequest{streaming: false}, cred, nil, "gpt-4o", "gpt-4o",
 		logCtx, nil, "http://upstream", []byte(`{"model":"gpt-4o","messages":[]}`),
 		false, false, false, time.Now(), map[string]bool{}, map[string]bool{})
 
@@ -360,7 +360,7 @@ func TestHandleSimulatedNonStream_StreamErrorEventIsTheRetryReason(t *testing.T)
 	cred := &config.CredentialConfig{Name: "primary", Type: config.ProviderTypeOpenAI, BaseURL: "http://primary.invalid"}
 	w := httptest.NewRecorder()
 
-	prx.handleSimulatedNonStream(w, req, resp, &orchestratedRequest{streaming: false}, cred, "gpt-4o", "gpt-4o",
+	prx.handleSimulatedNonStream(w, req, resp, &orchestratedRequest{streaming: false}, cred, nil, "gpt-4o", "gpt-4o",
 		logCtx, nil, "http://upstream", []byte(`{"model":"gpt-4o","messages":[]}`),
 		false, false, false, time.Now(), map[string]bool{}, map[string]bool{})
 
@@ -401,7 +401,7 @@ func TestHandleSimulatedNonStream_LastStreamErrorIsTheOutcome(t *testing.T) {
 	cred := &config.CredentialConfig{Name: "primary", Type: config.ProviderTypeOpenAI, BaseURL: "http://primary.invalid"}
 	w := httptest.NewRecorder()
 
-	prx.handleSimulatedNonStream(w, req, resp, &orchestratedRequest{streaming: false}, cred, "gpt-4o", "gpt-4o",
+	prx.handleSimulatedNonStream(w, req, resp, &orchestratedRequest{streaming: false}, cred, nil, "gpt-4o", "gpt-4o",
 		logCtx, nil, "http://upstream", []byte(`{"model":"gpt-4o","messages":[]}`),
 		false, false, false, time.Now(), map[string]bool{"primary": true}, map[string]bool{"primary": true})
 

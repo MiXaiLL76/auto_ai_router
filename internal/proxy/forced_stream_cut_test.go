@@ -194,7 +194,7 @@ func TestHandleSimulatedNativeNonStream_CutStreamRetriesOnNextCredential(t *test
 
 	resp.Body = io.NopCloser(strings.NewReader("partial content"))
 	w := httptest.NewRecorder()
-	prx.handleSimulatedNativeNonStream(w, req, resp, prepared, cred, provResponses, "claude-haiku-4.5", "claude-haiku-4.5",
+	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, provResponses, "claude-haiku-4.5", "claude-haiku-4.5",
 		logCtx, nil, "http://upstream", prepared.body,
 		false, false, false, time.Now(), map[string]bool{"primary": true}, map[string]bool{"primary": true})
 
