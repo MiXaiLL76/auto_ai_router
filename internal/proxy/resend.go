@@ -75,16 +75,23 @@ func (p *Proxy) resendToCredential(clientCtx context.Context, template *http.Req
 			status = http.StatusRequestTimeout
 		}
 		p.recordBanSignal(cred, modelID, status)
-		p.reportHealth(string(cred.Type), cred.Name, modelID, status, 0)
+		p.reportHealth(string(cred.Type), cred.Name, modelID, status, 0, "", nil)
 		p.metrics.RecordCredentialAttemptError(cred.Name)
 		return nil, err
 	}
 	p.recordBanSignal(cred, modelID, resp.StatusCode)
-	p.reportHealth(string(cred.Type), cred.Name, modelID, resp.StatusCode,
-		httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")))
+	// The body is read before the outcome is reported, so that a refusal the
+	// provider words as a 403 can be told apart from a revoked key (see
+	// statusForHealthWorker). Reading it here rather than below changes
+	// nothing else: the body was read for every non-200 answer anyway.
+	var errBody []byte
 	if resp.StatusCode != http.StatusOK {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxRetryBodyScan))
+		errBody, _ = io.ReadAll(io.LimitReader(resp.Body, maxRetryBodyScan))
 		_ = resp.Body.Close()
+	}
+	p.reportHealth(string(cred.Type), cred.Name, modelID, resp.StatusCode,
+		httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")), "", errBody)
+	if resp.StatusCode != http.StatusOK {
 		p.metrics.RecordCredentialAttemptError(cred.Name)
 		return nil, &credentialStatusError{status: resp.StatusCode, body: bytes.TrimSpace(errBody)}
 	}

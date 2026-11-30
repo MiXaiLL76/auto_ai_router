@@ -1,0 +1,57 @@
+package upstreamerror
+
+import "testing"
+
+// A provider that refuses content may answer with any status -- Azure
+// answers content_filter with a 403 -- and that status is the same one it
+// uses for a revoked key. The body is what tells the two apart, and a refusal
+// must never be read as the credential's death.
+func TestIsContentPolicyRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want bool
+	}{
+		{
+			name: "a refusal behind a 403",
+			body: `{"error":{"message":"request blocked by content policy","type":"invalid_request_error","code":"content_policy_violation"}}`,
+			want: true,
+		},
+		{
+			name: "Azure's own content filter",
+			body: `{"error":{"message":"The response was filtered due to the prompt triggering Azure OpenAI's content management policy.","param":"prompt","code":"content_filter","status":400}}`,
+			want: true,
+		},
+		{
+			name: "Alibaba's own code",
+			body: `{"error":{"code":"data_inspection_failed","message":"Input/Output data may contain inappropriate content."}}`,
+			want: true,
+		},
+		{
+			name: "a revoked key",
+			body: `{"error":{"code":"401","message":"Access denied due to invalid subscription key or wrong API endpoint."}}`,
+			want: false,
+		},
+		{
+			name: "billing turned off",
+			body: `{"error":{"code":403,"message":"This API method requires billing to be enabled."}}`,
+			want: false,
+		},
+		{
+			name: "a session blocked is the session's fault, not the content's",
+			body: `{"error":{"code":"session_blocked_by_cyber_policy","message":"This session is blocked by content policy"}}`,
+			want: false,
+		},
+		{
+			name: "an empty body says nothing",
+			body: "",
+			want: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsContentPolicyRefusal([]byte(tc.body)); got != tc.want {
+				t.Fatalf("IsContentPolicyRefusal = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

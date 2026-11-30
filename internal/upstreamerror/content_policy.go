@@ -154,3 +154,44 @@ func HasContentPolicySignal(signals []string) bool {
 	}
 	return false
 }
+
+// IsContentPolicyRefusal reports whether a provider's error body describes a
+// content-policy refusal -- the provider refused the CONTENT of the request,
+// and every credential in the pool would refuse it identically.
+//
+// It is the question a ban decision needs answered, and the status alone
+// cannot answer it: a provider that refuses content often answers 403 (Azure
+// answers content_filter with a 403), which is the same status it uses for a
+// revoked key ("Access denied due to invalid subscription key"). A 403 read
+// as "the credential is dead" bans a working account and takes its other
+// models out of the rotation with it.
+//
+// The distinction is the same one the retry policy already draws, and it is
+// drawn from the same marker list (ContentPolicyMarkers), so a refusal is
+// non-retryable here exactly when it is a refusal there.
+//
+// A credential-scoped block is NOT a refusal, even though its message may
+// mention content policy: the SESSION behind this one credential was blocked,
+// a different credential answers the same request fine. CredentialScopedMarkers
+// names that case and is checked FIRST, over the whole body -- the retry
+// policy looks for it the same way, so the two never disagree about one body.
+func IsContentPolicyRefusal(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	// The credential-scoped markers are looked for over the whole body, the
+	// way the retry policy looks for them: the marker is a provider's own
+	// code, and it may sit beside the refusal in a field the signal reader
+	// does not descend into.
+	bodyLower := strings.ToLower(string(body))
+	for _, marker := range CredentialScopedMarkers {
+		if strings.Contains(bodyLower, strings.ToLower(marker)) {
+			return false
+		}
+	}
+	info := providerErrorInfoFromBody(body)
+	if len(info.Signals) == 0 {
+		return false
+	}
+	return HasContentPolicySignal(info.Signals)
+}

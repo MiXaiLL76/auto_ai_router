@@ -48,6 +48,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/scope"
 	"github.com/mixaill76/auto_ai_router/internal/security"
 	"github.com/mixaill76/auto_ai_router/internal/toolhttp"
+	"github.com/mixaill76/auto_ai_router/internal/upstreamerror"
 	"github.com/mixaill76/auto_ai_router/internal/utils"
 	"github.com/valkey-io/valkey-go"
 	"go.opentelemetry.io/otel/attribute"
@@ -1406,7 +1407,7 @@ func (p *Proxy) executeProxyRequest(
 		// Their 429/5xx reflect downstream capacity, not a permanent credential failure.
 		if !cred.IsProxyLike() {
 			p.recordBanSignal(cred, modelID, statusCode)
-			p.reportHealth(string(cred.Type), cred.Name, modelID, statusCode, 0)
+			p.reportHealth(string(cred.Type), cred.Name, modelID, statusCode, 0, "", nil)
 		}
 		// Per-attempt failure — tracked separately from the client-facing
 		// RequestsTotal/RequestDuration metrics, which the caller records exactly
@@ -1418,7 +1419,7 @@ func (p *Proxy) executeProxyRequest(
 	if !cred.IsProxyLike() {
 		p.recordBanSignal(cred, modelID, resp.StatusCode)
 		p.reportHealth(string(cred.Type), cred.Name, modelID, resp.StatusCode,
-			httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")))
+			httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")), "", nil)
 	}
 	if resp.StatusCode != http.StatusOK {
 		p.metrics.RecordCredentialAttemptError(cred.Name)
@@ -1946,7 +1947,7 @@ func (p *Proxy) sendToCredential(
 				"model", modelID, "error", tokenErr)
 			// Token error is retryable (different credential may have valid token)
 			p.recordBanSignal(cred, modelID, http.StatusInternalServerError)
-			p.reportHealth(string(cred.Type), cred.Name, modelID, http.StatusInternalServerError, 0)
+			p.reportHealth(string(cred.Type), cred.Name, modelID, http.StatusInternalServerError, 0, "", nil)
 			// Per-attempt failure only — the client-facing RequestsTotal/RequestDuration
 			// metrics are recorded exactly once at the final outcome below.
 			p.metrics.RecordCredentialAttemptError(cred.Name)
@@ -2171,7 +2172,7 @@ func (p *Proxy) sendToCredential(
 				"credential", cred.Name, "model", modelID, "error", upstreamErrorForLog(doErr, targetURL), "url", security.RedactURLForLog(targetURL))
 		}
 		p.recordBanSignal(cred, modelID, statusCode)
-		p.reportHealth(string(cred.Type), cred.Name, modelID, statusCode, retryAfterSeconds, reason)
+		p.reportHealth(string(cred.Type), cred.Name, modelID, statusCode, retryAfterSeconds, reason, nil)
 		// Per-attempt failure only — the client-facing RequestsTotal/RequestDuration
 		// metrics are recorded exactly once at the final outcome below.
 		p.metrics.RecordCredentialAttemptError(cred.Name)
@@ -3169,7 +3170,7 @@ dispatch:
 			closeBody()
 			p.recordBanSignal(cred, modelID, resp.StatusCode)
 			p.reportHealth(string(cred.Type), cred.Name, modelID, resp.StatusCode,
-				httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")))
+				httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")), "", nil)
 			// This attempt genuinely failed (got a response, then lost the body).
 			// Only record here if the earlier `resp.StatusCode != http.StatusOK`
 			// check didn't already count it — status 200 with a failed body read
@@ -4630,16 +4631,56 @@ func (p *Proxy) recordBanSignal(cred *config.CredentialConfig, modelID string, s
 // none); the health worker reads it to tell an attempt timeout apart from
 // the other 408s, so it can ban on the first one instead of waiting for the
 // soft-failure threshold. See attemptTimeoutReason.
-func (p *Proxy) reportHealth(provider, credential, model string, statusCode int, retryAfterSeconds int, reason ...string) {
+//
+// The status the health worker receives is the one the CLIENT was answered
+// with, not the one the provider used: a provider that refuses content often
+// answers 403 (Azure answers content_filter with a 403), which is the same
+// status it uses for a revoked key -- and the health worker, reading only the
+// status, bans the credential for a refusal every credential would make
+// identically. The client was already told the truth ("The prompt was blocked
+// by the provider's content policy", a 400); the worker is told the same thing.
+//
+// The provider's body is needed to tell the two apart, so the callers that
+// have one pass it. A caller without one reports the provider's status
+// unchanged -- which is the status it would have reported before.
+func (p *Proxy) reportHealth(provider, credential, model string, statusCode int, retryAfterSeconds int, reason string, body []byte) {
 	if p.events == nil {
 		return
 	}
 	if provider == "" {
 		provider = "unknown"
 	}
-	marker := ""
-	if len(reason) > 0 {
-		marker = reason[0]
+	if mapped, ok := statusForHealthWorker(statusCode, body); ok {
+		statusCode = mapped
 	}
-	p.events.Report(credential, provider, model, statusCode, retryAfterSeconds, marker)
+	p.events.Report(credential, provider, model, statusCode, retryAfterSeconds, reason)
+}
+
+// statusForHealthWorker maps a provider's status onto the one the health
+// worker should judge the credential by.
+//
+// A content-policy refusal is the request's own fault: every credential in the
+// pool refuses the same content, so the credential is alive and must not be
+// banned for it. The provider may say so with any status -- Azure answers
+// content_filter with a 403 -- and that status is the same one it uses for a
+// revoked key, which IS the credential's fault. The body tells the two apart.
+//
+// The mapped status is the 400 the client is answered with, and the health
+// worker counts a code outside its dead and soft-fail lists towards nothing:
+// a request's own fault costs the account nothing.
+//
+// A credential-scoped block (the session behind this one credential was
+// blocked) is NOT a refusal -- a different credential answers the same request
+// fine -- so it keeps the provider's status and stays bannable.
+func statusForHealthWorker(statusCode int, body []byte) (int, bool) {
+	if len(body) == 0 {
+		return 0, false
+	}
+	if statusCode != http.StatusForbidden && statusCode != http.StatusBadRequest {
+		return 0, false
+	}
+	if !upstreamerror.IsContentPolicyRefusal(body) {
+		return 0, false
+	}
+	return http.StatusBadRequest, true
 }
