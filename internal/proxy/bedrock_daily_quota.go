@@ -230,6 +230,20 @@ func (p *Proxy) recordProviderResponse(
 			"deadline_source", decision.Source,
 			"retry_attempt", decision.Attempt,
 			"ban_until", decision.BanUntil)
+
+		// Report the outcome even though this function's job (the router's own
+		// long ban) is already done. Returning before reportHealth is why the
+		// health worker never saw a Bedrock daily quota at all: it is the one
+		// 429 whose ban duration the worker most needs (a 30-second retry
+		// clears nothing here), and the only event that can carry the
+		// daily_quota kind. The local ban stays unconditional for now -- it is
+		// the only long ban in place until the worker applies kinds itself,
+		// and dropping it early would turn this into a 30-second loop.
+		retryAfterSeconds := 0
+		if headers != nil {
+			retryAfterSeconds = httputil.RetryAfterSeconds(headers.Get("Retry-After"))
+		}
+		p.reportHealth(string(credential.Type), credential.Name, model, statusCode, retryAfterSeconds, classificationBody)
 		return true
 	}
 

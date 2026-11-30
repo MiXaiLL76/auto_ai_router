@@ -754,6 +754,14 @@ type Config struct {
 	ServerWriteTimeout time.Duration               // http.Server WriteTimeout; restored after vision describe calls
 }
 
+// accountEventReporter is the part of *accountevents.Publisher the proxy
+// uses: one method, so a test can observe exactly what the health worker is
+// told without a broker, and nothing else in the proxy can reach into the
+// publisher. *accountevents.Publisher satisfies it.
+type accountEventReporter interface {
+	Report(credential, provider, model string, statusCode int, retryAfterSeconds int, reason string, providerStatusCode int, throttleKind string)
+}
+
 type Proxy struct {
 	balancer *balancer.RoundRobin
 	client   *http.Client
@@ -809,7 +817,7 @@ type Proxy struct {
 	rawBodyStoreOnlyErrors       bool                           // Mirrors KafkaRawBodiesConfig.StoreOnlyErrors
 	rawBodyRedactSensitiveFields bool                           // Mirrors KafkaRawBodiesConfig.RedactSensitiveFields
 	healthChecker                HealthChecker                  // Cached DB health status (optional)
-	events                       *accountevents.Publisher       // Account outcome events publisher (kafka; nil when disabled)
+	events                       accountEventReporter           // Account outcome events publisher (kafka; nil when disabled)
 	banDecisionsExternal         bool                           // external ban source wired (see recordBanSignal)
 	priceRegistry                *models.ModelPriceRegistry     // Model pricing information (optional)
 	organizationPolicies         *models.OrganizationPolicyRegistry
@@ -4682,7 +4690,16 @@ func (p *Proxy) reportHealth(provider, credential, model string, statusCode int,
 	if len(reason) > 0 {
 		marker = reason[0]
 	}
-	p.events.Report(credential, provider, model, statusCode, retryAfterSeconds, marker, providerStatus)
+	// The 429 subtype, read here rather than at the caller: every provider
+	// 429 that reaches the worker goes through this function, and the body is
+	// already in hand (the same decoded copy the ban signal reads). A
+	// caller-side tag would have to be repeated at eight call sites and would
+	// drift the first time one of them was added.
+	throttleKind := ""
+	if statusCode == http.StatusTooManyRequests {
+		throttleKind = upstreamerror.ClassifyThrottle(statusCode, body).String()
+	}
+	p.events.Report(credential, provider, model, statusCode, retryAfterSeconds, marker, providerStatus, throttleKind)
 }
 
 // statusForHealthWorker maps a provider's status onto the one the health

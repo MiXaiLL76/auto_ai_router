@@ -50,12 +50,40 @@ type Event struct {
 	ProviderStatusCode int64  `json:"provider_status_code,omitempty"`
 	RetryAfterSeconds  int64  `json:"retry_after_seconds,omitempty"`
 	Error              string `json:"error,omitempty"`
-	EventID            string `json:"event_id,omitempty"`
-	Timestamp          int64  `json:"timestamp"`
+	// ThrottleKind is the subtype of a 429, when the router could tell it
+	// from the provider's body (upstreamerror.ThrottleKind: burst,
+	// per_minute, quota_allocation, daily_quota, billing_cap, capacity,
+	// unknown). Empty for every non-429 and for a 429 whose body the router
+	// could not read -- a consumer must treat both the same way, as "no
+	// information", and fall back to its status-only policy. It is a string
+	// on the wire on purpose: an older worker that does not know the field
+	// ignores it (encoding/json drops unknown members), and a newer one can
+	// match new values without a router release.
+	ThrottleKind string `json:"throttle_kind,omitempty"`
+	EventID      string `json:"event_id,omitempty"`
+	Timestamp    int64  `json:"timestamp"`
 }
 
 // Key implements kafkalog.Keyed (partitioning by credential).
 func (e *Event) Key() []byte { return []byte(e.Credential) }
+
+// NewEvent builds one outcome event. It is separate from Report so the wire
+// format (the JSON keys the health worker decodes) can be built and asserted
+// without a broker, and so every field is set in one place.
+func NewEvent(credential, provider, model string, statusCode, retryAfterSeconds int, reason string, providerStatusCode int, throttleKind string) *Event {
+	return &Event{
+		Credential:         credential,
+		Provider:           provider,
+		Model:              model,
+		StatusCode:         int64(statusCode),
+		ProviderStatusCode: int64(providerStatusCode),
+		RetryAfterSeconds:  int64(retryAfterSeconds),
+		Error:              reason,
+		ThrottleKind:       throttleKind,
+		EventID:            newEventID(),
+		Timestamp:          time.Now().UTC().Unix(),
+	}
+}
 
 // Publisher wraps the kafkalog producer for account events.
 type Publisher struct {
@@ -95,21 +123,13 @@ func New(cfg *config.AccountEventsConfig, kafkaCfg *config.KafkaConfig, log *slo
 //
 // providerStatusCode is the status the provider itself answered with, when it
 // differs from statusCode (the caller reclassified it) -- see Event.
-func (p *Publisher) Report(credential, provider, model string, statusCode int, retryAfterSeconds int, reason string, providerStatusCode int) {
+// throttleKind is the 429 subtype the router read out of the provider's body
+// ("" for every other status) -- see Event.
+func (p *Publisher) Report(credential, provider, model string, statusCode int, retryAfterSeconds int, reason string, providerStatusCode int, throttleKind string) {
 	if p == nil {
 		return
 	}
-	ev := &Event{
-		Credential:         credential,
-		Provider:           provider,
-		Model:              model,
-		StatusCode:         int64(statusCode),
-		ProviderStatusCode: int64(providerStatusCode),
-		RetryAfterSeconds:  int64(retryAfterSeconds),
-		Error:              reason,
-		EventID:            newEventID(),
-		Timestamp:          time.Now().UTC().Unix(),
-	}
+	ev := NewEvent(credential, provider, model, statusCode, retryAfterSeconds, reason, providerStatusCode, throttleKind)
 	if err := p.logger.Log(ev); err != nil {
 		EventsDropped.Inc()
 		return
