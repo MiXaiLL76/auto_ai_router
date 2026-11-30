@@ -114,6 +114,47 @@ func TestClassifyThrottle(t *testing.T) {
 			want: ThrottleKindPerMinute,
 		},
 		{
+			// A stated window beats a word that may only live in a doc link:
+			// without the precedence this body is a daily quota, and a
+			// per-minute 429 gets filed under a ban that lasts a day.
+			name: "per-minute window beside a daily-quota doc link",
+			body: `{"error":{"message":"Rate limit exceeded per minute. See daily quota docs at https://x.example/daily-quota"}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			// "retry in 30 days" states the opposite of a per-minute window;
+			// the old blanket "retry in " marker filed this as one.
+			name: "monthly cap with a retry delay in days",
+			body: `{"error":{"message":"Monthly spending cap reached. Please retry in 30 days."}}`,
+			want: ThrottleKindBillingCap,
+		},
+		{
+			// A delay of an hour or more is a reset, not a window.
+			name: "daily quota with a retry delay in hours' worth of seconds",
+			body: `{"error":{"message":"Daily quota exhausted. Please retry in 3600s."}}`,
+			want: ThrottleKindDailyQuota,
+		},
+		{
+			name: "generic rate limit with a retry delay in seconds",
+			body: `{"error":{"message":"Rate limit exceeded. Retry in 36s."}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			// "burst" alone is a word a brand or a documentation URL may
+			// carry; only a rate-limit wording that names burst does.
+			name: "burst in a documentation URL is not a burst limiter",
+			body: `{"error":{"message":"Too many requests. See https://docs.example.com/burst-limit"}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			// Vertex's TPM quota names no window, and "daily" only appears in
+			// the documentation link: guessing either way would hand the
+			// worker a policy the provider never stated.
+			name: "tpm quota exhausted with a daily word only in the link",
+			body: `{"error":{"message":"TPM quota exhausted. Reduce your request rate. See https://docs.cloud.google.com/quotas/daily","status":"RESOURCE_EXHAUSTED"}}`,
+			want: ThrottleKindUnknown,
+		},
+		{
 			name: "non-json prose body",
 			body: `Too many tokens per day, please wait before trying again.`,
 			want: ThrottleKindDailyQuota,

@@ -2,6 +2,8 @@ package upstreamerror
 
 import (
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -75,21 +77,30 @@ func (k ThrottleKind) String() string { return string(k) }
 // only looked inside "error" would miss the two shapes that dominate
 // production.
 //
+// URLs are stripped before anything is matched. A provider's message links to
+// its own quota documentation as a matter of course, and a URL path may carry
+// a word that names a window (".../quotas/daily") without the failure being
+// about that window at all.
+//
 // The order of the checks is significant and not alphabetical:
 //
-//  1. A daily window is the most specific reset and wins outright: a body
-//     that says "per day" cannot mean "retry in 36 seconds".
-//  2. A burst limiter next: Alibaba states it with a code and a message that
-//     never says "rate limit" ("scale requests more smoothly"), so the
-//     generic branch below would file it as a per-minute window.
-//  3. A quota allocation before the generic branches: its message also says
+//  1. Explicit per-minute evidence first: a stated window ("per minute",
+//     limit_requests) or a retry delay stated in seconds. A fact the provider
+//     stated beats a word that may only be part of a doc link -- and it is
+//     what keeps Gemini's per-minute 429, which opens with the same "You
+//     exceeded your current quota, please check your plan and billing
+//     details" sentence OpenAI uses for "out of credits", a window.
+//     The retry delay must be under an hour: a monthly cap that says "retry
+//     in 30 days" states the opposite of a window, and so does one that
+//     states hours.
+//  2. A daily window: the phrase "per day"/"daily quota" (or the PerDay quota
+//     id a Vertex body carries), never the bare word "daily" -- a URL path
+//     such as ".../daily" is not a reset window.
+//  3. A burst limiter: Alibaba states it with a code and a message that never
+//     says "rate limit" ("scale requests more smoothly"), so the generic
+//     branch below would file it as a per-minute window.
+//  4. A quota allocation before the generic branches: its message also says
 //     "quota", which the billing branch would otherwise claim.
-//  4. Explicit per-minute evidence (a stated window, a retry delay,
-//     limit_requests) BEFORE billing, because Gemini's per-minute 429 opens
-//     with the same "You exceeded your current quota, please check your plan
-//     and billing details" sentence that OpenAI uses for "you are out of
-//     credits" -- only the per-minute quotaId/RetryInfo beside it tells the
-//     two apart.
 //  5. Billing, then capacity, then the generic "rate limit" wording.
 func ClassifyThrottle(statusCode int, body []byte) ThrottleKind {
 	if statusCode != http.StatusTooManyRequests {
@@ -99,71 +110,101 @@ func ClassifyThrottle(statusCode int, body []byte) ThrottleKind {
 	if text == "" {
 		return ThrottleKindUnknown
 	}
+	message := throttleMessageText(body)
 
-	switch {
-	case hasSignal(text,
-		"too many tokens per day",
-		"per day",
-		"perday",
-		"daily quota",
-		"daily limit"):
-		return ThrottleKindDailyQuota
-
-	case hasSignal(text,
-		"throttling.burstrate",
-		"burst",
-		"increased too quickly",
-		"per second"):
-		return ThrottleKindBurst
-
-	case hasSignal(text,
-		"allocated quota exceeded",
-		"allocated quota",
-		"token-limit"):
-		return ThrottleKindQuotaAllocation
-
-	case hasSignal(text,
+	// 1. A stated per-minute window. "retry in 30 days" is not one, and
+	// neither is a delay of an hour or more: see shortRetryDelayMaxSeconds.
+	if hasSignal(text,
 		"limit_requests",
 		"per minute",
 		"perminute",
-		"retrydelay",
-		"retry in ",
-		"try again in ",
-		"requests rate limit"):
+		"requests rate limit") || hasShortRetryDelay(text) {
 		return ThrottleKindPerMinute
+	}
 
-	case hasSignal(text,
+	// 2. A daily window, from the message and the codes -- the raw body is
+	// included for the PerDay quota id, with its URLs already stripped.
+	if hasSignal(message, "too many tokens per day", "per day", "perday", "daily quota", "daily limit") ||
+		hasSignal(text, "perday", "too many tokens per day") {
+		return ThrottleKindDailyQuota
+	}
+
+	// 3. A burst limiter. "burst" alone is not a marker: it is a word a
+	// provider's brand or a documentation URL may carry, and the one code
+	// that names it (Throttling.BurstRate) is matched exactly.
+	if hasSignal(text,
+		"throttling.burstrate",
+		"burst rate",
+		"burst limit",
+		"increased too quickly",
+		"per second") {
+		return ThrottleKindBurst
+	}
+
+	if hasSignal(text,
+		"allocated quota exceeded",
+		"allocated quota",
+		"token-limit") {
+		return ThrottleKindQuotaAllocation
+	}
+	if hasSignal(text,
 		"monthly spending cap",
 		"spending cap",
 		"billing hard limit",
 		"insufficient_quota",
 		"exceeded your current quota",
 		"out of credits",
-		"credit balance"):
+		"credit balance") {
 		return ThrottleKindBillingCap
+	}
 
-	case hasSignal(text,
+	if hasSignal(text,
 		"overloaded",
 		"model busy",
 		"at capacity",
 		"too many concurrent",
-		"server is busy"):
+		"server is busy") {
 		return ThrottleKindCapacity
+	}
 
-	case hasSignal(text,
+	if hasSignal(text,
 		"rate limit",
 		"too many requests",
-		"throttl"):
+		"throttl") {
 		return ThrottleKindPerMinute
 	}
 	return ThrottleKindUnknown
 }
 
+// shortRetryDelayRe finds a retry delay the provider stated in SECONDS, in
+// either the wording ("retry in 36.011686672s") or the Gemini RetryInfo
+// field ("retryDelay":"36s"). The unit is part of the match on purpose: "30
+// days" and "12h" are not per-minute windows, and treating them as one is how
+// a monthly cap ended up with a 30-second ban.
+var shortRetryDelayRe = regexp.MustCompile(`(?:retry in |retrydelay"?\s*:?\s*"?)(\d+(?:\.\d+)?)\s*s\b`)
+
+// shortRetryDelayMaxSeconds is the longest retry delay that still reads as a
+// per-minute window. An hour is the ceiling: a provider that says "retry in
+// 3600s" is naming a daily reset, not a window that clears while the client
+// keeps retrying.
+const shortRetryDelayMaxSeconds = 3600
+
+func hasShortRetryDelay(text string) bool {
+	for _, match := range shortRetryDelayRe.FindAllStringSubmatch(text, 4) {
+		seconds, err := strconv.ParseFloat(match[1], 64)
+		if err == nil && seconds < shortRetryDelayMaxSeconds {
+			return true
+		}
+	}
+	return false
+}
+
 // throttleText is the lowercased haystack the markers above are matched
 // against: the provider's structured signals and codes, plus the raw body
-// (bounded the same way the body reader bounds it). The raw copy carries the
-// shapes the structured reader does not descend into -- a top-level code, a
-// prose or XML body -- without giving them a separate parser.
+// (bounded the same way the body reader bounds it), with URLs removed. The
+// raw copy carries the shapes the structured reader does not descend into --
+// a top-level code, a prose or XML body -- without giving them a separate
+// parser.
 func throttleText(body []byte) string {
 	info := providerErrorInfoFromBody(body)
 
@@ -180,5 +221,30 @@ func throttleText(body []byte) string {
 		body = body[:maxProviderErrorSignalBytes]
 	}
 	b.Write(body)
-	return strings.ToLower(b.String())
+	return sanitizeThrottleURLs(strings.ToLower(b.String()))
+}
+
+// throttleMessageText is the provider's own message (or, for a body that is
+// not JSON, whatever text it is), lowercased and URL-free: the stricter
+// haystack used for markers whose word is common in documentation links
+// ("daily"). The structured signals are the fallback because a bare prose
+// body has no "message" field, and dropping it would lose the one shape
+// Bedrock's daily quota actually arrives in when the proxy compares it as
+// text rather than JSON.
+func throttleMessageText(body []byte) string {
+	info := providerErrorInfoFromBody(body)
+	message := info.ProviderMessage
+	if message == "" {
+		message = strings.Join(info.Signals, " ")
+	}
+	return sanitizeThrottleURLs(strings.ToLower(message))
+}
+
+// throttleURLRe matches a link a provider embeds in its message. Only the
+// link itself is removed: the words around it are still the provider's own
+// description of the failure.
+var throttleURLRe = regexp.MustCompile(`(?i)\b(?:https?://|www\.)\S+`)
+
+func sanitizeThrottleURLs(text string) string {
+	return throttleURLRe.ReplaceAllString(text, " ")
 }
