@@ -1662,17 +1662,28 @@ func (p *Proxy) selectCredentialForModel(
 
 	errCode := http.StatusTooManyRequests
 	var errorMsg string
+	var errorOrigin ErrorOrigin
+	// Precedence: a rate-limited pool wins over the scope wording. Both
+	// branches mean "no candidate", but a caller whose permitted credentials
+	// are momentarily over their RPM/TPM must be told to come back later
+	// (429, all_credentials_rate_limited), not that its route does not exist
+	// (503). The check order encodes that; a scope restriction is only
+	// reported when the pool is empty for a reason other than capacity.
 	if errors.Is(err, balancer.ErrRateLimitExceeded) || errors.Is(fallbackErr, balancer.ErrRateLimitExceeded) {
 		errorMsg = "Rate limit exceeded"
+		errorOrigin = ErrorOriginAllCredentialsRateLimited
 	} else if logCtx.Scope.HasCredentialRestriction() {
 		errCode = http.StatusServiceUnavailable
 		errorMsg = errNoPermittedCredential.Error()
+		errorOrigin = ErrorOriginNoCredentialsForModel
 	} else {
 		errorMsg = fmt.Sprintf("No credentials available for model %s", modelID)
+		errorOrigin = ErrorOriginNoCredentialsForModel
 	}
 
 	p.logger.ErrorContext(logCtx.Context(), "No credentials available (regular and fallback)",
 		"error_code", errCode,
+		"error_origin", string(errorOrigin),
 		"model", modelID,
 		"primary_error", err,
 		"fallback_error", fallbackErr,
@@ -1682,6 +1693,13 @@ func (p *Proxy) selectCredentialForModel(
 	logCtx.Status = "failure"
 	logCtx.HTTPStatus = errCode
 	logCtx.ErrorMsg = errorMsg
+	// Set before logSpendToLiteLLMDB below: the outcome event is built from
+	// logCtx, so a later assignment would never reach ClickHouse. The two
+	// origins are what lets a dashboard tell a pool/configuration problem
+	// ("no candidate at all") from momentary capacity ("every candidate is
+	// over its RPM/TPM") -- both used to arrive as a bare 429 with an empty
+	// error_origin.
+	logCtx.ErrorOrigin = errorOrigin
 	logCtx.Credential = &config.CredentialConfig{
 		Name: "system",
 		Type: config.ProviderTypeProxy,

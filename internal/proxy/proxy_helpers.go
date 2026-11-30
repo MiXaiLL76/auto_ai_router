@@ -281,6 +281,17 @@ const (
 	// the model answers normally once the window rolls over, so reporting it
 	// as an outage misstates the cause and leaves the client retrying blindly.
 	ErrorOriginAllCredentialsRateLimited ErrorOrigin = "all_credentials_rate_limited"
+	// ErrorOriginNoCredentialsForModel: the credential cascade found no
+	// candidate at all before any attempt was made -- the model has no
+	// credential visible to this caller, or every candidate is excluded,
+	// banned or health-dead. Carries 429 ("No credentials available for
+	// model X") or 503 ("No permitted route available" when the caller's
+	// scope restricts credentials and the operator has to change the policy).
+	// Distinct from ErrorOriginAllCredentialsRateLimited: there candidates
+	// existed but were momentarily over their RPM/TPM. The two need
+	// different alerts -- this one is a pool/configuration problem, that one
+	// is momentary capacity.
+	ErrorOriginNoCredentialsForModel ErrorOrigin = "no_credentials_for_model"
 	// ErrorOriginProviderRateLimited: an attempt got a 429 from the provider
 	// (the upstream account is over its own rate limit) and a later attempt
 	// failed on the transport, so no response was left to relay. Distinct from
