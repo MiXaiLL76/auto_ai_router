@@ -43,11 +43,11 @@ func TestBanSignalGatingRequiresExternalSource(t *testing.T) {
 
 	// Publisher present, external ban source NOT wired: local counters feed.
 	prx := &Proxy{events: pub, balancer: bal, banDecisionsExternal: false}
-	prx.recordBanSignal(&config.CredentialConfig{Name: "c"}, "m", 429)
+	prx.recordBanSignal(&config.CredentialConfig{Name: "c"}, "m", 429, nil)
 	assert.Equal(t, 1, f2b.GetFailureCount("c", "m"), "local fail2ban stays armed without an external source")
 
 	// External source wired: local counters skipped.
 	prx2 := &Proxy{balancer: bal, banDecisionsExternal: true}
-	prx2.recordBanSignal(&config.CredentialConfig{Name: "c2"}, "m", 429)
+	prx2.recordBanSignal(&config.CredentialConfig{Name: "c2"}, "m", 429, nil)
 	assert.Equal(t, 0, f2b.GetFailureCount("c2", "m"), "external source takes over the decisions")
 }

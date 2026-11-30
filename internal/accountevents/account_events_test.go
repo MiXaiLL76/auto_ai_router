@@ -36,9 +36,9 @@ func TestPublisherConstructAndReportWithoutBroker(t *testing.T) {
 	require.NoError(t, err, "kafka client construction must not fail without a broker")
 
 	for i := 0; i < 3; i++ {
-		p.Report("cred-1", "openai", "gpt-4o", 429, 45, "status 429")
+		p.Report("cred-1", "openai", "gpt-4o", 429, 45, "status 429", 429)
 	}
-	p.Report("cred-2", "openai", "gpt-4o", 200, 0, "")
+	p.Report("cred-2", "openai", "gpt-4o", 200, 0, "", 200)
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

@@ -87,6 +87,43 @@ func TestStatusForHealthWorker(t *testing.T) {
 			want:       0,
 			wantOK:     false,
 		},
+		{
+			// The marker sits in a field the signal reader does not descend
+			// into. The retry policy scans the whole body, so a refusal worded
+			// this way is a refusal to it -- and it must be one here too, or
+			// the two disagree about one body.
+			name:       "a refusal worded in a field the reader does not read",
+			statusCode: http.StatusForbidden,
+			body:       `{"error":{"description":"blocked by content policy","status":403}}`,
+			want:       http.StatusBadRequest,
+			wantOK:     true,
+		},
+		{
+			// The retry policy consults the marker list in a fixed order and
+			// the content-policy marker is in it, so a body that also names
+			// a rate limit is a refusal to it -- and it must be one here too.
+			name:       "a rate limit named beside a refusal does not hide it",
+			statusCode: http.StatusForbidden,
+			body:       `{"error":{"message":"request blocked by content policy; rate limit exceeded"}}`,
+			want:       http.StatusBadRequest,
+			wantOK:     true,
+		},
+		{
+			// A refusal does not need a 403 to be one: a provider that states
+			// the failure in its own message may answer with any status.
+			name:       "a refusal behind a 500 is still a refusal",
+			statusCode: http.StatusInternalServerError,
+			body:       `{"error":{"message":"request blocked by content policy","code":"content_policy_violation"}}`,
+			want:       http.StatusBadRequest,
+			wantOK:     true,
+		},
+		{
+			name:       "a refusal behind a 422 is still a refusal",
+			statusCode: http.StatusUnprocessableEntity,
+			body:       `{"error":{"message":"request blocked by content policy","code":"content_policy_violation"}}`,
+			want:       http.StatusBadRequest,
+			wantOK:     true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, ok := statusForHealthWorker(tc.statusCode, []byte(tc.body))

@@ -37,14 +37,21 @@ var (
 // Event is one upstream outcome for the health worker. Keyed by credential
 // so the worker sees all events of one account in one partition.
 type Event struct {
-	Credential        string `json:"credential"`
-	Provider          string `json:"provider,omitempty"`
-	Model             string `json:"model,omitempty"`
-	StatusCode        int64  `json:"status_code"`
-	RetryAfterSeconds int64  `json:"retry_after_seconds,omitempty"`
-	Error             string `json:"error,omitempty"`
-	EventID           string `json:"event_id,omitempty"`
-	Timestamp         int64  `json:"timestamp"`
+	Credential string `json:"credential"`
+	Provider   string `json:"provider,omitempty"`
+	Model      string `json:"model,omitempty"`
+	StatusCode int64  `json:"status_code"`
+	// ProviderStatusCode is the status the provider itself answered with,
+	// when it differs from StatusCode. A content-policy refusal the provider
+	// worded as a 403 is reported as a 400 (the request's own fault, which the
+	// health worker counts towards nothing), and this keeps the original
+	// beside it -- so an operator reading the topic can still tell a refusal
+	// from a request the provider refused for another reason.
+	ProviderStatusCode int64  `json:"provider_status_code,omitempty"`
+	RetryAfterSeconds  int64  `json:"retry_after_seconds,omitempty"`
+	Error              string `json:"error,omitempty"`
+	EventID            string `json:"event_id,omitempty"`
+	Timestamp          int64  `json:"timestamp"`
 }
 
 // Key implements kafkalog.Keyed (partitioning by credential).
@@ -85,19 +92,23 @@ func New(cfg *config.AccountEventsConfig, kafkaCfg *config.KafkaConfig, log *slo
 // Report queues one outcome event (fires every upstream outcome, including
 // successes: the worker needs them to reset attempt counters). eventID
 // enables at-least-once deduplication in the worker.
-func (p *Publisher) Report(credential, provider, model string, statusCode int, retryAfterSeconds int, reason string) {
+//
+// providerStatusCode is the status the provider itself answered with, when it
+// differs from statusCode (the caller reclassified it) -- see Event.
+func (p *Publisher) Report(credential, provider, model string, statusCode int, retryAfterSeconds int, reason string, providerStatusCode int) {
 	if p == nil {
 		return
 	}
 	ev := &Event{
-		Credential:        credential,
-		Provider:          provider,
-		Model:             model,
-		StatusCode:        int64(statusCode),
-		RetryAfterSeconds: int64(retryAfterSeconds),
-		Error:             reason,
-		EventID:           newEventID(),
-		Timestamp:         time.Now().UTC().Unix(),
+		Credential:         credential,
+		Provider:           provider,
+		Model:              model,
+		StatusCode:         int64(statusCode),
+		ProviderStatusCode: int64(providerStatusCode),
+		RetryAfterSeconds:  int64(retryAfterSeconds),
+		Error:              reason,
+		EventID:            newEventID(),
+		Timestamp:          time.Now().UTC().Unix(),
 	}
 	if err := p.logger.Log(ev); err != nil {
 		EventsDropped.Inc()

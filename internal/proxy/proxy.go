@@ -1406,7 +1406,7 @@ func (p *Proxy) executeProxyRequest(
 		// Proxy/AIR credentials are dynamic relays — don't record them in fail2ban.
 		// Their 429/5xx reflect downstream capacity, not a permanent credential failure.
 		if !cred.IsProxyLike() {
-			p.recordBanSignal(cred, modelID, statusCode)
+			p.recordBanSignal(cred, modelID, statusCode, nil)
 			p.reportHealth(string(cred.Type), cred.Name, modelID, statusCode, 0, "", nil)
 		}
 		// Per-attempt failure — tracked separately from the client-facing
@@ -1417,7 +1417,7 @@ func (p *Proxy) executeProxyRequest(
 	}
 	// Proxy/AIR credentials are dynamic relays — don't record them in fail2ban.
 	if !cred.IsProxyLike() {
-		p.recordBanSignal(cred, modelID, resp.StatusCode)
+		p.recordBanSignal(cred, modelID, resp.StatusCode, nil)
 		p.reportHealth(string(cred.Type), cred.Name, modelID, resp.StatusCode,
 			httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")), "", nil)
 	}
@@ -1946,7 +1946,7 @@ func (p *Proxy) sendToCredential(
 				"credential", cred.Name, "provider", string(cred.Type),
 				"model", modelID, "error", tokenErr)
 			// Token error is retryable (different credential may have valid token)
-			p.recordBanSignal(cred, modelID, http.StatusInternalServerError)
+			p.recordBanSignal(cred, modelID, http.StatusInternalServerError, nil)
 			p.reportHealth(string(cred.Type), cred.Name, modelID, http.StatusInternalServerError, 0, "", nil)
 			// Per-attempt failure only — the client-facing RequestsTotal/RequestDuration
 			// metrics are recorded exactly once at the final outcome below.
@@ -2171,7 +2171,7 @@ func (p *Proxy) sendToCredential(
 			p.logger.WarnContext(r.Context(), "Upstream request failed, will retry",
 				"credential", cred.Name, "model", modelID, "error", upstreamErrorForLog(doErr, targetURL), "url", security.RedactURLForLog(targetURL))
 		}
-		p.recordBanSignal(cred, modelID, statusCode)
+		p.recordBanSignal(cred, modelID, statusCode, nil)
 		p.reportHealth(string(cred.Type), cred.Name, modelID, statusCode, retryAfterSeconds, reason, nil)
 		// Per-attempt failure only — the client-facing RequestsTotal/RequestDuration
 		// metrics are recorded exactly once at the final outcome below.
@@ -3168,7 +3168,7 @@ dispatch:
 		bodyReadDeadline.disarm()
 		if readErr != nil {
 			closeBody()
-			p.recordBanSignal(cred, modelID, resp.StatusCode)
+			p.recordBanSignal(cred, modelID, resp.StatusCode, nil)
 			p.reportHealth(string(cred.Type), cred.Name, modelID, resp.StatusCode,
 				httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")), "", nil)
 			// This attempt genuinely failed (got a response, then lost the body).
@@ -4617,9 +4617,18 @@ func (p *Proxy) HandleGetResponse(w http.ResponseWriter, r *http.Request) {
 // even with a kafka publisher running, the router keeps its own bans as a
 // fail-safe — a misconfigured or temporarily unavailable Redis must never
 // leave the balancer without any ban decisions at all.
-func (p *Proxy) recordBanSignal(cred *config.CredentialConfig, modelID string, statusCode int) {
+//
+// The status is judged the same way the health worker judges it (see
+// statusForHealthWorker): a content-policy refusal the provider worded as a
+// 403 is the request's own fault, and the local fail2ban must not ban a
+// working credential for it either. The local counters are a fail-safe, not a
+// second, different policy.
+func (p *Proxy) recordBanSignal(cred *config.CredentialConfig, modelID string, statusCode int, body []byte) {
 	if p.banDecisionsExternal {
 		return
+	}
+	if mapped, ok := statusForHealthWorker(statusCode, body); ok {
+		statusCode = mapped
 	}
 	p.balancer.RecordResponse(cred.Name, modelID, statusCode)
 }
@@ -4650,10 +4659,11 @@ func (p *Proxy) reportHealth(provider, credential, model string, statusCode int,
 	if provider == "" {
 		provider = "unknown"
 	}
+	providerStatus := statusCode
 	if mapped, ok := statusForHealthWorker(statusCode, body); ok {
 		statusCode = mapped
 	}
-	p.events.Report(credential, provider, model, statusCode, retryAfterSeconds, reason)
+	p.events.Report(credential, provider, model, statusCode, retryAfterSeconds, reason, providerStatus)
 }
 
 // statusForHealthWorker maps a provider's status onto the one the health
@@ -4676,7 +4686,18 @@ func statusForHealthWorker(statusCode int, body []byte) (int, bool) {
 	if len(body) == 0 {
 		return 0, false
 	}
-	if statusCode != http.StatusForbidden && statusCode != http.StatusBadRequest {
+	// Any status may carry a refusal: the provider's own status is not
+	// evidence either way -- Azure answers content_filter with a 403, an
+	// aggregator forwards the upstream provider's numeric code verbatim, and a
+	// provider that states the failure in its own message may answer 500. The
+	// BODY is what says what happened, so the status is not a gate here.
+	//
+	// Two statuses are left alone. A 401 is the provider refusing the
+	// credential itself ("invalid subscription key"): a refusal must not
+	// unban it, because the ban is the right answer there. A 429 is the
+	// account's own rate limit, which the worker bans the account for on
+	// purpose.
+	if statusCode == http.StatusUnauthorized || statusCode == http.StatusTooManyRequests {
 		return 0, false
 	}
 	if !upstreamerror.IsContentPolicyRefusal(body) {

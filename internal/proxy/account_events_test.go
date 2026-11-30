@@ -35,7 +35,7 @@ func TestKafkaPathReportAndBanSignal(t *testing.T) {
 	prx := &Proxy{events: pub, banDecisionsExternal: true}
 
 	prx.reportHealth("openai", "cred-1", "gpt-4o", 429, 45, "", nil) // queues event
-	prx.recordBanSignal(&config.CredentialConfig{Name: "cred-1"}, "gpt-4o", 429)
+	prx.recordBanSignal(&config.CredentialConfig{Name: "cred-1"}, "gpt-4o", 429, nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

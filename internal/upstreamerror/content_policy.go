@@ -166,32 +166,46 @@ func HasContentPolicySignal(signals []string) bool {
 // as "the credential is dead" bans a working account and takes its other
 // models out of the rotation with it.
 //
-// The distinction is the same one the retry policy already draws, and it is
-// drawn from the same marker list (ContentPolicyMarkers), so a refusal is
-// non-retryable here exactly when it is a refusal there.
+// The markers are looked for over the WHOLE body, the way the retry policy
+// looks for them (config.DefaultNonRetryableMarkers is the same slice, and it
+// matches a body as a plain substring). A narrower search would let the two
+// disagree about one body: a refusal whose wording sits in a field the signal
+// reader does not descend into ("description") is a refusal to the retry
+// policy and would not be one here.
 //
-// A credential-scoped block is NOT a refusal, even though its message may
-// mention content policy: the SESSION behind this one credential was blocked,
-// a different credential answers the same request fine. CredentialScopedMarkers
-// names that case and is checked FIRST, over the whole body -- the retry
-// policy looks for it the same way, so the two never disagree about one body.
+// The order of the checks is the retry policy's, so the two reach the same
+// verdict on one body:
+//
+//   - a credential-scoped block first (the SESSION behind this one credential
+//     was blocked -- a different credential answers the same request fine, so
+//     it is not a refusal and the credential may still be banned);
+//   - the refusal markers second.
+//
+// A body that says both "content policy" and "rate limit" is a refusal here,
+// as it is to the retry policy: the marker list is consulted in that order,
+// and a request-side signal does not override it. (The client's own
+// classification answers such a body with a 429 -- ClassifyProviderErrorInfo
+// gives a request-side signal the precedence -- so the client and the retry
+// policy already differ about it; this reports what the retry policy reports,
+// because the retry policy's verdict is the one about the CREDENTIAL.)
 func IsContentPolicyRefusal(body []byte) bool {
 	if len(body) == 0 {
 		return false
 	}
-	// The credential-scoped markers are looked for over the whole body, the
-	// way the retry policy looks for them: the marker is a provider's own
-	// code, and it may sit beside the refusal in a field the signal reader
-	// does not descend into.
 	bodyLower := strings.ToLower(string(body))
+	// The credential-scoped markers first: a provider's own code, which may
+	// sit beside the refusal in a field the signal reader does not descend
+	// into.
 	for _, marker := range CredentialScopedMarkers {
 		if strings.Contains(bodyLower, strings.ToLower(marker)) {
 			return false
 		}
 	}
-	info := providerErrorInfoFromBody(body)
-	if len(info.Signals) == 0 {
-		return false
+	// The refusal markers, over the whole body, for the same reason.
+	for _, marker := range ContentPolicyMarkers {
+		if strings.Contains(bodyLower, strings.ToLower(marker)) {
+			return true
+		}
 	}
-	return HasContentPolicySignal(info.Signals)
+	return false
 }

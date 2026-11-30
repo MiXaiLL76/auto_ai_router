@@ -74,12 +74,11 @@ func (p *Proxy) resendToCredential(clientCtx context.Context, template *http.Req
 		if isTimeoutError(err) {
 			status = http.StatusRequestTimeout
 		}
-		p.recordBanSignal(cred, modelID, status)
+		p.recordBanSignal(cred, modelID, status, nil)
 		p.reportHealth(string(cred.Type), cred.Name, modelID, status, 0, "", nil)
 		p.metrics.RecordCredentialAttemptError(cred.Name)
 		return nil, err
 	}
-	p.recordBanSignal(cred, modelID, resp.StatusCode)
 	// The body is read before the outcome is reported, so that a refusal the
 	// provider words as a 403 can be told apart from a revoked key (see
 	// statusForHealthWorker). Reading it here rather than below changes
@@ -89,6 +88,7 @@ func (p *Proxy) resendToCredential(clientCtx context.Context, template *http.Req
 		errBody, _ = io.ReadAll(io.LimitReader(resp.Body, maxRetryBodyScan))
 		_ = resp.Body.Close()
 	}
+	p.recordBanSignal(cred, modelID, resp.StatusCode, errBody)
 	p.reportHealth(string(cred.Type), cred.Name, modelID, resp.StatusCode,
 		httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")), "", errBody)
 	if resp.StatusCode != http.StatusOK {

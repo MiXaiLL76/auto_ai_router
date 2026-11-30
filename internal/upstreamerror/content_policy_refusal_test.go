@@ -43,6 +43,24 @@ func TestIsContentPolicyRefusal(t *testing.T) {
 			want: false,
 		},
 		{
+			// The marker sits in a field the signal reader does not descend
+			// into. The retry policy scans the whole body, so a refusal worded
+			// this way is a refusal to it -- and it must be one here too, or
+			// the two disagree about one body.
+			name: "a refusal worded in a field the reader does not read",
+			body: `{"error":{"description":"blocked by content policy","status":403}}`,
+			want: true,
+		},
+		{
+			// The retry policy consults the marker list in a fixed order and
+			// the content-policy marker is in it, so a body that also names
+			// a rate limit is a refusal to it -- and it must be one here too,
+			// or the two disagree about one body.
+			name: "a rate limit named beside a refusal does not hide it",
+			body: `{"error":{"message":"request blocked by content policy; rate limit exceeded"}}`,
+			want: true,
+		},
+		{
 			name: "an empty body says nothing",
 			body: "",
 			want: false,
