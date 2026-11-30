@@ -201,3 +201,33 @@ func TestHandleSimulatedNativeNonStream_CutStreamRetriesOnNextCredential(t *test
 	require.Equal(t, http.StatusTooManyRequests, w.Code, w.Body.String())
 	assert.Equal(t, int32(1), secondaryHits.Load(), "a cut stream on the first credential must retry on the next one")
 }
+
+// The option keys are looked for once per client request, in its base body:
+// an attempt of a request whose base body holds neither key skips the scan.
+func TestForcedStreamBlockerForAttempt(t *testing.T) {
+	clean := []byte(`{"model":"m","messages":[]}`)
+	withBeam := []byte(`{"model":"m","messages":[],"use_beam_search":true}`)
+	newRequest := func() *http.Request {
+		return httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{}`))
+	}
+
+	// No scan on the request (a caller outside orchestrateRequest): the body
+	// is checked as it is.
+	assert.Equal(t, "use_beam_search", forcedStreamBlockerForAttempt(newRequest().Context(), withBeam, nil))
+	assert.Equal(t, "", forcedStreamBlockerForAttempt(newRequest().Context(), clean, nil))
+
+	// The base body holds a key: every attempt's body is checked.
+	keyed := withForcedStreamKeyScan(newRequest(), withBeam).Context()
+	assert.Equal(t, "use_beam_search", forcedStreamBlockerForAttempt(keyed, withBeam, nil))
+	assert.Equal(t, "", forcedStreamBlockerForAttempt(keyed, clean, nil), "an attempt whose body lost the option is not blocked")
+
+	// The base body holds neither key: the attempt's body is not scanned (the
+	// keyed body stands for the scan that is skipped) ...
+	scanned := withForcedStreamKeyScan(newRequest(), clean).Context()
+	assert.Equal(t, "", forcedStreamBlockerForAttempt(scanned, clean, nil))
+	assert.Equal(t, "", forcedStreamBlockerForAttempt(scanned, withBeam, nil))
+	assert.Equal(t, "", forcedStreamBlockerForAttempt(scanned, withBeam, map[string]any{"temperature": 0.2}))
+	// ... unless the credential's default params put an option there.
+	assert.Equal(t, "use_beam_search", forcedStreamBlockerForAttempt(scanned, withBeam, map[string]any{"use_beam_search": true}))
+	assert.Equal(t, "best_of", forcedStreamBlockerForAttempt(scanned, []byte(`{"prompt":"x","best_of":3}`), map[string]any{"best_of": 3}))
+}

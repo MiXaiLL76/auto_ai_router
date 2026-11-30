@@ -335,6 +335,9 @@ func (p *Proxy) orchestrateRequest(
 	stickyCacheEligible := logCtx.SessionID != "" || preferredCredentialName != ""
 	autoCacheControlDisabled := logCtx.OrganizationPolicy.DisablesAutoCacheControl()
 	forceStreamForTTFTDisabled := logCtx.OrganizationPolicy.DisablesForceStreamForTTFT()
+	// The base body is final here: one scan for the options that rule out a
+	// forced stream serves every attempt of the request.
+	r = withForcedStreamKeyScan(r, baseBody)
 	credentialReq, prepErr := p.prepareRequestForCredential(
 		r,
 		baseBody,
@@ -674,7 +677,7 @@ func (p *Proxy) applyForceStream(req credentialPreparedRequest, streaming bool, 
 		// stream:true would hand a non-streaming client raw SSE.
 		return req
 	}
-	if blocker := forcedStreamBlocker(req.body); blocker != "" {
+	if blocker := forcedStreamBlockerForAttempt(r.Context(), req.body, nil); blocker != "" {
 		// The provider refuses this option with stream:true (or silently does
 		// not stream): the request worked non-streamed, so it goes as the
 		// client sent it and only misses the TTFT. Checked before every

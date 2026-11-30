@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -61,7 +62,7 @@ var (
 // gate's force_stream).
 func forcedStreamBlocker(body []byte) string {
 	// Neither key in the bytes: most requests skip the decode.
-	if !bytes.Contains(body, forcedStreamBestOfKey) && !bytes.Contains(body, forcedStreamBeamSearchKey) {
+	if !forcedStreamHasKeys(body) {
 		return ""
 	}
 	var req struct {
@@ -80,6 +81,42 @@ func forcedStreamBlocker(body []byte) string {
 		return "use_beam_search"
 	}
 	return ""
+}
+
+// forcedStreamKeysContextKey carries, for one client request, whether its body
+// holds either option key of forcedStreamBlocker at all.
+type forcedStreamKeysContextKey struct{}
+
+// forcedStreamHasKeys reports whether body holds either option key anywhere
+// in its bytes: the scan forcedStreamBlocker starts with.
+func forcedStreamHasKeys(body []byte) bool {
+	return bytes.Contains(body, forcedStreamBestOfKey) || bytes.Contains(body, forcedStreamBeamSearchKey)
+}
+
+// withForcedStreamKeyScan scans the request's base body for the option keys
+// once and keeps the answer on the request: every attempt of the request
+// (first credential, retries, fallbacks) prepares its body from that base
+// body, and the scan of a long chat history is the cost of the check.
+func withForcedStreamKeyScan(r *http.Request, baseBody []byte) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), forcedStreamKeysContextKey{}, forcedStreamHasKeys(baseBody)))
+}
+
+// forcedStreamBlockerForAttempt is forcedStreamBlocker for the body one
+// attempt sends, without the scan when the request's base body is known to
+// hold neither key (withForcedStreamKeyScan). The router does not write these
+// keys into a body itself, except from the credential's default params, which
+// the caller passes when they were applied to body (added; nil otherwise): a
+// default that sets one of the keys is checked on body as before. Without the
+// request's scan the body is checked as before too.
+func forcedStreamBlockerForAttempt(ctx context.Context, body []byte, added map[string]any) string {
+	if has, known := ctx.Value(forcedStreamKeysContextKey{}).(bool); known && !has {
+		_, bestOf := added["best_of"]
+		_, beam := added["use_beam_search"]
+		if !bestOf && !beam {
+			return ""
+		}
+	}
+	return forcedStreamBlocker(body)
 }
 
 // forcedStreamScalar returns the text of a JSON number, boolean or string

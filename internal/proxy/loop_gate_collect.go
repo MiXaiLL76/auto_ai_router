@@ -59,7 +59,13 @@ func (p *Proxy) loopGateUpstreamBody(ctx context.Context, logCtx *RequestLogCont
 	if !settings.ForceStreamEnabled() {
 		return body, nil
 	}
-	if blocker := forcedStreamBlocker(body); blocker != "" {
+	// body carries the credential's default params (vLLM), which may set one
+	// of the options themselves.
+	var defaults map[string]any
+	if vllm && p.modelManager != nil {
+		defaults = p.modelManager.GetDefaultParamsForCredential(modelID, cred.Name)
+	}
+	if blocker := forcedStreamBlockerForAttempt(ctx, body, defaults); blocker != "" {
 		// The provider refuses this option with stream:true: the request goes
 		// as the client sent it and is only observed.
 		p.logger.DebugContext(ctx, "Loop gate: request not streamed upstream", "option", blocker)
