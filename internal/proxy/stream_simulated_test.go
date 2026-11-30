@@ -175,7 +175,7 @@ func TestHandleSimulatedNonStream_CapturesTTFT(t *testing.T) {
 	prepared := &orchestratedRequest{streaming: false}
 	w := httptest.NewRecorder()
 
-	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, "gpt-4o", "gpt-4o",
+	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "gpt-4o", "gpt-4o",
 		logCtx, nil, "http://upstream", []byte(`{"model":"gpt-4o","messages":[]}`),
 		false, false, false, start, map[string]bool{}, map[string]bool{})
 
@@ -473,7 +473,7 @@ func TestHandleSimulatedNonStream_MidStreamTransportError(t *testing.T) {
 	prepared := &orchestratedRequest{streaming: false}
 	w := httptest.NewRecorder()
 
-	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, "gpt-4o", "gpt-4o",
+	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "gpt-4o", "gpt-4o",
 		logCtx, nil, "http://upstream", []byte(`{"model":"gpt-4o","messages":[]}`),
 		false, false, false, start, map[string]bool{}, map[string]bool{})
 
@@ -543,7 +543,7 @@ func TestHandleSimulatedNonStream_TimeoutClassifiesAsGatewayTimeout(t *testing.T
 	prepared := &orchestratedRequest{streaming: false}
 	w := httptest.NewRecorder()
 
-	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, "gpt-4o", "gpt-4o",
+	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "gpt-4o", "gpt-4o",
 		logCtx, nil, "http://upstream", []byte(`{"model":"gpt-4o","messages":[]}`),
 		false, false, false, time.Now(), map[string]bool{}, map[string]bool{})
 
@@ -615,7 +615,7 @@ func TestHandleSimulatedNonStream_WebSearchHiddenAndClientResponseID(t *testing.
 	prepared := &orchestratedRequest{streaming: false}
 	w := httptest.NewRecorder()
 
-	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, "gpt-4o", "gpt-4o",
+	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "gpt-4o", "gpt-4o",
 		logCtx, nil, "http://upstream", []byte(`{"model":"gpt-4o","messages":[]}`),
 		false, false, false, time.Now(), map[string]bool{}, map[string]bool{})
 
@@ -736,6 +736,42 @@ func (s *stubProviderResponses) BuildURL(cred *config.CredentialConfig) string {
 	return "http://upstream"
 }
 
+func TestSimulatedResponsesUsesCurrentCredential(t *testing.T) {
+	prx := NewTestProxyBuilder().Build()
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	prepared := &orchestratedRequest{}
+	serve := func(cred *config.CredentialConfig, converter responses.ProviderResponses, stream string) (*httptest.ResponseRecorder, *RequestLogContext) {
+		t.Helper()
+		logCtx := &RequestLogContext{Request: req, StartTime: time.Now(), RequestID: "response-format"}
+		resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(stream))}
+		w := httptest.NewRecorder()
+		prx.handleSimulatedNonStream(w, req, resp, prepared, cred, converter, "m", "m", logCtx, nil, "http://upstream", nil,
+			false, false, false, logCtx.StartTime, nil, nil)
+		return w, logCtx
+	}
+
+	native := &config.CredentialConfig{Name: "native", Type: config.ProviderTypeAnthropic}
+	prepared.useCredential(native, credentialPreparedRequest{nativeResponses: true})
+	w, logCtx := serve(native, nil, "")
+	require.Equal(t, http.StatusBadGateway, w.Code)
+	require.Equal(t, w.Code, logCtx.HTTPStatus)
+	require.Equal(t, "failure", logCtx.Status)
+
+	pass := &config.CredentialConfig{Name: "passthrough", Type: config.ProviderTypeOpenAI}
+	prepared.useCredential(pass, credentialPreparedRequest{passthroughResponses: true})
+	w, _ = serve(pass, nil, responsesSSE(`{"type":"response.completed","response":{"id":"resp_pass","object":"response","status":"completed","output":[]}}`))
+	require.Equal(t, http.StatusOK, w.Code)
+	var reply responses.Response
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &reply))
+	assert.Equal(t, "resp_pass", reply.ID)
+
+	prepared.useCredential(native, credentialPreparedRequest{nativeResponses: true})
+	w, _ = serve(native, &stubProviderResponses{final: &responses.Response{ID: "resp_native", Object: "response"}}, "")
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &reply))
+	assert.Equal(t, "resp_native", reply.ID)
+}
+
 // TestHandleSimulatedNativeNonStream_CapturesTTFT drives the native simulated
 // handler directly: the provider answers SSE, the converter folds it into a
 // terminal Responses object via onComplete, and the handler must serve
@@ -777,7 +813,7 @@ func TestHandleSimulatedNativeNonStream_CapturesTTFT(t *testing.T) {
 	prepared := &orchestratedRequest{streaming: false, nativeResponses: true, forcedNativeNonStream: true, body: []byte(`{"model":"claude-haiku-4.5","input":"hi"}`)}
 	w := httptest.NewRecorder()
 
-	prx.handleSimulatedNativeNonStream(w, req, resp, prepared, cred, provResponses, "claude-haiku-4.5", "claude-haiku-4.5",
+	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, provResponses, "claude-haiku-4.5", "claude-haiku-4.5",
 		logCtx, nil, "http://upstream", prepared.body,
 		false, false, false, start, map[string]bool{}, map[string]bool{})
 
@@ -847,7 +883,7 @@ func TestHandleSimulatedNativeNonStream_SavesResponse(t *testing.T) {
 	var saved *responses.Response
 	saveResponseFn := func(r *responses.Response) { saved = r }
 
-	prx.handleSimulatedNativeNonStream(w, req, resp, prepared, cred, provResponses, "claude-haiku-4.5", "claude-haiku-4.5",
+	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, provResponses, "claude-haiku-4.5", "claude-haiku-4.5",
 		logCtx, saveResponseFn, "http://upstream", prepared.body,
 		false, false, false, time.Now(), map[string]bool{}, map[string]bool{})
 
@@ -911,7 +947,7 @@ func TestHandleSimulatedPassthroughNonStream_CapturesTTFT(t *testing.T) {
 	prepared := &orchestratedRequest{streaming: false, passthroughResponses: true, forcedPassthroughNonStream: true, body: []byte(`{"model":"gpt-4o-mini","input":"hi"}`)}
 	w := httptest.NewRecorder()
 
-	prx.handleSimulatedPassthroughNonStream(w, req, resp, prepared, cred, "gpt-4o-mini", "gpt-4o-mini", logCtx, nil, "http://upstream", prepared.body,
+	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "gpt-4o-mini", "gpt-4o-mini", logCtx, nil, "http://upstream", prepared.body,
 		false, false, false, start, map[string]bool{}, map[string]bool{})
 
 	require.Equal(t, http.StatusOK, w.Code)
@@ -969,7 +1005,7 @@ func TestSimulatedPassthrough_TerminalEventWithoutTypedResponse(t *testing.T) {
 			saveFn := func(r *responses.Response) { saved = append(saved, r) }
 			w := httptest.NewRecorder()
 
-			prx.handleSimulatedPassthroughNonStream(w, req, resp, prepared, cred, "m", "m", logCtx, saveFn, "http://x", prepared.body,
+			prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "m", "m", logCtx, saveFn, "http://x", prepared.body,
 				false, false, false, time.Now(), map[string]bool{}, map[string]bool{})
 
 			require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
@@ -1438,7 +1474,7 @@ func TestSimulatedPassthrough_DataWithoutSpace(t *testing.T) {
 	prepared := &orchestratedRequest{passthroughResponses: true, forcedPassthroughNonStream: true, body: []byte(`{}`)}
 	w := httptest.NewRecorder()
 
-	prx.handleSimulatedPassthroughNonStream(w, req, resp, prepared, cred, "m", "m", logCtx, nil, "http://x", prepared.body,
+	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "m", "m", logCtx, nil, "http://x", prepared.body,
 		false, false, false, time.Now(), map[string]bool{}, map[string]bool{})
 
 	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
@@ -1606,7 +1642,7 @@ func TestHandleSimulatedNonStream_OverflowDoesNotRetry(t *testing.T) {
 	prepared := &orchestratedRequest{streaming: false}
 	w := httptest.NewRecorder()
 
-	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, "gpt-4o", "gpt-4o",
+	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "gpt-4o", "gpt-4o",
 		logCtx, nil, "http://upstream", []byte(`{"model":"gpt-4o","messages":[]}`),
 		false, false, false, time.Now(), map[string]bool{}, map[string]bool{})
 
@@ -1692,7 +1728,7 @@ func TestHandleSimulatedNonStream_SuccessfulRetryLogsSuccess(t *testing.T) {
 	prepared := &orchestratedRequest{streaming: false}
 	w := httptest.NewRecorder()
 
-	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, "gpt-4o", "gpt-4o",
+	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "gpt-4o", "gpt-4o",
 		logCtx, nil, "http://upstream", []byte(`{"model":"gpt-4o","messages":[]}`),
 		false, false, false, time.Now(), map[string]bool{}, map[string]bool{})
 
@@ -1748,7 +1784,7 @@ func TestHandleSimulatedNonStream_SuccessfulRetryDoesNotLeakTokenUsage(t *testin
 	prepared := &orchestratedRequest{streaming: false}
 	w := httptest.NewRecorder()
 
-	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, "gpt-4o", "gpt-4o",
+	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "gpt-4o", "gpt-4o",
 		logCtx, nil, "http://upstream", []byte(`{"model":"gpt-4o","messages":[]}`),
 		false, false, false, time.Now(), map[string]bool{}, map[string]bool{})
 
@@ -2119,7 +2155,7 @@ func TestHandleSimulatedNativeNonStream_TransportFailureRetriesOnNextCredential(
 	// without it, a second retry attempt (there is no third credential, but
 	// the loop still tries) would be free to pick "primary" right back.
 	triedCreds := map[string]bool{"primary": true}
-	prx.handleSimulatedNativeNonStream(w, req, resp, prepared, cred, provResponses, "claude-haiku-4.5", "claude-haiku-4.5",
+	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, provResponses, "claude-haiku-4.5", "claude-haiku-4.5",
 		logCtx, nil, "http://upstream", prepared.body,
 		false, false, false, time.Now(), triedCreds, map[string]bool{"primary": true})
 
@@ -2133,20 +2169,40 @@ func TestHandleSimulatedNativeNonStream_TransportFailureRetriesOnNextCredential(
 // terminal response.completed event ever arrives) on the first credential
 // must retry on the next one instead of failing outright.
 func TestHandleSimulatedPassthroughNonStream_TransportFailureRetriesOnNextCredential(t *testing.T) {
+	for _, format := range []string{"responses", "chat/completions"} {
+		t.Run(format, func(t *testing.T) {
+			testSimulatedResponsesRetry(t, format)
+		})
+	}
+}
+
+func testSimulatedResponsesRetry(t *testing.T, format string) {
+	t.Helper()
 	var secondaryHits atomic.Int32
 	secondFinalJSON := `{"type":"response.completed","response":{"id":"resp_2","object":"response","model":"gpt-4o-mini","status":"completed","output":[{"type":"message","id":"msg_2","status":"completed","role":"assistant","content":[{"type":"output_text","text":"fallback answer"}]}],"usage":{"input_tokens":5,"output_tokens":3,"total_tokens":8}}}`
+	passthrough := format == "responses"
+	reply := responsesSSE(secondFinalJSON)
+	if !passthrough {
+		reply = openAIChatSSE(`{"id":"chatcmpl_2","choices":[{"index":0,"delta":{"role":"assistant","content":"fallback answer"},"finish_reason":"stop"}]}`)
+	}
 	secondary := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		secondaryHits.Add(1)
+		assert.Equal(t, "/v1/"+format, r.URL.Path)
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, responsesSSE(secondFinalJSON))
+		_, _ = io.WriteString(w, reply)
 	}))
 	defer secondary.Close()
 
-	prx := NewTestProxyBuilder().WithCredentials(
-		config.CredentialConfig{Name: "primary", Type: config.ProviderTypeOpenAI, BaseURL: "http://primary.invalid", APIKey: "primary-key", RPM: 100, TPM: 100000},
-		config.CredentialConfig{Name: "secondary", Type: config.ProviderTypeOpenAI, BaseURL: secondary.URL, APIKey: "secondary-key", Priority: 1, RPM: 100, TPM: 100000},
-	).WithMaxProviderRetries(2).Build()
+	credentials := []config.CredentialConfig{
+		{Name: "primary", Type: config.ProviderTypeOpenAI, BaseURL: "http://primary.invalid", APIKey: "primary-key", RPM: 100, TPM: 100000},
+		{Name: "secondary", Type: config.ProviderTypeOpenAI, BaseURL: secondary.URL, APIKey: "secondary-key", Priority: 1, RPM: 100, TPM: 100000},
+	}
+	prx := NewTestProxyBuilder().WithCredentials(credentials...).WithForceStreamForTTFT(true).WithMaxProviderRetries(2).Build()
+	prx.modelManager = models.New(prx.logger, 50, []config.ModelRPMConfig{
+		{Name: "gpt-4o-mini", Credential: "secondary", RPM: -1, TPM: -1, PassthroughResponses: &passthrough},
+	})
+	prx.modelManager.LoadModelsFromConfig(credentials)
 
 	req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"gpt-4o-mini","input":"hi"}`))
 	req.Header.Set("Authorization", "Bearer master-key")
@@ -2163,10 +2219,15 @@ func TestHandleSimulatedPassthroughNonStream_TransportFailureRetriesOnNextCreden
 	}
 	logCtx := &RequestLogContext{StartTime: time.Now(), RequestID: "test-passthrough-retry", Request: req}
 	cred := &config.CredentialConfig{Name: "primary", Type: config.ProviderTypeOpenAI, BaseURL: "http://primary.invalid"}
-	prepared := &orchestratedRequest{streaming: false, passthroughResponses: true, forcedPassthroughNonStream: true, body: []byte(`{"model":"gpt-4o-mini","input":"hi"}`)}
+	body := []byte(`{"model":"gpt-4o-mini","input":"hi"}`)
+	prepared := &orchestratedRequest{
+		body: body, baseBody: body, baseProxyBody: body, basePath: req.URL.Path,
+		baseRealModelID: "gpt-4o-mini", isResponsesAPI: true,
+		passthroughResponses: true, forcedPassthroughNonStream: true,
+	}
 	w := httptest.NewRecorder()
 
-	prx.handleSimulatedPassthroughNonStream(w, req, resp, prepared, cred, "gpt-4o-mini", "gpt-4o-mini", logCtx, nil, "http://upstream", prepared.body,
+	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "gpt-4o-mini", "gpt-4o-mini", logCtx, nil, "http://upstream", prepared.body,
 		false, false, false, time.Now(), map[string]bool{}, map[string]bool{})
 
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
@@ -2505,7 +2566,7 @@ func TestHandleSimulatedNativeNonStream_ClientAbortReturns499(t *testing.T) {
 	w := httptest.NewRecorder()
 
 	go func() { time.Sleep(200 * time.Millisecond); cancel() }()
-	prx.handleSimulatedNativeNonStream(w, req, resp, prepared, cred, &errPropagatingProviderResponses{}, "m", "m",
+	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, &errPropagatingProviderResponses{}, "m", "m",
 		logCtx, nil, "http://upstream", prepared.body,
 		false, false, false, start, map[string]bool{}, map[string]bool{})
 
@@ -2534,7 +2595,7 @@ func TestHandleSimulatedPassthroughNonStream_ClientAbortReturns499(t *testing.T)
 	w := httptest.NewRecorder()
 
 	go func() { time.Sleep(200 * time.Millisecond); cancel() }()
-	prx.handleSimulatedPassthroughNonStream(w, req, resp, prepared, cred, "m", "m", logCtx, nil, "http://upstream", prepared.body,
+	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "m", "m", logCtx, nil, "http://upstream", prepared.body,
 		false, false, false, start, map[string]bool{}, map[string]bool{})
 
 	require.Equal(t, StatusClientClosedRequest, w.Code, "body: %s", w.Body.String())
@@ -2575,7 +2636,7 @@ func TestHandleSimulatedPassthroughNonStream_RateLimitErrorReturns429(t *testing
 	prepared := &orchestratedRequest{streaming: false, passthroughResponses: true, forcedPassthroughNonStream: true, body: []byte(`{}`)}
 	w := httptest.NewRecorder()
 
-	prx.handleSimulatedPassthroughNonStream(w, req, resp, prepared, cred, "m", "m", logCtx, nil, "http://upstream", prepared.body,
+	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "m", "m", logCtx, nil, "http://upstream", prepared.body,
 		false, false, false, start, map[string]bool{}, map[string]bool{})
 
 	require.Equal(t, "west", w.Result().Header.Get("X-Pool"))
@@ -2605,7 +2666,7 @@ func TestHandleSimulatedNativeNonStream_RateLimitErrorReturns429(t *testing.T) {
 	prepared := &orchestratedRequest{streaming: false, nativeResponses: true, forcedNativeNonStream: true, body: []byte(`{}`)}
 	w := httptest.NewRecorder()
 
-	prx.handleSimulatedNativeNonStream(w, req, resp, prepared, cred, &errPropagatingProviderResponses{}, "m", "m",
+	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, &errPropagatingProviderResponses{}, "m", "m",
 		logCtx, nil, "http://upstream", prepared.body,
 		false, false, false, start, map[string]bool{}, map[string]bool{})
 

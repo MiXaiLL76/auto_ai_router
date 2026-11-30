@@ -3497,24 +3497,9 @@ dispatch:
 		// but applyForceStream sent "stream": true upstream. Consume the SSE,
 		// measure TTFT from the first content delta and reassemble the response
 		// into the non-stream JSON the client expects.
-		if p.forceStreamForTTFT && !streaming && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && p.simulatedNonStreamSupported(prepared) {
-			p.handleSimulatedNonStream(w, r, resp, prepared, cred, modelID, realModelID, logCtx, saveResponseFn, targetURL, body,
-				streaming, isEmbeddings, isImageEdit, start, triedCreds, attemptedCreds)
-			return
-		}
-		if prepared.forcedNativeNonStream && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && provResponses != nil {
-			// Native Responses (Anthropic, Vertex) forced to stream: consume the
-			// provider SSE, fold it back into the single Responses JSON the
-			// client asked for, and record TTFT on the way.
-			p.handleSimulatedNativeNonStream(w, r, resp, prepared, cred, provResponses, modelID, realModelID, logCtx, saveResponseFn, targetURL, body,
-				streaming, isEmbeddings, isImageEdit, start, triedCreds, attemptedCreds)
-			return
-		}
-		if prepared.forcedPassthroughNonStream && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
-			// Codex/OpenAI passthrough Responses forced to stream: the upstream
-			// SSE is already Responses-shaped, so the terminal response.completed
-			// event is written back as non-stream JSON, with TTFT recorded.
-			p.handleSimulatedPassthroughNonStream(w, r, resp, prepared, cred, modelID, realModelID, logCtx, saveResponseFn, targetURL, body,
+		chatResponse := p.forceStreamForTTFT && !streaming && !prepared.nativeResponses && !prepared.passthroughResponses
+		if (chatResponse || prepared.forcedNativeNonStream || prepared.forcedPassthroughNonStream) && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+			p.handleSimulatedNonStream(w, r, resp, prepared, cred, provResponses, modelID, realModelID, logCtx, saveResponseFn, targetURL, body,
 				streaming, isEmbeddings, isImageEdit, start, triedCreds, attemptedCreds)
 			return
 		}
