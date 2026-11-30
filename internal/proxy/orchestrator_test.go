@@ -564,6 +564,44 @@ func TestSelectCredentialForModelMarksDirectSpendLogComplete(t *testing.T) {
 	require.Nil(t, credential)
 	require.True(t, logCtx.Logged)
 	require.Len(t, kafka.events, 1)
+	// A model with no candidate at all is a pool/configuration problem, not a
+	// rate limit: the origin is what tells the two apart on the dashboard (the
+	// message alone is a free-text 429 either way).
+	require.Equal(t, ErrorOriginNoCredentialsForModel, logCtx.ErrorOrigin)
+	require.Equal(t, http.StatusTooManyRequests, logCtx.HTTPStatus)
+	rawEvent := prx.buildRawBodyEvent(logCtx, testOutcome(logCtx, "failure"), logCtx.StartTime)
+	require.Equal(t, string(ErrorOriginNoCredentialsForModel), rawEvent.ErrorOrigin)
+}
+
+// TestSelectCredentialForModelErrorOriginAllRateLimited covers the other half
+// of the router-side 429 split: candidates exist but every one of them is
+// momentarily over its RPM/TPM. The client sees the same 429 as the
+// no-candidate case above, so only ErrorOrigin can distinguish "come back in
+// a minute" from "this model has no usable credential at all".
+func TestSelectCredentialForModelErrorOriginAllRateLimited(t *testing.T) {
+	prx := NewTestProxyBuilder().WithCredentials(config.CredentialConfig{
+		Name: "limited", Type: config.ProviderTypeOpenAI, BaseURL: "http://127.0.0.1:1",
+		APIKey: "k", RPM: 1, TPM: 100000,
+	}).Build()
+	kafka := &stubKafkaManager{enabled: true}
+	prx.kafkaLog = kafka
+	setTestModelPrice(prx, "m", &models.ModelPrice{})
+
+	// The first selection consumes the credential's only RPM slot.
+	first := testLogCtx(t)
+	credential, ok := prx.selectCredentialForModel(httptest.NewRecorder(), "m", "", "", nil, first)
+	require.True(t, ok)
+	require.NotNil(t, credential)
+
+	second := testLogCtx(t)
+	credential, ok = prx.selectCredentialForModel(httptest.NewRecorder(), "m", "", "", nil, second)
+	require.False(t, ok)
+	require.Nil(t, credential)
+	require.True(t, second.Logged)
+	require.Equal(t, http.StatusTooManyRequests, second.HTTPStatus)
+	require.Equal(t, ErrorOriginAllCredentialsRateLimited, second.ErrorOrigin)
+	rawEvent := prx.buildRawBodyEvent(second, testOutcome(second, "failure"), second.StartTime)
+	require.Equal(t, string(ErrorOriginAllCredentialsRateLimited), rawEvent.ErrorOrigin)
 }
 
 // TestSelectCredentialForModelLogsZeroCostRowWhenPriceUnavailable guards
