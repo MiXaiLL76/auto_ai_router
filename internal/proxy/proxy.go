@@ -2057,14 +2057,16 @@ func (p *Proxy) sendToCredential(
 	httputil.AttemptsFrom(proxyReq.Context()).Begin(cred.Name)
 	// useFastHeaderClient: true only when this attempt's body actually carries
 	// "stream": true to the provider — the client asked for it, or
-	// force_stream_for_ttft injected it (forcedChatNonStream/forcedNativeNonStream).
+	// force_stream_for_ttft injected it (forcedChatNonStream/forcedNativeNonStream/
+	// forcedPassthroughNonStream), or the loop gate's force_stream did.
 	// A provider that sees stream:true sends response headers almost
 	// immediately regardless of how long the generation itself takes, which is
 	// what makes a short ResponseHeaderTimeout safe here. Image/embeddings
 	// endpoints never emit early headers regardless of what we send upstream
 	// (there's no streaming API for them here), so they're excluded even if
 	// something upstream of this call mistakenly set the streaming flags.
-	useFastHeaderClient := (streaming || prepared.forcedChatNonStream || prepared.forcedNativeNonStream) &&
+	useFastHeaderClient := (streaming || prepared.forcedChatNonStream || prepared.forcedNativeNonStream ||
+		prepared.forcedPassthroughNonStream || loopGateForced != nil) &&
 		!logCtx.IsImageGeneration && !isImageEdit && !isEmbeddings
 	// sendClient/responseHeaderTimeoutEnabled: per-credential, not a single
 	// fleet-wide choice -- see attemptClient and config.CredentialConfig.
@@ -3114,9 +3116,9 @@ dispatch:
 		if isStreamingResp && cred.Type != config.ProviderTypeBedrock &&
 			resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
 			currentCloseBody := closeBody // capture for timer closure
-			peekTimer := time.AfterFunc(p.requestTimeout, func() { currentCloseBody() })
+			peekDeadline := startStreamReadDeadline(closerFunc(currentCloseBody), p.requestTimeout)
 			payload := peekStreamStartError(resp)
-			peekTimer.Stop()
+			peekDeadline.disarm()
 			if payload != "" {
 				status := statusCodeFromProviderStreamError(payload)
 				if retry, reason := ShouldRetryWithFallback(status, []byte(payload)); retry {
@@ -3159,10 +3161,10 @@ dispatch:
 
 		// Read response body (non-streaming)
 		currentCloseBody := closeBody // capture for timer closure
-		bodyReadTimer := time.AfterFunc(p.requestTimeout, func() { currentCloseBody() })
+		bodyReadDeadline := startStreamReadDeadline(closerFunc(currentCloseBody), p.requestTimeout)
 		var readErr error
 		responseBody, readErr = p.readLimitedResponseBody(resp.Body)
-		bodyReadTimer.Stop()
+		bodyReadDeadline.disarm()
 		if readErr != nil {
 			closeBody()
 			p.recordBanSignal(cred, modelID, resp.StatusCode)

@@ -401,8 +401,11 @@ func (o *loopGateObserver) maxLine() int {
 // stream's aggregator; an enforced Responses stream once for the detector
 // and its output.
 func (o *loopGateObserver) observeLine(line []byte) {
-	payload, ok := sse.LinePayload(line)
-	if !ok {
+	payload, done := sse.LineData(line)
+	if payload == nil {
+		if done && o.agg != nil {
+			o.agg.sawDone = true
+		}
 		return
 	}
 	switch {

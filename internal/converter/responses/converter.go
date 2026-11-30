@@ -18,7 +18,8 @@ type ProviderResponses interface {
 	ResponseTo(body []byte, displayModelID string) (*Response, error)
 
 	// StreamTo reads a provider SSE stream and writes Responses API SSE events to
-	// writer. onComplete is called once with the final Response when the stream ends.
+	// writer. onComplete is called once with the final Response when the stream ends;
+	// its StreamCut is set when the stream ended before the provider's terminal event.
 	StreamTo(reader io.Reader, writer io.Writer, displayModelID string,
 		meta *ResponsesMetadata, onComplete func(*Response)) error
 
