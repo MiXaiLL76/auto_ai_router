@@ -236,12 +236,12 @@ func (p *Proxy) recordProviderResponse(
 	if credential.Type == config.ProviderTypeBedrock && statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices {
 		p.bedrockDailyQuota.reset(credential.Name, bedrockDailyQuotaProviderModelKey(model, providerModel))
 	}
-	p.recordBanSignal(credential, model, statusCode)
+	p.recordBanSignal(credential, model, statusCode, classificationBody)
 	retryAfter := 0
 	if headers != nil {
 		retryAfter = httputil.RetryAfterSeconds(headers.Get("Retry-After"))
 	}
-	p.reportHealth(string(credential.Type), credential.Name, model, statusCode, retryAfter)
+	p.reportHealth(string(credential.Type), credential.Name, model, statusCode, retryAfter, classificationBody)
 	return false
 }
 
