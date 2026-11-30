@@ -634,24 +634,29 @@ func StripResponseFormat(body []byte) []byte {
 	})
 }
 
-// StripCacheSalt removes the cache_salt field from a JSON request body.
-// cache_salt is a LiteLLM/router-level convention for partitioning prompt
-// caching; it's not part of OpenAI's own Chat Completions API, and genuine
-// api.openai.com rejects it outright with a 400 ("Unknown parameter:
-// 'cache_salt'.") -- confirmed directly against api.openai.com, not just
-// inferred -- same as every other OpenAI-wire-protocol server that doesn't
-// recognize it. Only self-hosted vLLM is confirmed to actually support it,
-// for its own prefix-cache partitioning (see
-// ProviderConverter.shouldStripCacheSalt).
+// StripCacheSalt removes the LiteLLM/router-only fields a client may send
+// from a JSON request body: cache_salt and litellm_provider.
+//
+// Neither is part of OpenAI's own Chat Completions API, and strict
+// OpenAI-wire-protocol servers reject them with a 400 -- cache_salt as
+// "Unknown parameter: 'cache_salt'." (confirmed directly against
+// api.openai.com), litellm_provider as "Unrecognized request argument
+// supplied: litellm_provider" (seen on a strict OpenAI-compatible Azure
+// deployment). cache_salt is a LiteLLM convention for partitioning prompt
+// caching; litellm_provider is LiteLLM's own pricing/provider tag (it drives
+// THIS router's price lookup, never the upstream). Both are router metadata,
+// not something the model reads, so relaying them only risks a 400. Only
+// self-hosted vLLM is confirmed to actually support cache_salt, for its own
+// prefix-cache partitioning (see ProviderConverter.shouldStripCacheSalt).
 func StripCacheSalt(body []byte) []byte {
 	// This runs on every request through the default (OpenAI-compatible)
 	// branch, so skip the unmarshal/marshal round trip in the common case
-	// where the field isn't present at all.
-	if !bytes.Contains(body, []byte(`"cache_salt"`)) {
+	// where neither field is present at all.
+	if !bytes.Contains(body, []byte(`"cache_salt"`)) && !bytes.Contains(body, []byte(`"litellm_provider"`)) {
 		return body
 	}
 	return UpdateJSONField(body, ModelParamsMapping{
-		KeysToRemove: []string{"cache_salt"},
+		KeysToRemove: []string{"cache_salt", "litellm_provider"},
 	})
 }
 
