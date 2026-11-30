@@ -1407,7 +1407,7 @@ func (p *Proxy) executeProxyRequest(
 		// Their 429/5xx reflect downstream capacity, not a permanent credential failure.
 		if !cred.IsProxyLike() {
 			p.recordBanSignal(cred, modelID, statusCode, nil)
-			p.reportHealth(string(cred.Type), cred.Name, modelID, statusCode, 0, "", nil)
+			p.reportHealth(string(cred.Type), cred.Name, modelID, statusCode, 0, nil)
 		}
 		// Per-attempt failure — tracked separately from the client-facing
 		// RequestsTotal/RequestDuration metrics, which the caller records exactly
@@ -1419,7 +1419,7 @@ func (p *Proxy) executeProxyRequest(
 	if !cred.IsProxyLike() {
 		p.recordBanSignal(cred, modelID, resp.StatusCode, nil)
 		p.reportHealth(string(cred.Type), cred.Name, modelID, resp.StatusCode,
-			httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")), "", nil)
+			httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")), nil)
 	}
 	if resp.StatusCode != http.StatusOK {
 		p.metrics.RecordCredentialAttemptError(cred.Name)
@@ -1947,7 +1947,7 @@ func (p *Proxy) sendToCredential(
 				"model", modelID, "error", tokenErr)
 			// Token error is retryable (different credential may have valid token)
 			p.recordBanSignal(cred, modelID, http.StatusInternalServerError, nil)
-			p.reportHealth(string(cred.Type), cred.Name, modelID, http.StatusInternalServerError, 0, "", nil)
+			p.reportHealth(string(cred.Type), cred.Name, modelID, http.StatusInternalServerError, 0, nil)
 			// Per-attempt failure only — the client-facing RequestsTotal/RequestDuration
 			// metrics are recorded exactly once at the final outcome below.
 			p.metrics.RecordCredentialAttemptError(cred.Name)
@@ -2172,7 +2172,7 @@ func (p *Proxy) sendToCredential(
 				"credential", cred.Name, "model", modelID, "error", upstreamErrorForLog(doErr, targetURL), "url", security.RedactURLForLog(targetURL))
 		}
 		p.recordBanSignal(cred, modelID, statusCode, nil)
-		p.reportHealth(string(cred.Type), cred.Name, modelID, statusCode, retryAfterSeconds, reason, nil)
+		p.reportHealth(string(cred.Type), cred.Name, modelID, statusCode, retryAfterSeconds, nil, reason)
 		// Per-attempt failure only — the client-facing RequestsTotal/RequestDuration
 		// metrics are recorded exactly once at the final outcome below.
 		p.metrics.RecordCredentialAttemptError(cred.Name)
@@ -3170,7 +3170,7 @@ dispatch:
 			closeBody()
 			p.recordBanSignal(cred, modelID, resp.StatusCode, nil)
 			p.reportHealth(string(cred.Type), cred.Name, modelID, resp.StatusCode,
-				httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")), "", nil)
+				httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")), nil)
 			// This attempt genuinely failed (got a response, then lost the body).
 			// Only record here if the earlier `resp.StatusCode != http.StatusOK`
 			// check didn't already count it — status 200 with a failed body read
@@ -4652,7 +4652,7 @@ func (p *Proxy) recordBanSignal(cred *config.CredentialConfig, modelID string, s
 // The provider's body is needed to tell the two apart, so the callers that
 // have one pass it. A caller without one reports the provider's status
 // unchanged -- which is the status it would have reported before.
-func (p *Proxy) reportHealth(provider, credential, model string, statusCode int, retryAfterSeconds int, reason string, body []byte) {
+func (p *Proxy) reportHealth(provider, credential, model string, statusCode int, retryAfterSeconds int, body []byte, reason ...string) {
 	if p.events == nil {
 		return
 	}
@@ -4663,7 +4663,11 @@ func (p *Proxy) reportHealth(provider, credential, model string, statusCode int,
 	if mapped, ok := statusForHealthWorker(statusCode, body); ok {
 		statusCode = mapped
 	}
-	p.events.Report(credential, provider, model, statusCode, retryAfterSeconds, reason, providerStatus)
+	marker := ""
+	if len(reason) > 0 {
+		marker = reason[0]
+	}
+	p.events.Report(credential, provider, model, statusCode, retryAfterSeconds, marker, providerStatus)
 }
 
 // statusForHealthWorker maps a provider's status onto the one the health

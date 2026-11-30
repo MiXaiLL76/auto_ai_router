@@ -75,7 +75,7 @@ func (p *Proxy) resendToCredential(clientCtx context.Context, template *http.Req
 			status = http.StatusRequestTimeout
 		}
 		p.recordBanSignal(cred, modelID, status, nil)
-		p.reportHealth(string(cred.Type), cred.Name, modelID, status, 0, "", nil)
+		p.reportHealth(string(cred.Type), cred.Name, modelID, status, 0, nil)
 		p.metrics.RecordCredentialAttemptError(cred.Name)
 		return nil, err
 	}
@@ -84,14 +84,15 @@ func (p *Proxy) resendToCredential(clientCtx context.Context, template *http.Req
 	// statusForHealthWorker). Reading it here rather than below changes
 	// nothing else: the body was read for every non-200 answer anyway.
 	var errBody []byte
-	if resp.StatusCode != http.StatusOK {
+	notOK := resp.StatusCode != http.StatusOK
+	if notOK {
 		errBody, _ = io.ReadAll(io.LimitReader(resp.Body, maxRetryBodyScan))
 		_ = resp.Body.Close()
 	}
 	p.recordBanSignal(cred, modelID, resp.StatusCode, errBody)
 	p.reportHealth(string(cred.Type), cred.Name, modelID, resp.StatusCode,
-		httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")), "", errBody)
-	if resp.StatusCode != http.StatusOK {
+		httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")), errBody)
+	if notOK {
 		p.metrics.RecordCredentialAttemptError(cred.Name)
 		return nil, &credentialStatusError{status: resp.StatusCode, body: bytes.TrimSpace(errBody)}
 	}

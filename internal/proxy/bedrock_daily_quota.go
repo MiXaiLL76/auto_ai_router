@@ -241,7 +241,7 @@ func (p *Proxy) recordProviderResponse(
 	if headers != nil {
 		retryAfter = httputil.RetryAfterSeconds(headers.Get("Retry-After"))
 	}
-	p.reportHealth(string(credential.Type), credential.Name, model, statusCode, retryAfter, "", classificationBody)
+	p.reportHealth(string(credential.Type), credential.Name, model, statusCode, retryAfter, classificationBody)
 	return false
 }
 
