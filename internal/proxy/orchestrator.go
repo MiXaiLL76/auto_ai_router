@@ -1663,6 +1663,12 @@ func (p *Proxy) selectCredentialForModel(
 	errCode := http.StatusTooManyRequests
 	var errorMsg string
 	var errorOrigin ErrorOrigin
+	// Precedence: a rate-limited pool wins over the scope wording. Both
+	// branches mean "no candidate", but a caller whose permitted credentials
+	// are momentarily over their RPM/TPM must be told to come back later
+	// (429, all_credentials_rate_limited), not that its route does not exist
+	// (503). The check order encodes that; a scope restriction is only
+	// reported when the pool is empty for a reason other than capacity.
 	if errors.Is(err, balancer.ErrRateLimitExceeded) || errors.Is(fallbackErr, balancer.ErrRateLimitExceeded) {
 		errorMsg = "Rate limit exceeded"
 		errorOrigin = ErrorOriginAllCredentialsRateLimited
