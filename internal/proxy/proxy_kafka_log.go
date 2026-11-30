@@ -71,10 +71,11 @@ func (p *Proxy) logSpendToKafka(
 	tokenCosts *converter.TokenCosts,
 	overheadMs float64,
 	endTime time.Time,
+	errorClass string,
 ) error {
 	event := p.buildKafkaSpendEvent(logCtx, credName, modelIDFormatted, hashedToken,
 		userID, teamID, organizationID, endUser, apiBase, status,
-		cost, tokenCosts, overheadMs, endTime)
+		cost, tokenCosts, overheadMs, endTime, errorClass)
 
 	if err := p.kafkaLog.LogSpend(event); err != nil {
 		p.logger.WarnContext(logCtx.Context(), "Failed to queue Kafka spend event",
@@ -99,6 +100,7 @@ func (p *Proxy) buildKafkaSpendEvent(
 	tokenCosts *converter.TokenCosts,
 	overheadMs float64,
 	endTime time.Time,
+	errorClass string,
 ) *kafkalog.SpendEvent {
 	usage := logCtx.TokenUsage
 	if usage == nil {
@@ -286,8 +288,14 @@ func (p *Proxy) buildKafkaSpendEvent(
 		event.ProviderReportedCost = &providerCost
 	}
 
+	// errorClass is computed once by the caller (logSpendToLiteLLMDB) from the
+	// same status this row records, so the Postgres row and this event cannot
+	// disagree. Deriving it here independently -- which is what used to happen
+	// -- made that agreement a property of the call graph rather than of the
+	// code, and would have split one request across two classifications the
+	// moment a status write landed between the two sinks.
 	if status == "failure" {
-		event.ErrorClass = mapHTTPStatusToErrorClass(logCtx.HTTPStatus)
+		event.ErrorClass = errorClass
 	}
 
 	return event
@@ -299,8 +307,8 @@ func (p *Proxy) buildKafkaSpendEvent(
 // affects request processing, failures are logged and swallowed rather than
 // surfaced to the caller -- unlike the spend event, there's no Postgres row
 // to flag a fallback reason on for this one, it's purely supplementary.
-func (p *Proxy) logRawBodyToKafka(logCtx *RequestLogContext, status string, endTime time.Time) {
-	event := p.buildRawBodyEvent(logCtx, status, endTime)
+func (p *Proxy) logRawBodyToKafka(logCtx *RequestLogContext, status string, endTime time.Time, errorClass string) {
+	event := p.buildRawBodyEvent(logCtx, status, endTime, errorClass)
 	if err := p.rawBodyLog.LogRawBody(event); err != nil {
 		p.logger.WarnContext(logCtx.Context(), "Failed to queue Kafka raw-body event",
 			"error", err,
@@ -311,8 +319,8 @@ func (p *Proxy) logRawBodyToKafka(logCtx *RequestLogContext, status string, endT
 
 // logRouterResponseToKafka publishes what the router answered to the
 // client, on its own topic.
-func (p *Proxy) logRouterResponseToKafka(logCtx *RequestLogContext, status string, endTime time.Time) {
-	event := p.buildRouterResponseEvent(logCtx, status, endTime)
+func (p *Proxy) logRouterResponseToKafka(logCtx *RequestLogContext, status string, endTime time.Time, errorClass string) {
+	event := p.buildRouterResponseEvent(logCtx, status, endTime, errorClass)
 	if err := p.routerResponseLog.LogRouterResponse(event); err != nil {
 		p.logger.WarnContext(logCtx.Context(), "Failed to queue Kafka router-response event",
 			"error", err,
@@ -327,7 +335,7 @@ func (p *Proxy) logRouterResponseToKafka(logCtx *RequestLogContext, status strin
 // The body was already captured -- and masked -- when the response was
 // produced (see captureRouterResponse), so this only carries it over: it
 // is not re-read from the response, which is gone by now.
-func (p *Proxy) buildRouterResponseEvent(logCtx *RequestLogContext, status string, endTime time.Time) *kafkalog.RouterResponseEvent {
+func (p *Proxy) buildRouterResponseEvent(logCtx *RequestLogContext, status string, endTime time.Time, errorClass string) *kafkalog.RouterResponseEvent {
 	event := &kafkalog.RouterResponseEvent{
 		RequestID:      logCtx.spendRequestID(),
 		ServerRouterID: p.routerID,
@@ -348,7 +356,10 @@ func (p *Proxy) buildRouterResponseEvent(logCtx *RequestLogContext, status strin
 		event.RealModel = logCtx.RealModelID
 	}
 	if status == "failure" {
-		event.ErrorClass = mapHTTPStatusToErrorClass(logCtx.HTTPStatus)
+		// Same caller-supplied class the spend row and the spend event carry --
+		// see buildKafkaSpendEvent. This is a fourth sink describing the same
+		// request, so it takes the class as an argument for the same reason.
+		event.ErrorClass = errorClass
 		event.ErrorOrigin = string(logCtx.ErrorOrigin)
 	}
 	return event
@@ -368,7 +379,7 @@ func (p *Proxy) buildRouterResponseEvent(logCtx *RequestLogContext, status strin
 // populated and the row being published -- same bug this function's
 // original "don't trust a 2xx HTTPStatus" comment was trying to avoid, just
 // missed the case where a 2xx HTTPStatus and a genuine failure coexist.
-func (p *Proxy) buildRawBodyEvent(logCtx *RequestLogContext, status string, endTime time.Time) *kafkalog.RawBodyEvent {
+func (p *Proxy) buildRawBodyEvent(logCtx *RequestLogContext, status string, endTime time.Time, errorClass string) *kafkalog.RawBodyEvent {
 	event := &kafkalog.RawBodyEvent{
 		RequestID:          logCtx.spendRequestID(),
 		ServerRouterID:     p.routerID,

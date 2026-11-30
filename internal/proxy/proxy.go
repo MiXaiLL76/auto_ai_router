@@ -538,7 +538,13 @@ type RequestLogContext struct {
 	ReasoningSource       string
 	ThinkingMode          string
 	RequestEndpoint       string
-	Logged                bool   // True if already logged (prevents duplicate logging)
+	Logged                bool // True if already logged (prevents duplicate logging)
+	// spendRowWritten is the write-once guard inside logSpendToLiteLLMDB itself.
+	// Checked and set at its entry, so the function is idempotent no matter how
+	// many callers reach it or how they order their own Logged bookkeeping
+	// (several set Logged before calling, several after). Logged is a routing
+	// flag its callers consult; this one is the invariant.
+	spendRowWritten       bool
 	IsResponsesAPI        bool   // True if this is a Responses API request (converted to Chat Completions)
 	IsSystemOne           bool   // True for a /v1/systemone request (native System One API, see systemone.go)
 	RequestCompleted      bool   // True only after the response was fully and successfully delivered
