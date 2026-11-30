@@ -717,12 +717,28 @@ func redactFieldValueShape(value any) any {
 
 // mapHTTPStatusToErrorClass maps HTTP status codes to LiteLLM exception class names
 // Reference: https://docs.litellm.ai/docs/exception_mapping
+//
+// The mapping is a pure function of the status: no body, no attempt history,
+// no mutable state. That is what makes error_class idempotent -- re-deriving it
+// from a stored http_status always returns the value that was stored, so a
+// second pass over a spend row (analytics, a replay, a downstream router that
+// re-classifies an AIR error) cannot drift. Anything that reads provider text
+// belongs in ClassifyBadRequest (4xx), not here: a 5xx body is not stable
+// across providers and must not change the class.
+//
+// The 5xx cases are spelled out rather than folded into one fallback because
+// the distinction is operational: a timeout, an overloaded provider and a
+// broken connection need different responses from an operator and from the
+// retry policy, and collapsing them loses that. Only the genuinely
+// unclassified remainder shares the APIConnectionError catch-all.
 func mapHTTPStatusToErrorClass(statusCode int) string {
 	switch statusCode {
 	case http.StatusBadRequest:
 		return "BadRequestError"
 	case http.StatusUnauthorized:
 		return "AuthenticationError"
+	case http.StatusPaymentRequired:
+		return "InsufficientQuotaError"
 	case http.StatusForbidden:
 		return "PermissionDeniedError"
 	case http.StatusNotFound:
@@ -733,7 +749,26 @@ func mapHTTPStatusToErrorClass(statusCode int) string {
 		return "UnprocessableEntityError"
 	case http.StatusTooManyRequests:
 		return "RateLimitError"
+	case http.StatusNotImplemented:
+		// The provider does not implement what the request asked for -- a
+		// property of the route, not of the connection. Keeping it out of the
+		// connection catch-all below is what lets an operator tell "we call an
+		// endpoint this provider lacks" from "the provider is unreachable".
+		return "InternalServerError"
+	case http.StatusBadGateway:
+		return "APIConnectionError"
 	case http.StatusServiceUnavailable:
+		return "ServiceUnavailableError"
+	case http.StatusGatewayTimeout:
+		// The provider took too long -- the same failure a 408 reports from the
+		// other side, and LiteLLM's own mapping agrees (both are "Timeout").
+		// This also keeps a 504 stable across an AIR-to-AIR hop: the downstream
+		// router derives its class from this status, so it must not disagree
+		// with the router that produced it.
+		return "Timeout"
+	case http.StatusHTTPVersionNotSupported:
+		return "APIConnectionError"
+	case http.StatusInsufficientStorage:
 		return "ServiceUnavailableError"
 	case http.StatusInternalServerError:
 		return "InternalServerError"
@@ -745,9 +780,16 @@ func mapHTTPStatusToErrorClass(statusCode int) string {
 		// otherwise collapse it into.
 		return "ClientDisconnected"
 	default:
-		if statusCode >= 400 && statusCode < 500 {
+		switch {
+		case statusCode >= 400 && statusCode < 500:
 			return "BadRequestError"
-		} else if statusCode >= 500 {
+		case statusCode == 529:
+			// Cloudflare/Anthropic "site is overloaded": an overload signal, the
+			// same one 503 carries.
+			return "ServiceUnavailableError"
+		case statusCode >= 500 && statusCode < 600:
+			// An upstream 5xx nobody modelled: still a connection-level failure,
+			// which is what APIConnectionError means.
 			return "APIConnectionError"
 		}
 		return "APIError"
@@ -824,7 +866,7 @@ func costBreakdownMap(costs *converter.TokenCosts) map[string]interface{} {
 }
 
 // buildMetadata builds metadata JSON with user/team alias, usage, cost, and optional error info
-func buildMetadata(hashedToken string, tokenInfo *litellmdb.TokenInfo, errorMsg string, httpStatus int, usage *converter.TokenUsage, requesterIP string, costs *converter.TokenCosts, modelID string, overheadMs float64, upstreamSendDelayMs float64, kafkaFallbackReason string) string {
+func buildMetadata(hashedToken string, tokenInfo *litellmdb.TokenInfo, errorMsg string, httpStatus int, usage *converter.TokenUsage, requesterIP string, costs *converter.TokenCosts, modelID string, overheadMs float64, upstreamSendDelayMs float64, kafkaFallbackReason string, errorClass string) string {
 	var userID, teamID, organizationID string
 	if tokenInfo != nil {
 		userID = tokenInfo.UserID
@@ -1007,10 +1049,15 @@ func buildMetadata(hashedToken string, tokenInfo *litellmdb.TokenInfo, errorMsg 
 	}
 
 	if errorMsg != "" {
+		// errorClass is computed once by logSpendToLiteLLMDB from the same
+		// http_status stored in this row, so the row is self-consistent: feeding
+		// its own error_code back through mapHTTPStatusToErrorClass returns this
+		// exact value. Deriving it here as well would let the row drift from the
+		// Kafka events describing the same request.
 		metadata["error_information"] = map[string]interface{}{
 			"error_message": errorMsg,
 			"error_code":    httpStatus,
-			"error_class":   mapHTTPStatusToErrorClass(httpStatus),
+			"error_class":   errorClass,
 		}
 		metadata["status"] = "failure"
 	}

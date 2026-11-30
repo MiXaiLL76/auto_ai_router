@@ -241,21 +241,46 @@ It is a separate path from both of the ones above, for two reasons. The **volume
 
 The body is the response **after** the router's own transformations — model alias resolution, the Responses/Chat shape conversion, the cost injection — so the row shows what the client received, not what the provider said. For a streamed request the captured body is the reassembled (non-stream) shape the router produced for it; `is_streaming` records that the client had asked for a stream, so nobody reads the row as a byte-exact transcript.
 
-| Field              | Type              | Description                                                          |
-| ------------------ | ----------------- | -------------------------------------------------------------------- |
-| `request_id`       | string            | The request's id — joins to the spend log and to the raw-bodies row  |
-| `server_router_id` | string            | Which router served it (a chained request has one row per hop)       |
-| `start_time`       | datetime          | When the request started                                             |
-| `end_time`         | datetime          | When it finished                                                     |
-| `http_status`      | number            | The status the client received                                       |
-| `status`           | string            | `success` or `failure` — the same canonical value the spend log uses |
-| `error_class`      | string, omitempty | The failure's class, for a failed request                            |
-| `error_origin`     | string, omitempty | Which code path produced the failure                                 |
-| `model`            | string, omitempty | The client-facing model name                                         |
-| `real_model`       | string, omitempty | The provider-side model name                                         |
-| `credential`       | string, omitempty | The credential that served it                                        |
-| `is_streaming`     | bool              | Whether the client asked for a stream                                |
-| `response_body`    | string, omitempty | The body the client received, masked (see below)                     |
+| Field              | Type              | Description                                                                     |
+| ------------------ | ----------------- | ------------------------------------------------------------------------------- |
+| `request_id`       | string            | The request's id — joins to the spend log and to the raw-bodies row             |
+| `server_router_id` | string            | Which router served it (a chained request has one row per hop)                  |
+| `start_time`       | datetime          | When the request started                                                        |
+| `end_time`         | datetime          | When it finished                                                                |
+| `http_status`      | number            | The status the client received                                                  |
+| `status`           | string            | `success` or `failure` — the same canonical value the spend log uses            |
+| `error_class`      | string, omitempty | The failure's class, for a failed request (see [Error classes](#error-classes)) |
+| `error_origin`     | string, omitempty | Which code path produced the failure                                            |
+| `model`            | string, omitempty | The client-facing model name                                                    |
+| `real_model`       | string, omitempty | The provider-side model name                                                    |
+| `credential`       | string, omitempty | The credential that served it                                                   |
+| `is_streaming`     | bool              | Whether the client asked for a stream                                           |
+| `response_body`    | string, omitempty | The body the client received, masked (see below)                                |
+
+### Error classes
+
+`error_class` is derived from the status recorded in the same row, by a pure function: no response body, no attempt history, no request state. Re-deriving it from a stored `http_status` therefore always returns the value that was stored, and every sink describing one request (the Postgres row and all three Kafka topics) carries the same class, computed once.
+
+| status        | `error_class`              |
+| ------------- | -------------------------- |
+| 400           | `BadRequestError`          |
+| 401           | `AuthenticationError`      |
+| 402           | `InsufficientQuotaError`   |
+| 403           | `PermissionDeniedError`    |
+| 404           | `NotFoundError`            |
+| 408, 504      | `Timeout`                  |
+| 422           | `UnprocessableEntityError` |
+| 429           | `RateLimitError`           |
+| 499           | `ClientDisconnected`       |
+| 500, 501      | `InternalServerError`      |
+| 502, 505      | `APIConnectionError`       |
+| 503, 507, 529 | `ServiceUnavailableError`  |
+| other 4xx     | `BadRequestError`          |
+| other 5xx     | `APIConnectionError`       |
+
+408 and 504 share a class deliberately: they are the same failure seen from the two ends of the connection, and a chained request must not classify it differently depending on which router observed it. 504 previously shared `APIConnectionError` with 502, which made a timeout indistinguishable from a broken connection in analytics.
+
+The class always describes the request's final outcome, which is the status the client received — not an earlier retry attempt. To see the individual attempts, use the `air.attempts` table rather than trying to recover them from `error_class`.
 
 ### Redaction
 

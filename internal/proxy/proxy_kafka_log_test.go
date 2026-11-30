@@ -103,7 +103,7 @@ func TestBuildKafkaSpendEvent_BasicMapping(t *testing.T) {
 	endTime := logCtx.StartTime.Add(1230 * time.Millisecond)
 
 	event := prx.buildKafkaSpendEvent(logCtx, "openai_primary", "openai_primary:gpt-4o-mini", "hashed-token",
-		"user-1", "team-1", "org-1", "end-user@example.com", "api.openai.com", "success",
+		"user-1", "team-1", "org-1", "end-user@example.com", "api.openai.com", testOutcome(logCtx, "success"),
 		0.00057, nil, 4.2, endTime)
 
 	require.NotNil(t, event)
@@ -151,7 +151,7 @@ func TestBuildKafkaSpendEvent_UsesClientResponseID(t *testing.T) {
 	logCtx.ClientResponseID = "chatcmpl-client-123"
 
 	event := prx.buildKafkaSpendEvent(logCtx, "cred", "cred:model", "hash",
-		"", "", "", "", "api.openai.com", "success", 0, nil, 0, logCtx.StartTime)
+		"", "", "", "", "api.openai.com", testOutcome(logCtx, "success"), 0, nil, 0, logCtx.StartTime)
 
 	assert.Equal(t, "chatcmpl-client-123", event.RequestID)
 }
@@ -162,7 +162,7 @@ func TestBuildKafkaSpendEvent_TraceID(t *testing.T) {
 	endTime := logCtx.StartTime.Add(time.Second)
 	build := func() *kafkalog.SpendEvent {
 		return prx.buildKafkaSpendEvent(logCtx, "openai_primary", "openai_primary:gpt-4o-mini", "hashed-token",
-			"", "", "", "", "api.openai.com", "success", 0, nil, 0, endTime)
+			"", "", "", "", "api.openai.com", testOutcome(logCtx, "success"), 0, nil, 0, endTime)
 	}
 
 	event := build()
@@ -186,7 +186,7 @@ func TestBuildKafkaSpendEvent_UpstreamAttemptsAndExit(t *testing.T) {
 	endTime := logCtx.StartTime.Add(time.Second)
 	build := func() *kafkalog.SpendEvent {
 		return prx.buildKafkaSpendEvent(logCtx, "openai_primary", "openai_primary:gpt-4o-mini", "hashed-token",
-			"", "", "", "", "api.openai.com", "success", 0, nil, 0, endTime)
+			"", "", "", "", "api.openai.com", testOutcome(logCtx, "success"), 0, nil, 0, endTime)
 	}
 
 	event := build()
@@ -240,7 +240,7 @@ func TestBuildKafkaSpendEvent_AirEventIDIsServerEventID(t *testing.T) {
 	logCtx.ClientResponseID = "chatcmpl-shared"
 
 	event := prx.buildKafkaSpendEvent(logCtx, "cred", "cred:model", "hash",
-		"", "", "", "", "api.openai.com", "success", 0, nil, 0, logCtx.StartTime)
+		"", "", "", "", "api.openai.com", testOutcome(logCtx, "success"), 0, nil, 0, logCtx.StartTime)
 
 	assert.Equal(t, "chatcmpl-shared", event.RequestID)
 	assert.Equal(t, "evt-456", event.AirEventID)
@@ -253,7 +253,7 @@ func TestBuildKafkaSpendEvent_NilTokenUsage(t *testing.T) {
 
 	assert.NotPanics(t, func() {
 		event := prx.buildKafkaSpendEvent(logCtx, "cred", "cred:model", "hash",
-			"", "", "", "", "api.openai.com", "success", 0, nil, 0, logCtx.StartTime)
+			"", "", "", "", "api.openai.com", testOutcome(logCtx, "success"), 0, nil, 0, logCtx.StartTime)
 		assert.Equal(t, 0, event.PromptTokens)
 		assert.Equal(t, 0, event.TotalTokens)
 	})
@@ -274,7 +274,7 @@ func TestBuildKafkaSpendEvent_NormalizesTokenUsage(t *testing.T) {
 	}
 
 	event := prx.buildKafkaSpendEvent(logCtx, "cred", "cred:model", "hash",
-		"", "", "", "", "api.openai.com", "success", 0, nil, 0, logCtx.StartTime)
+		"", "", "", "", "api.openai.com", testOutcome(logCtx, "success"), 0, nil, 0, logCtx.StartTime)
 
 	assert.Equal(t, 0, event.PromptTokens)
 	assert.Equal(t, 50, event.CompletionTokens)
@@ -301,7 +301,7 @@ func TestBuildKafkaSpendEvent_CacheBreakdownMapped(t *testing.T) {
 	}
 
 	event := prx.buildKafkaSpendEvent(logCtx, "cred", "cred:model", "hash",
-		"", "", "", "", "api.openai.com", "success", 0, nil, 0, logCtx.StartTime)
+		"", "", "", "", "api.openai.com", testOutcome(logCtx, "success"), 0, nil, 0, logCtx.StartTime)
 
 	assert.Equal(t, 80, event.CachedInputTokens)
 	assert.Equal(t, 40, event.CachedAudioInputTokens)
@@ -327,7 +327,7 @@ func TestBuildKafkaSpendEvent_CacheTypeVisibleEvenAtZeroCost(t *testing.T) {
 
 	tokenCosts := &converter.TokenCosts{} // no explicit tariff configured -> zero cache cost
 	event := prx.buildKafkaSpendEvent(logCtx, "cred", "cred:model", "hash",
-		"", "", "", "", "api.openai.com", "success", 0, tokenCosts, 0, logCtx.StartTime)
+		"", "", "", "", "api.openai.com", testOutcome(logCtx, "success"), 0, tokenCosts, 0, logCtx.StartTime)
 
 	assert.Equal(t, converter.CacheTypeExplicit, event.CacheType)
 	assert.Zero(t, event.ExplicitCacheReadCost)
@@ -341,7 +341,7 @@ func TestBuildKafkaSpendEvent_TTFTComputedWhenStreamed(t *testing.T) {
 	endTime := logCtx.StartTime.Add(1230 * time.Millisecond)
 
 	event := prx.buildKafkaSpendEvent(logCtx, "cred", "cred:model", "hash",
-		"", "", "", "", "api.openai.com", "success", 0, nil, 0, endTime)
+		"", "", "", "", "api.openai.com", testOutcome(logCtx, "success"), 0, nil, 0, endTime)
 
 	require.NotNil(t, event.CompletionStartTime)
 	assert.Equal(t, logCtx.CompletionStartTime, *event.CompletionStartTime)
@@ -360,7 +360,7 @@ func TestBuildKafkaSpendEvent_TokenCostsMapped(t *testing.T) {
 	}
 
 	event := prx.buildKafkaSpendEvent(logCtx, "cred", "cred:model", "hash",
-		"", "", "", "", "api.openai.com", "success", costs.TotalCost, costs, 0, logCtx.StartTime)
+		"", "", "", "", "api.openai.com", testOutcome(logCtx, "success"), costs.TotalCost, costs, 0, logCtx.StartTime)
 
 	assert.Equal(t, 0.0003, event.InputCost)
 	assert.Equal(t, 0.00027, event.OutputCost)
@@ -373,14 +373,16 @@ func TestBuildKafkaSpendEvent_ErrorClassOnlyOnFailure(t *testing.T) {
 
 	logCtx := testLogCtx(t)
 	logCtx.HTTPStatus = 429
+	// The class is the caller's input now (logSpendToLiteLLMDB derives it once
+	// and hands it to every sink), so the test supplies it the same way.
 	eventFail := prx.buildKafkaSpendEvent(logCtx, "cred", "cred:model", "hash",
-		"", "", "", "", "api.openai.com", "failure", 0, nil, 0, logCtx.StartTime)
+		"", "", "", "", "api.openai.com", testOutcome(logCtx, "failure"), 0, nil, 0, logCtx.StartTime)
 	assert.Equal(t, "RateLimitError", eventFail.ErrorClass)
 
 	logCtx2 := testLogCtx(t)
 	logCtx2.HTTPStatus = 200
 	eventOK := prx.buildKafkaSpendEvent(logCtx2, "cred", "cred:model", "hash",
-		"", "", "", "", "api.openai.com", "success", 0, nil, 0, logCtx2.StartTime)
+		"", "", "", "", "api.openai.com", testOutcome(logCtx2, "success"), 0, nil, 0, logCtx2.StartTime)
 	assert.Empty(t, eventOK.ErrorClass)
 }
 
@@ -401,7 +403,7 @@ func TestBuildRawBodyEvent_MapsRawBodies(t *testing.T) {
 	logCtx.RequestBodyRaw = "some prompt that should not leak out by default"
 	endTime := logCtx.StartTime.Add(250 * time.Millisecond)
 
-	event := prx.buildRawBodyEvent(logCtx, "failure", endTime)
+	event := prx.buildRawBodyEvent(logCtx, testOutcome(logCtx, "failure"), endTime)
 
 	assert.Equal(t, logCtx.spendRequestID(), event.RequestID)
 	assert.Equal(t, prx.routerID, event.ServerRouterID)
@@ -426,7 +428,7 @@ func TestBuildRawBodyEventPublishesProviderErrorTextVerbatim(t *testing.T) {
 	prx.rawBodyStoreRawBody = true
 	logCtx.RequestBodyRaw = `{"messages":"[REDACTED]"}`
 
-	event := prx.buildRawBodyEvent(logCtx, "failure", logCtx.StartTime)
+	event := prx.buildRawBodyEvent(logCtx, testOutcome(logCtx, "failure"), logCtx.StartTime)
 	assert.Equal(t, logCtx.ErrorBodyRaw, event.ResponseBody,
 		"the provider's own error text is published verbatim")
 	assert.Equal(t, logCtx.ClientResponseBody, event.ClientResponseBody,
@@ -445,7 +447,7 @@ func TestBuildRawBodyEventKeepsProviderTextWhenRedactionIsOff(t *testing.T) {
 	logCtx.ErrorBodyRaw = `{"error":{"message":"synthetic-provider-text"}}`
 	logCtx.ClientResponseBody = `{"error":{"message":"Invalid request","code":"invalid_request"}}`
 
-	event := prx.buildRawBodyEvent(logCtx, "failure", logCtx.StartTime)
+	event := prx.buildRawBodyEvent(logCtx, testOutcome(logCtx, "failure"), logCtx.StartTime)
 	assert.Equal(t, logCtx.ErrorBodyRaw, event.ResponseBody)
 	assert.Equal(t, logCtx.ClientResponseBody, event.ClientResponseBody)
 }
@@ -470,7 +472,7 @@ func TestBuildRawBodyEventMasksProviderTextThatEchoesTheCredential(t *testing.T)
 				logCtx.ErrorBodyRaw = `{"error":{"message":"synthetic-oauth-secret"}}`
 				logCtx.ClientResponseBody = "synthetic-oauth-secret in provider text"
 
-				event := prx.buildRawBodyEvent(logCtx, "failure", logCtx.StartTime)
+				event := prx.buildRawBodyEvent(logCtx, testOutcome(logCtx, "failure"), logCtx.StartTime)
 				assert.NotContains(t, event.ResponseBody, "synthetic-oauth-secret",
 					"a credential echoed back by the provider must not be published")
 				assert.Contains(t, event.ResponseBody, "REDACTED")
@@ -597,7 +599,7 @@ func TestProviderBodyCannotEscapeViaSpendErrorMessage(t *testing.T) {
 	logCtx.HTTPStatus = 400
 	logCtx.ErrorMsg = "synthetic-provider-secret"
 	logCtx.ErrorBodyRaw = `{"error":"synthetic-provider-secret"}`
-	event := prx.buildKafkaSpendEvent(logCtx, "cred", "model", "hash", "user", "team", "org", "", "", "failure", 0, nil, 0, logCtx.StartTime)
+	event := prx.buildKafkaSpendEvent(logCtx, "cred", "model", "hash", "user", "team", "org", "", "", testOutcome(logCtx, "failure"), 0, nil, 0, logCtx.StartTime)
 	assert.NotContains(t, event.ErrorMessage, "synthetic-provider-secret")
 	assert.Equal(t, classifiedErrorMessage(400, nil), errorMessageForLog(logCtx))
 	assert.Equal(t, "synthetic-provider-secret", logCtx.ErrorMsg, "do not mutate response-path state")
@@ -624,7 +626,7 @@ func TestSpendErrorMessageKeepsSafeBadRequestClassification(t *testing.T) {
 			message := errorMessageForLog(logCtx)
 			assert.Contains(t, message, tc.want)
 			assert.NotContains(t, message, "secret-suffix")
-			event := prx.buildKafkaSpendEvent(logCtx, "cred", "model", "hash", "user", "team", "org", "", "", "failure", 0, nil, 0, logCtx.StartTime)
+			event := prx.buildKafkaSpendEvent(logCtx, "cred", "model", "hash", "user", "team", "org", "", "", testOutcome(logCtx, "failure"), 0, nil, 0, logCtx.StartTime)
 			assert.Equal(t, message, event.ErrorMessage)
 		})
 	}
@@ -642,7 +644,7 @@ func TestBuildRawBodyEvent_ErrorOriginSetWhenResponseBodyEmpty(t *testing.T) {
 	logCtx.ErrorOrigin = ErrorOriginProxyForwardError
 	endTime := logCtx.StartTime.Add(250 * time.Millisecond)
 
-	event := prx.buildRawBodyEvent(logCtx, "failure", endTime)
+	event := prx.buildRawBodyEvent(logCtx, testOutcome(logCtx, "failure"), endTime)
 
 	assert.Empty(t, event.ResponseBody, "no upstream response was ever received for this origin")
 	assert.Equal(t, "proxy_forward_error", event.ErrorOrigin)
@@ -659,7 +661,7 @@ func TestBuildRawBodyEvent_RequestBodyIncludedWhenStoreRawBodyEnabled(t *testing
 	logCtx.HTTPStatus = 400
 	logCtx.RequestBodyRaw = `{"messages":[{"role":"user","content":"hello"}]}`
 
-	event := prx.buildRawBodyEvent(logCtx, "failure", logCtx.StartTime)
+	event := prx.buildRawBodyEvent(logCtx, testOutcome(logCtx, "failure"), logCtx.StartTime)
 	assert.Equal(t, logCtx.RequestBodyRaw, event.RequestBody)
 }
 
@@ -673,7 +675,7 @@ func TestBuildRawBodyEvent_NoErrorClassOnSuccess(t *testing.T) {
 	logCtx := testLogCtx(t)
 	logCtx.HTTPStatus = 200
 
-	event := prx.buildRawBodyEvent(logCtx, "success", logCtx.StartTime)
+	event := prx.buildRawBodyEvent(logCtx, testOutcome(logCtx, "success"), logCtx.StartTime)
 	assert.Empty(t, event.ErrorClass)
 }
 
@@ -695,7 +697,7 @@ func TestBuildRawBodyEvent_ErrorClassSetOnMidStreamFailureWithHTTP2xx(t *testing
 	logCtx.ErrorBodyRaw = `{"error":{"message":"content filtered"}}`
 	logCtx.ClientResponseBody = logCtx.ErrorBodyRaw
 
-	event := prx.buildRawBodyEvent(logCtx, "failure", logCtx.StartTime)
+	event := prx.buildRawBodyEvent(logCtx, testOutcome(logCtx, "failure"), logCtx.StartTime)
 	assert.NotEmpty(t, event.ErrorClass, "a canonical-failure row must get a non-empty ErrorClass even with a 2xx HTTPStatus")
 }
 
@@ -715,7 +717,7 @@ func TestLogRawBodyToKafka_OnlyCalledOnFailure(t *testing.T) {
 	logCtx.HTTPStatus = 400
 	logCtx.ErrorBodyRaw = `{"error":"bad request"}`
 
-	prx.logRawBodyToKafka(logCtx, "failure", logCtx.StartTime) // simulates what logSpendToLiteLLMDB does when status == "failure"
+	prx.logRawBodyToKafka(logCtx, testOutcome(logCtx, "failure"), logCtx.StartTime) // simulates what logSpendToLiteLLMDB does when status == "failure"
 	require.Len(t, stub.events, 1)
 	assert.Equal(t, `{"error":"bad request"}`, stub.events[0].ResponseBody)
 }
@@ -726,7 +728,7 @@ func TestBuildKafkaSpendEvent_RealModelIDPreserved(t *testing.T) {
 	logCtx.RealModelID = "gpt-4o-mini-2024-07-18"
 
 	event := prx.buildKafkaSpendEvent(logCtx, "cred", "cred:model", "hash",
-		"", "", "", "", "api.openai.com", "success", 0, nil, 0, logCtx.StartTime)
+		"", "", "", "", "api.openai.com", testOutcome(logCtx, "success"), 0, nil, 0, logCtx.StartTime)
 
 	assert.Equal(t, "gpt-4o-mini-2024-07-18", event.RealModel)
 }
@@ -742,7 +744,7 @@ func TestBuildKafkaSpendEvent_KeyAliasesFromTokenInfo(t *testing.T) {
 	}
 
 	event := prx.buildKafkaSpendEvent(logCtx, "cred", "cred:model", "hash",
-		"", "", "", "", "api.openai.com", "success", 0, nil, 0, logCtx.StartTime)
+		"", "", "", "", "api.openai.com", testOutcome(logCtx, "success"), 0, nil, 0, logCtx.StartTime)
 
 	assert.Equal(t, "my-key", event.KeyAlias)
 	assert.Equal(t, "my-user", event.UserAlias)
@@ -760,7 +762,7 @@ func TestBuildKafkaSpendEvent_ServiceNameAndNoOrganization(t *testing.T) {
 	logCtx.TokenInfo = nil
 
 	event := prx.buildKafkaSpendEvent(logCtx, "cred", "cred:model", "hash",
-		"", "", "", "", "api.openai.com", "success", 0, nil, 0, logCtx.StartTime)
+		"", "", "", "", "api.openai.com", testOutcome(logCtx, "success"), 0, nil, 0, logCtx.StartTime)
 
 	assert.Equal(t, "test-service", event.ServiceName)
 	assert.Equal(t, "test-version", event.ServerVersion)
@@ -779,7 +781,7 @@ func TestLogSpendToKafka_PublishesBuiltEvent(t *testing.T) {
 
 	logCtx := testLogCtx(t)
 	err := prx.logSpendToKafka(logCtx, "cred", "cred:model", "hash",
-		"user-1", "team-1", "org-1", "end-user", "api.openai.com", "success",
+		"user-1", "team-1", "org-1", "end-user", "api.openai.com", testOutcome(logCtx, "success"),
 		0.001, nil, 1.0, logCtx.StartTime.Add(time.Second))
 
 	require.NoError(t, err)
@@ -796,7 +798,7 @@ func TestLogSpendToKafka_PublishFailureDoesNotPanic(t *testing.T) {
 	var err error
 	assert.NotPanics(t, func() {
 		err = prx.logSpendToKafka(logCtx, "cred", "cred:model", "hash",
-			"", "", "", "", "api.openai.com", "success",
+			"", "", "", "", "api.openai.com", testOutcome(logCtx, "success"),
 			0, nil, 0, logCtx.StartTime)
 	})
 	assert.ErrorIs(t, err, assert.AnError, "the manager's error should be surfaced to the caller")
@@ -813,7 +815,7 @@ func TestBuildKafkaSpendEvent_NoUpstreamSend(t *testing.T) {
 	logCtx.UpstreamSendTime = time.Time{} // cleared: request never reached a provider
 
 	event := prx.buildKafkaSpendEvent(logCtx, "openai_primary", "openai_primary:gpt-4o-mini", "hashed-token",
-		"user-1", "team-1", "org-1", "end-user@example.com", "api.openai.com", "failure",
+		"user-1", "team-1", "org-1", "end-user@example.com", "api.openai.com", testOutcome(logCtx, "failure"),
 		0.0, nil, 4.2, logCtx.StartTime.Add(1000*time.Millisecond))
 
 	require.NotNil(t, event)
@@ -846,4 +848,16 @@ func TestStampFirstUpstreamSend_Idempotent(t *testing.T) {
 func TestStampFirstUpstreamSend_NilCtx(t *testing.T) {
 	prx := NewTestProxyBuilder().Build()
 	assert.NotPanics(t, func() { prx.stampFirstUpstreamSend(nil) })
+}
+
+// testOutcome builds the spendOutcome a sink receives for a given canonical
+// status string, reading http_status from the logCtx exactly as
+// logSpendToLiteLLMDB does. Tests go through it so no call site can pass a
+// status string that disagrees with the logCtx the class is derived from.
+func testOutcome(logCtx *RequestLogContext, status string) spendOutcome {
+	outcome := spendOutcome{status: status, httpStatus: logCtx.HTTPStatus}
+	if status == "failure" {
+		outcome.errorClass = mapHTTPStatusToErrorClass(outcome.httpStatus)
+	}
+	return outcome
 }

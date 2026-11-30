@@ -538,7 +538,22 @@ type RequestLogContext struct {
 	ReasoningSource       string
 	ThinkingMode          string
 	RequestEndpoint       string
-	Logged                bool   // True if already logged (prevents duplicate logging)
+	// Logged is a ROUTING flag its callers consult: several paths check
+	// "!logCtx.Logged" to decide whether to attempt a log, and several set it
+	// around their call (some before, some after). It is not a guarantee --
+	// nothing in logSpendToLiteLLMDB reads it.
+	Logged bool
+	// spendRowWritten is the INVARIANT: the write-once guard inside
+	// logSpendToLiteLLMDB itself, set only once the request is known to be
+	// loggable. Per-request deduplication is this flag's job, not Logged's --
+	// the two are related only in that a caller that saw Logged set usually
+	// does not call at all.
+	spendRowWritten bool
+	// spendErrorClass is the failure class resolved once by
+	// logSpendToLiteLLMDB and shared with the OTel span, so the telemetry
+	// attribute and the spend row describe the failure identically.
+	spendErrorClass       string
+	spendErrorClassSet    bool
 	IsResponsesAPI        bool   // True if this is a Responses API request (converted to Chat Completions)
 	IsSystemOne           bool   // True for a /v1/systemone request (native System One API, see systemone.go)
 	RequestCompleted      bool   // True only after the response was fully and successfully delivered

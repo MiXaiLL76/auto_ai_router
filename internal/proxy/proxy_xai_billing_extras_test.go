@@ -130,7 +130,7 @@ func TestBuildKafkaSpendEvent_ServerSideToolFields(t *testing.T) {
 	}
 
 	event := prx.buildKafkaSpendEvent(logCtx, "cred", "cred:model", "hash",
-		"", "", "", "", "api.x.ai", "success", 3, costs, 0, logCtx.StartTime)
+		"", "", "", "", "api.x.ai", testOutcome(logCtx, "success"), 3, costs, 0, logCtx.StartTime)
 
 	assert.Equal(t, 1, event.XSearchCalls)
 	assert.Equal(t, 44, event.XSearchPosts)
@@ -152,7 +152,7 @@ func TestBuildKafkaSpendEvent_ServerSideToolFields(t *testing.T) {
 
 	logCtx.TokenUsage.ProviderCostUSD = 0
 	event = prx.buildKafkaSpendEvent(logCtx, "cred", "cred:model", "hash",
-		"", "", "", "", "api.x.ai", "success", 3, costs, 0, logCtx.StartTime)
+		"", "", "", "", "api.x.ai", testOutcome(logCtx, "success"), 3, costs, 0, logCtx.StartTime)
 	assert.Nil(t, event.ProviderReportedCost, "no provider figure is NULL, not a zero cost")
 }
 
@@ -160,7 +160,7 @@ func TestBuildMetadata_ToolUsageCostIsTheSumOfToolCharges(t *testing.T) {
 	usage := &converter.TokenUsage{PromptTokens: 1, WebSearchRequests: 1}
 	costs := &converter.TokenCosts{WebSearchCost: 0.1, XSearchCost: 0.2, ToolUsageCost: 0.3, TotalCost: 0.5}
 
-	metadata := decodeMetadata(t, buildMetadata("hash", nil, "", 200, usage, "127.0.0.1", costs, "grok-4.7", 0, 0, ""))
+	metadata := decodeMetadata(t, buildMetadata("hash", nil, "", 200, usage, "127.0.0.1", costs, "grok-4.7", 0, 0, "", ""))
 
 	costBreakdown := metadata["cost_breakdown"].(map[string]interface{})
 	assert.Equal(t, 0.3, costBreakdown["tool_usage_cost"])
