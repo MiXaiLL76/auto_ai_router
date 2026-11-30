@@ -434,7 +434,9 @@ func (p *Proxy) buildRawBodyEvent(logCtx *RequestLogContext, status string, endT
 		event.ClientResponseBody = security.RedactBodyForLog(event.ClientResponseBody)
 	}
 	if status == "failure" {
-		event.ErrorClass = mapHTTPStatusToErrorClass(logCtx.HTTPStatus)
+		// Same caller-supplied class the spend row and the spend event carry --
+		// see buildKafkaSpendEvent.
+		event.ErrorClass = errorClass
 		event.ErrorOrigin = string(logCtx.ErrorOrigin)
 	}
 	if p.rawBodyStoreRawBody {

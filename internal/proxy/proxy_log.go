@@ -293,6 +293,11 @@ func (p *Proxy) logSpendToLiteLLMDB(logCtx *RequestLogContext) error {
 	if logCtx.finalStatus() == "failure" {
 		spendErrorClass = mapHTTPStatusToErrorClass(spendHTTPStatus)
 	}
+	// Publish it for the OTel span (annotateRequestSpan), which runs after this
+	// and used to derive the same class a fifth time. One derivation per
+	// request, one value everywhere it is reported.
+	logCtx.spendErrorClass = spendErrorClass
+	logCtx.spendErrorClassSet = true
 
 	// Fallback to request ID if session ID not provided
 	if logCtx.SessionID == "" {

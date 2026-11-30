@@ -134,7 +134,7 @@ func annotateRequestSpan(logCtx *RequestLogContext) {
 		add("aar.status", status)
 	case "failure":
 		add("aar.status", status)
-		add("error.type", mapHTTPStatusToErrorClass(logCtx.HTTPStatus))
+		add("error.type", logCtx.resolvedErrorClass())
 		add("aar.error.origin", string(logCtx.ErrorOrigin))
 		message := logCtx.ErrorMsg
 		if len(message) > maxSpanMessage {
@@ -152,4 +152,22 @@ func annotateRequestSpan(logCtx *RequestLogContext) {
 		)
 	}
 	span.SetAttributes(attrs...)
+}
+
+// resolvedErrorClass reports the failure's error class, preferring the value
+// logSpendToLiteLLMDB already resolved for the spend row. Falling back to a
+// fresh derivation keeps the span usable on a request that never reached the
+// spend log (an early rejection), while the normal path reports exactly the
+// class the row carries.
+func (logCtx *RequestLogContext) resolvedErrorClass() string {
+	if logCtx == nil {
+		return ""
+	}
+	if logCtx.spendErrorClassSet {
+		return logCtx.spendErrorClass
+	}
+	if logCtx.finalStatus() != "failure" {
+		return ""
+	}
+	return mapHTTPStatusToErrorClass(logCtx.HTTPStatus)
 }

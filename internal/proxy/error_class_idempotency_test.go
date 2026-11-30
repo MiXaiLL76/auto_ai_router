@@ -218,3 +218,34 @@ func TestLogSpendToLiteLLMDB_WritesOnce(t *testing.T) {
 	assert.Len(t, dbStub.loggedEntries, 1,
 		"a second call must not write a second row: the guard lives in the function, not in its callers")
 }
+
+// TestErrorClassIdempotency_OTelMatchesTheSpendRow extends I2 to the telemetry
+// attribute: the span's error.type and the spend row's error_class describe one
+// failure and must not disagree. The span reuses the class logSpendToLiteLLMDB
+// resolved, and only derives its own when no spend row was written at all.
+func TestErrorClassIdempotency_OTelMatchesTheSpendRow(t *testing.T) {
+	for _, status := range []int{429, 500, 502, 503, 504} {
+		logCtx := testLogCtx(t)
+		logCtx.Status = "failure"
+		logCtx.HTTPStatus = status
+
+		// Not yet resolved: the span falls back to deriving it itself.
+		assert.Equal(t, mapHTTPStatusToErrorClass(status), logCtx.resolvedErrorClass(),
+			"an unresolved request derives its class")
+
+		// After the spend path resolved it, the span reports the same value.
+		logCtx.spendErrorClass = mapHTTPStatusToErrorClass(status)
+		logCtx.spendErrorClassSet = true
+		assert.Equal(t, mapHTTPStatusToErrorClass(status), logCtx.resolvedErrorClass(),
+			"status %d: the span and the spend row must report one class", status)
+	}
+}
+
+// TestErrorClassIdempotency_SuccessHasNoOTelClass is the matching negative: a
+// successful request has no error.type to report.
+func TestErrorClassIdempotency_SuccessHasNoOTelClass(t *testing.T) {
+	logCtx := testLogCtx(t)
+	logCtx.Status = "success"
+	logCtx.HTTPStatus = http.StatusOK
+	assert.Empty(t, logCtx.resolvedErrorClass())
+}

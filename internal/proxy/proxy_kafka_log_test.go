@@ -404,7 +404,7 @@ func TestBuildRawBodyEvent_MapsRawBodies(t *testing.T) {
 	logCtx.RequestBodyRaw = "some prompt that should not leak out by default"
 	endTime := logCtx.StartTime.Add(250 * time.Millisecond)
 
-	event := prx.buildRawBodyEvent(logCtx, "failure", endTime, "")
+	event := prx.buildRawBodyEvent(logCtx, "failure", endTime, mapHTTPStatusToErrorClass(logCtx.HTTPStatus))
 
 	assert.Equal(t, logCtx.spendRequestID(), event.RequestID)
 	assert.Equal(t, prx.routerID, event.ServerRouterID)
@@ -429,7 +429,7 @@ func TestBuildRawBodyEventPublishesProviderErrorTextVerbatim(t *testing.T) {
 	prx.rawBodyStoreRawBody = true
 	logCtx.RequestBodyRaw = `{"messages":"[REDACTED]"}`
 
-	event := prx.buildRawBodyEvent(logCtx, "failure", logCtx.StartTime, "")
+	event := prx.buildRawBodyEvent(logCtx, "failure", logCtx.StartTime, mapHTTPStatusToErrorClass(logCtx.HTTPStatus))
 	assert.Equal(t, logCtx.ErrorBodyRaw, event.ResponseBody,
 		"the provider's own error text is published verbatim")
 	assert.Equal(t, logCtx.ClientResponseBody, event.ClientResponseBody,
@@ -448,7 +448,7 @@ func TestBuildRawBodyEventKeepsProviderTextWhenRedactionIsOff(t *testing.T) {
 	logCtx.ErrorBodyRaw = `{"error":{"message":"synthetic-provider-text"}}`
 	logCtx.ClientResponseBody = `{"error":{"message":"Invalid request","code":"invalid_request"}}`
 
-	event := prx.buildRawBodyEvent(logCtx, "failure", logCtx.StartTime, "")
+	event := prx.buildRawBodyEvent(logCtx, "failure", logCtx.StartTime, mapHTTPStatusToErrorClass(logCtx.HTTPStatus))
 	assert.Equal(t, logCtx.ErrorBodyRaw, event.ResponseBody)
 	assert.Equal(t, logCtx.ClientResponseBody, event.ClientResponseBody)
 }
@@ -473,7 +473,7 @@ func TestBuildRawBodyEventMasksProviderTextThatEchoesTheCredential(t *testing.T)
 				logCtx.ErrorBodyRaw = `{"error":{"message":"synthetic-oauth-secret"}}`
 				logCtx.ClientResponseBody = "synthetic-oauth-secret in provider text"
 
-				event := prx.buildRawBodyEvent(logCtx, "failure", logCtx.StartTime, "")
+				event := prx.buildRawBodyEvent(logCtx, "failure", logCtx.StartTime, mapHTTPStatusToErrorClass(logCtx.HTTPStatus))
 				assert.NotContains(t, event.ResponseBody, "synthetic-oauth-secret",
 					"a credential echoed back by the provider must not be published")
 				assert.Contains(t, event.ResponseBody, "REDACTED")
@@ -645,7 +645,7 @@ func TestBuildRawBodyEvent_ErrorOriginSetWhenResponseBodyEmpty(t *testing.T) {
 	logCtx.ErrorOrigin = ErrorOriginProxyForwardError
 	endTime := logCtx.StartTime.Add(250 * time.Millisecond)
 
-	event := prx.buildRawBodyEvent(logCtx, "failure", endTime, "")
+	event := prx.buildRawBodyEvent(logCtx, "failure", endTime, mapHTTPStatusToErrorClass(logCtx.HTTPStatus))
 
 	assert.Empty(t, event.ResponseBody, "no upstream response was ever received for this origin")
 	assert.Equal(t, "proxy_forward_error", event.ErrorOrigin)
@@ -662,7 +662,7 @@ func TestBuildRawBodyEvent_RequestBodyIncludedWhenStoreRawBodyEnabled(t *testing
 	logCtx.HTTPStatus = 400
 	logCtx.RequestBodyRaw = `{"messages":[{"role":"user","content":"hello"}]}`
 
-	event := prx.buildRawBodyEvent(logCtx, "failure", logCtx.StartTime, "")
+	event := prx.buildRawBodyEvent(logCtx, "failure", logCtx.StartTime, mapHTTPStatusToErrorClass(logCtx.HTTPStatus))
 	assert.Equal(t, logCtx.RequestBodyRaw, event.RequestBody)
 }
 
@@ -698,7 +698,7 @@ func TestBuildRawBodyEvent_ErrorClassSetOnMidStreamFailureWithHTTP2xx(t *testing
 	logCtx.ErrorBodyRaw = `{"error":{"message":"content filtered"}}`
 	logCtx.ClientResponseBody = logCtx.ErrorBodyRaw
 
-	event := prx.buildRawBodyEvent(logCtx, "failure", logCtx.StartTime, "")
+	event := prx.buildRawBodyEvent(logCtx, "failure", logCtx.StartTime, mapHTTPStatusToErrorClass(logCtx.HTTPStatus))
 	assert.NotEmpty(t, event.ErrorClass, "a canonical-failure row must get a non-empty ErrorClass even with a 2xx HTTPStatus")
 }
 
