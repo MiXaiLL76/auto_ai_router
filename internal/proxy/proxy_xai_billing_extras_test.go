@@ -130,7 +130,7 @@ func TestBuildKafkaSpendEvent_ServerSideToolFields(t *testing.T) {
 	}
 
 	event := prx.buildKafkaSpendEvent(logCtx, "cred", "cred:model", "hash",
-		"", "", "", "", "api.x.ai", "success", 3, costs, 0, logCtx.StartTime, "")
+		"", "", "", "", "api.x.ai", testOutcome(logCtx, "success"), 3, costs, 0, logCtx.StartTime)
 
 	assert.Equal(t, 1, event.XSearchCalls)
 	assert.Equal(t, 44, event.XSearchPosts)
@@ -152,7 +152,7 @@ func TestBuildKafkaSpendEvent_ServerSideToolFields(t *testing.T) {
 
 	logCtx.TokenUsage.ProviderCostUSD = 0
 	event = prx.buildKafkaSpendEvent(logCtx, "cred", "cred:model", "hash",
-		"", "", "", "", "api.x.ai", "success", 3, costs, 0, logCtx.StartTime, "")
+		"", "", "", "", "api.x.ai", testOutcome(logCtx, "success"), 3, costs, 0, logCtx.StartTime)
 	assert.Nil(t, event.ProviderReportedCost, "no provider figure is NULL, not a zero cost")
 }
 

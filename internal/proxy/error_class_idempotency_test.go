@@ -3,7 +3,12 @@ package proxy
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
+
+	"github.com/mixaill76/auto_ai_router/internal/config"
 
 	pricingmodels "github.com/mixaill76/auto_ai_router/internal/models"
 
@@ -102,13 +107,13 @@ func TestErrorClassIdempotency_AllSinksAgree(t *testing.T) {
 			assert.Equal(t, want, errInfo["error_class"], "Postgres row")
 
 			spendEvent := prx.buildKafkaSpendEvent(logCtx, "cred", "cred:model", "hash",
-				"", "", "", "", "api.example.com", "failure", 0, nil, 0, logCtx.StartTime, class)
+				"", "", "", "", "api.example.com", testOutcome(logCtx, "failure"), 0, nil, 0, logCtx.StartTime)
 			assert.Equal(t, want, spendEvent.ErrorClass, "Kafka spend event")
 
-			rawEvent := prx.buildRawBodyEvent(logCtx, "failure", logCtx.StartTime, class)
+			rawEvent := prx.buildRawBodyEvent(logCtx, testOutcome(logCtx, "failure"), logCtx.StartTime)
 			assert.Equal(t, want, rawEvent.ErrorClass, "Kafka raw-body event")
 
-			routerEvent := prx.buildRouterResponseEvent(logCtx, "failure", logCtx.StartTime, class)
+			routerEvent := prx.buildRouterResponseEvent(logCtx, testOutcome(logCtx, "failure"), logCtx.StartTime)
 			assert.Equal(t, want, routerEvent.ErrorClass, "Kafka router-response event")
 		})
 	}
@@ -129,9 +134,9 @@ func TestErrorClassIdempotency_SuccessHasNoClass(t *testing.T) {
 	assert.NotContains(t, parsed, "error_information")
 
 	assert.Empty(t, prx.buildKafkaSpendEvent(logCtx, "c", "c:m", "h",
-		"", "", "", "", "api.example.com", "success", 0, nil, 0, logCtx.StartTime, "").ErrorClass)
-	assert.Empty(t, prx.buildRawBodyEvent(logCtx, "success", logCtx.StartTime, "").ErrorClass)
-	assert.Empty(t, prx.buildRouterResponseEvent(logCtx, "success", logCtx.StartTime, "").ErrorClass)
+		"", "", "", "", "api.example.com", testOutcome(logCtx, "success"), 0, nil, 0, logCtx.StartTime).ErrorClass)
+	assert.Empty(t, prx.buildRawBodyEvent(logCtx, testOutcome(logCtx, "success"), logCtx.StartTime).ErrorClass)
+	assert.Empty(t, prx.buildRouterResponseEvent(logCtx, testOutcome(logCtx, "success"), logCtx.StartTime).ErrorClass)
 }
 
 // TestErrorClassIdempotency_RederivedFromRow is I1 against a written row: take
@@ -162,36 +167,75 @@ func TestErrorClassIdempotency_RederivedFromRow(t *testing.T) {
 	}
 }
 
-// TestErrorClassIdempotency_FinalStatusDecides is the attempt-order invariant.
-// A request that retried through several failures is described by its final
-// state, and the class follows that same final status -- so the pair
-// (http_status, error_class) is consistent whichever order the attempts came in.
+// TestErrorClassIdempotency_FinalStatusDecides is the attempt-order invariant,
+// exercised through a real retry rather than asserted on a single status: an
+// upstream that answers 5xx twice makes the proxy fail over to a second
+// credential, and the single spend row must describe the *final* attempt --
+// its http_status and its error_class both come from that attempt, so the pair
+// stays consistent whatever order the failures arrived in.
 func TestErrorClassIdempotency_FinalStatusDecides(t *testing.T) {
 	cases := []struct {
 		name        string
 		attempts    []int
 		finalStatus int
-		want        string
 	}{
-		{"502 then 500", []int{502, 500}, 500, "InternalServerError"},
-		{"500 then 502", []int{500, 502}, 502, "APIConnectionError"},
-		{"503 then 504", []int{503, 504}, 504, "Timeout"},
-		{"504 then 503", []int{504, 503}, 503, "ServiceUnavailableError"},
+		{"502 then 500", []int{502, 500}, 500},
+		{"500 then 502", []int{500, 502}, 502},
+		{"503 then 504", []int{503, 504}, 504},
+		{"504 then 503", []int{504, 503}, 503},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			// The row is built from the final status, never from the history:
-			// this is what makes the class independent of attempt order.
-			logCtx := testLogCtx(t)
-			logCtx.Status = "failure"
-			logCtx.HTTPStatus = tc.finalStatus
-			logCtx.ErrorMsg = "boom"
+			var mu sync.Mutex
+			served := 0
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				status := tc.attempts[min(served, len(tc.attempts)-1)]
+				served++
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(`{"error":{"message":"boom","type":"api_error"}}`))
+			}))
+			defer upstream.Close()
 
-			class := mapHTTPStatusToErrorClass(logCtx.HTTPStatus)
-			assert.Equal(t, tc.want, class)
-			assert.Equal(t, mapHTTPStatusToErrorClass(tc.finalStatus), class,
-				"the class must be the one the recorded final status derives")
-			_ = tc.attempts
+			first := config.CredentialConfig{Name: "first", Type: config.ProviderTypeOpenAI,
+				BaseURL: upstream.URL, APIKey: "k1", RPM: 100, TPM: 100000}
+			second := config.CredentialConfig{Name: "second", Type: config.ProviderTypeOpenAI,
+				BaseURL: upstream.URL, APIKey: "k2", Priority: 1, RPM: 100, TPM: 100000}
+
+			prx := NewTestProxyBuilder().WithCredentials(first, second).WithMasterKey("master-key").
+				WithMaxProviderRetries(2).Build()
+			dbStub := &stubLiteLLMManager{}
+			prx.LiteLLMDB = dbStub
+			prx.modelManager = pricingmodels.New(prx.logger, 50, []config.ModelRPMConfig{
+				{Name: "m", Model: "m", Credential: "first"},
+				{Name: "m", Model: "m", Credential: "second"},
+			})
+			prx.modelManager.LoadModelsFromConfig([]config.CredentialConfig{first, second})
+			setTestModelPrice(prx, "m", &pricingmodels.ModelPrice{
+				InputCostPerToken: 0.000001, OutputCostPerToken: 0.000002,
+			})
+
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+				strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+			req.Header.Set("Authorization", "Bearer master-key")
+			req.Header.Set("Content-Type", "application/json")
+			prx.ProxyRequest(httptest.NewRecorder(), req)
+
+			require.Len(t, dbStub.loggedEntries, 1, "one request writes one row")
+			entry := dbStub.loggedEntries[0]
+			var meta map[string]any
+			require.NoError(t, json.Unmarshal([]byte(entry.Metadata), &meta))
+			errInfo, ok := meta["error_information"].(map[string]any)
+			require.True(t, ok, "a failed request carries error_information")
+
+			storedCode, _ := errInfo["error_code"].(float64)
+			storedClass, _ := errInfo["error_class"].(string)
+			assert.Equal(t, tc.finalStatus, int(storedCode),
+				"the row must record the final attempt's status")
+			assert.Equal(t, mapHTTPStatusToErrorClass(int(storedCode)), storedClass,
+				"the class must be the one the recorded status derives, whatever the attempt order")
 		})
 	}
 }
@@ -248,4 +292,80 @@ func TestErrorClassIdempotency_SuccessHasNoOTelClass(t *testing.T) {
 	logCtx.Status = "success"
 	logCtx.HTTPStatus = http.StatusOK
 	assert.Empty(t, logCtx.resolvedErrorClass())
+}
+
+// TestLogSpendToLiteLLMDB_GuardDoesNotFreezeOnAnUnloggableCall is the ordering
+// invariant behind the write-once guard: it must be set only once the request
+// is known to be loggable. If it were set first, a call with no credential
+// would consume the guard and return, and a later legitimate call for the same
+// request would find it set and write nothing -- the request silently missing
+// from the spend log, with no error anywhere.
+//
+// No caller passes a credential-less request today; this pins the ordering so
+// that the day one does, it degrades to "this call wrote nothing" rather than
+// "this request is never logged".
+func TestLogSpendToLiteLLMDB_GuardDoesNotFreezeOnAnUnloggableCall(t *testing.T) {
+	prx := NewTestProxyBuilder().Build()
+	dbStub := &stubLiteLLMManager{}
+	prx.LiteLLMDB = dbStub
+	setTestModelPrice(prx, "gpt-4o-mini", &pricingmodels.ModelPrice{
+		InputCostPerToken: 0.000001, OutputCostPerToken: 0.000002,
+	})
+
+	logCtx := testLogCtx(t)
+	logCtx.Status = "failure"
+	logCtx.HTTPStatus = http.StatusServiceUnavailable
+	logCtx.ErrorMsg = "boom"
+
+	// A call with no credential cannot write, and must not consume the guard.
+	credential := logCtx.Credential
+	logCtx.Credential = nil
+	require.NoError(t, prx.logSpendToLiteLLMDB(logCtx))
+	assert.Empty(t, dbStub.loggedEntries, "nothing can be written without a credential")
+	assert.False(t, logCtx.spendRowWritten,
+		"an unloggable call must not consume the write-once guard")
+
+	// The same request, now loggable, must still get its row.
+	logCtx.Credential = credential
+	require.NoError(t, prx.logSpendToLiteLLMDB(logCtx))
+	assert.Len(t, dbStub.loggedEntries, 1,
+		"the row must still be written: an earlier unloggable call froze the guard")
+}
+
+// TestSpendOutcome_BindsStatusToItsClass is the structural half of the fix: a
+// sink cannot receive the class without the status it was derived from, because
+// they travel in one value. Concretely, if request state changes after the
+// outcome was captured, the already-built events keep reporting the captured
+// status -- not the live one -- so every sink for one request agrees.
+func TestSpendOutcome_BindsStatusToItsClass(t *testing.T) {
+	prx := NewTestProxyBuilder().Build()
+	logCtx := testLogCtx(t)
+	logCtx.Status = "failure"
+	logCtx.HTTPStatus = http.StatusServiceUnavailable
+
+	outcome := logCtx.newSpendOutcome()
+	require.Equal(t, "ServiceUnavailableError", outcome.errorClass)
+	require.Equal(t, http.StatusServiceUnavailable, outcome.httpStatus)
+
+	// Mutating the request afterwards must not reach an event already built
+	// from the captured outcome.
+	logCtx.HTTPStatus = http.StatusBadRequest
+	spendEvent := prx.buildKafkaSpendEvent(logCtx, "c", "c:m", "h",
+		"", "", "", "", "api.example.com", outcome, 0, nil, 0, logCtx.StartTime)
+	assert.Equal(t, http.StatusServiceUnavailable, spendEvent.HTTPStatus,
+		"the event must report the captured status, not the live one")
+	assert.Equal(t, "ServiceUnavailableError", spendEvent.ErrorClass,
+		"the event's class must still be derived from the status it reports")
+
+	rawEvent := prx.buildRawBodyEvent(logCtx, outcome, logCtx.StartTime)
+	assert.Equal(t, http.StatusServiceUnavailable, rawEvent.HTTPStatus)
+	assert.Equal(t, "ServiceUnavailableError", rawEvent.ErrorClass)
+
+	routerEvent := prx.buildRouterResponseEvent(logCtx, outcome, logCtx.StartTime)
+	assert.Equal(t, http.StatusServiceUnavailable, routerEvent.HTTPStatus)
+	assert.Equal(t, "ServiceUnavailableError", routerEvent.ErrorClass)
+
+	// A fresh capture reflects the new state, which is what a new request (or a
+	// later, separate log attempt) should see.
+	assert.Equal(t, "BadRequestError", logCtx.newSpendOutcome().errorClass)
 }

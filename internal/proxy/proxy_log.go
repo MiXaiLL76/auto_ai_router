@@ -239,21 +239,6 @@ func litellmCallType(path string) string {
 // and kafka.enabled). Pricing and Postgres write errors are returned; Kafka
 // publish failures are logged but never affect the caller.
 func (p *Proxy) logSpendToLiteLLMDB(logCtx *RequestLogContext) error {
-	if logCtx != nil {
-		// Write once, from inside. The callers already try to call this exactly
-		// once each, but they do it by setting Logged around the call -- some
-		// before, some after -- which makes "exactly once" a property of their
-		// discipline rather than of this function. A second call used to reach
-		// the sinks again: no duplicate row appeared only because request_id is
-		// the table's primary key and the insert is collision-safe, i.e. the
-		// database was doing the deduplication this guard now does in memory.
-		// That also kept the Kafka events (no such key) exposed to a repeat.
-		if logCtx.spendRowWritten {
-			return nil
-		}
-		logCtx.spendRowWritten = true
-	}
-
 	litellmEnabled := p.postgresSpendTrackingEnabled()
 	kafkaEnabled := p.kafkaLog != nil && p.kafkaLog.IsEnabled()
 	rawBodyLogEnabled := p.rawBodyLog != nil && p.rawBodyLog.IsEnabled()
@@ -271,32 +256,44 @@ func (p *Proxy) logSpendToLiteLLMDB(logCtx *RequestLogContext) error {
 		return nil
 	}
 
+	// Write once, from inside -- but only after the request is known to be
+	// loggable at all. The guard used to be set before these checks, so a call
+	// with no credential would set it and return, and a later legitimate call
+	// for the same request would find it set and write nothing: a request
+	// silently missing from the spend log, with no error anywhere. No caller
+	// passes a credential-less request today, which is exactly why the ordering
+	// has to be right before one does.
+	//
+	// The callers also arrange "exactly once" themselves, by setting Logged
+	// around the call (some before, some after). That makes it a property of
+	// their discipline rather than of this function: a second call used to reach
+	// the sinks again, and no duplicate row appeared only because request_id is
+	// the table's primary key and the insert is collision-safe -- the database
+	// was doing the deduplication this guard now does in memory. The Kafka
+	// events have no such key and stayed exposed to a repeat.
+	if logCtx.spendRowWritten {
+		return nil
+	}
+	logCtx.spendRowWritten = true
+
 	// Marks entry into the logging path itself, used below to compute the
 	// Kafka event's overhead_ms as the cost of this function (cost lookup +
 	// metadata/event building), distinct from duration_ms (full request
 	// lifetime) — see logSpendToKafka call below.
 	spendLogFnStart := time.Now()
 
-	// Snapshot the status and derive the error class exactly once, here.
-	//
-	// Every sink below (the Postgres row, the Kafka spend event, the Kafka
-	// raw-body event) describes the same logical request, so they must agree on
-	// its class. They used to each read logCtx.HTTPStatus themselves, which made
-	// agreement a property of the current call graph rather than of the code: a
-	// later write to HTTPStatus between two sinks would have split one request
-	// across two classifications. Taking the pair once, before any sink runs,
-	// makes that impossible -- and makes error_class a pure function of the
-	// http_status recorded in the very same row, so re-deriving it later always
-	// returns what was stored.
-	spendHTTPStatus := logCtx.HTTPStatus
-	spendErrorClass := ""
-	if logCtx.finalStatus() == "failure" {
-		spendErrorClass = mapHTTPStatusToErrorClass(spendHTTPStatus)
-	}
+	// Capture the outcome -- status and the class derived from it -- exactly
+	// once, before any sink runs. Every sink below describes the same logical
+	// request and takes this value, so they cannot disagree; each used to read
+	// logCtx.HTTPStatus for itself, which made agreement a property of the
+	// current call graph rather than of the code. Because the class travels with
+	// the status it came from, the row is self-describing: re-deriving the class
+	// from the http_status it records always returns the class it records.
+	outcome := logCtx.newSpendOutcome()
 	// Publish it for the OTel span (annotateRequestSpan), which runs after this
 	// and used to derive the same class a fifth time. One derivation per
 	// request, one value everywhere it is reported.
-	logCtx.spendErrorClass = spendErrorClass
+	logCtx.spendErrorClass = outcome.errorClass
 	logCtx.spendErrorClassSet = true
 
 	// Fallback to request ID if session ID not provided
@@ -388,7 +385,7 @@ func (p *Proxy) logSpendToLiteLLMDB(logCtx *RequestLogContext) error {
 	// was produced -- see captureRouterResponse -- so nothing here has to
 	// parse it again.
 	if p.routerResponsesEnabled && !logCtx.IsProxyRequest && logCtx.RouterResponseBody != "" {
-		p.logRouterResponseToKafka(logCtx, status, utils.NowUTC(), spendErrorClass)
+		p.logRouterResponseToKafka(logCtx, outcome, utils.NowUTC())
 	}
 
 	logSpendCtx := logCtx.Context()
@@ -463,8 +460,8 @@ func (p *Proxy) logSpendToLiteLLMDB(logCtx *RequestLogContext) error {
 		// be a small, separate figure from duration_ms.
 		kafkaOverheadMs := float64(time.Since(spendLogFnStart).Microseconds()) / 1000.0
 		if err := p.logSpendToKafka(logCtx, credName, modelIDFormatted, hashedToken,
-			userID, teamID, organizationID, endUser, apiBase, status,
-			cost, tokenCosts, kafkaOverheadMs, endTime, spendErrorClass); err != nil {
+			userID, teamID, organizationID, endUser, apiBase, outcome,
+			cost, tokenCosts, kafkaOverheadMs, endTime); err != nil {
 			if errors.Is(err, kafkalog.ErrQueueFull) {
 				kafkaFallbackReason = "queue_full"
 			} else {
@@ -481,7 +478,7 @@ func (p *Proxy) logSpendToLiteLLMDB(logCtx *RequestLogContext) error {
 	// buildRawBodyEvent) -- otherwise a success row would carry nothing
 	// but identifying fields.
 	if rawBodyLogEnabled && !logCtx.IsProxyRequest && (status == "failure" || !p.rawBodyStoreOnlyErrors) {
-		p.logRawBodyToKafka(logCtx, status, endTime, spendErrorClass)
+		p.logRawBodyToKafka(logCtx, outcome, endTime)
 	}
 
 	// Build metadata with usage, cost breakdown, requester IP, and optional error
@@ -491,7 +488,7 @@ func (p *Proxy) logSpendToLiteLLMDB(logCtx *RequestLogContext) error {
 	if !logCtx.UpstreamSendTime.IsZero() {
 		upstreamSendDelayMs = float64(logCtx.UpstreamSendTime.Sub(logCtx.StartTime).Microseconds()) / 1000.0
 	}
-	metadata := buildMetadata(hashedToken, logCtx.TokenInfo, errorMessageForLog(logCtx), spendHTTPStatus, logCtx.TokenUsage, requesterIP, tokenCosts, logCtx.ModelID, overheadMs, upstreamSendDelayMs, kafkaFallbackReason, spendErrorClass)
+	metadata := buildMetadata(hashedToken, logCtx.TokenInfo, errorMessageForLog(logCtx), outcome.httpStatus, logCtx.TokenUsage, requesterIP, tokenCosts, logCtx.ModelID, overheadMs, upstreamSendDelayMs, kafkaFallbackReason, outcome.errorClass)
 	metadata = addAIRSpendMetadata(metadata, logCtx.EventID, logCtx.ClientResponseID, logCtx.IsProxyRequest, logCtx.ModelID, logCtx.PublicModelID, logCtx.billingPriceModelID)
 	metadata = addRequestSpendMetadata(metadata, logCtx)
 	metadata = addOrganizationPolicySpendMetadata(metadata, logCtx)

@@ -538,12 +538,16 @@ type RequestLogContext struct {
 	ReasoningSource       string
 	ThinkingMode          string
 	RequestEndpoint       string
-	Logged                bool // True if already logged (prevents duplicate logging)
-	// spendRowWritten is the write-once guard inside logSpendToLiteLLMDB itself.
-	// Checked and set at its entry, so the function is idempotent no matter how
-	// many callers reach it or how they order their own Logged bookkeeping
-	// (several set Logged before calling, several after). Logged is a routing
-	// flag its callers consult; this one is the invariant.
+	// Logged is a ROUTING flag its callers consult: several paths check
+	// "!logCtx.Logged" to decide whether to attempt a log, and several set it
+	// around their call (some before, some after). It is not a guarantee --
+	// nothing in logSpendToLiteLLMDB reads it.
+	Logged bool
+	// spendRowWritten is the INVARIANT: the write-once guard inside
+	// logSpendToLiteLLMDB itself, set only once the request is known to be
+	// loggable. Per-request deduplication is this flag's job, not Logged's --
+	// the two are related only in that a caller that saw Logged set usually
+	// does not call at all.
 	spendRowWritten bool
 	// spendErrorClass is the failure class resolved once by
 	// logSpendToLiteLLMDB and shared with the OTel span, so the telemetry
