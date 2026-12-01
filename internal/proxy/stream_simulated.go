@@ -853,7 +853,6 @@ func (p *Proxy) finishSimulatedNonStream(
 	p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, resp.StatusCode, audioInputAlreadyExcludesCachedAudio)
 
 	logCtx.RequestCompleted = true
-	p.setSessionBinding(logCtx.SessionID, modelID, cred.Name)
 
 	// Client-facing headers: copy the provider's, then fix the ones that are
 	// meaningless on a reassembled body. The upstream answered SSE, so its
@@ -1079,7 +1078,6 @@ func (p *Proxy) finishSimulatedNativeNonStream(
 	p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, resp.StatusCode, true)
 
 	logCtx.RequestCompleted = true
-	p.setSessionBinding(logCtx.SessionID, modelID, cred.Name)
 
 	p.copyResponseHeaders(w, resp.Header, cred, false)
 	w.Header().Set("Content-Type", "application/json")
@@ -1272,7 +1270,6 @@ func (p *Proxy) finishSimulatedPassthroughNonStream(
 	p.finalizeStreamingLogParsed(logCtx, completionEstimate, finalChunk, finalParse, "openai", resp.StatusCode, true)
 
 	logCtx.RequestCompleted = true
-	p.setSessionBinding(logCtx.SessionID, modelID, cred.Name)
 
 	p.copyResponseHeaders(w, resp.Header, cred, false)
 	w.Header().Set("Content-Type", "application/json")
@@ -1339,6 +1336,8 @@ func (p *Proxy) writeSimulatedBody(
 		} else {
 			p.logger.ErrorContext(r.Context(), "Failed to copy simulated non-stream response body", "error", err)
 		}
+	} else if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		p.bindSessionAfterSuccess(logCtx, modelID, cred.Name)
 	}
 }
 
