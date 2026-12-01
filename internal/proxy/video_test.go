@@ -65,6 +65,22 @@ func TestVideoPrincipalResolverUsesOrganizationPolicyPrice(t *testing.T) {
 	require.Equal(t, "0.07", principal.RatePerSecond)
 	require.Equal(t, "USD", principal.Currency)
 
+	t.Run("team override sets the video rate", func(t *testing.T) {
+		originalRegistry := prx.priceRegistry
+		prx.priceRegistry = routermodels.NewModelPriceRegistry()
+		t.Cleanup(func() { prx.priceRegistry = originalRegistry })
+		_, err := prx.priceRegistry.LoadPriceDocument(writeProxyPolicyPrices(t, `{
+			"$overrides":{"teams":{"team-1":{"runway/gen4_turbo":{"output_cost_per_video_per_second":0.02}}}}
+		}`))
+		require.NoError(t, err)
+
+		request := httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+		request.Header.Set("Authorization", "Bearer video-key")
+		principal, err := NewVideoPrincipalResolver(prx).ResolvePrincipal(httptest.NewRecorder(), request, "runway/gen4_turbo")
+		require.NoError(t, err)
+		require.Equal(t, "0.02", principal.RatePerSecond)
+	})
+
 	t.Run("credential restriction blocks creation and keeps existing jobs accessible", func(t *testing.T) {
 		db.tokens["video-key"].TeamMetadata = map[string]interface{}{"allowed_cred": []string{"route-01"}}
 		t.Cleanup(func() { db.tokens["video-key"].TeamMetadata = nil })
