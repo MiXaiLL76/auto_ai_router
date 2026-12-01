@@ -60,6 +60,9 @@ func loadPriceDocument(link string) (map[string]*ModelPrice, priceOverrides, err
 		if err := json.Unmarshal(raw, &price); err != nil {
 			return nil, nil, fmt.Errorf("failed to parse model prices JSON: %w", err)
 		}
+		if price != nil {
+			price.sourceRow = strings.ToLower(strings.TrimSpace(id))
+		}
 		prices[id] = price
 	}
 	return normalizeModelPrices(prices), overrides, nil

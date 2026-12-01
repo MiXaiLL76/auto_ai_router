@@ -28,6 +28,9 @@ var (
 
 // ModelPrice contains pricing information for a single model
 type ModelPrice struct {
+	// sourceRow is the folded, provider-qualified key from the price document.
+	sourceRow string
+
 	// Regular tokens (input/output)
 	InputCostPerToken  float64 `json:"input_cost_per_token"`
 	OutputCostPerToken float64 `json:"output_cost_per_token"`

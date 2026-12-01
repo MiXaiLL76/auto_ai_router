@@ -110,13 +110,17 @@ func (b *BillingPrices) Lookup(ids ...string) (string, *ModelPrice) {
 		if id == "" {
 			continue
 		}
-		raw := strings.ToLower(strings.TrimSpace(id))
-		if price := b.prices[raw]; price != nil {
-			return id, b.Apply(raw, price)
+		key := strings.ToLower(strings.TrimSpace(id))
+		price := b.prices[key]
+		if price == nil {
+			key = NormalizeModelName(id)
+			price = b.prices[key]
 		}
-		normalized := NormalizeModelName(id)
-		if price := b.prices[normalized]; price != nil {
-			return id, b.Apply(normalized, price)
+		if price != nil {
+			if price.sourceRow != "" {
+				key = price.sourceRow
+			}
+			return id, b.Apply(key, price)
 		}
 	}
 	return "", nil

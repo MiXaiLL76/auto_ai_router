@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -439,6 +440,35 @@ func BenchmarkEstimateRequestCostWithoutTiktoken(b *testing.B) {
 				if _, ok := p.estimateRequestCost(&RequestLogContext{}, model, model, model, tc.body); !ok {
 					b.Fatal("request cost unavailable")
 				}
+			}
+		})
+	}
+}
+
+func TestBillingPriceOverrideFollowsSourceRow(t *testing.T) {
+	for _, source := range []string{"openai/m", "m"} {
+		t.Run("source="+source, func(t *testing.T) {
+			proxy := NewTestProxyBuilder().WithTiktokenEnabled(false).Build()
+			proxy.priceRegistry = routermodels.NewModelPriceRegistry()
+			doc := fmt.Sprintf(`{%[1]q:{"input_cost_per_token":2,"output_cost_per_token":8},
+				"$overrides":{"teams":{"team":{%[1]q:{"output_cost_per_token":6}}}}}`, source)
+			_, err := proxy.priceRegistry.LoadPriceDocument(writeProxyPolicyPrices(t, doc))
+			require.NoError(t, err)
+
+			for _, model := range []string{"openai/m", "m"} {
+				t.Run("request="+model, func(t *testing.T) {
+					ctx := &RequestLogContext{
+						TokenInfo:     &dbmodels.TokenInfo{TeamID: "team"},
+						PublicModelID: model,
+					}
+					reserve, ok := proxy.estimateRequestCost(ctx, model, model, model, []byte(`{"max_completion_tokens":10}`))
+					require.True(t, ok)
+					assert.Equal(t, 60.0, reserve)
+
+					cost, ok := proxy.clientFacingCost(ctx, &converter.TokenUsage{PromptTokens: 1, CompletionTokens: 1})
+					require.True(t, ok)
+					assert.Equal(t, 8.0, cost)
+				})
 			}
 		})
 	}

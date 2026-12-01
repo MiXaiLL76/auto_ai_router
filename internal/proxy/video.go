@@ -77,7 +77,9 @@ func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *ht
 		WriteErrorServiceUnavailable(w, "Model pricing unavailable")
 		return video.Principal{}, errors.New("video model price unavailable")
 	}
-	principal.RatePerSecond = strconv.FormatFloat(resolution.ModelPrice.OutputCostPerVideoPerSecond, 'f', -1, 64)
+	prices := r.proxy.requestBillingPrices(&RequestLogContext{TokenInfo: tokenInfo})
+	price := prices.Apply(resolution.PriceModelID, resolution.ModelPrice)
+	principal.RatePerSecond = strconv.FormatFloat(price.OutputCostPerVideoPerSecond, 'f', -1, 64)
 	return principal, nil
 }
 
