@@ -756,6 +756,26 @@ type Config struct {
 	ServerWriteTimeout time.Duration               // http.Server WriteTimeout; restored after vision describe calls
 }
 
+// accountEventReporter is the part of *accountevents.Publisher the proxy
+// uses: one method, so a test can observe exactly what the health worker is
+// told without a broker, and nothing else in the proxy can reach into the
+// publisher. *accountevents.Publisher satisfies it.
+type accountEventReporter interface {
+	Report(credential, provider, model string, statusCode int, retryAfterSeconds int, reason string, providerStatusCode int, throttleKind string)
+}
+
+// accountEventReporterFrom returns a nil interface when the publisher is
+// disabled. Assigning a nil *accountevents.Publisher straight into the
+// interface field would produce a NON-nil interface holding a nil pointer,
+// which makes reportHealth's `p.events == nil` fast path dead: every error
+// would then run the body classification even though the feature is off.
+func accountEventReporterFrom(publisher *accountevents.Publisher) accountEventReporter {
+	if publisher == nil {
+		return nil
+	}
+	return publisher
+}
+
 type Proxy struct {
 	balancer *balancer.RoundRobin
 	client   *http.Client
@@ -811,7 +831,7 @@ type Proxy struct {
 	rawBodyStoreOnlyErrors       bool                           // Mirrors KafkaRawBodiesConfig.StoreOnlyErrors
 	rawBodyRedactSensitiveFields bool                           // Mirrors KafkaRawBodiesConfig.RedactSensitiveFields
 	healthChecker                HealthChecker                  // Cached DB health status (optional)
-	events                       *accountevents.Publisher       // Account outcome events publisher (kafka; nil when disabled)
+	events                       accountEventReporter           // Account outcome events publisher (kafka; nil when disabled)
 	banDecisionsExternal         bool                           // external ban source wired (see recordBanSignal)
 	priceRegistry                *models.ModelPriceRegistry     // Model pricing information (optional)
 	organizationPolicies         *models.OrganizationPolicyRegistry
@@ -966,7 +986,7 @@ func New(cfg *Config) *Proxy {
 		routerResponsesEnabled:           cfg.RouterResponseLog != nil && cfg.RouterResponseLog.IsEnabled(),
 		routerResponsesRedact:            cfg.RouterResponseRedact,
 		healthChecker:                    cfg.HealthChecker,
-		events:                           cfg.Events,
+		events:                           accountEventReporterFrom(cfg.Events),
 		banDecisionsExternal:             cfg.BanDecisionsExternal,
 		priceRegistry:                    cfg.PriceRegistry,
 		organizationPolicies:             cfg.OrganizationPolicies,
@@ -1403,9 +1423,7 @@ func (p *Proxy) executeProxyRequest(
 		// Transport failure on one credential — the caller retries with another
 		// credential or fallback, so this is WARN; the final outcome (success or
 		// exhausted attempts) is logged at the appropriate level by the caller.
-		statusCode := http.StatusBadGateway
 		if isTimeoutError(err) {
-			statusCode = http.StatusRequestTimeout
 			p.logger.WarnContext(r.Context(), "Proxy request timeout",
 				"credential", cred.Name,
 				"model", modelID,
@@ -1420,24 +1438,28 @@ func (p *Proxy) executeProxyRequest(
 				"url", security.RedactURLForLog(targetURL),
 			)
 		}
-		// Proxy/AIR credentials are dynamic relays — don't record them in fail2ban.
-		// Their 429/5xx reflect downstream capacity, not a permanent credential failure.
-		if !cred.IsProxyLike() {
-			p.recordBanSignal(cred, modelID, statusCode, nil)
-			p.reportHealth(string(cred.Type), cred.Name, modelID, statusCode, 0, nil)
-		}
+		// Proxy/AIR credentials are dynamic relays -- their 429/5xx reflect
+		// downstream capacity, not a permanent credential failure, so they are
+		// deliberately not recorded in fail2ban or reported to the health
+		// worker. This function only runs for a proxy-like credential: the
+		// dispatcher enters the proxy branch on cred.IsProxyLike(), and the
+		// fallback balancer selects with allowOnlyProxy=true. The old
+		// `if !cred.IsProxyLike()` guard here was therefore unreachable, and a
+		// 429 on this path was never classified (it could not be, without
+		// buffering the body).
+		//
 		// Per-attempt failure — tracked separately from the client-facing
 		// RequestsTotal/RequestDuration metrics, which the caller records exactly
 		// once per client request at the final outcome (see ProxyRequest/TryFallbackProxy).
 		p.metrics.RecordCredentialAttemptError(cred.Name)
 		return nil, err
 	}
-	// Proxy/AIR credentials are dynamic relays — don't record them in fail2ban.
-	if !cred.IsProxyLike() {
-		p.recordBanSignal(cred, modelID, resp.StatusCode, nil)
-		p.reportHealth(string(cred.Type), cred.Name, modelID, resp.StatusCode,
-			httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")), nil)
-	}
+	// Proxy/AIR credentials are dynamic relays -- their status is not recorded
+	// in fail2ban or reported to the health worker (see the transport-error
+	// branch above). The old guard here tested !IsProxyLike() inside a function
+	// only reached for proxy-like credentials, so it never ran; and the body
+	// is handed to the caller for streaming, so classifying it here would have
+	// meant buffering the stream.
 	if resp.StatusCode != http.StatusOK {
 		p.metrics.RecordCredentialAttemptError(cred.Name)
 	}
@@ -4684,7 +4706,16 @@ func (p *Proxy) reportHealth(provider, credential, model string, statusCode int,
 	if len(reason) > 0 {
 		marker = reason[0]
 	}
-	p.events.Report(credential, provider, model, statusCode, retryAfterSeconds, marker, providerStatus)
+	// The 429 subtype, read here rather than at the caller: every provider
+	// 429 that reaches the worker goes through this function, and the body is
+	// already in hand (the same decoded copy the ban signal reads). A
+	// caller-side tag would have to be repeated at eight call sites and would
+	// drift the first time one of them was added.
+	throttleKind := ""
+	if statusCode == http.StatusTooManyRequests {
+		throttleKind = upstreamerror.ClassifyThrottle(statusCode, body).String()
+	}
+	p.events.Report(credential, provider, model, statusCode, retryAfterSeconds, marker, providerStatus, throttleKind)
 }
 
 // statusForHealthWorker maps a provider's status onto the one the health

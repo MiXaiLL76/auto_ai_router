@@ -1,0 +1,291 @@
+package upstreamerror
+
+import (
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+// ThrottleKind names the kind of failure behind a provider's 429.
+//
+// A 429 is one HTTP status for reasons that need opposite reactions:
+//
+//   - "wait 36 seconds" (a per-minute window, Gemini's RetryInfo says so
+//     explicitly);
+//   - "wait until tomorrow" (Bedrock's "Too many tokens per day");
+//   - "pay us" (AI Studio's "monthly spending cap", OpenAI's
+//     insufficient_quota out of credits);
+//   - "scale your requests more smoothly" (Alibaba's Throttling.BurstRate);
+//   - "the model is busy" (Moonshot's engine_overloaded_error).
+//
+// The router itself only relays the 429: every one of those becomes the same
+// Retry-After and the same message to the client. The kind is what lets the
+// health worker pick a ban (30 seconds for a window, hours for a quota)
+// instead of treating a monthly cap as if it cleared in half a minute, so it
+// is published beside the status in the account event (the worker's input)
+// and never inferred from the status alone.
+//
+// The values are a fixed, lowercase vocabulary: the worker matches them as
+// strings and a typo must not silently become a new, unknown class, so they
+// are constants here (ThrottleKind) rather than free text.
+type ThrottleKind string
+
+const (
+	// ThrottleKindUnknown: the body says nothing a rule recognizes. The
+	// worker must fall back to its ordinary 429 policy -- this is the
+	// fail-safe value, not an error, and an empty body (a 429 relayed
+	// without one, an attempt that timed out) is always this.
+	ThrottleKindUnknown ThrottleKind = "unknown"
+	// ThrottleKindBurst: a very short-term burst limiter ("Request rate
+	// increased too quickly", "Throttling.BurstRate", requests per second).
+	ThrottleKindBurst ThrottleKind = "burst"
+	// ThrottleKindPerMinute: the ordinary per-minute RPM/TPM window -- the
+	// default 429, and what a generic "rate limit exceeded" means.
+	ThrottleKindPerMinute ThrottleKind = "per_minute"
+	// ThrottleKindQuotaAllocation: a quota allocation smaller than the
+	// nominal one is exhausted (Alibaba's "Allocated quota exceeded ...
+	// #token-limit", insufficient_quota). It usually clears with the window,
+	// but the limit belongs to the account's configuration, not to the
+	// request rate, so a bare per-minute ban can hammer it forever.
+	ThrottleKindQuotaAllocation ThrottleKind = "quota_allocation"
+	// ThrottleKindDailyQuota: the failure resets on a daily boundary
+	// ("Too many tokens per day"). A 30-second ban does nothing for it.
+	ThrottleKindDailyQuota ThrottleKind = "daily_quota"
+	// ThrottleKindBillingCap: the account cannot pay for more (monthly
+	// spending cap, out of credits). No retry helps; a human must act.
+	ThrottleKindBillingCap ThrottleKind = "billing_cap"
+	// ThrottleKindCapacity: the provider is admitting no work at all right
+	// now ("engine is currently overloaded", "Model busy"). Not the
+	// credential's fault and not its quota either.
+	ThrottleKindCapacity ThrottleKind = "capacity"
+)
+
+// String returns the wire value.
+func (k ThrottleKind) String() string { return string(k) }
+
+// ClassifyThrottle reads a provider's 429 body and returns the kind of
+// throttling it describes -- ThrottleKindUnknown for any other status, for an
+// empty body, and for a body no rule recognizes.
+//
+// The rules are matched against the provider's own words and codes, read the
+// same way every other classifier in this package reads them (see
+// providerErrorInfoFromBody), plus the raw body itself: Alibaba puts its code
+// at the TOP level beside "message" ({"code":"Throttling.BurstRate",...}),
+// and Bedrock's daily-quota body is the bare {"message":"Too many tokens per
+// day..."} with no error object and no __type at all -- a classifier that
+// only looked inside "error" would miss the two shapes that dominate
+// production.
+//
+// URLs are stripped before anything is matched. A provider's message links to
+// its own quota documentation as a matter of course, and a URL path may carry
+// a word that names a window (".../quotas/daily") without the failure being
+// about that window at all.
+//
+// The order of the checks is significant and not alphabetical:
+//
+//  1. Explicit per-minute markers first: a stated window ("per minute",
+//     limit_requests). A fact the provider stated beats a word that may only
+//     be part of a doc link -- and it is what keeps Gemini's per-minute 429,
+//     which opens with the same "You exceeded your current quota, please
+//     check your plan and billing details" sentence OpenAI uses for "out of
+//     credits", a window. Its quotaId carries "PerMinute", so it lands here
+//     without relying on the retry delay.
+//  2. A quota allocation, before the day phrases: Alibaba names the class
+//     outright ("Allocated quota exceeded"), while "per day" can just as well
+//     describe the plan's allowance ("your plan allows 10000 requests per
+//     day") as the window the allocation resets in. The explicit class marker
+//     is the stronger fact; checking the day phrase first filed such a body as
+//     daily_quota, and the worker then waited for a reset the allocation does
+//     not have. The Gemini PerDay body carries no allocation marker, so it
+//     still lands on the daily branch below.
+//  3. A daily window: the phrase "per day"/"daily quota" (or the PerDay quota
+//     id a Vertex body carries), never the bare word "daily" -- a URL path
+//     such as ".../daily" is not a reset window. This runs BEFORE the retry
+//     delay: a free-tier daily 429 can state "retry in 34s" beside a PerDay
+//     quota id, and a 30-second ban on a quota that resets in a day is the
+//     exact failure this classifier exists to prevent.
+//  4. A retry delay stated in seconds, under an hour: a window. "retry in 30
+//     days" or "12h" states the opposite and falls through to the branches
+//     below.
+//  5. Billing before the burst limiter: "monthly spending cap ... burst rate"
+//     is a terminal state, and a burst ban would only delay the human action
+//     the cap needs. A burst body carries no billing marker, so nothing is
+//     lost by checking billing first.
+//  6. A burst limiter: Alibaba states it with a code and a message that never
+//     says "rate limit" ("scale requests more smoothly"), so the generic
+//     branch below would file it as a per-minute window.
+//  7. Capacity, then the generic "rate limit" wording.
+func ClassifyThrottle(statusCode int, body []byte) ThrottleKind {
+	if statusCode != http.StatusTooManyRequests {
+		return ThrottleKindUnknown
+	}
+	// Parse the body once: both haystacks are views of the same reading, and
+	// re-parsing it for each was measurable on the hot path.
+	info := providerErrorInfoFromBody(body)
+	text := throttleText(info, body)
+	if text == "" {
+		return ThrottleKindUnknown
+	}
+	message := throttleMessageText(info)
+
+	// 1. A stated per-minute window. The quotaId a body carries ("...PerMinute")
+	// is the same fact as the wording, so it is matched here too.
+	if hasSignal(text,
+		"limit_requests",
+		"per minute",
+		"perminute",
+		"requests rate limit") {
+		return ThrottleKindPerMinute
+	}
+
+	// 2. A quota allocation, before the day phrases: the explicit class marker
+	// outranks "per day", which may only describe the plan's allowance.
+	if hasSignal(text,
+		"allocated quota exceeded",
+		"allocated quota",
+		"token-limit") {
+		return ThrottleKindQuotaAllocation
+	}
+
+	// 3. A daily window, from the message and the codes -- the raw body is
+	// included for the PerDay quota id, with its URLs already stripped. Before
+	// the retry delay on purpose: see the comment above.
+	if hasSignal(message, "too many tokens per day", "per day", "perday", "daily quota", "daily limit") ||
+		hasSignal(text, "perday", "too many tokens per day") {
+		return ThrottleKindDailyQuota
+	}
+
+	// 4. A retry delay stated in seconds and under an hour: a window.
+	if hasShortRetryDelay(text) {
+		return ThrottleKindPerMinute
+	}
+
+	// 5. Billing, before the burst limiter: a body that states both a spending
+	// cap and a burst rate is a terminal state, and a burst ban would only
+	// delay the human action the cap needs.
+	if hasSignal(text,
+		"monthly spending cap",
+		"spending cap",
+		"billing hard limit",
+		"insufficient_quota",
+		"exceeded your current quota",
+		"out of credits",
+		"credit balance") {
+		return ThrottleKindBillingCap
+	}
+
+	// 6. A burst limiter. "burst" alone is not a marker: it is a word a
+	// provider's brand or a documentation URL may carry, and the one code
+	// that names it (Throttling.BurstRate) is matched exactly.
+	if hasSignal(text,
+		"throttling.burstrate",
+		"burst rate",
+		"burst limit",
+		"increased too quickly",
+		"per second") {
+		return ThrottleKindBurst
+	}
+
+	if hasSignal(text,
+		"overloaded",
+		"model busy",
+		"at capacity",
+		"too many concurrent",
+		"server is busy") {
+		return ThrottleKindCapacity
+	}
+
+	if hasSignal(text,
+		"rate limit",
+		"too many requests",
+		"throttl") {
+		return ThrottleKindPerMinute
+	}
+	return ThrottleKindUnknown
+}
+
+// shortRetryDelayRe finds a retry delay the provider stated in SECONDS, in
+// either the wording ("retry in 36.011686672s", "retry in 45 seconds") or the
+// Gemini RetryInfo field ("retryDelay":"36s"). The unit is part of the match
+// on purpose: "30 days" and "12h" are not per-minute windows, and treating
+// them as one is how a monthly cap ended up with a 30-second ban. Spelled-out
+// seconds count because providers write prose as often as they emit a code:
+// "retry in 45 seconds" is the same window as "retry in 45s", and without it
+// a daily word elsewhere in the body claimed the message.
+var shortRetryDelayRe = regexp.MustCompile(`(?i)(?:retry in |retry after |retrydelay"?\s*:?\s*"?)(\d+(?:\.\d+)?)\s*(?:seconds?|secs?|s)\b`)
+
+// shortRetryDelayMaxSeconds is the longest retry delay that still reads as a
+// per-minute window. An hour is the ceiling: a provider that says "retry in
+// 3600s" is naming a daily reset, not a window that clears while the client
+// keeps retrying.
+const shortRetryDelayMaxSeconds = 3600
+
+func hasShortRetryDelay(text string) bool {
+	for _, match := range shortRetryDelayRe.FindAllStringSubmatch(text, 4) {
+		seconds, err := strconv.ParseFloat(match[1], 64)
+		if err == nil && seconds < shortRetryDelayMaxSeconds {
+			return true
+		}
+	}
+	return false
+}
+
+// throttleText is the lowercased haystack the markers above are matched
+// against: the provider's structured signals and codes, plus the raw body
+// (bounded the same way the body reader bounds it), with URLs removed. The
+// raw copy carries the shapes the structured reader does not descend into --
+// a top-level code, a prose or XML body -- without giving them a separate
+// parser. info is the body parsed once by the caller.
+func throttleText(info ProviderErrorInfo, body []byte) string {
+	var b strings.Builder
+	for _, signal := range info.Signals {
+		b.WriteString(signal)
+		b.WriteByte(' ')
+	}
+	for _, code := range info.Codes {
+		b.WriteString(code)
+		b.WriteByte(' ')
+	}
+	b.WriteString(throttleMessageText(info))
+	if len(body) > maxProviderErrorSignalBytes {
+		body = body[:maxProviderErrorSignalBytes]
+	}
+	b.Write(body)
+	return sanitizeThrottleURLs(strings.ToLower(b.String()))
+}
+
+// throttleMessageText is the provider's own message (or, for a body that is
+// not JSON, whatever text it is), lowercased and URL-free: the stricter
+// haystack used for markers whose word is common in documentation links
+// ("daily"). The structured signals are the fallback because a bare prose
+// body has no "message" field, and dropping it would lose the one shape
+// Bedrock's daily quota actually arrives in when the proxy compares it as
+// text rather than JSON.
+func throttleMessageText(info ProviderErrorInfo) string {
+	message := info.ProviderMessage
+	if message == "" {
+		message = strings.Join(info.Signals, " ")
+	}
+	return sanitizeThrottleURLs(strings.ToLower(message))
+}
+
+// throttleURLRe matches a link a provider embeds in its message. Only the
+// link itself is removed: the words around it are still the provider's own
+// description of the failure.
+//
+// The second alternative is a schemeless URL ("docs.alibabacloud.com/help/...
+// #token-limit"): providers do not always write the scheme, and the fragment
+// then leaked into the haystack -- "#token-limit" made an ordinary rate limit
+// look like a quota allocation. It requires a slash after the dotted host so
+// that a dotted code (Throttling.BurstRate) is never mistaken for a URL.
+//
+// The character class stops at whitespace, a quote and a backslash, not at
+// anything non-space: in compact JSON the URL is followed by
+// `","details":[{"quotaId":"...PerDay..."}]` with no space, and a \S+ match
+// ate that tail -- taking the only daily marker with it.
+var throttleURLRe = regexp.MustCompile(`(?i)\b(?:https?://|www\.)[^\s"\\]+|\b[a-z0-9-]+(?:\.[a-z0-9-]+)+/[^\s"\\]*`)
+
+func sanitizeThrottleURLs(text string) string {
+	return throttleURLRe.ReplaceAllString(text, " ")
+}

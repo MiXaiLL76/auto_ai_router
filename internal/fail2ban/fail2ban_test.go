@@ -693,6 +693,34 @@ func TestRemainingBan_NoActiveBan_ReturnsFalse(t *testing.T) {
 	assert.False(t, ok)
 }
 
+// BanOutlives is the banreader's check for "is this ban longer than the one
+// the worker set?". A longer local ban must not be reported as outlived, or
+// the reader lifts it when the worker's short ban expires.
+func TestBanOutlives(t *testing.T) {
+	f2b := New(1, 0, []int{429})
+	now := time.Now().UTC()
+
+	assert.False(t, f2b.BanOutlives("cred1", "model-a", now), "no ban outlives anything")
+
+	// A ban equal to the worker's is the worker's: not outlived.
+	f2b.BanUntil("cred1", "model-a", 429, now.Add(30*time.Second), "banned by health worker")
+	assert.False(t, f2b.BanOutlives("cred1", "model-a", now.Add(30*time.Second)),
+		"an equal deadline is not a longer ban")
+	assert.True(t, f2b.BanOutlives("cred1", "model-a", now.Add(10*time.Second)),
+		"a ban that ends later than t outlives t")
+
+	// A longer local ban outlives the worker's short one.
+	f2b.BanUntil("cred1", "model-a", 429, now.Add(6*time.Hour), "bedrock_daily_token_quota_exhausted")
+	assert.True(t, f2b.BanOutlives("cred1", "model-a", now.Add(30*time.Second)),
+		"a longer local ban must not be lifted with the worker's")
+
+	// A permanent ban outlives every t.
+	f2b = New(1, 0, []int{401})
+	f2b.RecordResponse("cred2", "model-b", 401)
+	assert.True(t, f2b.BanOutlives("cred2", "model-b", now.Add(1000*time.Hour)),
+		"a permanent ban outlives every deadline")
+}
+
 func TestDefaultBanDuration_ReturnsConfiguredRuleDuration_WithNoPriorFailures(t *testing.T) {
 	f2b := NewWithRules(3, 0, []int{429}, []ErrorCodeRule{
 		{Code: 429, MaxAttempts: 3, BanDuration: 30 * time.Second},

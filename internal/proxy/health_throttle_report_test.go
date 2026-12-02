@@ -1,0 +1,230 @@
+package proxy
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mixaill76/auto_ai_router/internal/accountevents"
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// reportedEvent is one call reportHealth made, captured without a broker.
+type reportedEvent struct {
+	credential, provider, model    string
+	statusCode, providerStatusCode int
+	retryAfterSeconds              int
+	reason, throttleKind           string
+}
+
+type fakeAccountEvents struct{ reported []reportedEvent }
+
+func (f *fakeAccountEvents) Report(credential, provider, model string, statusCode int, retryAfterSeconds int, reason string, providerStatusCode int, throttleKind string) {
+	f.reported = append(f.reported, reportedEvent{
+		credential:         credential,
+		provider:           provider,
+		model:              model,
+		statusCode:         statusCode,
+		providerStatusCode: providerStatusCode,
+		retryAfterSeconds:  retryAfterSeconds,
+		reason:             reason,
+		throttleKind:       throttleKind,
+	})
+}
+
+// reportHealth is where every provider outcome that reaches the worker is
+// tagged. A 429 carries the subtype read from the body; anything else carries
+// none, so the worker's status-only policy cannot pick up a stale kind.
+func TestReportHealthTagsThrottleKind(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "bedrock daily quota",
+			body: `{"message":"Too many tokens per day, please wait before trying again."}`,
+			want: "daily_quota",
+		},
+		{
+			name: "alibaba burst",
+			body: `{"code":"Throttling.BurstRate","message":"Request rate increased too quickly."}`,
+			want: "burst",
+		},
+		{
+			name: "alibaba allocated quota",
+			body: `{"error":{"message":"Allocated quota exceeded, please increase your quota limit. https://www.alibabacloud.com/help/en/model-studio/error-code#token-limit","code":"insufficient_quota"}}`,
+			want: "quota_allocation",
+		},
+		{
+			name: "gemini monthly cap",
+			body: `{"error":{"code":429,"message":"Your billing account has exceeded its monthly spending cap.","status":"RESOURCE_EXHAUSTED"}}`,
+			want: "billing_cap",
+		},
+		{
+			name: "moonshot overloaded",
+			body: `{"error":{"message":"The engine is currently overloaded, please try again later","type":"engine_overloaded_error"}}`,
+			want: "capacity",
+		},
+		{
+			name: "generic rate limit",
+			body: `{"error":{"message":"Rate limit exceeded","code":"rate_limit_exceeded"}}`,
+			want: "per_minute",
+		},
+		{
+			name: "unreadable body",
+			body: ``,
+			want: "unknown",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			events := &fakeAccountEvents{}
+			prx := &Proxy{events: events}
+
+			prx.reportHealth("bedrock", "cred-1", "claude", http.StatusTooManyRequests, 30, []byte(tc.body))
+
+			require.Len(t, events.reported, 1)
+			assert.Equal(t, tc.want, events.reported[0].throttleKind)
+			assert.Equal(t, http.StatusTooManyRequests, events.reported[0].statusCode)
+		})
+	}
+}
+
+func TestReportHealthHasNoThrottleKindOutside429(t *testing.T) {
+	events := &fakeAccountEvents{}
+	prx := &Proxy{events: events}
+
+	prx.reportHealth("openai", "cred-1", "gpt-4o", http.StatusInternalServerError, 0,
+		[]byte(`{"error":{"message":"Rate limit exceeded"}}`))
+
+	require.Len(t, events.reported, 1)
+	assert.Empty(t, events.reported[0].throttleKind)
+	assert.Equal(t, http.StatusInternalServerError, events.reported[0].statusCode)
+}
+
+// A provider 429 that takes the ordinary reporting path is tagged from the
+// same body the ban signal reads.
+func TestRecordProviderResponseReportsThrottleKind(t *testing.T) {
+	credential := config.CredentialConfig{
+		Name: "alibaba", Type: config.ProviderTypeOpenAI, BaseURL: "https://alibaba.example", APIKey: "k", RPM: 100,
+	}
+	prx := NewTestProxyBuilder().WithCredentials(credential).Build()
+	events := &fakeAccountEvents{}
+	prx.events = events
+
+	body := []byte(`{"code":"Throttling.BurstRate","message":"Request rate increased too quickly. To ensure system stability, please adjust your client logic to scale requests more smoothly over time."}`)
+	matched := prx.recordProviderResponse(context.Background(), &credential, "qwen", "qwen-max",
+		http.StatusTooManyRequests, nil, body)
+
+	require.False(t, matched, "a plain burst is not the Bedrock daily quota tracker's business")
+	require.Len(t, events.reported, 1)
+	assert.Equal(t, "burst", events.reported[0].throttleKind)
+	assert.Equal(t, http.StatusTooManyRequests, events.reported[0].statusCode)
+}
+
+// The Bedrock daily-quota branch returns early (it banned the pair itself).
+// It used to return BEFORE reportHealth, so the worker never saw the one 429
+// whose ban duration it most needs; the event must reach it, tagged
+// daily_quota, even on that path.
+func TestRecordProviderResponseReportsBedrockDailyQuota(t *testing.T) {
+	credential := config.CredentialConfig{
+		Name: "bedrock-a", Type: config.ProviderTypeBedrock, BaseURL: "https://bedrock-a.example", APIKey: "a", RPM: 100,
+	}
+	prx := NewTestProxyBuilder().WithCredentials(credential).Build()
+	events := &fakeAccountEvents{}
+	prx.events = events
+
+	body := []byte(`{"__type":"ThrottlingException","message":"Too many tokens per day"}`)
+	matched := prx.recordProviderResponse(context.Background(), &credential, "claude-opus", "anthropic.claude-opus-v1:0",
+		http.StatusTooManyRequests, http.Header{"Retry-After": []string{"3600"}}, body)
+
+	require.True(t, matched)
+	require.Len(t, events.reported, 1)
+	event := events.reported[0]
+	assert.Equal(t, "daily_quota", event.throttleKind)
+	assert.Equal(t, "bedrock", event.provider)
+	assert.Equal(t, "bedrock-a", event.credential)
+	assert.Equal(t, http.StatusTooManyRequests, event.statusCode)
+	assert.Equal(t, 3600, event.retryAfterSeconds)
+}
+
+// The body production actually carries is the bare {"message":"Too many
+// tokens per day..."} with no __type. The local Bedrock tracker's detector
+// requires "ThrottlingException", so it does not claim this body (matched is
+// false, and its long local ban does not fire -- a pre-existing gap). The
+// worker must still be told the kind: the general reportHealth at the bottom
+// of recordProviderResponse classifies the same body as daily_quota, and this
+// test pins that, so the PR's contract does not silently regress when the
+// synthetic ThrottlingException body stops resembling production.
+func TestRecordProviderResponseReportsBedrockBareDailyQuota(t *testing.T) {
+	credential := config.CredentialConfig{
+		Name: "bedrock-a", Type: config.ProviderTypeBedrock, BaseURL: "https://bedrock-a.example", APIKey: "a", RPM: 100,
+	}
+	prx := NewTestProxyBuilder().WithCredentials(credential).Build()
+	events := &fakeAccountEvents{}
+	prx.events = events
+
+	body := []byte(`{"message":"Too many tokens per day, please wait before trying again."}`)
+	matched := prx.recordProviderResponse(context.Background(), &credential, "", "anthropic.:0",
+		http.StatusTooManyRequests, nil, body)
+
+	require.False(t, matched, "the local tracker's detector requires ThrottlingException")
+	require.Len(t, events.reported, 1)
+	assert.Equal(t, "daily_quota", events.reported[0].throttleKind)
+	assert.Equal(t, http.StatusTooManyRequests, events.reported[0].statusCode)
+}
+
+// A disabled publisher must leave the field nil, not an interface holding a
+// nil *Publisher: the latter makes the p.events == nil fast path dead and
+// runs the body classification on every error with the feature off.
+func TestAccountEventReporterFromKeepsDisabledNil(t *testing.T) {
+	assert.Nil(t, accountEventReporterFrom(nil))
+	assert.NotNil(t, accountEventReporterFrom(&accountevents.Publisher{}))
+}
+
+// Proxy/AIR credentials are dynamic relays: their 429 is downstream capacity,
+// not a credential failure, and the router deliberately does not report it to
+// the health worker. executeProxyRequest is only reached for a proxy-like
+// credential -- the dispatcher enters the proxy branch on cred.IsProxyLike(),
+// and the fallback balancer selects with allowOnlyProxy=true -- so the old
+// `if !cred.IsProxyLike()` guard around reportHealth never ran. This pins the
+// intent, so a later "pass the body to reportHealth" change cannot silently
+// start reporting relay throttles (and cannot buffer the stream to do it).
+func TestExecuteProxyRequestDoesNotReportProxyThrottle(t *testing.T) {
+	upstreamServer := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"Rate limit exceeded","code":"rate_limit_exceeded"}}`))
+	}))
+	defer upstreamServer.Close()
+
+	cred := &config.CredentialConfig{
+		Name:    "relay",
+		Type:    config.ProviderTypeProxy,
+		BaseURL: upstreamServer.URL,
+		APIKey:  "key",
+	}
+
+	prx := NewTestProxyBuilder().
+		WithSingleCredential("relay", config.ProviderTypeProxy, upstreamServer.URL, "upstream-key").
+		WithRequestTimeout(5 * time.Second).
+		Build()
+	events := &fakeAccountEvents{}
+	prx.events = events
+
+	upstreamReq := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader("{}"))
+	w := httptest.NewRecorder()
+	proxyResp, err := prx.forwardToProxy(w, upstreamReq, "test-model", cred, []byte(`{}`), time.Now().UTC(), nil)
+
+	require.NoError(t, err)
+	require.NotNil(t, proxyResp)
+	assert.Equal(t, http.StatusTooManyRequests, proxyResp.StatusCode)
+	assert.Empty(t, events.reported, "a proxy relay's 429 must not reach the health worker")
+}
