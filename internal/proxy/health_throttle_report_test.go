@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/mixaill76/auto_ai_router/internal/accountevents"
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -149,4 +150,38 @@ func TestRecordProviderResponseReportsBedrockDailyQuota(t *testing.T) {
 	assert.Equal(t, "bedrock-a", event.credential)
 	assert.Equal(t, http.StatusTooManyRequests, event.statusCode)
 	assert.Equal(t, 3600, event.retryAfterSeconds)
+}
+
+// The body production actually carries is the bare {"message":"Too many
+// tokens per day..."} with no __type. The local Bedrock tracker's detector
+// requires "ThrottlingException", so it does not claim this body (matched is
+// false, and its long local ban does not fire -- a pre-existing gap). The
+// worker must still be told the kind: the general reportHealth at the bottom
+// of recordProviderResponse classifies the same body as daily_quota, and this
+// test pins that, so the PR's contract does not silently regress when the
+// synthetic ThrottlingException body stops resembling production.
+func TestRecordProviderResponseReportsBedrockBareDailyQuota(t *testing.T) {
+	credential := config.CredentialConfig{
+		Name: "bedrock-a", Type: config.ProviderTypeBedrock, BaseURL: "https://bedrock-a.example", APIKey: "a", RPM: 100,
+	}
+	prx := NewTestProxyBuilder().WithCredentials(credential).Build()
+	events := &fakeAccountEvents{}
+	prx.events = events
+
+	body := []byte(`{"message":"Too many tokens per day, please wait before trying again."}`)
+	matched := prx.recordProviderResponse(context.Background(), &credential, "", "anthropic.:0",
+		http.StatusTooManyRequests, nil, body)
+
+	require.False(t, matched, "the local tracker's detector requires ThrottlingException")
+	require.Len(t, events.reported, 1)
+	assert.Equal(t, "daily_quota", events.reported[0].throttleKind)
+	assert.Equal(t, http.StatusTooManyRequests, events.reported[0].statusCode)
+}
+
+// A disabled publisher must leave the field nil, not an interface holding a
+// nil *Publisher: the latter makes the p.events == nil fast path dead and
+// runs the body classification on every error with the feature off.
+func TestAccountEventReporterFromKeepsDisabledNil(t *testing.T) {
+	assert.Nil(t, accountEventReporterFrom(nil))
+	assert.NotNil(t, accountEventReporterFrom(&accountevents.Publisher{}))
 }

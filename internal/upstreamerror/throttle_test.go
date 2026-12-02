@@ -147,6 +147,30 @@ func TestClassifyThrottle(t *testing.T) {
 			want: ThrottleKindPerMinute,
 		},
 		{
+			// A provider does not always write the scheme. The fragment then
+			// leaked into the haystack and "#token-limit" made an ordinary
+			// rate limit look like a quota allocation.
+			name: "schemeless documentation URL with a token-limit fragment",
+			body: `{"error":{"message":"Request rate limit exceeded. See docs.alibabacloud.com/help/en/model-studio/error-code#token-limit for details"}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			// Providers write prose as often as they emit a code: the delay
+			// is a window whether it says "36s" or "45 seconds", and without
+			// it a daily word elsewhere in the body claimed the message.
+			name: "per-minute window with the retry delay spelled out in seconds",
+			body: `{"error":{"message":"You have exceeded your daily quota. Please retry in 45 seconds."}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			// A body that states both a spending cap and a burst rate is a
+			// terminal state; the burst ban would only delay the human action
+			// the cap needs.
+			name: "spending cap that also mentions a burst rate",
+			body: `{"error":{"message":"Monthly spending cap reached and burst rate exceeded."}}`,
+			want: ThrottleKindBillingCap,
+		},
+		{
 			// Vertex's TPM quota names no window, and "daily" only appears in
 			// the documentation link: guessing either way would hand the
 			// worker a policy the provider never stated.

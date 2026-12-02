@@ -762,6 +762,18 @@ type accountEventReporter interface {
 	Report(credential, provider, model string, statusCode int, retryAfterSeconds int, reason string, providerStatusCode int, throttleKind string)
 }
 
+// accountEventReporterFrom returns a nil interface when the publisher is
+// disabled. Assigning a nil *accountevents.Publisher straight into the
+// interface field would produce a NON-nil interface holding a nil pointer,
+// which makes reportHealth's `p.events == nil` fast path dead: every error
+// would then run the body classification even though the feature is off.
+func accountEventReporterFrom(publisher *accountevents.Publisher) accountEventReporter {
+	if publisher == nil {
+		return nil
+	}
+	return publisher
+}
+
 type Proxy struct {
 	balancer *balancer.RoundRobin
 	client   *http.Client
@@ -972,7 +984,7 @@ func New(cfg *Config) *Proxy {
 		routerResponsesEnabled:           cfg.RouterResponseLog != nil && cfg.RouterResponseLog.IsEnabled(),
 		routerResponsesRedact:            cfg.RouterResponseRedact,
 		healthChecker:                    cfg.HealthChecker,
-		events:                           cfg.Events,
+		events:                           accountEventReporterFrom(cfg.Events),
 		banDecisionsExternal:             cfg.BanDecisionsExternal,
 		priceRegistry:                    cfg.PriceRegistry,
 		organizationPolicies:             cfg.OrganizationPolicies,

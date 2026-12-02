@@ -233,12 +233,22 @@ func (p *Proxy) recordProviderResponse(
 
 		// Report the outcome even though this function's job (the router's own
 		// long ban) is already done. Returning before reportHealth is why the
-		// health worker never saw a Bedrock daily quota at all: it is the one
-		// 429 whose ban duration the worker most needs (a 30-second retry
-		// clears nothing here), and the only event that can carry the
-		// daily_quota kind. The local ban stays unconditional for now -- it is
-		// the only long ban in place until the worker applies kinds itself,
-		// and dropping it early would turn this into a 30-second loop.
+		// health worker never saw a Bedrock daily quota through THIS path: it
+		// is the one 429 whose ban duration the worker most needs (a
+		// 30-second retry clears nothing here), and the only event that can
+		// carry the daily_quota kind with the tracker's own decision. The
+		// local ban stays unconditional for now -- it is the only long ban in
+		// place until the worker applies kinds itself, and dropping it early
+		// would turn this into a 30-second loop.
+		//
+		// The gate above only matches a body that also says
+		// "ThrottlingException"; the bare {"message":"Too many tokens per
+		// day..."} production shape does NOT enter this branch. It is still
+		// reported, and still tagged daily_quota, by the general
+		// reportHealth at the bottom of this function -- see
+		// TestRecordProviderResponseReportsBedrockBareDailyQuota. What the
+		// bare shape does not get is the tracker's long local ban; that gap
+		// is pre-existing and separate from the worker contract.
 		retryAfterSeconds := 0
 		if headers != nil {
 			retryAfterSeconds = httputil.RetryAfterSeconds(headers.Get("Retry-After"))
