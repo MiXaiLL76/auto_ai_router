@@ -397,11 +397,41 @@ func TestParseCostMarginConfig_IgnoresInvalidEntries(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestParseModelCostMarginConfig(t *testing.T) {
+	cfg, err := ParseModelCostMarginConfig([]byte(`{
+		" OpenAI/GPT-4o ": 0.05,
+		"Anthropic/shared": 0.1,
+		"OpenAI/shared": 0.15,
+		"global": 0.3,
+		"unconfigured": null,
+		"duplicate": 0.1,
+		"Duplicate": 0.2,
+		"free": 0
+	}`))
+	require.Error(t, err)
+	token := &TokenInfo{CostMarginLayers: []CostMarginLayer{{
+		Models: cfg, Providers: CostMarginConfig{"global": {Percentage: 0.2}},
+	}}}
+	for model, want := range map[string]float64{
+		"gpt-4o": 0.05, " OPENAI/GPT-4o ": 0.05, "vendor/gpt-4o": 0.05,
+		"openai/shared": 0.15, "anthropic/shared": 0.1, "shared": 0.2,
+		"global": 0.2, "unconfigured": 0.2, "duplicate": 0.2, "free": 0,
+	} {
+		got, ok := token.CostMargin("openai", model)
+		assert.True(t, ok, model)
+		assert.Equal(t, want, got.Percentage, model)
+	}
+
+	legacy, err := ParseCostMarginConfig([]byte(`{"global": null, "OpenAI": 0.1}`))
+	require.NoError(t, err)
+	assert.Equal(t, CostMarginConfig{"global": {}, "OpenAI": {Percentage: 0.1}}, legacy)
+}
+
 func TestTokenInfo_CostMargin(t *testing.T) {
-	token := &TokenInfo{CostMarginConfigs: []CostMarginConfig{
-		{"anthropic": {FixedAmount: 0.001}},                         // key
-		{"openai": {Percentage: 0.2}},                               // team
-		{"global": {Percentage: 0.05}, "openai": {Percentage: 0.1}}, // organization
+	token := &TokenInfo{CostMarginLayers: []CostMarginLayer{
+		{Providers: CostMarginConfig{"anthropic": {FixedAmount: 0.001}}},                         // key
+		{Providers: CostMarginConfig{"openai": {Percentage: 0.2}}},                               // team
+		{Providers: CostMarginConfig{"global": {Percentage: 0.05}, "openai": {Percentage: 0.1}}}, // organization
 	}}
 
 	tests := []struct {
@@ -423,10 +453,41 @@ func TestTokenInfo_CostMargin(t *testing.T) {
 	}
 }
 
+func TestTokenInfo_CostMargin_Model(t *testing.T) {
+	token := &TokenInfo{CostMarginLayers: []CostMarginLayer{
+		{Providers: CostMarginConfig{"anthropic": {Percentage: 0.3}}}, // key
+		{ // team
+			Providers: CostMarginConfig{"global": {Percentage: 0.2}, "openai": {Percentage: 0.25}},
+			Models:    CostMarginConfig{"m1": {Percentage: 0.05}, "alias": {Percentage: 0.1}},
+		},
+	}}
+
+	tests := []struct {
+		name     string
+		provider string
+		models   []string
+		want     CostMargin
+	}{
+		{"model beats provider and global of its layer", "openai", []string{"m1"}, CostMargin{Percentage: 0.05}},
+		{"names are tried in order", "openai", []string{"alias", "m1"}, CostMargin{Percentage: 0.1}},
+		{"a later name still matches", "openai", []string{"other", "m1"}, CostMargin{Percentage: 0.05}},
+		{"no model entry uses the layer's provider", "openai", []string{"", "m2"}, CostMargin{Percentage: 0.25}},
+		{"no model entry or provider uses the layer's global", "", []string{"m2"}, CostMargin{Percentage: 0.2}},
+		{"earlier layer provider beats later layer model", "anthropic", []string{"m1"}, CostMargin{Percentage: 0.3}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := token.CostMargin(tt.provider, tt.models...)
+			assert.True(t, ok)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
 func TestTokenInfo_CostMargin_GlobalZeroOverrides(t *testing.T) {
-	token := &TokenInfo{CostMarginConfigs: []CostMarginConfig{
-		{"global": {}},
-		{"openai": {Percentage: 0.2}},
+	token := &TokenInfo{CostMarginLayers: []CostMarginLayer{
+		{Providers: CostMarginConfig{"global": {}}},
+		{Providers: CostMarginConfig{"openai": {Percentage: 0.2}}},
 	}}
 
 	got, ok := token.CostMargin("openai")

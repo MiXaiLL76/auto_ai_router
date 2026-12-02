@@ -454,6 +454,7 @@ type RequestLogContext struct {
 	CanonicalModelID   string      // Organization canonical public model after scoped admission
 	ModelID            string      // Model alias name (what client requested)
 	PublicAliasID      string      // Client-requested name when it was a public model alias (LiteLLM model_group_alias); ModelID then holds its target
+	publicAliasTarget  string      // Intermediate public alias target for model margins
 	RealModelID        string      // Real model name sent to provider (for price lookup; equals ModelID if no alias)
 	Status             string      // "success" or "failure"
 	HTTPStatus         int         // HTTP response status code

@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/mixaill76/auto_ai_router/internal/httputil"
+	"github.com/mixaill76/auto_ai_router/internal/utils"
 )
 
 const (
@@ -254,15 +255,7 @@ func loadFromHTTP(link string) ([]byte, error) {
 //
 // Versions are preserved (gpt-4-turbo stays gpt-4-turbo)
 func NormalizeModelName(fullName string) string {
-	// Trim whitespace
-	fullName = strings.TrimSpace(fullName)
-
-	// Split by '/' to extract the model name part
-	parts := strings.Split(fullName, "/")
-	modelName := parts[len(parts)-1]
-
-	// Convert to lowercase for case-insensitive matching
-	return strings.ToLower(modelName)
+	return utils.NormalizeModelName(fullName)
 }
 
 // modelNameProviderPrefixes maps well-known bare model-name prefixes to their

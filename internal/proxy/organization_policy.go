@@ -98,7 +98,7 @@ func (p *Proxy) admitOrganizationModel(
 		return nil, "", "", false
 	}
 
-	candidates := []string{resolution.PublicModelID, resolution.CanonicalModelID, resolution.ModelID}
+	candidates := modelNameCandidates(resolution.PublicModelID, resolution.CanonicalModelID, resolution.ModelID)
 	if !p.isAnyModelAllowedForToken(logCtx.TokenInfo, candidates) {
 		logCtx.Status = "failure"
 		logCtx.HTTPStatus = http.StatusForbidden
@@ -155,11 +155,7 @@ func (p *Proxy) IsOrganizationModelAllowedForToken(
 	if err != nil {
 		return false
 	}
-	return p.isAnyModelAllowedForToken(tokenInfo, []string{
-		resolution.PublicModelID,
-		resolution.CanonicalModelID,
-		resolution.ModelID,
-	})
+	return p.isAnyModelAllowedForToken(tokenInfo, modelNameCandidates(resolution.PublicModelID, resolution.CanonicalModelID, resolution.ModelID))
 }
 
 func (p *Proxy) resolveRetryBillingPrice(
@@ -186,6 +182,10 @@ func replaceModelInBodyPreserveContentType(body []byte, contentType, oldModel, n
 		return replaced
 	}
 	return body
+}
+
+func modelNameCandidates(publicModelID, canonicalModelID, modelID string) []string {
+	return []string{publicModelID, canonicalModelID, modelID}
 }
 
 func (p *Proxy) isAnyModelAllowedForToken(tokenInfo *dbmodels.TokenInfo, candidates []string) bool {

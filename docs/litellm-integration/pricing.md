@@ -321,13 +321,21 @@ The provider's own cost of the request (xAI `usage.cost_in_usd_ticks` / `cost_in
 
 ### Cost margin
 
-AIR can add a [LiteLLM-style margin](https://docs.litellm.ai/docs/proxy/provider_margins) to the calculated cost. It is off by default: enable it with `litellm_db.enable_cost_margin: true`, otherwise `cost_margin_config` is ignored and the raw cost is billed. The margin is set in `metadata.cost_margin_config`: keys are AIR credential types (`openai`, `vertex-ai`, ...) or `global`, values are a fraction (`0.10` = 10%) or `{"percentage": 0.10, "fixed_amount": 0.001}` (USD per request).
+AIR can add a [LiteLLM-style margin](https://docs.litellm.ai/docs/proxy/provider_margins) to the calculated cost. It is off by default: enable it with `litellm_db.enable_cost_margin: true`, otherwise `cost_margin_config` and `model_cost_margin_config` are ignored and the raw cost is billed. The margin is set in `metadata.cost_margin_config`: keys are AIR credential types (`openai`, `vertex-ai`, ...) or `global`, values are a fraction (`0.10` = 10%) or `{"percentage": 0.10, "fixed_amount": 0.001}` (USD per request).
 
 ```json
 {"cost_margin_config": {"global": 0.05, "openai": {"percentage": 0.1, "fixed_amount": 0.001}}}
 ```
 
-The first layer that has the provider or `global` wins; missing entities are skipped:
+A holder can set a margin for a model in `metadata.model_cost_margin_config`. Lookup tries the requested name, the public alias target or organization canonical name, the routing model ID, and the upstream model name, in that order. For each candidate, lookup ignores case and surrounding whitespace, tries the full name first, then tries the bare name without its provider prefix. When several qualified entries share a bare name, use a qualified name or configure an explicit bare-name entry.
+
+Use `cost_margin_config.global` for the default across models. A model margin must be a number or an object. Use an explicit `0` to waive the margin for a model.
+
+```json
+{"cost_margin_config": {"global": 0.20}, "model_cost_margin_config": {"gpt-4o": 0.05}}
+```
+
+Within a layer the model wins over the provider, and the provider over `global`. The first layer that has the model, the provider or `global` wins; missing entities are skipped:
 
 | Key          | Layers                           |
 | ------------ | -------------------------------- |

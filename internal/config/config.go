@@ -1724,9 +1724,10 @@ type LiteLLMDBConfig struct {
 	// as in LiteLLM.
 	BudgetResetTime time.Duration `yaml:"budget_reset_time"` // default: 00:00
 
-	// EnableCostMargin applies metadata.cost_margin_config of the key, user,
-	// team and organization on top of the calculated cost. Off by default so an
-	// existing LiteLLM DB with margins configured keeps billing the raw cost.
+	// EnableCostMargin applies metadata.cost_margin_config and
+	// metadata.model_cost_margin_config of the key, user, team and organization
+	// on top of the calculated cost. Off by default so an existing LiteLLM DB
+	// with margins configured keeps billing the raw cost.
 	EnableCostMargin bool `yaml:"enable_cost_margin"` // default: false (opt-in)
 }
 

@@ -153,8 +153,9 @@ type Config struct {
 	BudgetTimezone  *time.Location
 	BudgetResetTime time.Duration
 
-	// EnableCostMargin loads metadata.cost_margin_config into
-	// TokenInfo.CostMarginConfigs. Off by default: no margin is applied.
+	// EnableCostMargin loads metadata.cost_margin_config and
+	// metadata.model_cost_margin_config into TokenInfo.CostMarginLayers. Off by
+	// default: no margin is applied.
 	EnableCostMargin bool
 
 	// Logger
@@ -351,7 +352,7 @@ type TokenInfo struct {
 
 	// Cost margin layers in priority order: key, then team and organization
 	// (or user for a personal key) (see CostMargin)
-	CostMarginConfigs []CostMarginConfig
+	CostMarginLayers []CostMarginLayer
 }
 
 // ==================== Cost Margin ====================
@@ -363,37 +364,95 @@ type CostMargin struct {
 	FixedAmount float64 // USD added per request
 }
 
-// CostMarginConfig maps a LiteLLM provider name (or "global") to its margin.
+// CostMarginConfig maps a LiteLLM provider name (or "global") to its margin, or
+// a model name to it in model_cost_margin_config.
 type CostMarginConfig map[string]CostMargin
 
-// ParseCostMarginConfig reads a LiteLLM cost_margin_config value. Empty or null
-// input yields nil.
+// CostMarginLayer is one holder's margins: cost_margin_config by provider (or
+// "global") and model_cost_margin_config by model name, in the same format.
+type CostMarginLayer struct {
+	Providers CostMarginConfig
+	Models    CostMarginConfig
+}
+
+// ParseCostMarginConfig reads a cost_margin_config or model_cost_margin_config
+// value. Empty or null input yields nil.
 //
 // Parsing is best-effort like queries.ParseRouterSettings: the returned config
 // holds every entry that could be read, and the error lists each ignored one (a
 // malformed document, a value of the wrong type or a negative margin, which
 // LiteLLM's admin API rejects too).
 func ParseCostMarginConfig(raw []byte) (CostMarginConfig, error) {
+	return parseCostMarginConfig(raw, false)
+}
+
+// ParseModelCostMarginConfig accepts exact names and unambiguous bare names.
+func ParseModelCostMarginConfig(raw []byte) (CostMarginConfig, error) {
+	return parseCostMarginConfig(raw, true)
+}
+
+func parseCostMarginConfig(raw []byte, byModel bool) (CostMarginConfig, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil, nil
 	}
 
 	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil, fmt.Errorf("parse cost_margin_config: %w", err)
+		return nil, fmt.Errorf("parse margin config: %w", err)
 	}
 
 	cfg := make(CostMarginConfig, len(doc))
 	var errs []error
-	for provider, value := range doc {
+	seen := make(map[string]bool)
+	for _, name := range slices.Sorted(maps.Keys(doc)) {
+		value := doc[name]
+		key := name
+		if byModel {
+			key = strings.ToLower(strings.TrimSpace(name))
+			if key == "" || key == "global" || string(value) == "null" {
+				errs = append(errs, fmt.Errorf("ignoring [%q]: expected a model name and a non-null margin", name))
+				continue
+			}
+			if seen[key] {
+				delete(cfg, key)
+				errs = append(errs, fmt.Errorf("ignoring duplicate model margin for %q", key))
+				continue
+			}
+			seen[key] = true
+		}
 		margin, err := parseCostMargin(value)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("ignoring cost_margin_config[%q]: %w", provider, err))
+			errs = append(errs, fmt.Errorf("ignoring [%q]: %w", name, err))
 			continue
 		}
-		cfg[provider] = margin
+		cfg[key] = margin
+	}
+	if byModel {
+		errs = append(errs, addBareModelMargins(cfg, seen)...)
 	}
 	return cfg, errors.Join(errs...)
+}
+
+// Exact entries keep priority. Only a single qualified entry may supply a bare fallback.
+func addBareModelMargins(cfg CostMarginConfig, explicit map[string]bool) []error {
+	fallbacks := make(CostMarginConfig)
+	ambiguous := make(map[string]bool)
+	var errs []error
+	for _, key := range slices.Sorted(maps.Keys(cfg)) {
+		bare := utils.NormalizeModelName(key)
+		if bare == "" || bare == "global" || explicit[bare] || ambiguous[bare] {
+			continue
+		}
+		if _, exists := fallbacks[bare]; exists {
+			delete(fallbacks, bare)
+			ambiguous[bare] = true
+			errs = append(errs, fmt.Errorf("ambiguous bare model name %q; use a qualified name", bare))
+			continue
+		}
+		fallbacks[bare] = cfg[key]
+	}
+	maps.Copy(cfg, fallbacks)
+	return errs
 }
 
 // parseCostMargin reads a cost_margin_config value: a percentage or
@@ -416,18 +475,30 @@ func parseCostMargin(value json.RawMessage) (CostMargin, error) {
 	return margin, nil
 }
 
-// CostMargin resolves the margin for a provider (AIR credential type). The
-// first layer that has either the provider or "global" wins, so {"global": 0}
-// on a key switches off a team or organization margin.
-func (t *TokenInfo) CostMargin(provider string) (CostMargin, bool) {
+// CostMargin resolves the margin for a request on a provider (AIR credential
+// type) to a model known by models, most specific name first. The first layer
+// that has one of the models, the provider or "global" wins, in that order
+// within the layer, so {"global": 0} on a key switches off a team or
+// organization margin.
+func (t *TokenInfo) CostMargin(provider string, models ...string) (CostMargin, bool) {
 	if t == nil {
 		return CostMargin{}, false
 	}
-	for _, cfg := range t.CostMarginConfigs {
-		if margin, ok := cfg[provider]; ok && provider != "" {
+	for _, layer := range t.CostMarginLayers {
+		if len(layer.Models) != 0 {
+			for _, model := range models {
+				if margin, ok := layer.Models[strings.ToLower(strings.TrimSpace(model))]; ok {
+					return margin, true
+				}
+				if margin, ok := layer.Models[utils.NormalizeModelName(model)]; ok {
+					return margin, true
+				}
+			}
+		}
+		if margin, ok := layer.Providers[provider]; ok && provider != "" {
 			return margin, true
 		}
-		if margin, ok := cfg["global"]; ok {
+		if margin, ok := layer.Providers["global"]; ok {
 			return margin, true
 		}
 	}
@@ -517,10 +588,10 @@ func (t *TokenInfo) Clone() *TokenInfo {
 	if t.OrganizationMetadata != nil {
 		clone.OrganizationMetadata = cloneMetadataValue(t.OrganizationMetadata).(map[string]interface{})
 	}
-	if t.CostMarginConfigs != nil {
-		clone.CostMarginConfigs = make([]CostMarginConfig, len(t.CostMarginConfigs))
-		for i, cfg := range t.CostMarginConfigs {
-			clone.CostMarginConfigs[i] = maps.Clone(cfg)
+	if t.CostMarginLayers != nil {
+		clone.CostMarginLayers = make([]CostMarginLayer, len(t.CostMarginLayers))
+		for i, layer := range t.CostMarginLayers {
+			clone.CostMarginLayers[i] = CostMarginLayer{Providers: maps.Clone(layer.Providers), Models: maps.Clone(layer.Models)}
 		}
 	}
 
