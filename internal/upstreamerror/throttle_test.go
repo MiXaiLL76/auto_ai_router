@@ -223,6 +223,72 @@ func TestClassifyThrottle(t *testing.T) {
 			want: ThrottleKindDailyQuota,
 		},
 		{
+			// A body may carry only the code and no message at all. The
+			// separators are folded to spaces, so the generic "rate limit"
+			// wording still matches instead of leaving the body unknown.
+			name: "code only, rate_limit_exceeded without a message",
+			body: `{"error":{"code":"rate_limit_exceeded"}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			name: "type only, rate_limit_error without a message",
+			body: `{"error":{"type":"rate_limit_error"}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			// A spending cap is terminal even when the body also states a
+			// short retry delay: a 30-second ban would only delay the human
+			// action the cap needs, so billing is checked before the delay.
+			name: "monthly cap that also states a retry delay in seconds",
+			body: `{"error":{"message":"Monthly spending cap reached. Please retry in 30s."}}`,
+			want: ThrottleKindBillingCap,
+		},
+		{
+			name: "out of credits that also states a retry delay in seconds",
+			body: `{"error":{"message":"You are out of credits. Retry in 30 seconds."}}`,
+			want: ThrottleKindBillingCap,
+		},
+		{
+			// IBM watsonx states the token quota as a code. It is an
+			// exhausted account/project quota, not a per-minute window.
+			name: "watsonx token_quota_reached, code only",
+			body: `{"errors":[{"code":"token_quota_reached"}]}`,
+			want: ThrottleKindQuotaAllocation,
+		},
+		{
+			name: "watsonx token quota reached with a message",
+			body: `{"error":{"code":"token_quota_reached","message":"Token quota for the account or project has been reached"}}`,
+			want: ThrottleKindQuotaAllocation,
+		},
+		{
+			// Gemini's RetryInfo may state the delay in minutes. It is the
+			// same window as seconds, so the matcher converts rather than
+			// reading "2m" as unknown.
+			name: "retry delay in minutes, RetryInfo field",
+			body: `{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"2m"}]}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			name: "retry delay in minutes, spelled out",
+			body: `{"error":{"message":"Rate limit exceeded. Please retry in 2 minutes."}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			// The ambiguous "exceeded your current quota" sentence alone is
+			// not terminal when a short delay says the window clears: Gemini
+			// uses the same sentence for its per-minute quota.
+			name: "ambiguous quota wording with a short retry delay",
+			body: `{"error":{"message":"You exceeded your current quota. Please retry in 34s."}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			// The same sentence with no delay and no per-minute marker is
+			// OpenAI's out-of-credits body: a human has to pay.
+			name: "ambiguous quota wording with no delay",
+			body: `{"error":{"message":"You exceeded your current quota, please check your plan and billing details."}}`,
+			want: ThrottleKindBillingCap,
+		},
+		{
 			name: "empty body",
 			body: ``,
 			want: ThrottleKindUnknown,
