@@ -368,6 +368,26 @@ func ClassifyProviderErrorInfo(info ProviderErrorInfo) int {
 		return http.StatusBadRequest
 	}
 
+	// A failure the request itself causes -- its input is too long for the
+	// model, its tool schema is malformed, its tool-call protocol is broken --
+	// is a 400, and every credential would answer it identically.
+	//
+	// This is checked HERE, on the same signals the rich classifier reads, so
+	// the two paths agree: a terminal SSE event reaches this function (see
+	// statusCodeFromProviderStreamError), and before this check the same
+	// context_length_exceeded was a 400 as an HTTP body and a 502 mid-stream.
+	// Production carried 119 such events in 10 days, plus 48 malformed-schema
+	// and 60 tool-protocol ones.
+	//
+	// It is checked AFTER the rules and the content-policy pass, so a rule the
+	// operator wrote still wins, and it is guarded by hasRequestSideSignal: a
+	// provider message that also reports a rate limit or a timeout is the
+	// account's momentary state, not a fault of the request, and must stay
+	// retryable.
+	if !hasRequestSideSignal(info.Signals) && isRequestSideFailure(info.Signals) {
+		return http.StatusBadRequest
+	}
+
 	// A provider that states the failure's status in its own message is
 	// taken at its word: Alibaba's DashScope writes "<400>
 	// InternalError.Algo.X: <explanation>", and the status in that prefix
@@ -455,6 +475,56 @@ func hasRequestSideSignal(signals []string) bool {
 		if strings.Contains(signal, "rate limit") || strings.Contains(signal, "too many requests") ||
 			strings.Contains(signal, "timeout") || strings.Contains(signal, "timed out") {
 			return true
+		}
+	}
+	return false
+}
+
+// requestSideFailureSignals are the provider wordings that fault the REQUEST
+// itself -- and only those: a failure that every credential would answer
+// identically, so it is a 400 and not worth replaying.
+//
+// The list is deliberately short and specific. It is NOT the rich
+// classifier's keyword bucket: that one matches ordinary prose ("must be",
+// "should be", "does not support") and answers 400 for a body that is already
+// known to be a 400. Applied to a status-less stream event, the same words
+// would relabel a retryable overload ("this should be retried after a short
+// delay") or a rate limit ("this request must be retried") as a permanent
+// request fault. Only a phrase that cannot describe momentary account state is
+// here.
+var requestSideFailureSignals = []string{
+	// The input does not fit the model's window. Deterministic per model, and
+	// no credential serves a longer one.
+	"context length",
+	"context window",
+	"context limit",
+	"input too long",
+	"prompt too long",
+	"prompt is too long",
+	"maximum context",
+	"reduce the length of the messages",
+	// The client's own tool/response schema is malformed.
+	"invalid json schema",
+	"is not of type",
+	"did not specify the schema type",
+	"schema must have type",
+	"field predicate failed",
+	// The tool-call protocol in the conversation is broken.
+	"no tool call found",
+	"no tool output found",
+	"tool_use",
+	"tool_result",
+}
+
+// isRequestSideFailure reports whether a signal list names a failure the
+// request itself causes. See requestSideFailureSignals for what belongs here.
+func isRequestSideFailure(signals []string) bool {
+	for _, signal := range signals {
+		signal = normalizeKeywordSignal(signal)
+		for _, needle := range requestSideFailureSignals {
+			if strings.Contains(signal, needle) {
+				return true
+			}
 		}
 	}
 	return false
