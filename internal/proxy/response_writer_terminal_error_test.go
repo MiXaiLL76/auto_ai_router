@@ -266,6 +266,25 @@ func TestStatusCodeFromProviderBodyError(t *testing.T) {
 			body:       `{"error":{"code":"invalid_request_error","message":"invalid parameter"}}`,
 			wantOK:     false,
 		},
+		{
+			// Real body from r_inference.cheap_global: the provider answers a
+			// content-policy refusal with 403 instead of 400. The request is
+			// at fault, not the credential, so this must remap to 400 the
+			// same way a 429 hidden under another status does -- otherwise
+			// fail2ban sees a steady stream of "this credential is broken"
+			// from a healthy credential refusing other callers' prompts.
+			name:       "content policy refusal remapped from 403 to 400",
+			statusCode: http.StatusForbidden,
+			body:       `{"error":{"code":"session_blocked_by_cyber_policy","message":"This session is blocked by content policy","type":"permission_error"}}`,
+			wantStatus: http.StatusBadRequest,
+			wantOK:     true,
+		},
+		{
+			name:       "content policy refusal already 400 not re-flagged",
+			statusCode: http.StatusBadRequest,
+			body:       `{"error":{"code":"session_blocked_by_cyber_policy","message":"This session is blocked by content policy","type":"permission_error"}}`,
+			wantOK:     false,
+		},
 	}
 
 	for _, tt := range tests {

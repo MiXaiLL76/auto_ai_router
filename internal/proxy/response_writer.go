@@ -135,7 +135,18 @@ func statusCodeFromProviderBodyError(statusCode int, body []byte) (int, bool) {
 			return 0, false
 		}
 		mappedStatus := upstreamerror.ClassifyProviderErrorInfo(info)
-		if mappedStatus == http.StatusTooManyRequests && statusCode != http.StatusTooManyRequests {
+		switch {
+		case mappedStatus == http.StatusTooManyRequests && statusCode != http.StatusTooManyRequests:
+			return mappedStatus, true
+		case mappedStatus == http.StatusBadRequest && statusCode != http.StatusBadRequest:
+			// A content-policy refusal (ClassifyProviderErrorInfo's
+			// HasContentPolicySignal pass) or another request-side failure
+			// describes the request, not the credential or the connection:
+			// every credential refuses the identical content/input the same
+			// way. Left at the provider's own 403/5xx, it both mislabels the
+			// cause to the client and feeds fail2ban a code that reads as
+			// "this credential is broken" -- banning a healthy credential on
+			// a steady trickle of other callers' rejected prompts.
 			return mappedStatus, true
 		}
 	}
