@@ -153,6 +153,30 @@ type ModelRPMConfig struct {
 	Weight     int    `yaml:"weight"`               // Weighted round-robin weight (0 = use credential default / 1)
 	Credential string `yaml:"credential,omitempty"` // If set, model is only available for this credential
 
+	// ResponseHeaderTimeout overrides, for this model only, both the serving
+	// credential's response_header_timeout and the server-level default. The
+	// resolution order is model -> credential -> server. Unset (0) inherits
+	// the credential's own value (which in turn inherits the server default);
+	// a negative duration, e.g. -1s, opts this model out even when the
+	// credential or the server default is positive. Accepts a Go duration
+	// ("2.5s", "900ms") or a bare number of seconds ("2.5", "8") -- fractional
+	// values are supported on purpose: 2.5s is a meaningful budget for a
+	// provider whose headers arrive only with the first token.
+	//
+	// Like the credential-level field it only applies to attempts actually
+	// sent upstream with "stream": true (see Proxy.attemptClient).
+	ResponseHeaderTimeout time.Duration `yaml:"response_header_timeout,omitempty"`
+
+	// AttemptTimeoutBan overrides how long the serving credential is banned
+	// for this model after a response_header_timeout miss (the attempt never
+	// got response headers within the budget). Zero/omitted inherits the
+	// credential's own value and then the built-in 30s default. A positive
+	// value replaces that ban duration; a negative value (e.g. -1s) disables
+	// the ban for this model -- the attempt is still retried on the next
+	// credential, but this one stays in rotation. Accepts a Go duration
+	// ("90s", "1.5m") or a bare number of seconds ("45").
+	AttemptTimeoutBan time.Duration `yaml:"attempt_timeout_ban,omitempty"`
+
 	// PassthroughResponses controls whether Responses API requests for this model
 	// are forwarded as-is to the provider's native /v1/responses endpoint instead
 	// of being converted to Chat Completions format.
@@ -215,19 +239,21 @@ type ModelRPMConfig struct {
 // UnmarshalYAML implements custom unmarshaling for ModelRPMConfig with env variable support.
 func (m *ModelRPMConfig) UnmarshalYAML(value *yaml.Node) error {
 	type tempConfig struct {
-		Name                 string              `yaml:"name"`
-		Model                string              `yaml:"model,omitempty"`
-		RPM                  string              `yaml:"rpm"`
-		TPM                  string              `yaml:"tpm"`
-		Weight               string              `yaml:"weight"`
-		Credential           string              `yaml:"credential,omitempty"`
-		PassthroughResponses string              `yaml:"passthrough_responses,omitempty"`
-		WebSocketResponses   string              `yaml:"websocket_responses,omitempty"`
-		PassthroughMessages  string              `yaml:"passthrough_messages,omitempty"`
-		ResponsesOnly        string              `yaml:"responses_only,omitempty"`
-		ReasoningEffortMap   *ReasoningEffortMap `yaml:"reasoning_effort_map,omitempty"`
-		SupportsVision       string              `yaml:"supports_vision,omitempty"`
-		LoopGate             *LoopGateOverride   `yaml:"loop_gate,omitempty"`
+		Name                  string              `yaml:"name"`
+		Model                 string              `yaml:"model,omitempty"`
+		RPM                   string              `yaml:"rpm"`
+		TPM                   string              `yaml:"tpm"`
+		Weight                string              `yaml:"weight"`
+		Credential            string              `yaml:"credential,omitempty"`
+		ResponseHeaderTimeout string              `yaml:"response_header_timeout,omitempty"`
+		AttemptTimeoutBan     string              `yaml:"attempt_timeout_ban,omitempty"`
+		PassthroughResponses  string              `yaml:"passthrough_responses,omitempty"`
+		WebSocketResponses    string              `yaml:"websocket_responses,omitempty"`
+		PassthroughMessages   string              `yaml:"passthrough_messages,omitempty"`
+		ResponsesOnly         string              `yaml:"responses_only,omitempty"`
+		ReasoningEffortMap    *ReasoningEffortMap `yaml:"reasoning_effort_map,omitempty"`
+		SupportsVision        string              `yaml:"supports_vision,omitempty"`
+		LoopGate              *LoopGateOverride   `yaml:"loop_gate,omitempty"`
 	}
 
 	var temp tempConfig
@@ -258,6 +284,12 @@ func (m *ModelRPMConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if m.Weight, err = parseField(temp.Weight, 0, strconv.Atoi, "weight for model '"+m.Name+"'"); err != nil {
+		return err
+	}
+	if m.ResponseHeaderTimeout, err = parseField(temp.ResponseHeaderTimeout, 0, parseDurationOrSeconds, "response_header_timeout for model '"+m.Name+"'"); err != nil {
+		return err
+	}
+	if m.AttemptTimeoutBan, err = parseField(temp.AttemptTimeoutBan, 0, parseDurationOrSeconds, "attempt_timeout_ban for model '"+m.Name+"'"); err != nil {
 		return err
 	}
 
@@ -880,7 +912,7 @@ type ServerConfig struct {
 	MaxIdleConns               int                   `yaml:"max_idle_conns"`
 	MaxIdleConnsPerHost        int                   `yaml:"max_idle_conns_per_host"`
 	IdleConnTimeout            time.Duration         `yaml:"idle_conn_timeout"`
-	ResponseHeaderTimeout      time.Duration         `yaml:"response_header_timeout"`           // Max time to wait for a provider's response headers on one upstream attempt, not counting body/stream read. Only enforced for attempts actually sent upstream with "stream": true (see Proxy.streamingClient) — a credential that misses this is retried with the next one and, when external ban decisions aren't wired, banned for this model for 30s. Opt-in: unset (default 0) falls back to request_timeout, i.e. no behavior change — a short value (e.g. 4s) is only safe to pick with enough fallback credentials per model that one false-positive retry doesn't surface as an error. A negative duration, e.g. -1s, is the same as unset but explicit.
+	ResponseHeaderTimeout      time.Duration         `yaml:"response_header_timeout"`           // Max time to wait for a provider's response headers on one upstream attempt, not counting body/stream read. Only enforced for attempts actually sent upstream with "stream": true (see Proxy.streamingClient) — a credential that misses this is retried with the next one and, when external ban decisions aren't wired, banned for this model for 30s. Opt-in: unset (default 0) falls back to request_timeout, i.e. no behavior change — a short value (e.g. 4s) is only safe to pick with enough fallback credentials per model that one false-positive retry doesn't surface as an error. A negative duration, e.g. -1s, is the same as unset but explicit. Accepts a Go duration ("2.5s") or a bare number of seconds ("2.5").
 	HTTP2IdlePingTimeout       time.Duration         `yaml:"http2_idle_ping_timeout"`           // How long a provider HTTP/2 connection may go without any frame before a liveness PING is sent (default: 15s; a negative duration, e.g. -1s, disables the check — either this or http2_ping_timeout alone turns it off)
 	HTTP2PingTimeout           time.Duration         `yaml:"http2_ping_timeout"`                // How long to wait for a liveness PING to be acked before closing the connection (default: 10s; a negative duration, e.g. -1s, disables the check — same as http2_idle_ping_timeout, either field alone turns it off)
 	MaxConnectionLifetime      time.Duration         `yaml:"max_connection_lifetime"`           // How long a provider connection takes new requests; it closes once its last request ends (default: 0, reused for as long as requests come)
@@ -1091,7 +1123,7 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 	if s.IdleConnTimeout, err = parseField(temp.IdleConnTimeout, 120*time.Second, time.ParseDuration, "idle_conn_timeout"); err != nil {
 		return err
 	}
-	if s.ResponseHeaderTimeout, err = parseField(temp.ResponseHeaderTimeout, 0, time.ParseDuration, "response_header_timeout"); err != nil {
+	if s.ResponseHeaderTimeout, err = parseField(temp.ResponseHeaderTimeout, 0, parseDurationOrSeconds, "response_header_timeout"); err != nil {
 		return err
 	}
 	if s.HTTP2IdlePingTimeout, err = parseField(temp.HTTP2IdlePingTimeout, 15*time.Second, time.ParseDuration, "http2_idle_ping_timeout"); err != nil {
@@ -1240,8 +1272,19 @@ type CredentialConfig struct {
 	// no one value safe for all of them (see the 2026-11-06 gpt-6-luna
 	// incident, caused by exactly that). A negative duration, e.g. -1s,
 	// explicitly opts this credential out even if the server-level default
-	// is ever turned on fleet-wide.
+	// is ever turned on fleet-wide. Accepts a Go duration ("2.5s") or a bare
+	// number of seconds ("2.5"); a model entry can override it per model
+	// (see ModelRPMConfig.ResponseHeaderTimeout).
 	ResponseHeaderTimeout time.Duration `yaml:"response_header_timeout,omitempty"`
+
+	// AttemptTimeoutBan overrides the built-in 30s ban applied to this
+	// credential for the model that just missed its response_header_timeout.
+	// Unset (0) keeps the 30s default; a positive value replaces it, and a
+	// negative value (e.g. -1s) disables the ban for this credential (the
+	// attempt is still retried on the next credential). A model entry can
+	// override it per model. Accepts a Go duration ("90s") or a bare number
+	// of seconds ("45").
+	AttemptTimeoutBan time.Duration `yaml:"attempt_timeout_ban,omitempty"`
 
 	ReasoningOnly           bool              `yaml:"reasoning_only,omitempty"`
 	Scopes                  []string          `yaml:"scopes,omitempty"`
@@ -1409,6 +1452,7 @@ func (c *CredentialConfig) UnmarshalYAML(value *yaml.Node) error {
 		DeepSeekTools         string           `yaml:"deepseek_tools,omitempty"`
 		MoonshotTools         string           `yaml:"moonshot_tools,omitempty"`
 		ResponseHeaderTimeout string           `yaml:"response_header_timeout,omitempty"`
+		AttemptTimeoutBan     string           `yaml:"attempt_timeout_ban,omitempty"`
 		Scopes                []string         `yaml:"scopes,omitempty"`
 		DeniedScopes          []string         `yaml:"denied_scopes,omitempty"`
 		ForbiddenScopes       []string         `yaml:"forbidden_scopes,omitempty"`
@@ -1479,7 +1523,10 @@ func (c *CredentialConfig) UnmarshalYAML(value *yaml.Node) error {
 	if c.DeepSeekTools, err = parseField(temp.DeepSeekTools, false, strconv.ParseBool, "deepseek_tools for credential '"+c.Name+"'"); err != nil {
 		return err
 	}
-	if c.ResponseHeaderTimeout, err = parseField(temp.ResponseHeaderTimeout, 0, time.ParseDuration, "response_header_timeout for credential '"+c.Name+"'"); err != nil {
+	if c.ResponseHeaderTimeout, err = parseField(temp.ResponseHeaderTimeout, 0, parseDurationOrSeconds, "response_header_timeout for credential '"+c.Name+"'"); err != nil {
+		return err
+	}
+	if c.AttemptTimeoutBan, err = parseField(temp.AttemptTimeoutBan, 0, parseDurationOrSeconds, "attempt_timeout_ban for credential '"+c.Name+"'"); err != nil {
 		return err
 	}
 	if c.SystemOne, err = parseField(temp.SystemOne, false, strconv.ParseBool, "system_one for credential '"+c.Name+"'"); err != nil {

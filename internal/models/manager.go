@@ -483,6 +483,8 @@ type Manager struct {
 	modelDefaultParams              map[string]map[string]map[string]any             // credential -> alias -> request-body defaults (DB-sourced vLLM deployments only)
 	modelReasoningEffortMaps        map[string]map[string]*config.ReasoningEffortMap // alias -> credential ("" = every credential) -> reasoning_effort_map from config.yaml
 	modelLoopGates                  map[string]map[string]*config.LoopGateOverride   // alias -> credential ("" = every credential) -> loop_gate from config.yaml
+	modelResponseHeaderTimeouts     map[string]map[string]time.Duration              // alias -> credential ("" = every credential) -> response_header_timeout from config.yaml
+	modelAttemptTimeoutBans         map[string]map[string]time.Duration              // alias -> credential ("" = every credential) -> attempt_timeout_ban from config.yaml
 	staticVisionSupport             map[string]bool                                  // model name -> supports_vision from config.yaml
 	modelVisionSupport              map[string]bool                                  // model name -> effective supports_vision (static + DB model_info)
 	credentialMappingsReady         bool                                             // true after static/DB credential mappings have been initialized
@@ -519,6 +521,8 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 		modelDefaultParams:              make(map[string]map[string]map[string]any),
 		modelReasoningEffortMaps:        make(map[string]map[string]*config.ReasoningEffortMap),
 		modelLoopGates:                  make(map[string]map[string]*config.LoopGateOverride),
+		modelResponseHeaderTimeouts:     make(map[string]map[string]time.Duration),
+		modelAttemptTimeoutBans:         make(map[string]map[string]time.Duration),
 		staticVisionSupport:             collectVisionSupport(staticModels),
 		modelWebSocketResponses:         make(map[string]bool),
 		modelPassthroughResponses:       make(map[string]*bool),
@@ -582,6 +586,18 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 					m.modelLoopGates[staticModel.Name] = make(map[string]*config.LoopGateOverride)
 				}
 				m.modelLoopGates[staticModel.Name][staticModel.Credential] = staticModel.LoopGate
+			}
+			if staticModel.ResponseHeaderTimeout != 0 {
+				if m.modelResponseHeaderTimeouts[staticModel.Name] == nil {
+					m.modelResponseHeaderTimeouts[staticModel.Name] = make(map[string]time.Duration)
+				}
+				m.modelResponseHeaderTimeouts[staticModel.Name][staticModel.Credential] = staticModel.ResponseHeaderTimeout
+			}
+			if staticModel.AttemptTimeoutBan != 0 {
+				if m.modelAttemptTimeoutBans[staticModel.Name] == nil {
+					m.modelAttemptTimeoutBans[staticModel.Name] = make(map[string]time.Duration)
+				}
+				m.modelAttemptTimeoutBans[staticModel.Name][staticModel.Credential] = staticModel.AttemptTimeoutBan
 			}
 			// Register explicit passthrough_responses override if set
 			if staticModel.PassthroughResponses != nil {
@@ -740,6 +756,38 @@ func (m *Manager) GetLoopGateOverride(alias, credential string) *config.LoopGate
 	byCred := m.modelLoopGates[alias]
 	if o, ok := byCred[credential]; ok {
 		return o
+	}
+	return byCred[""]
+}
+
+// GetResponseHeaderTimeout returns the per-model response_header_timeout
+// configured for a model alias served by a credential: the entry bound to that
+// credential, else the entry without a credential. Zero means the model has no
+// override of its own and the caller falls through to the credential's value
+// and then the server-level default. A negative value is a real override: it
+// opts this model out even when the credential/server default is positive.
+func (m *Manager) GetResponseHeaderTimeout(alias, credential string) time.Duration {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	byCred := m.modelResponseHeaderTimeouts[alias]
+	if d, ok := byCred[credential]; ok {
+		return d
+	}
+	return byCred[""]
+}
+
+// GetAttemptTimeoutBan returns the per-model ban duration applied after an
+// attempt-timeout miss (response_header_timeout fired) on a model alias served
+// by a credential: the entry bound to that credential, else the entry without a
+// credential. Zero means the model has no override and the caller falls through
+// to the credential's value and then the built-in default. A negative value is
+// a real override: it disables the ban for this model.
+func (m *Manager) GetAttemptTimeoutBan(alias, credential string) time.Duration {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	byCred := m.modelAttemptTimeoutBans[alias]
+	if d, ok := byCred[credential]; ok {
+		return d
 	}
 	return byCred[""]
 }

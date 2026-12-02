@@ -66,6 +66,22 @@ func parseField[T any](tempValue string, defaultValue T, parser parseFunc[T], fi
 	return parsed, nil
 }
 
+// parseDurationOrSeconds parses a timeout value written either as a Go
+// duration ("2.5s", "900ms", "-1s") or as a bare number of seconds ("2.5",
+// "8"). Fractional values are the reason this is not just time.ParseDuration:
+// a budget like 2.5s sits exactly where operators want it, and writing "2.5"
+// should mean the same thing as "2.5s".
+func parseDurationOrSeconds(value string) (time.Duration, error) {
+	if d, err := time.ParseDuration(value); err == nil {
+		return d, nil
+	}
+	seconds, err := strconv.ParseFloat(value, 64)
+	if err != nil {
+		return 0, fmt.Errorf("expected a duration such as 2.5s or 900ms, or a number of seconds such as 2.5: %q", value)
+	}
+	return time.Duration(seconds * float64(time.Second)), nil
+}
+
 // parseTimeOfDay parses a 24-hour "HH:MM" or "HH:MM:SS" time of day into
 // the time since midnight, the formats LiteLLM's parse_budget_reset_time
 // accepts.

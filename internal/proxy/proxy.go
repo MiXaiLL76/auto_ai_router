@@ -60,12 +60,13 @@ import (
 // Can be overridden via Config.ResponseBodyMultiplier.
 const DefaultResponseBodyMultiplier = 10
 
-// timeoutAttemptBanDuration is how long a credential is banned (for the model
-// that just missed ResponseHeaderTimeout on a real streaming attempt) after
-// one attempt never got a response at all. Short on purpose: this steers the
-// *next* few requests away from a credential that's currently dead/
-// unreachable, not a punishment on the scale of a real provider error
-// (429/5xx) — see fail2ban's own thresholds for those.
+// timeoutAttemptBanDuration is the default for how long a credential is banned
+// (for the model that just missed ResponseHeaderTimeout on a real streaming
+// attempt) after one attempt never got a response at all. Short on purpose:
+// this steers the *next* few requests away from a credential that's currently
+// dead/unreachable, not a punishment on the scale of a real provider error
+// (429/5xx) — see fail2ban's own thresholds for those. A model or credential
+// can override it with attempt_timeout_ban (a negative value disables the ban).
 //
 // Also used as the retryAfterSeconds hint sent to the health worker via
 // reportHealth — when ban decisions are external (banDecisionsExternal),
@@ -1089,40 +1090,79 @@ func New(cfg *Config) *Proxy {
 }
 
 // effectiveResponseHeaderTimeout resolves the ResponseHeaderTimeout budget
-// that applies to cred: its own override (config.CredentialConfig.
-// ResponseHeaderTimeout), if that is anything other than zero, otherwise the
-// server-level default (server.response_header_timeout). The two zero-ish
-// inputs are never conflated: a cred left unset (0) always inherits the
-// server default, including a positive one, while a cred explicitly set
-// negative always disables the budget for itself, including when the server
-// default is positive. See attemptClient for the one place this distinction
-// stops mattering.
-func (p *Proxy) effectiveResponseHeaderTimeout(cred *config.CredentialConfig) time.Duration {
+// that applies to a model served by cred. The chain is model -> credential ->
+// server:
+//
+//   - a per-model override (config.ModelRPMConfig.ResponseHeaderTimeout, looked
+//     up through the model manager for the alias + credential pair) wins when
+//     it is anything other than zero;
+//   - otherwise the credential's own override
+//     (config.CredentialConfig.ResponseHeaderTimeout), if that is anything
+//     other than zero;
+//   - otherwise the server-level default (server.response_header_timeout).
+//
+// The zero-ish inputs are never conflated: an unset (0) level always inherits
+// the next one, including a positive server default, while an explicitly
+// negative level opts that model/credential out even when the level above it
+// is positive. See attemptClient for the one place this distinction stops
+// mattering.
+func (p *Proxy) effectiveResponseHeaderTimeout(cred *config.CredentialConfig, modelID string) time.Duration {
+	if p.modelManager != nil && modelID != "" {
+		credName := ""
+		if cred != nil {
+			credName = cred.Name
+		}
+		if timeout := p.modelManager.GetResponseHeaderTimeout(modelID, credName); timeout != 0 {
+			return timeout
+		}
+	}
 	if cred != nil && cred.ResponseHeaderTimeout != 0 {
 		return cred.ResponseHeaderTimeout
 	}
 	return p.globalResponseHeaderTimeout
 }
 
-// attemptClient returns the *http.Client to send cred's attempt on, and
-// whether the attempt-timeout ban applies to it. useFastHeaderClient must
+// effectiveAttemptTimeoutBan resolves how long the credential is banned for a
+// model after an attempt-timeout miss (see timeoutAttemptBanDuration). The chain
+// is the same as effectiveResponseHeaderTimeout: model -> credential -> built-in
+// 30s default. Zero at either level inherits the next; a negative value at
+// either level disables the ban (the attempt is still retried on the next
+// credential), which is why the caller must treat <= 0 as "do not ban".
+func (p *Proxy) effectiveAttemptTimeoutBan(cred *config.CredentialConfig, modelID string) time.Duration {
+	if p.modelManager != nil && modelID != "" {
+		credName := ""
+		if cred != nil {
+			credName = cred.Name
+		}
+		if ban := p.modelManager.GetAttemptTimeoutBan(modelID, credName); ban != 0 {
+			return ban
+		}
+	}
+	if cred != nil && cred.AttemptTimeoutBan != 0 {
+		return cred.AttemptTimeoutBan
+	}
+	return timeoutAttemptBanDuration
+}
+
+// attemptClient returns the *http.Client to send cred's attempt of modelID on,
+// and whether the attempt-timeout ban applies to it. useFastHeaderClient must
 // already reflect that this specific attempt is sent upstream with
-// "stream": true (see its own doc comment at the call site) -- a credential
-// whose own override or the server default is positive still gets the plain
-// client when that is not the case (image generation, embeddings,
+// "stream": true (see its own doc comment at the call site) -- a model or
+// credential whose override (or the server default) is positive still gets
+// the plain client when that is not the case (image generation, embeddings,
 // non-streaming Responses API: see the client field's doc comment for why).
-func (p *Proxy) attemptClient(cred *config.CredentialConfig, useFastHeaderClient bool) (client *http.Client, timeoutEnabled bool) {
+func (p *Proxy) attemptClient(cred *config.CredentialConfig, modelID string, useFastHeaderClient bool) (client *http.Client, timeoutEnabled bool) {
 	if !useFastHeaderClient {
 		return p.client, false
 	}
-	timeout := p.effectiveResponseHeaderTimeout(cred)
+	timeout := p.effectiveResponseHeaderTimeout(cred, modelID)
 	if timeout <= 0 {
-		// <= 0 collapses two different sources back into one outcome: cred
-		// never had a budget to begin with (its own override and the server
-		// default both zero), or cred explicitly opted out of a positive
-		// server default (a negative override). effectiveResponseHeaderTimeout
-		// tells those apart; past this point there is nothing left to tell
-		// apart -- neither case has a budget to enforce or a ban to apply.
+		// <= 0 collapses two different sources back into one outcome: the
+		// model/credential never had a budget to begin with (every level is
+		// zero), or an explicitly negative level opted out of a positive one
+		// above it. effectiveResponseHeaderTimeout tells those apart; past
+		// this point there is nothing left to tell apart -- neither case has a
+		// budget to enforce or a ban to apply.
 		return p.client, false
 	}
 	if v, ok := p.streamingClients.Load(timeout); ok {
@@ -2113,7 +2153,7 @@ func (p *Proxy) sendToCredential(
 	// ResponseHeaderTimeout's own doc comments for why (a 20-30x spread in
 	// normal time-to-first-token between credentials is common here, so one
 	// value is never safe for all of them at once).
-	sendClient, responseHeaderTimeoutEnabled := p.attemptClient(cred, useFastHeaderClient)
+	sendClient, responseHeaderTimeoutEnabled := p.attemptClient(cred, modelID, useFastHeaderClient)
 	if fanOut := embeddingFanOutBodies(conv); len(fanOut) > 1 {
 		// Vertex AI embedContent takes one content per call: one call per
 		// input, each within cred's rate limits, answered as a single
@@ -2199,11 +2239,22 @@ func (p *Proxy) sendToCredential(
 				// way, so the health worker learns about this outcome
 				// regardless (its own error_code_rules decide whether/how
 				// long to ban on it).
-				if !p.banDecisionsExternal {
-					p.balancer.BanUntil(cred.Name, modelID, statusCode,
-						time.Now().Add(timeoutAttemptBanDuration), "attempt_timeout")
+				// The duration is per model/credential: attempt_timeout_ban
+				// lets an operator ban a slow model's credential longer (or
+				// shorter) than the 30s default, and a negative value keeps it
+				// in rotation entirely. With external ban decisions the same
+				// value only travels as the retry-after hint; the health
+				// worker's rules remain authoritative.
+				banDuration := p.effectiveAttemptTimeoutBan(cred, modelID)
+				if banDuration > 0 {
+					if !p.banDecisionsExternal {
+						p.balancer.BanUntil(cred.Name, modelID, statusCode,
+							time.Now().Add(banDuration), "attempt_timeout")
+					}
+					// Round up: retry-after is expressed in whole seconds and
+					// must not understate a fractional ban (e.g. 2.5s).
+					retryAfterSeconds = int((banDuration + time.Second - 1) / time.Second)
 				}
-				retryAfterSeconds = int(timeoutAttemptBanDuration.Seconds())
 				reason = attemptTimeoutReason
 			}
 		} else {

@@ -180,6 +180,8 @@ Common fields for all credentials:
 | `proxy_url`        | string | Optional outbound proxy URL for this credential (HTTP, HTTPS, SOCKS5)                                                            |
 | `request_headers`  | map    | Optional fixed headers for upstream requests of direct providers ([details](#fixed-upstream-request-headers))                    |
 | `response_headers` | map    | Optional public headers returned to the caller ([details](#fixed-response-headers))                                              |
+| `response_header_timeout` | duration | Optional cap on waiting for this provider's response headers on one streaming attempt ([details](#response-header-timeout)); fractional values such as `2.5s` are accepted |
+| `attempt_timeout_ban` | duration | Optional ban duration after a `response_header_timeout` miss (default `30s`; negative disables the ban) ([details](#response-header-timeout)) |
 | `rpm`              | int    | Requests per minute limit (-1 = unlimited); a Vertex AI embeddings request counts each of its upstream calls                     |
 | `tpm`              | int    | Tokens per minute limit (-1 = unlimited)                                                                                         |
 | `is_fallback`      | bool   | Use as fallback when primary credentials are exhausted                                                                           |
@@ -282,6 +284,72 @@ AIR resolves `os.environ/VAR` when loading the configuration. If the variable is
 under the same name, including in allowlist and LiteLLM compatibility modes.
 Use public values because callers can read them. AIR validates names and values
 and reserves transport, body framing and router-managed headers.
+
+### Response header timeout
+
+`response_header_timeout` caps how long AIR waits for a provider's response
+headers on one upstream attempt. It covers connect + sending the request +
+waiting for headers; reading the body/stream is governed by `request_timeout`.
+It is enforced only on attempts actually sent upstream with `"stream": true`
+(a client streaming request, or `server.force_stream_for_ttft` injecting it).
+
+The value can be set at two levels, with a fixed precedence:
+
+1. `models[].response_header_timeout` — this model only;
+2. `credentials[].response_header_timeout` — every model of the credential;
+3. `server.response_header_timeout` — the fleet default.
+
+`0`/omitted inherits the next level. A negative value (e.g. `-1s`) opts that
+model or credential out even when the level above it is positive. Both a Go
+duration (`2.5s`, `900ms`) and a bare number of seconds (`2.5`, `8`) are
+accepted, so fractional budgets do not require a unit.
+
+```yaml
+credentials:
+  - name: alibaba-dashscope
+    type: openai
+    base_url: https://example-provider.invalid
+    api_key: os.environ/PROVIDER_KEY
+    rpm: 120
+    response_header_timeout: 8s      # default for every model on this credential
+    attempt_timeout_ban: 30s         # default ban after a miss (this is the built-in default)
+
+models:
+  - name: deepseek-flash
+    credential: alibaba-dashscope
+    rpm: 120
+    response_header_timeout: 2.5s    # this model only; wins over the credential's 8s
+    attempt_timeout_ban: 90s         # ban this pair for 90s after a miss
+  - name: qwen-max
+    credential: alibaba-dashscope
+    rpm: 120
+    response_header_timeout: -1s     # this model gets no header budget at all
+  - name: cheap-batch
+    credential: alibaba-dashscope
+    rpm: 120
+    response_header_timeout: 5s
+    attempt_timeout_ban: -1s         # retry on timeout, but never ban the credential
+```
+
+When the budget fires, AIR retries the request on the next credential. By default
+the credential that missed it is then banned for that model for `30s`; set
+`attempt_timeout_ban` on the model or the credential to change that duration,
+or to a negative value to keep it in rotation (the retry still happens). The
+resolution order is the same: model -> credential -> built-in `30s`. It accepts
+a Go duration or a bare number of seconds, including fractions (`45`, `2.5`).
+
+If every attempt fails, the client receives `408`. Set the value above the
+provider's normal time-to-first-token distribution: a budget below its p99 turns
+ordinary slow requests into retries and can keep a credential banned most of the
+time. Note that providers which send headers only together with the first token
+(many OpenAI-compatible gateways) effectively get a time-to-first-token cap,
+while providers that send headers immediately are only protected against a
+stall in the header phase.
+
+When `account_events` makes the health worker the ban decision-maker, the
+configured duration is sent as the retry-after hint; the worker's own
+`error_code_rules` (keyed on the `attempt_timeout` marker and the `408` status)
+remain authoritative, so mirror the value there too if you rely on it.
 
 ### Scoped credential visibility
 
@@ -410,6 +478,8 @@ models:
 By default, all models are available through all credentials. Use the `models` section to restrict which credentials serve which models.
 
 A model entry can also set `reasoning_effort_map`, which rewrites the client's reasoning effort into a value the model accepts (e.g. `{minimal: low, high: medium, default: low}`). See [Reasoning effort mapping](../advanced/retry.md#reasoning-effort-mapping).
+
+A model entry can set `response_header_timeout` to override the value inherited from its credential (and from the server default) for this one model, and `attempt_timeout_ban` to control how long the credential is banned for this model after a miss. Fractional values such as `2.5s` (or `2.5`) are accepted; see [Response header timeout](#response-header-timeout).
 
 By default, models can also be declared directly inside a credential via the `models:` field — they are automatically extracted and added to the global models list with the credential name pre-filled.
 

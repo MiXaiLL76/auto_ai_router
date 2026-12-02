@@ -240,6 +240,14 @@ func (b *TestProxyBuilder) WithResponseHeaderTimeout(timeout time.Duration) *Tes
 	return b
 }
 
+// WithModelManager replaces the model manager the proxy resolves per-model
+// settings (loop_gate, reasoning_effort_map, response_header_timeout) through.
+// The default one is empty; use this when a test needs per-model overrides.
+func (b *TestProxyBuilder) WithModelManager(mm *models.Manager) *TestProxyBuilder {
+	b.config.ModelManager = mm
+	return b
+}
+
 // WithSessionSticky enables session-sticky credential routing with the given TTL.
 func (b *TestProxyBuilder) WithSessionSticky(ttl time.Duration) *TestProxyBuilder {
 	b.config.SessionStickyEnabled = true
@@ -372,13 +380,13 @@ func (b *TestProxyBuilder) Build() *Proxy {
 
 // streamingClientForTest returns (building it on first use, exactly like a
 // real request would via attemptClient) the *http.Client a streaming attempt
-// for cred would use. Pass nil for cred to get the client a credential with
-// no override of its own resolves to (the server-level default). Tests use
-// this to install a mock Transport on the client an attempt will actually
-// run on, now that it is not a fixed field but one entry in a lazily-built
-// map keyed by the effective timeout.
-func (p *Proxy) streamingClientForTest(cred *config.CredentialConfig) *http.Client {
-	client, _ := p.attemptClient(cred, true)
+// of modelID for cred would use. Pass nil for cred (and "" for modelID) to get
+// the client a credential with no override of its own resolves to (the
+// server-level default). Tests use this to install a mock Transport on the
+// client an attempt will actually run on, now that it is not a fixed field but
+// one entry in a lazily-built map keyed by the effective timeout.
+func (p *Proxy) streamingClientForTest(cred *config.CredentialConfig, modelID string) *http.Client {
+	client, _ := p.attemptClient(cred, modelID, true)
 	return client
 }
 

@@ -161,6 +161,13 @@ credentials:
     weight: 100  # Optional: weighted round-robin share (default 1). See docs/advanced/balancing.md
     # priority: 1  # Optional: primary-selection tier (lower tried first; default 0 = flat pool).
                    # Mutually exclusive with fallback_priority. See docs/advanced/balancing.md
+    # response_header_timeout: 4s  # Optional: max wait for this provider's response headers on one
+                                   # streaming attempt (connect+send+headers, not body). A default for
+                                   # this credential; a model entry can override it. Fractional is fine
+                                   # (2.5s or 2.5). See docs/getting-started/configuration.md#response-header-timeout
+    # attempt_timeout_ban: 30s  # Optional: how long to ban this credential for the model after a
+                                # response_header_timeout miss. Default 30s; a negative value disables
+                                # the ban. A model entry can override it.
 
   - name: "vertex_ai"
     type: "vertex-ai"
@@ -210,6 +217,11 @@ models:
     rpm: 100
     tpm: 50000
     weight: 200  # Optional: per-model weight override (falls back to credential weight, then 1)
+    # response_header_timeout: 2.5s  # Optional: per-model override of the credential's value.
+                                     # Fractional durations/seconds are accepted (2.5s or 2.5).
+                                     # A negative value (e.g. -1s) opts this model out.
+    # attempt_timeout_ban: 45s       # Optional: per-model ban duration after a header-timeout miss.
+                                     # Default 30s; negative disables the ban for this model.
   - name: "gemini-2.5-pro"
     credential: vertex_ai
     rpm: 100
