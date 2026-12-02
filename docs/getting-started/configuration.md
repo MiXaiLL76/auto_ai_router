@@ -173,25 +173,25 @@ Each credential defines a connection to an LLM provider. See [Providers](../prov
 
 Common fields for all credentials:
 
-| Field              | Type   | Description                                                                                                                      |
-| ------------------ | ------ | -------------------------------------------------------------------------------------------------------------------------------- |
-| `name`             | string | Unique credential identifier                                                                                                     |
-| `type`             | string | Provider type: `openai`, `anthropic`, `cometapi`, `vertex-ai`, `gemini`, `bedrock`, `vllm`, `proxy`                              |
-| `proxy_url`        | string | Optional outbound proxy URL for this credential (HTTP, HTTPS, SOCKS5)                                                            |
-| `request_headers`  | map    | Optional fixed headers for upstream requests of direct providers ([details](#fixed-upstream-request-headers))                    |
-| `response_headers` | map    | Optional public headers returned to the caller ([details](#fixed-response-headers))                                              |
-| `response_header_timeout` | duration | Optional cap on waiting for this provider's response headers on one streaming attempt ([details](#response-header-timeout)); fractional values such as `2.5s` are accepted; must not exceed `request_timeout` |
-| `attempt_timeout_ban` | duration | Optional ban duration after a `response_header_timeout` miss (default `30s`; `-1s` disables the **local** ban -- with external ban decisions the health worker still decides on its own rules) ([details](#response-header-timeout)) |
-| `rpm`              | int    | Requests per minute limit (-1 = unlimited); a Vertex AI embeddings request counts each of its upstream calls                     |
-| `tpm`              | int    | Tokens per minute limit (-1 = unlimited)                                                                                         |
-| `is_fallback`      | bool   | Use as fallback when primary credentials are exhausted                                                                           |
-| `reasoning_only`   | bool   | Route only requests that explicitly enable reasoning/thinking                                                                    |
-| `system_one`       | bool   | Serve only the native System One API, `POST /v1/systemone` ([details](#system-one-credentials))                                  |
-| `scopes`           | list   | Optional client scopes allowed to use and see this credential                                                                    |
-| `denied_scopes`    | list   | Optional client scopes that must not use or see this credential                                                                  |
-| `forbidden_scopes` | list   | Alias for `denied_scopes`                                                                                                        |
-| `openai_proto`     | bool   | `cometapi` only: use CometAPI's OpenAI-compatible wire protocol ([details](../providers/cometapi.md#openai-protocol-mode))       |
-| `google_proto`     | bool   | `cometapi` only: use CometAPI's Google GenAI-compatible wire protocol ([details](../providers/cometapi.md#google-protocol-mode)) |
+| Field                     | Type     | Description                                                                                                                                                                                                                          |
+| ------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `name`                    | string   | Unique credential identifier                                                                                                                                                                                                         |
+| `type`                    | string   | Provider type: `openai`, `anthropic`, `cometapi`, `vertex-ai`, `gemini`, `bedrock`, `vllm`, `proxy`                                                                                                                                  |
+| `proxy_url`               | string   | Optional outbound proxy URL for this credential (HTTP, HTTPS, SOCKS5)                                                                                                                                                                |
+| `request_headers`         | map      | Optional fixed headers for upstream requests of direct providers ([details](#fixed-upstream-request-headers))                                                                                                                        |
+| `response_headers`        | map      | Optional public headers returned to the caller ([details](#fixed-response-headers))                                                                                                                                                  |
+| `response_header_timeout` | duration | Optional cap on waiting for this provider's response headers on one streaming attempt ([details](#response-header-timeout)); fractional values such as `2.5s` are accepted; must not exceed `request_timeout`                        |
+| `attempt_timeout_ban`     | duration | Optional ban duration after a `response_header_timeout` miss (default `30s`; `-1s` disables the **local** ban -- with external ban decisions the health worker still decides on its own rules) ([details](#response-header-timeout)) |
+| `rpm`                     | int      | Requests per minute limit (-1 = unlimited); a Vertex AI embeddings request counts each of its upstream calls                                                                                                                         |
+| `tpm`                     | int      | Tokens per minute limit (-1 = unlimited)                                                                                                                                                                                             |
+| `is_fallback`             | bool     | Use as fallback when primary credentials are exhausted                                                                                                                                                                               |
+| `reasoning_only`          | bool     | Route only requests that explicitly enable reasoning/thinking                                                                                                                                                                        |
+| `system_one`              | bool     | Serve only the native System One API, `POST /v1/systemone` ([details](#system-one-credentials))                                                                                                                                      |
+| `scopes`                  | list     | Optional client scopes allowed to use and see this credential                                                                                                                                                                        |
+| `denied_scopes`           | list     | Optional client scopes that must not use or see this credential                                                                                                                                                                      |
+| `forbidden_scopes`        | list     | Alias for `denied_scopes`                                                                                                                                                                                                            |
+| `openai_proto`            | bool     | `cometapi` only: use CometAPI's OpenAI-compatible wire protocol ([details](../providers/cometapi.md#openai-protocol-mode))                                                                                                           |
+| `google_proto`            | bool     | `cometapi` only: use CometAPI's Google GenAI-compatible wire protocol ([details](../providers/cometapi.md#google-protocol-mode))                                                                                                     |
 
 ### Outbound proxy per credential
 
@@ -346,8 +346,7 @@ hint, so the two never disagree.
 larger budget can never fire because the request context expires first, so it is
 rejected at startup instead of silently doing nothing.
 
-!!! note "Sentinel values differ by field"
-    `response_header_timeout` and `attempt_timeout_ban` use `0` = inherit the next level and `-1s` = off (and only `-1s`). This is intentionally different from `rpm`/`tpm` and server `request_timeout`, where `-1` means "unlimited". A negative value on these timeout fields never means "unlimited".
+**Sentinel values differ by field:** `response_header_timeout` and `attempt_timeout_ban` use `0` = inherit the next level and `-1s` = off (and only `-1s`). This is intentionally different from `rpm`/`tpm` and server `request_timeout`, where `-1` means "unlimited". A negative value on these timeout fields never means "unlimited".
 
 If every attempt fails, the client receives `408`. Set the value above the
 provider's normal time-to-first-token distribution: a budget below its p99 turns
