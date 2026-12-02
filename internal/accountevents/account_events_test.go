@@ -94,3 +94,21 @@ func TestNewEventThrottleKind(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, string(raw), "throttle_kind")
 }
+
+// A zero retry_after is "no hint supplied", not "ban for 0 seconds": omitempty
+// keeps the key out of the wire format entirely. This is what lets an
+// attempt_timeout event still be reported when attempt_timeout_ban opted the
+// credential out locally, without the health worker reading a zero-length ban
+// into it.
+func TestNewEventRetryAfterOmittedWhenZero(t *testing.T) {
+	optedOut := NewEvent("cred", "openai", "gpt-4o", 408, 0, "attempt_timeout", 408, "")
+	raw, err := json.Marshal(optedOut)
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), `"retry_after_seconds"`)
+	assert.Contains(t, string(raw), `"error":"attempt_timeout"`)
+
+	withHint := NewEvent("cred", "openai", "gpt-4o", 408, 3, "attempt_timeout", 408, "")
+	raw, err = json.Marshal(withHint)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `"retry_after_seconds":3`)
+}

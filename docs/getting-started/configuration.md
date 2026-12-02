@@ -173,23 +173,25 @@ Each credential defines a connection to an LLM provider. See [Providers](../prov
 
 Common fields for all credentials:
 
-| Field              | Type   | Description                                                                                                                      |
-| ------------------ | ------ | -------------------------------------------------------------------------------------------------------------------------------- |
-| `name`             | string | Unique credential identifier                                                                                                     |
-| `type`             | string | Provider type: `openai`, `anthropic`, `cometapi`, `vertex-ai`, `gemini`, `bedrock`, `vllm`, `proxy`                              |
-| `proxy_url`        | string | Optional outbound proxy URL for this credential (HTTP, HTTPS, SOCKS5)                                                            |
-| `request_headers`  | map    | Optional fixed headers for upstream requests of direct providers ([details](#fixed-upstream-request-headers))                    |
-| `response_headers` | map    | Optional public headers returned to the caller ([details](#fixed-response-headers))                                              |
-| `rpm`              | int    | Requests per minute limit (-1 = unlimited); a Vertex AI embeddings request counts each of its upstream calls                     |
-| `tpm`              | int    | Tokens per minute limit (-1 = unlimited)                                                                                         |
-| `is_fallback`      | bool   | Use as fallback when primary credentials are exhausted                                                                           |
-| `reasoning_only`   | bool   | Route only requests that explicitly enable reasoning/thinking                                                                    |
-| `system_one`       | bool   | Serve only the native System One API, `POST /v1/systemone` ([details](#system-one-credentials))                                  |
-| `scopes`           | list   | Optional client scopes allowed to use and see this credential                                                                    |
-| `denied_scopes`    | list   | Optional client scopes that must not use or see this credential                                                                  |
-| `forbidden_scopes` | list   | Alias for `denied_scopes`                                                                                                        |
-| `openai_proto`     | bool   | `cometapi` only: use CometAPI's OpenAI-compatible wire protocol ([details](../providers/cometapi.md#openai-protocol-mode))       |
-| `google_proto`     | bool   | `cometapi` only: use CometAPI's Google GenAI-compatible wire protocol ([details](../providers/cometapi.md#google-protocol-mode)) |
+| Field                     | Type     | Description                                                                                                                                                                                                                          |
+| ------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `name`                    | string   | Unique credential identifier                                                                                                                                                                                                         |
+| `type`                    | string   | Provider type: `openai`, `anthropic`, `cometapi`, `vertex-ai`, `gemini`, `bedrock`, `vllm`, `proxy`                                                                                                                                  |
+| `proxy_url`               | string   | Optional outbound proxy URL for this credential (HTTP, HTTPS, SOCKS5)                                                                                                                                                                |
+| `request_headers`         | map      | Optional fixed headers for upstream requests of direct providers ([details](#fixed-upstream-request-headers))                                                                                                                        |
+| `response_headers`        | map      | Optional public headers returned to the caller ([details](#fixed-response-headers))                                                                                                                                                  |
+| `response_header_timeout` | duration | Optional cap on waiting for this provider's response headers on one streaming attempt ([details](#response-header-timeout)); fractional values such as `2.5s` are accepted; must not exceed `request_timeout`                        |
+| `attempt_timeout_ban`     | duration | Optional ban duration after a `response_header_timeout` miss (default `30s`; `-1s` disables the **local** ban -- with external ban decisions the health worker still decides on its own rules) ([details](#response-header-timeout)) |
+| `rpm`                     | int      | Requests per minute limit (-1 = unlimited); a Vertex AI embeddings request counts each of its upstream calls                                                                                                                         |
+| `tpm`                     | int      | Tokens per minute limit (-1 = unlimited)                                                                                                                                                                                             |
+| `is_fallback`             | bool     | Use as fallback when primary credentials are exhausted                                                                                                                                                                               |
+| `reasoning_only`          | bool     | Route only requests that explicitly enable reasoning/thinking                                                                                                                                                                        |
+| `system_one`              | bool     | Serve only the native System One API, `POST /v1/systemone` ([details](#system-one-credentials))                                                                                                                                      |
+| `scopes`                  | list     | Optional client scopes allowed to use and see this credential                                                                                                                                                                        |
+| `denied_scopes`           | list     | Optional client scopes that must not use or see this credential                                                                                                                                                                      |
+| `forbidden_scopes`        | list     | Alias for `denied_scopes`                                                                                                                                                                                                            |
+| `openai_proto`            | bool     | `cometapi` only: use CometAPI's OpenAI-compatible wire protocol ([details](../providers/cometapi.md#openai-protocol-mode))                                                                                                           |
+| `google_proto`            | bool     | `cometapi` only: use CometAPI's Google GenAI-compatible wire protocol ([details](../providers/cometapi.md#google-protocol-mode))                                                                                                     |
 
 ### Outbound proxy per credential
 
@@ -282,6 +284,86 @@ AIR resolves `os.environ/VAR` when loading the configuration. If the variable is
 under the same name, including in allowlist and LiteLLM compatibility modes.
 Use public values because callers can read them. AIR validates names and values
 and reserves transport, body framing and router-managed headers.
+
+### Response header timeout
+
+`response_header_timeout` caps how long AIR waits for a provider's response
+headers on one upstream attempt. It covers connect + sending the request +
+waiting for headers; reading the body/stream is governed by `request_timeout`.
+It is enforced only on attempts actually sent upstream with `"stream": true`
+(a client streaming request, or `server.force_stream_for_ttft` injecting it).
+
+The value can be set at two levels, with a fixed precedence:
+
+1. `models[].response_header_timeout` — this model only;
+2. `credentials[].response_header_timeout` — every model of the credential;
+3. `server.response_header_timeout` — the fleet default.
+
+`0`/omitted inherits the next level. A negative value (e.g. `-1s`) opts that
+model or credential out even when the level above it is positive. Both a Go
+duration (`2.5s`, `900ms`) and a bare number of seconds (`2.5`, `8`) are
+accepted, so fractional budgets do not require a unit.
+
+```yaml
+credentials:
+  - name: alibaba-dashscope
+    type: openai
+    base_url: https://example-provider.invalid
+    api_key: os.environ/PROVIDER_KEY
+    rpm: 120
+    response_header_timeout: 8s      # default for every model on this credential
+    attempt_timeout_ban: 30s         # default ban after a miss (this is the built-in default)
+
+models:
+  - name: deepseek-flash
+    credential: alibaba-dashscope
+    rpm: 120
+    response_header_timeout: 2.5s    # this model only; wins over the credential's 8s
+    attempt_timeout_ban: 90s         # ban this pair for 90s after a miss
+  - name: qwen-max
+    credential: alibaba-dashscope
+    rpm: 120
+    response_header_timeout: -1s     # this model gets no header budget at all
+  - name: cheap-batch
+    credential: alibaba-dashscope
+    rpm: 120
+    response_header_timeout: 5s
+    attempt_timeout_ban: -1s         # retry on timeout, never ban locally (worker may still decide)
+```
+
+When the budget fires, AIR retries the request on the next credential. By default
+the credential that missed it is then banned for that model for `30s`; set
+`attempt_timeout_ban` on the model or the credential to change that duration,
+or to `-1s` to keep it in rotation (the retry still happens). `-1s` is the only
+accepted negative value; any other negative value is rejected at startup. The
+resolution order is the same: model -> credential -> built-in `30s`. It accepts
+a Go duration or a bare number of seconds, including fractions (`45`, `2.5`).
+Because retry-after is reported in whole seconds, a fractional ban is rounded up
+(`2.5s` -> `3s`) and the same rounded value is applied locally and sent as the
+hint, so the two never disagree.
+
+`response_header_timeout` must not exceed `request_timeout` (server-level); a
+larger budget can never fire because the request context expires first, so it is
+rejected at startup instead of silently doing nothing.
+
+**Sentinel values differ by field:** `response_header_timeout` and `attempt_timeout_ban` use `0` = inherit the next level and `-1s` = off (and only `-1s`). This is intentionally different from `rpm`/`tpm` and server `request_timeout`, where `-1` means "unlimited". A negative value on these timeout fields never means "unlimited".
+
+If every attempt fails, the client receives `408`. Set the value above the
+provider's normal time-to-first-token distribution: a budget below its p99 turns
+ordinary slow requests into retries and can keep a credential banned most of the
+time. Note that providers which send headers only together with the first token
+(many OpenAI-compatible gateways) effectively get a time-to-first-token cap,
+while providers that send headers immediately are only protected against a
+stall in the header phase.
+
+When `account_events` makes the health worker the ban decision-maker, the
+configured duration is sent as the retry-after hint; the worker's own
+`error_code_rules` (keyed on the `attempt_timeout` marker and the `408` status)
+remain authoritative, so mirror the value there too if you rely on it. In that
+mode `attempt_timeout_ban: -1s` only suppresses a **local** ban: the event is
+still sent with the `attempt_timeout` marker (and no retry-after hint), and the
+worker can still ban on its own rules. To keep a credential out of the worker's
+ban list too, change its `error_code_rules`, not this field.
 
 ### Scoped credential visibility
 
@@ -410,6 +492,8 @@ models:
 By default, all models are available through all credentials. Use the `models` section to restrict which credentials serve which models.
 
 A model entry can also set `reasoning_effort_map`, which rewrites the client's reasoning effort into a value the model accepts (e.g. `{minimal: low, high: medium, default: low}`). See [Reasoning effort mapping](../advanced/retry.md#reasoning-effort-mapping).
+
+A model entry can set `response_header_timeout` to override the value inherited from its credential (and from the server default) for this one model, and `attempt_timeout_ban` to control how long the credential is banned for this model after a miss. `0` inherits the next level; `-1s` is the only accepted opt-out (any other negative value is rejected at startup), and a fractional ban is rounded up to whole seconds. Fractional timeouts such as `2.5s` (or `2.5`) are accepted; see [Response header timeout](#response-header-timeout).
 
 By default, models can also be declared directly inside a credential via the `models:` field — they are automatically extracted and added to the global models list with the credential name pre-filled.
 

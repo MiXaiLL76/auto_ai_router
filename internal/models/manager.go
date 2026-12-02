@@ -447,6 +447,32 @@ const (
 	scopedAllModelsCacheSize = 256
 )
 
+// credScoped holds per-model overrides that are either bound to one credential
+// or apply to every credential (the "" key). It is the one representation
+// behind reasoning_effort_map, loop_gate, response_header_timeout and
+// attempt_timeout_ban, so the lookup rule (credential-specific entry first,
+// then the credential-less fallback) cannot drift between them.
+type credScoped[T any] map[string]map[string]T
+
+// get returns the override bound to credential, else the override without a
+// credential, else the zero value of T.
+func (c credScoped[T]) get(alias, credential string) T {
+	byCred := c[alias]
+	if v, ok := byCred[credential]; ok {
+		return v
+	}
+	return byCred[""]
+}
+
+// set records an override for alias, bound to credential ("" = every
+// credential).
+func (c credScoped[T]) set(alias, credential string, value T) {
+	if c[alias] == nil {
+		c[alias] = make(map[string]T)
+	}
+	c[alias][credential] = value
+}
+
 // Manager handles model discovery and mapping
 type Manager struct {
 	mu                              sync.RWMutex
@@ -469,24 +495,26 @@ type Manager struct {
 	dynamicModelPriorityTiers       map[string]map[string][]httputil.ModelPriorityTier // model ID -> proxy/AIR credential -> per-priority-tier breakdown learned from upstream /health
 	dynamicModelSourceCreds         map[string]map[string]string                       // model ID -> local (proxy/AIR) credential -> real upstream credential name learned from /health
 	dynamicModelScopes              map[string]map[string]ScopeMetadata
-	dbModelNames                    map[string]bool                                  // model names that were loaded from LiteLLM DB (for hot-reload diffing)
-	modelAliases                    map[string]string                                // alias -> real model name (from model_alias config)
-	clientModelIDs                  map[string]struct{}                              // exact advertised canonical client IDs
-	clientModelSurfaceConfigured    bool                                             // distinguishes an omitted boundary from an explicit empty boundary
-	publicModelAliases              map[string]string                                // effective client alias -> canonical LiteLLM public deployment identity
-	staticPublicModelAliases        map[string]string                                // public_model_alias from config; wins over the DB ones
-	dbPublicModelAliases            map[string]string                                // LiteLLM router_settings.model_group_alias
-	acceptedModelAliases            map[string]string                                // accepted client alias -> canonical model, hidden from discovery
-	externalModelIDs                map[string]struct{}                              // client-visible models handled outside the inference balancer
-	modelRealNames                  map[string]string                                // alias name -> real model name (global, no specific credential)
-	modelRealNamesPerCred           map[string]map[string]string                     // credential -> alias -> real model name (for credential-specific entries)
-	modelDefaultParams              map[string]map[string]map[string]any             // credential -> alias -> request-body defaults (DB-sourced vLLM deployments only)
-	modelReasoningEffortMaps        map[string]map[string]*config.ReasoningEffortMap // alias -> credential ("" = every credential) -> reasoning_effort_map from config.yaml
-	modelLoopGates                  map[string]map[string]*config.LoopGateOverride   // alias -> credential ("" = every credential) -> loop_gate from config.yaml
-	staticVisionSupport             map[string]bool                                  // model name -> supports_vision from config.yaml
-	modelVisionSupport              map[string]bool                                  // model name -> effective supports_vision (static + DB model_info)
-	credentialMappingsReady         bool                                             // true after static/DB credential mappings have been initialized
-	defaultModelsRPM                int                                              // default RPM for models
+	dbModelNames                    map[string]bool                        // model names that were loaded from LiteLLM DB (for hot-reload diffing)
+	modelAliases                    map[string]string                      // alias -> real model name (from model_alias config)
+	clientModelIDs                  map[string]struct{}                    // exact advertised canonical client IDs
+	clientModelSurfaceConfigured    bool                                   // distinguishes an omitted boundary from an explicit empty boundary
+	publicModelAliases              map[string]string                      // effective client alias -> canonical LiteLLM public deployment identity
+	staticPublicModelAliases        map[string]string                      // public_model_alias from config; wins over the DB ones
+	dbPublicModelAliases            map[string]string                      // LiteLLM router_settings.model_group_alias
+	acceptedModelAliases            map[string]string                      // accepted client alias -> canonical model, hidden from discovery
+	externalModelIDs                map[string]struct{}                    // client-visible models handled outside the inference balancer
+	modelRealNames                  map[string]string                      // alias name -> real model name (global, no specific credential)
+	modelRealNamesPerCred           map[string]map[string]string           // credential -> alias -> real model name (for credential-specific entries)
+	modelDefaultParams              map[string]map[string]map[string]any   // credential -> alias -> request-body defaults (DB-sourced vLLM deployments only)
+	modelReasoningEffortMaps        credScoped[*config.ReasoningEffortMap] // alias -> credential ("" = every credential) -> reasoning_effort_map from config.yaml
+	modelLoopGates                  credScoped[*config.LoopGateOverride]   // alias -> credential ("" = every credential) -> loop_gate from config.yaml
+	modelResponseHeaderTimeouts     credScoped[time.Duration]              // alias -> credential ("" = every credential) -> response_header_timeout from config.yaml
+	modelAttemptTimeoutBans         credScoped[time.Duration]              // alias -> credential ("" = every credential) -> attempt_timeout_ban from config.yaml
+	staticVisionSupport             map[string]bool                        // model name -> supports_vision from config.yaml
+	modelVisionSupport              map[string]bool                        // model name -> effective supports_vision (static + DB model_info)
+	credentialMappingsReady         bool                                   // true after static/DB credential mappings have been initialized
+	defaultModelsRPM                int                                    // default RPM for models
 	logger                          *slog.Logger
 	credentials                     []config.CredentialConfig // credentials for fetching remote models
 	credentialsConfigured           bool
@@ -517,8 +545,10 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 		modelRealNames:                  make(map[string]string),
 		modelRealNamesPerCred:           make(map[string]map[string]string),
 		modelDefaultParams:              make(map[string]map[string]map[string]any),
-		modelReasoningEffortMaps:        make(map[string]map[string]*config.ReasoningEffortMap),
-		modelLoopGates:                  make(map[string]map[string]*config.LoopGateOverride),
+		modelReasoningEffortMaps:        make(credScoped[*config.ReasoningEffortMap]),
+		modelLoopGates:                  make(credScoped[*config.LoopGateOverride]),
+		modelResponseHeaderTimeouts:     make(credScoped[time.Duration]),
+		modelAttemptTimeoutBans:         make(credScoped[time.Duration]),
 		staticVisionSupport:             collectVisionSupport(staticModels),
 		modelWebSocketResponses:         make(map[string]bool),
 		modelPassthroughResponses:       make(map[string]*bool),
@@ -572,16 +602,16 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 					"credential", staticModel.Credential)
 			}
 			if staticModel.ReasoningEffortMap != nil {
-				if m.modelReasoningEffortMaps[staticModel.Name] == nil {
-					m.modelReasoningEffortMaps[staticModel.Name] = make(map[string]*config.ReasoningEffortMap)
-				}
-				m.modelReasoningEffortMaps[staticModel.Name][staticModel.Credential] = staticModel.ReasoningEffortMap
+				m.modelReasoningEffortMaps.set(staticModel.Name, staticModel.Credential, staticModel.ReasoningEffortMap)
 			}
 			if staticModel.LoopGate != nil {
-				if m.modelLoopGates[staticModel.Name] == nil {
-					m.modelLoopGates[staticModel.Name] = make(map[string]*config.LoopGateOverride)
-				}
-				m.modelLoopGates[staticModel.Name][staticModel.Credential] = staticModel.LoopGate
+				m.modelLoopGates.set(staticModel.Name, staticModel.Credential, staticModel.LoopGate)
+			}
+			if staticModel.ResponseHeaderTimeout != 0 {
+				m.modelResponseHeaderTimeouts.set(staticModel.Name, staticModel.Credential, staticModel.ResponseHeaderTimeout)
+			}
+			if staticModel.AttemptTimeoutBan != 0 {
+				m.modelAttemptTimeoutBans.set(staticModel.Name, staticModel.Credential, staticModel.AttemptTimeoutBan)
 			}
 			// Register explicit passthrough_responses override if set
 			if staticModel.PassthroughResponses != nil {
@@ -724,11 +754,7 @@ func (m *Manager) SupportsVision(modelID string) (supported, known bool) {
 func (m *Manager) GetReasoningEffortMap(alias, credential string) *config.ReasoningEffortMap {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	byCred := m.modelReasoningEffortMaps[alias]
-	if rem, ok := byCred[credential]; ok {
-		return rem
-	}
-	return byCred[""]
+	return m.modelReasoningEffortMaps.get(alias, credential)
 }
 
 // GetLoopGateOverride returns the loop_gate block configured for a model alias
@@ -737,11 +763,31 @@ func (m *Manager) GetReasoningEffortMap(alias, credential string) *config.Reason
 func (m *Manager) GetLoopGateOverride(alias, credential string) *config.LoopGateOverride {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	byCred := m.modelLoopGates[alias]
-	if o, ok := byCred[credential]; ok {
-		return o
-	}
-	return byCred[""]
+	return m.modelLoopGates.get(alias, credential)
+}
+
+// GetResponseHeaderTimeout returns the per-model response_header_timeout
+// configured for a model alias served by a credential: the entry bound to that
+// credential, else the entry without a credential. Zero means the model has no
+// override of its own and the caller falls through to the credential's value
+// and then the server-level default. A negative value is a real override: it
+// opts this model out even when the credential/server default is positive.
+func (m *Manager) GetResponseHeaderTimeout(alias, credential string) time.Duration {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.modelResponseHeaderTimeouts.get(alias, credential)
+}
+
+// GetAttemptTimeoutBan returns the per-model ban duration applied after an
+// attempt-timeout miss (response_header_timeout fired) on a model alias served
+// by a credential: the entry bound to that credential, else the entry without a
+// credential. Zero means the model has no override and the caller falls through
+// to the credential's value and then the built-in default. A negative value is
+// a real override: it disables the ban for this model.
+func (m *Manager) GetAttemptTimeoutBan(alias, credential string) time.Duration {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.modelAttemptTimeoutBans.get(alias, credential)
 }
 
 // GetAliasesForCredentialRealModel returns route-visible model IDs on a

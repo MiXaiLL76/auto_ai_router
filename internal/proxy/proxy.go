@@ -60,12 +60,13 @@ import (
 // Can be overridden via Config.ResponseBodyMultiplier.
 const DefaultResponseBodyMultiplier = 10
 
-// timeoutAttemptBanDuration is how long a credential is banned (for the model
-// that just missed ResponseHeaderTimeout on a real streaming attempt) after
-// one attempt never got a response at all. Short on purpose: this steers the
-// *next* few requests away from a credential that's currently dead/
-// unreachable, not a punishment on the scale of a real provider error
-// (429/5xx) — see fail2ban's own thresholds for those.
+// timeoutAttemptBanDuration is the default for how long a credential is banned
+// (for the model that just missed ResponseHeaderTimeout on a real streaming
+// attempt) after one attempt never got a response at all. Short on purpose:
+// this steers the *next* few requests away from a credential that's currently
+// dead/unreachable, not a punishment on the scale of a real provider error
+// (429/5xx) — see fail2ban's own thresholds for those. A model or credential
+// can override it with attempt_timeout_ban (a negative value disables the ban).
 //
 // Also used as the retryAfterSeconds hint sent to the health worker via
 // reportHealth — when ban decisions are external (banDecisionsExternal),
@@ -75,6 +76,14 @@ const DefaultResponseBodyMultiplier = 10
 // status code (currently reported as 408) with max_attempts small enough to
 // act on a single occurrence, or the ban effectively never happens anywhere.
 const timeoutAttemptBanDuration = 30 * time.Second
+
+// maxStreamingClients bounds the per-distinct-ResponseHeaderTimeout client
+// cache. Each entry is a full connection pool, and per-model fractional
+// overrides make it easy to create many distinct values; past this many the
+// oldest entry is evicted (its idle connections closed) instead of growing the
+// cache for the life of the process. 64 is far above a realistic number of
+// hand-tuned timeouts per deployment.
+const maxStreamingClients = 64
 
 // attemptTimeoutReason is the marker the router puts in an outcome event's
 // "error" field when the failure was an attempt timeout -- an upstream that
@@ -781,8 +790,9 @@ type Proxy struct {
 	client   *http.Client
 	// streamingClients holds one *http.Client per distinct positive
 	// ResponseHeaderTimeout actually in effect (the server-level default
-	// and/or individual credentials' own overrides -- see
-	// config.CredentialConfig.ResponseHeaderTimeout), keyed by that
+	// and/or individual credentials'/models' own overrides -- see
+	// config.CredentialConfig.ResponseHeaderTimeout and
+	// config.ModelRPMConfig.ResponseHeaderTimeout), keyed by that
 	// time.Duration. Built lazily by attemptClient: credentials can arrive
 	// after New() (DB-sourced, balancer.UpdateDBCredentials), so there is no
 	// fixed set to pre-build from at startup. Shared across every credential
@@ -793,14 +803,14 @@ type Proxy struct {
 	// value actually configured" is exactly what caused the 2026-11-06
 	// gpt-6-luna incident.
 	//
-	// The map's size is bounded today only by how many distinct values an
-	// operator actually writes into static config -- DB-sourced credentials
-	// (balancer.UpdateDBCredentials) never carry their own
-	// ResponseHeaderTimeout, so they always resolve to the one server-level
-	// default. If that ever changes, a distinct value per DB-sourced
-	// credential would need capping or deduplicating before it reaches here,
-	// since each one still buys a full connection pool (MaxIdleConns).
-	streamingClients sync.Map
+	// A plain map behind a mutex, not a sync.Map: the key is a
+	// time.Duration, so a sync.Map would box it into an interface on every
+	// lookup. The map is capped at maxStreamingClients and evicts the oldest
+	// entry (closing its idle connections) past that, so per-model
+	// fractional overrides cannot grow it for the life of the process.
+	streamingClientsMu   sync.Mutex
+	streamingClients     map[time.Duration]*http.Client
+	streamingClientOrder []time.Duration // insertion order for eviction
 	// streamingClientBaseCfg is httpClientCfg's settings minus
 	// ResponseHeaderTimeout -- the template attemptClient clones and sets
 	// ResponseHeaderTimeout on when it needs to build a new entry in
@@ -1024,6 +1034,7 @@ func New(cfg *Config) *Proxy {
 		responseCompat:                   responseCompat,
 		client:                           client,
 		streamingClientBaseCfg:           streamingClientBaseCfg,
+		streamingClients:                 make(map[time.Duration]*http.Client),
 		globalResponseHeaderTimeout:      cfg.ResponseHeaderTimeout,
 		version:                          cfg.Version,
 		commit:                           cfg.Commit,
@@ -1088,55 +1099,112 @@ func New(cfg *Config) *Proxy {
 	return p
 }
 
-// effectiveResponseHeaderTimeout resolves the ResponseHeaderTimeout budget
-// that applies to cred: its own override (config.CredentialConfig.
-// ResponseHeaderTimeout), if that is anything other than zero, otherwise the
-// server-level default (server.response_header_timeout). The two zero-ish
-// inputs are never conflated: a cred left unset (0) always inherits the
-// server default, including a positive one, while a cred explicitly set
-// negative always disables the budget for itself, including when the server
-// default is positive. See attemptClient for the one place this distinction
-// stops mattering.
-func (p *Proxy) effectiveResponseHeaderTimeout(cred *config.CredentialConfig) time.Duration {
-	if cred != nil && cred.ResponseHeaderTimeout != 0 {
-		return cred.ResponseHeaderTimeout
+// resolveDurationOverride implements the shared three-level chain for the
+// layered duration overrides: the model's value wins when it is not zero, then
+// the credential's, then the default. Zero always means "inherit the next
+// level"; a negative value is a real override (opt-out) and is returned as-is,
+// so callers must treat <= 0 on the result as "feature off".
+func resolveDurationOverride(modelValue, credentialValue, fallback time.Duration) time.Duration {
+	if modelValue != 0 {
+		return modelValue
 	}
-	return p.globalResponseHeaderTimeout
+	if credentialValue != 0 {
+		return credentialValue
+	}
+	return fallback
 }
 
-// attemptClient returns the *http.Client to send cred's attempt on, and
-// whether the attempt-timeout ban applies to it. useFastHeaderClient must
+// effectiveResponseHeaderTimeout resolves the ResponseHeaderTimeout budget
+// that applies to a model served by cred. The chain is model -> credential ->
+// server default; see resolveDurationOverride for the zero/negative rules.
+func (p *Proxy) effectiveResponseHeaderTimeout(cred *config.CredentialConfig, modelID string) time.Duration {
+	var credentialValue time.Duration
+	credentialName := ""
+	if cred != nil {
+		credentialName = cred.Name
+		credentialValue = cred.ResponseHeaderTimeout
+	}
+	var modelValue time.Duration
+	if p.modelManager != nil && modelID != "" {
+		modelValue = p.modelManager.GetResponseHeaderTimeout(modelID, credentialName)
+	}
+	return resolveDurationOverride(modelValue, credentialValue, p.globalResponseHeaderTimeout)
+}
+
+// effectiveAttemptTimeoutBan resolves how long the credential is banned for a
+// model after an attempt-timeout miss (see timeoutAttemptBanDuration). The chain
+// is model -> credential -> built-in 30s default; see resolveDurationOverride
+// for the zero/negative rules. A negative result disables the ban (the attempt
+// is still retried on the next credential).
+func (p *Proxy) effectiveAttemptTimeoutBan(cred *config.CredentialConfig, modelID string) time.Duration {
+	var credentialValue time.Duration
+	credentialName := ""
+	if cred != nil {
+		credentialName = cred.Name
+		credentialValue = cred.AttemptTimeoutBan
+	}
+	var modelValue time.Duration
+	if p.modelManager != nil && modelID != "" {
+		modelValue = p.modelManager.GetAttemptTimeoutBan(modelID, credentialName)
+	}
+	return resolveDurationOverride(modelValue, credentialValue, timeoutAttemptBanDuration)
+}
+
+// attemptClient returns the *http.Client to send cred's attempt of modelID on,
+// and whether the attempt-timeout ban applies to it. useFastHeaderClient must
 // already reflect that this specific attempt is sent upstream with
-// "stream": true (see its own doc comment at the call site) -- a credential
-// whose own override or the server default is positive still gets the plain
-// client when that is not the case (image generation, embeddings,
+// "stream": true (see its own doc comment at the call site) -- a model or
+// credential whose override (or the server default) is positive still gets
+// the plain client when that is not the case (image generation, embeddings,
 // non-streaming Responses API: see the client field's doc comment for why).
-func (p *Proxy) attemptClient(cred *config.CredentialConfig, useFastHeaderClient bool) (client *http.Client, timeoutEnabled bool) {
+func (p *Proxy) attemptClient(cred *config.CredentialConfig, modelID string, useFastHeaderClient bool) (client *http.Client, timeoutEnabled bool) {
 	if !useFastHeaderClient {
 		return p.client, false
 	}
-	timeout := p.effectiveResponseHeaderTimeout(cred)
+	timeout := p.effectiveResponseHeaderTimeout(cred, modelID)
 	if timeout <= 0 {
-		// <= 0 collapses two different sources back into one outcome: cred
-		// never had a budget to begin with (its own override and the server
-		// default both zero), or cred explicitly opted out of a positive
-		// server default (a negative override). effectiveResponseHeaderTimeout
-		// tells those apart; past this point there is nothing left to tell
-		// apart -- neither case has a budget to enforce or a ban to apply.
+		// <= 0 collapses two different sources back into one outcome: the
+		// model/credential never had a budget to begin with (every level is
+		// zero), or an explicitly negative level opted out of a positive one
+		// above it. effectiveResponseHeaderTimeout tells those apart; past
+		// this point there is nothing left to tell apart -- neither case has a
+		// budget to enforce or a ban to apply.
 		return p.client, false
 	}
-	if v, ok := p.streamingClients.Load(timeout); ok {
-		return v.(*http.Client), true
+	p.streamingClientsMu.Lock()
+	if v, ok := p.streamingClients[timeout]; ok {
+		p.streamingClientsMu.Unlock()
+		return v, true
 	}
+	p.streamingClientsMu.Unlock()
+
 	cfg := p.streamingClientBaseCfg
 	cfg.ResponseHeaderTimeout = timeout
 	built := httputil.NewHTTPClient(&cfg)
-	// LoadOrStore, not Store: two goroutines racing to build the same new
-	// timeout's client both succeed, but only one's result survives -- the
-	// loser's client is simply unused and garbage-collected, never a leak
-	// (no background goroutines, no open connections yet).
-	actual, _ := p.streamingClients.LoadOrStore(timeout, built)
-	return actual.(*http.Client), true
+
+	p.streamingClientsMu.Lock()
+	defer p.streamingClientsMu.Unlock()
+	// A concurrent caller may have built the same timeout first: keep its
+	// client so all callers share one pool, and drop ours (it has no
+	// connections yet).
+	if v, ok := p.streamingClients[timeout]; ok {
+		built.CloseIdleConnections()
+		return v, true
+	}
+	if p.streamingClients == nil {
+		p.streamingClients = make(map[time.Duration]*http.Client)
+	}
+	for len(p.streamingClients) >= maxStreamingClients && len(p.streamingClientOrder) > 0 {
+		oldest := p.streamingClientOrder[0]
+		p.streamingClientOrder = p.streamingClientOrder[1:]
+		if evicted, ok := p.streamingClients[oldest]; ok {
+			delete(p.streamingClients, oldest)
+			evicted.CloseIdleConnections()
+		}
+	}
+	p.streamingClients[timeout] = built
+	p.streamingClientOrder = append(p.streamingClientOrder, timeout)
+	return built, true
 }
 
 // Start launches background workers owned by Proxy.
@@ -2113,7 +2181,7 @@ func (p *Proxy) sendToCredential(
 	// ResponseHeaderTimeout's own doc comments for why (a 20-30x spread in
 	// normal time-to-first-token between credentials is common here, so one
 	// value is never safe for all of them at once).
-	sendClient, responseHeaderTimeoutEnabled := p.attemptClient(cred, useFastHeaderClient)
+	sendClient, responseHeaderTimeoutEnabled := p.attemptClient(cred, modelID, useFastHeaderClient)
 	if fanOut := embeddingFanOutBodies(conv); len(fanOut) > 1 {
 		// Vertex AI embedContent takes one content per call: one call per
 		// input, each within cred's rate limits, answered as a single
@@ -2199,11 +2267,32 @@ func (p *Proxy) sendToCredential(
 				// way, so the health worker learns about this outcome
 				// regardless (its own error_code_rules decide whether/how
 				// long to ban on it).
-				if !p.banDecisionsExternal {
-					p.balancer.BanUntil(cred.Name, modelID, statusCode,
-						time.Now().Add(timeoutAttemptBanDuration), "attempt_timeout")
+				// The duration is per model/credential: attempt_timeout_ban
+				// lets an operator ban a slow model's credential longer (or
+				// shorter) than the 30s default, and a negative value keeps it
+				// in rotation entirely. With external ban decisions the same
+				// value only travels as the retry-after hint; the health
+				// worker's rules remain authoritative.
+				banDuration := p.effectiveAttemptTimeoutBan(cred, modelID)
+				if banDuration > 0 {
+					// retry-after travels on the wire as whole seconds, so
+					// round up once and use the same rounded value for the
+					// local ban as well: the duration actually applied and
+					// the hint the health worker sees must not disagree for
+					// a fractional attempt_timeout_ban (2.5s -> 3s in both
+					// places).
+					banSeconds := int((banDuration + time.Second - 1) / time.Second)
+					if !p.banDecisionsExternal {
+						p.balancer.BanUntil(cred.Name, modelID, statusCode,
+							time.Now().Add(time.Duration(banSeconds)*time.Second), "attempt_timeout")
+					}
+					retryAfterSeconds = banSeconds
 				}
-				retryAfterSeconds = int(timeoutAttemptBanDuration.Seconds())
+				// On opt-out (banDuration <= 0) the event is still sent with
+				// the attempt_timeout marker: the health worker's rules stay
+				// authoritative and may still ban on it. retryAfterSeconds
+				// stays 0, which the event wire format encodes as an absent
+				// field (omitempty) -- "no hint supplied", not "ban 0s".
 				reason = attemptTimeoutReason
 			}
 		} else {
