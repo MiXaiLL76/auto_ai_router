@@ -190,6 +190,27 @@ type ModelRPMConfig struct {
 	// ("90s", "1.5m") or a bare number of seconds ("45").
 	AttemptTimeoutBan time.Duration `yaml:"attempt_timeout_ban,omitempty"`
 
+	// FirstTokenTimeout bounds how long a streaming attempt may go without
+	// producing its first generated token (time-to-first-token) before the
+	// attempt is abandoned and retried on the next credential. Unlike
+	// ResponseHeaderTimeout, which only bounds the wait for response headers,
+	// this catches a provider that sends headers promptly and then stalls
+	// before the first token -- the failure mode that otherwise reaches the
+	// client as a multi-second (or >10s) response. The resolution order is
+	// model -> credential -> server; unset (0) inherits the next level, and
+	// DurationOptOut (-1s) opts this model out even when the credential or
+	// server default is positive; any other negative value is rejected at
+	// startup, as is a positive value whose sum with ResponseHeaderTimeout
+	// exceeds request_timeout (both run sequentially in one attempt). Only
+	// enforced for attempts that produce a streaming response (the router
+	// sends non-streaming chat requests upstream as streams to measure TTFT,
+	// see force_stream_for_ttft); a miss is retried with the next credential
+	// and banned for this model like a response_header_timeout miss. Not
+	// enforced on Bedrock credentials, the loop-gate restart path, or the
+	// native Responses WebSocket transport. Accepts a Go duration ("5s") or a
+	// bare number of seconds ("5").
+	FirstTokenTimeout time.Duration `yaml:"first_token_timeout,omitempty"`
+
 	// PassthroughResponses controls whether Responses API requests for this model
 	// are forwarded as-is to the provider's native /v1/responses endpoint instead
 	// of being converted to Chat Completions format.
@@ -260,6 +281,7 @@ func (m *ModelRPMConfig) UnmarshalYAML(value *yaml.Node) error {
 		Credential            string              `yaml:"credential,omitempty"`
 		ResponseHeaderTimeout string              `yaml:"response_header_timeout,omitempty"`
 		AttemptTimeoutBan     string              `yaml:"attempt_timeout_ban,omitempty"`
+		FirstTokenTimeout     string              `yaml:"first_token_timeout,omitempty"`
 		PassthroughResponses  string              `yaml:"passthrough_responses,omitempty"`
 		WebSocketResponses    string              `yaml:"websocket_responses,omitempty"`
 		PassthroughMessages   string              `yaml:"passthrough_messages,omitempty"`
@@ -303,6 +325,9 @@ func (m *ModelRPMConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if m.AttemptTimeoutBan, err = parseField(temp.AttemptTimeoutBan, 0, parseDurationOrSeconds, "attempt_timeout_ban for model '"+m.Name+"'"); err != nil {
+		return err
+	}
+	if m.FirstTokenTimeout, err = parseField(temp.FirstTokenTimeout, 0, parseDurationOrSeconds, "first_token_timeout for model '"+m.Name+"'"); err != nil {
 		return err
 	}
 
@@ -926,6 +951,7 @@ type ServerConfig struct {
 	MaxIdleConnsPerHost        int                   `yaml:"max_idle_conns_per_host"`
 	IdleConnTimeout            time.Duration         `yaml:"idle_conn_timeout"`
 	ResponseHeaderTimeout      time.Duration         `yaml:"response_header_timeout"`           // Max time to wait for a provider's response headers on one upstream attempt, not counting body/stream read. Only enforced for attempts actually sent upstream with "stream": true (see Proxy.streamingClient) — a credential that misses this is retried with the next one and, when external ban decisions aren't wired, banned for this model for 30s. Opt-in: unset (default 0) falls back to request_timeout, i.e. no behavior change — a short value (e.g. 4s) is only safe to pick with enough fallback credentials per model that one false-positive retry doesn't surface as an error. DurationOptOut (-1s) is the same as unset but explicit; any other negative value is rejected at startup, as is a positive value above request_timeout (it could never fire). Accepts a Go duration ("2.5s") or a bare number of seconds ("2.5").
+	FirstTokenTimeout          time.Duration         `yaml:"first_token_timeout"`               // Max time for a streaming attempt to produce its first generated token (time-to-first-token), not counting response headers or the rest of the stream. Unlike response_header_timeout this catches a provider that answers quickly and then stalls before the first token. Opt-in: unset (default 0) disables it; DurationOptOut (-1s) is the same as unset but explicit; any other negative value is rejected at startup, as is a positive value above request_timeout (it could never fire) or one whose sum with response_header_timeout exceeds request_timeout (both run sequentially in one attempt). A credential that misses it is retried with the next one and, when external ban decisions aren't wired, banned for this model for 30s. Per-credential and per-model overrides share the model -> credential -> server chain. Not enforced on Bedrock credentials, the loop-gate restart path, or the native Responses WebSocket transport. Accepts a Go duration ("5s") or a bare number of seconds ("5").
 	HTTP2IdlePingTimeout       time.Duration         `yaml:"http2_idle_ping_timeout"`           // How long a provider HTTP/2 connection may go without any frame before a liveness PING is sent (default: 15s; a negative duration, e.g. -1s, disables the check — either this or http2_ping_timeout alone turns it off)
 	HTTP2PingTimeout           time.Duration         `yaml:"http2_ping_timeout"`                // How long to wait for a liveness PING to be acked before closing the connection (default: 10s; a negative duration, e.g. -1s, disables the check — same as http2_idle_ping_timeout, either field alone turns it off)
 	MaxConnectionLifetime      time.Duration         `yaml:"max_connection_lifetime"`           // How long a provider connection takes new requests; it closes once its last request ends (default: 0, reused for as long as requests come)
@@ -1050,6 +1076,7 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 		MaxIdleConnsPerHost        string                `yaml:"max_idle_conns_per_host"`
 		IdleConnTimeout            string                `yaml:"idle_conn_timeout"`
 		ResponseHeaderTimeout      string                `yaml:"response_header_timeout"`
+		FirstTokenTimeout          string                `yaml:"first_token_timeout"`
 		HTTP2IdlePingTimeout       string                `yaml:"http2_idle_ping_timeout"`
 		HTTP2PingTimeout           string                `yaml:"http2_ping_timeout"`
 		MaxConnectionLifetime      string                `yaml:"max_connection_lifetime"`
@@ -1137,6 +1164,9 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if s.ResponseHeaderTimeout, err = parseField(temp.ResponseHeaderTimeout, 0, parseDurationOrSeconds, "response_header_timeout"); err != nil {
+		return err
+	}
+	if s.FirstTokenTimeout, err = parseField(temp.FirstTokenTimeout, 0, parseDurationOrSeconds, "first_token_timeout"); err != nil {
 		return err
 	}
 	if s.HTTP2IdlePingTimeout, err = parseField(temp.HTTP2IdlePingTimeout, 15*time.Second, time.ParseDuration, "http2_idle_ping_timeout"); err != nil {
@@ -1301,6 +1331,21 @@ type CredentialConfig struct {
 	// duration ("90s") or a bare number of seconds ("45").
 	AttemptTimeoutBan time.Duration `yaml:"attempt_timeout_ban,omitempty"`
 
+	// FirstTokenTimeout overrides server.first_token_timeout for this one
+	// credential. Unset (0) inherits the server-level value (itself 0 by
+	// default, i.e. no first-token budget). It bounds how long a streaming
+	// attempt may go without producing its first generated token before the
+	// attempt is abandoned and retried on the next credential -- catching a
+	// provider that sends headers promptly and then stalls before the first
+	// token, which response_header_timeout cannot see. DurationOptOut (-1s)
+	// explicitly opts this credential out even if the server-level default is
+	// turned on fleet-wide; any other negative value is rejected at startup,
+	// as is a positive value whose sum with response_header_timeout exceeds
+	// request_timeout. Not enforced on Bedrock credentials, the loop-gate
+	// restart path, or the native Responses WebSocket transport. A model entry
+	// can override it per model (see ModelRPMConfig.FirstTokenTimeout). Accepts
+	// a Go duration ("5s") or a bare number of seconds ("5").
+	FirstTokenTimeout       time.Duration     `yaml:"first_token_timeout,omitempty"`
 	ReasoningOnly           bool              `yaml:"reasoning_only,omitempty"`
 	Scopes                  []string          `yaml:"scopes,omitempty"`
 	DeniedScopes            []string          `yaml:"denied_scopes,omitempty"`
@@ -1468,6 +1513,7 @@ func (c *CredentialConfig) UnmarshalYAML(value *yaml.Node) error {
 		MoonshotTools         string           `yaml:"moonshot_tools,omitempty"`
 		ResponseHeaderTimeout string           `yaml:"response_header_timeout,omitempty"`
 		AttemptTimeoutBan     string           `yaml:"attempt_timeout_ban,omitempty"`
+		FirstTokenTimeout     string           `yaml:"first_token_timeout,omitempty"`
 		Scopes                []string         `yaml:"scopes,omitempty"`
 		DeniedScopes          []string         `yaml:"denied_scopes,omitempty"`
 		ForbiddenScopes       []string         `yaml:"forbidden_scopes,omitempty"`
@@ -1542,6 +1588,9 @@ func (c *CredentialConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if c.AttemptTimeoutBan, err = parseField(temp.AttemptTimeoutBan, 0, parseDurationOrSeconds, "attempt_timeout_ban for credential '"+c.Name+"'"); err != nil {
+		return err
+	}
+	if c.FirstTokenTimeout, err = parseField(temp.FirstTokenTimeout, 0, parseDurationOrSeconds, "first_token_timeout for credential '"+c.Name+"'"); err != nil {
 		return err
 	}
 	if c.SystemOne, err = parseField(temp.SystemOne, false, strconv.ParseBool, "system_one for credential '"+c.Name+"'"); err != nil {

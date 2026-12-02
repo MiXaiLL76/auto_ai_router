@@ -182,6 +182,7 @@ Common fields for all credentials:
 | `response_headers`        | map      | Optional public headers returned to the caller ([details](#fixed-response-headers))                                                                                                                                                  |
 | `response_header_timeout` | duration | Optional cap on waiting for this provider's response headers on one streaming attempt ([details](#response-header-timeout)); fractional values such as `2.5s` are accepted; must not exceed `request_timeout`                        |
 | `attempt_timeout_ban`     | duration | Optional ban duration after a `response_header_timeout` miss (default `30s`; `-1s` disables the **local** ban -- with external ban decisions the health worker still decides on its own rules) ([details](#response-header-timeout)) |
+| `first_token_timeout`     | duration | Optional cap on time-to-first-token for streaming attempts ([details](#first-token-timeout)); `0` inherits, `-1s` opts out, must not exceed `request_timeout`                                                                        |
 | `rpm`                     | int      | Requests per minute limit (-1 = unlimited); a Vertex AI embeddings request counts each of its upstream calls                                                                                                                         |
 | `tpm`                     | int      | Tokens per minute limit (-1 = unlimited)                                                                                                                                                                                             |
 | `is_fallback`             | bool     | Use as fallback when primary credentials are exhausted                                                                                                                                                                               |
@@ -365,6 +366,106 @@ still sent with the `attempt_timeout` marker (and no retry-after hint), and the
 worker can still ban on its own rules. To keep a credential out of the worker's
 ban list too, change its `error_code_rules`, not this field.
 
+### First-token timeout
+
+`response_header_timeout` stops at the response headers. Some providers answer
+them in a few hundred milliseconds and then stall for several seconds before
+the first generated token -- exactly the requests that blow a client-facing
+latency SLA while the header budget never fires. `first_token_timeout` covers
+that gap: it caps how long a streaming attempt may go without producing its
+first generated token (content, reasoning, tool call or refusal).
+
+It is enforced on the main streaming attempt path, including a non-streaming
+chat request that `server.force_stream_for_ttft` sends upstream as a stream.
+The router holds the stream until the first token (nothing has been forwarded
+downstream yet), so when the budget fires it can transparently retry the
+request on the next credential. When every credential misses, the client
+receives `408`.
+
+The budget is enforced for the SSE stream shapes the router can recognize as a
+token stream: OpenAI Chat Completions (`choices[].delta`), Anthropic Messages
+(`content_block_delta` / a `tool_use` `content_block_start`) and the Responses
+API (`response.*.delta` / a `tool` `response.output_item.added`). A stream
+whose first real data frame matches none of them (for example Gemini/Vertex's
+raw `candidates[]` SSE) is committed immediately, because waiting for a token
+the scanner can never see would turn every healthy response into a timeout.
+
+**Coverage limits.** The budget does not apply on three paths, and configuring
+it on a model that only uses one of them has no effect:
+
+- **Bedrock credentials** -- excluded along with the pre-existing
+  `response_header_timeout` peek;
+- **the loop-gate generation-restart path** (`resendToCredential`) -- the
+  restarted stream does not pass through the peek;
+- **the native Responses WebSocket transport** -- it has its own read loop.
+
+**Bounded buffering.** The router holds at most 256 KiB of a successful stream
+while waiting for the first token. If a content-free preamble (lifecycle
+events, echoed request config, tool schemas) reaches that cap before a token,
+the router commits and forwards the stream without waiting out the rest of the
+budget, and logs a warning (`First-token peek reached its buffer cap ...`) so
+the abandoned budget is visible. This keeps memory bounded for a stream that
+never produces a token; raise the cap only if a provider's legitimate preamble
+regularly exceeds it.
+
+The value follows the same three-level chain as `response_header_timeout`:
+
+1. `models[].first_token_timeout` -- this model only;
+2. `credentials[].first_token_timeout` -- every model of the credential;
+3. `server.first_token_timeout` -- the fleet default.
+
+`0`/omitted inherits the next level; `-1s` opts that model or credential out
+even when the level above it is positive (any other negative value is rejected
+at startup). A Go duration (`5s`, `900ms`) or a bare number of seconds (`5`,
+`2.5`) is accepted. Like `response_header_timeout`, a positive value must not
+exceed `request_timeout`; a larger budget can never fire and is rejected at
+startup.
+
+Because the header budget and the first-token budget run sequentially within
+one attempt, their sum must also fit inside `request_timeout`:
+`response_header_timeout + first_token_timeout <= request_timeout`. A
+configuration that passes each field's individual check but exceeds the sum is
+rejected at startup, since one of the two could never fire.
+
+A miss is retried with the next credential and uses the same
+`attempt_timeout_ban` duration and `attempt_timeout` health marker as a
+`response_header_timeout` miss: the credential is banned for this model for
+`30s` by default, and `attempt_timeout_ban` (model or credential) changes or
+disables that local ban. Pick the budget above the provider's own
+time-to-first-token p99, not a borrowed value: a budget below it turns ordinary
+slow requests into retries.
+
+**Shared health marker.** The two budgets currently report the same
+`attempt_timeout` marker, so a health worker cannot tell a header-phase stall
+from a first-token stall in the event stream. Splitting the marker is a
+follow-up that also needs a matching rule in `llm-router-org/health-service`
+(its `attempt_timeout` rule is a single config block). Until then, a
+`first_token_timeout` miss is distinguishable only in the router's own logs,
+not in the ban-decision events.
+
+```yaml
+server:
+  first_token_timeout: 8s           # fleet default; unset/0 = off
+
+credentials:
+  - name: alibaba-dashscope
+    type: openai
+    base_url: https://example-provider.invalid
+    api_key: os.environ/PROVIDER_KEY
+    rpm: 120
+    first_token_timeout: 6s         # every model on this credential
+
+models:
+  - name: deepseek-flash
+    credential: alibaba-dashscope
+    rpm: 120
+    first_token_timeout: 5s         # this model only; wins over the credential's 6s
+  - name: batch-model
+    credential: alibaba-dashscope
+    rpm: 120
+    first_token_timeout: -1s        # this model gets no first-token budget
+```
+
 ### Scoped credential visibility
 
 Credential scopes let one shared AIR instance expose different providers to different API keys.
@@ -493,7 +594,7 @@ By default, all models are available through all credentials. Use the `models` s
 
 A model entry can also set `reasoning_effort_map`, which rewrites the client's reasoning effort into a value the model accepts (e.g. `{minimal: low, high: medium, default: low}`). See [Reasoning effort mapping](../advanced/retry.md#reasoning-effort-mapping).
 
-A model entry can set `response_header_timeout` to override the value inherited from its credential (and from the server default) for this one model, and `attempt_timeout_ban` to control how long the credential is banned for this model after a miss. `0` inherits the next level; `-1s` is the only accepted opt-out (any other negative value is rejected at startup), and a fractional ban is rounded up to whole seconds. Fractional timeouts such as `2.5s` (or `2.5`) are accepted; see [Response header timeout](#response-header-timeout).
+A model entry can set `response_header_timeout` to override the value inherited from its credential (and from the server default) for this one model, and `attempt_timeout_ban` to control how long the credential is banned for this model after a miss. `0` inherits the next level; `-1s` is the only accepted opt-out (any other negative value is rejected at startup), and a fractional ban is rounded up to whole seconds. Fractional timeouts such as `2.5s` (or `2.5`) are accepted; see [Response header timeout](#response-header-timeout). The same three-level override applies to `first_token_timeout`, which caps time-to-first-token rather than time-to-headers; see [First-token timeout](#first-token-timeout).
 
 By default, models can also be declared directly inside a credential via the `models:` field — they are automatically extracted and added to the global models list with the credential name pre-filled.
 

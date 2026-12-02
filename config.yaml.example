@@ -4,6 +4,7 @@ server:
   response_body_multiplier: 10  # Response body limit = max_body_size_mb * this value (default: 10)
   response_compatibility: native  # native | litellm; use litellm while migrating clients from LiteLLM Proxy
   request_timeout: 60s  # Request timeout (default: 60s)
+  # first_token_timeout: 5s  # Optional fleet default: max time for a streaming attempt to produce its first generated token (time-to-first-token) before the attempt is abandoned and retried on the next credential. Catches a provider that sends headers fast and then stalls, which response_header_timeout cannot see. Unset/0 = off; -1s = explicit opt-out; response_header_timeout + first_token_timeout must fit within request_timeout. A credential or model entry can override it. See docs/getting-started/configuration.md#first-token-timeout
   write_timeout: 60s  # HTTP server write timeout (default: 60s)
   idle_timeout: 2m  # HTTP server idle timeout (default: 2*write_timeout)
   shutdown_delay: 5s  # After SIGTERM, keep serving while not ready so the load balancer stops sending requests (default: 5s)
@@ -170,6 +171,13 @@ credentials:
                                 # (other negative values are rejected). With account_events wired, the
                                 # health worker still receives the attempt_timeout signal and its own
                                 # error_code_rules decide independently. A model entry can override it.
+    # first_token_timeout: 5s  # Optional: max time for a streaming attempt to produce its first
+                               # generated token before it is abandoned and retried on the next
+                               # credential. Unlike response_header_timeout this catches a provider that
+                               # sends headers fast and then stalls. Unset/0 inherits the server default;
+                               # -1s opts this credential out; response_header_timeout + this value must
+                               # fit within request_timeout. A model entry can override it. See
+                               # docs/getting-started/configuration.md#first-token-timeout
 
   - name: "vertex_ai"
     type: "vertex-ai"
@@ -226,6 +234,10 @@ models:
                                      # Default 30s; -1s disables the LOCAL ban for this model only.
                                      # With account_events wired the health worker still decides
                                      # separately from the attempt_timeout signal.
+    # first_token_timeout: 5s        # Optional: per-model first-token budget, overriding the
+                                     # credential/server value. Unset/0 inherits; -1s opts this model out;
+                                     # response_header_timeout + this value must fit within request_timeout.
+                                     # Fractional values (5 or 5s) work.
   - name: "gemini-2.5-pro"
     credential: vertex_ai
     rpm: 100

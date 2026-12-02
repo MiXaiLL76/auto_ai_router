@@ -672,7 +672,7 @@ func appendDeltaTextForPayload(b *strings.Builder, payload []byte) {
 	if bytes.Contains(payload, []byte(`"choices"`)) {
 		appendChatCompletionDeltaText(b, payload)
 	}
-	if bytes.Contains(payload, []byte(`"content_block_delta"`)) {
+	if bytes.Contains(payload, []byte(`"content_block_delta"`)) || bytes.Contains(payload, []byte(`"content_block_start"`)) {
 		appendMessagesDeltaText(b, payload)
 	}
 	if bytes.Contains(payload, sseTypeNeedle) {
@@ -747,6 +747,10 @@ func appendResponsesDeltaText(b *strings.Builder, payload []byte) {
 	var event struct {
 		Type  string      `json:"type"`
 		Delta interface{} `json:"delta"`
+		Item  struct {
+			Type string `json:"type"`
+			Name string `json:"name"`
+		} `json:"item"`
 	}
 	if err := goccyjson.Unmarshal(payload, &event); err != nil || event.Type == "" {
 		return
@@ -762,6 +766,16 @@ func appendResponsesDeltaText(b *strings.Builder, payload []byte) {
 		"response.custom_tool_call_input.delta",
 		"response.code_interpreter_call_code.delta":
 		appendDeltaValueText(b, event.Delta)
+	case "response.output_item.added":
+		// The item start announces a tool's name before any argument delta
+		// arrives. The client already has a tool call at that point, so this
+		// is a first token for the TTFT scan -- the same way the
+		// Chat-Completions decoder counts a name-only tool_calls chunk. A
+		// message item has no name and writes nothing.
+		switch event.Item.Type {
+		case "function_call", "custom_tool_call", "mcp_call", "code_interpreter_call":
+			b.WriteString(event.Item.Name)
+		}
 	}
 }
 
@@ -774,17 +788,35 @@ func appendMessagesDeltaText(b *strings.Builder, payload []byte) {
 			Thinking    string `json:"thinking"`
 			PartialJSON string `json:"partial_json"`
 		} `json:"delta"`
+		ContentBlock struct {
+			Type string `json:"type"`
+			Name string `json:"name"`
+		} `json:"content_block"`
 	}
-	if err := goccyjson.Unmarshal(payload, &event); err != nil || event.Type != "content_block_delta" {
+	if err := goccyjson.Unmarshal(payload, &event); err != nil {
 		return
 	}
-	switch event.Delta.Type {
-	case "text_delta":
-		b.WriteString(event.Delta.Text)
-	case "thinking_delta":
-		b.WriteString(event.Delta.Thinking)
-	case "input_json_delta":
-		b.WriteString(event.Delta.PartialJSON)
+	switch event.Type {
+	case "content_block_delta":
+		switch event.Delta.Type {
+		case "text_delta":
+			b.WriteString(event.Delta.Text)
+		case "thinking_delta":
+			b.WriteString(event.Delta.Thinking)
+		case "input_json_delta":
+			b.WriteString(event.Delta.PartialJSON)
+		}
+	case "content_block_start":
+		// A tool_use block's start carries the tool name before any argument
+		// delta. The model has committed to the call and the client sees it,
+		// so it is a first token for the TTFT scan, matching the
+		// Chat-Completions decoder's treatment of a name-only tool_calls
+		// chunk. Text and thinking blocks start with no content and write
+		// nothing.
+		switch event.ContentBlock.Type {
+		case "tool_use", "server_tool_use":
+			b.WriteString(event.ContentBlock.Name)
+		}
 	}
 }
 
