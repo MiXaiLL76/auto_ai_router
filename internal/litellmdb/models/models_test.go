@@ -397,6 +397,36 @@ func TestParseCostMarginConfig_IgnoresInvalidEntries(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestParseModelCostMarginConfig(t *testing.T) {
+	cfg, err := ParseModelCostMarginConfig([]byte(`{
+		" OpenAI/GPT-4o ": 0.05,
+		"Anthropic/shared": 0.1,
+		"OpenAI/shared": 0.15,
+		"global": 0.3,
+		"unconfigured": null,
+		"duplicate": 0.1,
+		"Duplicate": 0.2,
+		"free": 0
+	}`))
+	require.Error(t, err)
+	token := &TokenInfo{CostMarginLayers: []CostMarginLayer{{
+		Models: cfg, Providers: CostMarginConfig{"global": {Percentage: 0.2}},
+	}}}
+	for model, want := range map[string]float64{
+		"gpt-4o": 0.05, " OPENAI/GPT-4o ": 0.05, "vendor/gpt-4o": 0.05,
+		"openai/shared": 0.15, "anthropic/shared": 0.1, "shared": 0.2,
+		"global": 0.2, "unconfigured": 0.2, "duplicate": 0.2, "free": 0,
+	} {
+		got, ok := token.CostMargin("openai", model)
+		assert.True(t, ok, model)
+		assert.Equal(t, want, got.Percentage, model)
+	}
+
+	legacy, err := ParseCostMarginConfig([]byte(`{"global": null, "OpenAI": 0.1}`))
+	require.NoError(t, err)
+	assert.Equal(t, CostMarginConfig{"global": {}, "OpenAI": {Percentage: 0.1}}, legacy)
+}
+
 func TestTokenInfo_CostMargin(t *testing.T) {
 	token := &TokenInfo{CostMarginLayers: []CostMarginLayer{
 		{Providers: CostMarginConfig{"anthropic": {FixedAmount: 0.001}}},                         // key

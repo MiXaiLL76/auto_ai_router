@@ -613,7 +613,11 @@ func metadataCostMarginConfigs(raw []byte) (byProvider, byModel json.RawMessage)
 // parseCostMarginConfig parses one margin field of a LiteLLM metadata column,
 // warning about the parts it ignores.
 func (a *Authenticator) parseCostMarginConfig(info *models.TokenInfo, level, field string, raw json.RawMessage) models.CostMarginConfig {
-	cfg, err := models.ParseCostMarginConfig(raw)
+	parse := models.ParseCostMarginConfig
+	if field == "model_cost_margin_config" {
+		parse = models.ParseModelCostMarginConfig
+	}
+	cfg, err := parse(raw)
 	if err != nil {
 		a.logger.Warn(field+" has unexpected structure, ignoring the unusable parts",
 			"level", level,

@@ -327,7 +327,9 @@ AIR can add a [LiteLLM-style margin](https://docs.litellm.ai/docs/proxy/provider
 {"cost_margin_config": {"global": 0.05, "openai": {"percentage": 0.1, "fixed_amount": 0.001}}}
 ```
 
-A holder can also set a margin on a single model in `metadata.model_cost_margin_config`: keys are model names, values use the same format. The requested name is looked up first, then the canonical model of a public model alias, then the model it routes to, so a model's margin also applies to a request through its alias unless the alias has its own entry.
+A holder can set a margin for a model in `metadata.model_cost_margin_config`. Lookup tries the requested name, the public alias target or organization canonical name, the routing model ID, and the upstream model name, in that order. For each candidate, lookup ignores case and surrounding whitespace, tries the full name first, then tries the bare name without its provider prefix. When several qualified entries share a bare name, use a qualified name or configure an explicit bare-name entry.
+
+Use `cost_margin_config.global` for the default across models. A model margin must be a number or an object. Use an explicit `0` to waive the margin for a model.
 
 ```json
 {"cost_margin_config": {"global": 0.20}, "model_cost_margin_config": {"gpt-4o": 0.05}}

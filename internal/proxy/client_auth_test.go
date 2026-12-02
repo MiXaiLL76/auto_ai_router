@@ -433,7 +433,7 @@ func TestAcceptedModelAliasPreservesRestrictedTokenRouting(t *testing.T) {
 	assert.Equal(t, "backend-chat", providerModel)
 }
 
-func TestAcceptedModelAliasKeepsCanonicalModelForCostMargin(t *testing.T) {
+func TestAcceptedModelAliasUsesTargetForCostMarginAndKeepsSpendMetadata(t *testing.T) {
 	prx := newClientAuthTestProxy(t, nil, "http://example.invalid", config.ProviderTypeOpenAI, "provider-key")
 	prx.modelManager.SetClientModelIDs([]string{"public/chat"})
 	prx.modelManager.SetAcceptedModelAliases(map[string]string{"legacy-chat": "public/chat"})
@@ -452,7 +452,10 @@ func TestAcceptedModelAliasKeepsCanonicalModelForCostMargin(t *testing.T) {
 	_, _, _, _, ok := prx.readRequestBodyAndSelectModel(httptest.NewRecorder(), req, logCtx)
 	require.True(t, ok)
 	assert.Equal(t, "legacy-chat", logCtx.PublicModelID)
-	assert.Equal(t, "public/chat", logCtx.CanonicalModelID)
+	assert.Equal(t, "legacy-chat", logCtx.CanonicalModelID)
+	logCtx.OrganizationPolicy = &aimodels.OrganizationPolicy{}
+	metadata := addOrganizationPolicySpendMetadata("{}", logCtx)
+	assert.Contains(t, metadata, `"canonical_model_name":"legacy-chat"`)
 	assert.Equal(t, "backend-chat", logCtx.ModelID)
 
 	logCtx.Credential = &config.CredentialConfig{Type: config.ProviderTypeOpenAI}

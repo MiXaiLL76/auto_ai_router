@@ -383,6 +383,15 @@ type CostMarginLayer struct {
 // malformed document, a value of the wrong type or a negative margin, which
 // LiteLLM's admin API rejects too).
 func ParseCostMarginConfig(raw []byte) (CostMarginConfig, error) {
+	return parseCostMarginConfig(raw, false)
+}
+
+// ParseModelCostMarginConfig accepts exact names and unambiguous bare names.
+func ParseModelCostMarginConfig(raw []byte) (CostMarginConfig, error) {
+	return parseCostMarginConfig(raw, true)
+}
+
+func parseCostMarginConfig(raw []byte, byModel bool) (CostMarginConfig, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil, nil
 	}
@@ -394,15 +403,56 @@ func ParseCostMarginConfig(raw []byte) (CostMarginConfig, error) {
 
 	cfg := make(CostMarginConfig, len(doc))
 	var errs []error
-	for provider, value := range doc {
+	seen := make(map[string]bool)
+	for _, name := range slices.Sorted(maps.Keys(doc)) {
+		value := doc[name]
+		key := name
+		if byModel {
+			key = strings.ToLower(strings.TrimSpace(name))
+			if key == "" || key == "global" || string(value) == "null" {
+				errs = append(errs, fmt.Errorf("ignoring [%q]: expected a model name and a non-null margin", name))
+				continue
+			}
+			if seen[key] {
+				delete(cfg, key)
+				errs = append(errs, fmt.Errorf("ignoring duplicate model margin for %q", key))
+				continue
+			}
+			seen[key] = true
+		}
 		margin, err := parseCostMargin(value)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("ignoring [%q]: %w", provider, err))
+			errs = append(errs, fmt.Errorf("ignoring [%q]: %w", name, err))
 			continue
 		}
-		cfg[provider] = margin
+		cfg[key] = margin
+	}
+	if byModel {
+		errs = append(errs, addBareModelMargins(cfg, seen)...)
 	}
 	return cfg, errors.Join(errs...)
+}
+
+// Exact entries keep priority. Only a single qualified entry may supply a bare fallback.
+func addBareModelMargins(cfg CostMarginConfig, explicit map[string]bool) []error {
+	fallbacks := make(CostMarginConfig)
+	ambiguous := make(map[string]bool)
+	var errs []error
+	for _, key := range slices.Sorted(maps.Keys(cfg)) {
+		bare := utils.NormalizeModelName(key)
+		if bare == "" || bare == "global" || explicit[bare] || ambiguous[bare] {
+			continue
+		}
+		if _, exists := fallbacks[bare]; exists {
+			delete(fallbacks, bare)
+			ambiguous[bare] = true
+			errs = append(errs, fmt.Errorf("ambiguous bare model name %q; use a qualified name", bare))
+			continue
+		}
+		fallbacks[bare] = cfg[key]
+	}
+	maps.Copy(cfg, fallbacks)
+	return errs
 }
 
 // parseCostMargin reads a cost_margin_config value: a percentage or
@@ -435,9 +485,14 @@ func (t *TokenInfo) CostMargin(provider string, models ...string) (CostMargin, b
 		return CostMargin{}, false
 	}
 	for _, layer := range t.CostMarginLayers {
-		for _, model := range models {
-			if margin, ok := layer.Models[model]; ok && model != "" {
-				return margin, true
+		if len(layer.Models) != 0 {
+			for _, model := range models {
+				if margin, ok := layer.Models[strings.ToLower(strings.TrimSpace(model))]; ok {
+					return margin, true
+				}
+				if margin, ok := layer.Models[utils.NormalizeModelName(model)]; ok {
+					return margin, true
+				}
 			}
 		}
 		if margin, ok := layer.Providers[provider]; ok && provider != "" {

@@ -1535,7 +1535,7 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 		p.logger.DebugContext(r.Context(), "Resolved public model alias", "alias", modelID, "canonical", canonical)
 		body = openai.ReplaceModelInBody(body, modelID, canonical)
 		logCtx.PublicAliasID = modelID
-		logCtx.CanonicalModelID = canonical
+		logCtx.publicAliasTarget = canonical
 		modelID = canonical
 		logCtx.ModelID = modelID
 	}
