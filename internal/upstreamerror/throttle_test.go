@@ -289,6 +289,71 @@ func TestClassifyThrottle(t *testing.T) {
 			want: ThrottleKindBillingCap,
 		},
 		{
+			// "daily token quota" is a day-scoped reset even though it also
+			// contains the account-quota words. The day branch must win, or
+			// the worker re-probes hours before the quota resets.
+			name: "daily token quota reached",
+			body: `{"error":{"message":"Your daily token quota reached. Resets at midnight UTC."}}`,
+			want: ThrottleKindDailyQuota,
+		},
+		{
+			// A key in an unrelated metadata object is not the cause of this
+			// 429. Separators are folded only in the curated fields, so the
+			// key cannot spell "credit balance" and steal the class from the
+			// ordinary rate-limit message.
+			name: "unrelated metadata key that would spell a billing marker",
+			body: `{"error":{"message":"Too many requests, please slow down."},"metadata":{"credit_balance_warning_threshold":"80"}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			// "token limit" in prose is not the Alibaba allocation code. The
+			// body names a 60-second wait, so it is a per-minute window, not
+			// an account allocation that needs an hour-long ban.
+			name: "token limit prose with a stated wait",
+			body: `{"error":{"message":"Your token limit has been reached for this request burst, please wait 60 seconds and retry."}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			// The billing markers are terminal even beside a short delay.
+			// Only "spending cap" and "out of credits" were covered before;
+			// these three share the same branch and need the same guarantee.
+			name: "insufficient quota with a short retry delay",
+			body: `{"error":{"type":"insufficient_quota","message":"Please retry after 20 seconds."}}`,
+			want: ThrottleKindBillingCap,
+		},
+		{
+			name: "billing hard limit with a short retry delay",
+			body: `{"error":{"message":"Billing hard limit reached. Please retry in 20 seconds."}}`,
+			want: ThrottleKindBillingCap,
+		},
+		{
+			name: "credit balance with a short retry delay",
+			body: `{"error":{"message":"Your credit balance is too low. Please retry in 20 seconds."}}`,
+			want: ThrottleKindBillingCap,
+		},
+		{
+			// Compound durations are common ("1m30s"); the parts are summed
+			// rather than missed.
+			name: "compound retry delay in minutes and seconds",
+			body: `{"error":{"message":"Please wait, retry in 1m30s"}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			// A unit outside seconds/minutes is a reset, not a window, and
+			// must not be read as one.
+			name: "retry delay in months is not a window",
+			body: `{"error":{"message":"Please retry in 1 month."}}`,
+			want: ThrottleKindUnknown,
+		},
+		{
+			// A delay in an unrelated field must not override the provider's
+			// own instruction: "exampleRetryDelay" is not a retry instruction,
+			// and the stated 30-day reset is not a per-minute window.
+			name: "incidental retry delay in an unrelated field is ignored",
+			body: `{"error":{"message":"Retry after 30 days for your plan reset."},"debug":{"exampleRetryDelay":"45s"}}`,
+			want: ThrottleKindUnknown,
+		},
+		{
 			name: "empty body",
 			body: ``,
 			want: ThrottleKindUnknown,
