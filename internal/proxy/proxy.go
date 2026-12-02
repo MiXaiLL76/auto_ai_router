@@ -689,6 +689,7 @@ type Config struct {
 	MaxIdleConnsPerHost          int
 	IdleConnTimeout              time.Duration
 	ResponseHeaderTimeout        time.Duration // Per-attempt budget for connect+response-headers only; only applied when an attempt is sent upstream with "stream": true (default: 4s)
+	FirstTokenTimeout            time.Duration // Per-attempt budget for the first generated token on a streaming response (default: 0, off)
 	HTTP2IdlePingTimeout         time.Duration // See httputil.HTTPClientConfig.HTTP2IdlePingTimeout (default: 15s)
 	HTTP2PingTimeout             time.Duration // See httputil.HTTPClientConfig.HTTP2PingTimeout (default: 10s)
 	MaxConnectionLifetime        time.Duration // See httputil.HTTPClientConfig.MaxConnectionLifetime (default: 0, connections are kept while reused)
@@ -820,7 +821,11 @@ type Proxy struct {
 	// server-level default): a credential without its own override falls
 	// back to this. <= 0 means off, same convention as the per-credential
 	// field.
-	globalResponseHeaderTimeout  time.Duration
+	globalResponseHeaderTimeout time.Duration
+	// globalFirstTokenTimeout mirrors Config.FirstTokenTimeout (the server-level
+	// default): a credential without its own override falls back to this. <= 0
+	// means off, same convention as the per-credential field.
+	globalFirstTokenTimeout      time.Duration
 	logger                       *slog.Logger
 	maxBodySizeMB                int
 	maxResponseBodySize          int64 // Pre-computed max response body size in bytes
@@ -1036,6 +1041,7 @@ func New(cfg *Config) *Proxy {
 		streamingClientBaseCfg:           streamingClientBaseCfg,
 		streamingClients:                 make(map[time.Duration]*http.Client),
 		globalResponseHeaderTimeout:      cfg.ResponseHeaderTimeout,
+		globalFirstTokenTimeout:          cfg.FirstTokenTimeout,
 		version:                          cfg.Version,
 		commit:                           cfg.Commit,
 		serviceName:                      cfg.ServiceName,
@@ -1129,6 +1135,24 @@ func (p *Proxy) effectiveResponseHeaderTimeout(cred *config.CredentialConfig, mo
 		modelValue = p.modelManager.GetResponseHeaderTimeout(modelID, credentialName)
 	}
 	return resolveDurationOverride(modelValue, credentialValue, p.globalResponseHeaderTimeout)
+}
+
+// effectiveFirstTokenTimeout resolves the first-token budget that applies to a
+// streaming attempt of a model served by cred. The chain is model -> credential
+// -> server default; see resolveDurationOverride for the zero/negative rules.
+// A result <= 0 means the feature is off for this attempt.
+func (p *Proxy) effectiveFirstTokenTimeout(cred *config.CredentialConfig, modelID string) time.Duration {
+	var credentialValue time.Duration
+	credentialName := ""
+	if cred != nil {
+		credentialName = cred.Name
+		credentialValue = cred.FirstTokenTimeout
+	}
+	var modelValue time.Duration
+	if p.modelManager != nil && modelID != "" {
+		modelValue = p.modelManager.GetFirstTokenTimeout(modelID, credentialName)
+	}
+	return resolveDurationOverride(modelValue, credentialValue, p.globalFirstTokenTimeout)
 }
 
 // effectiveAttemptTimeoutBan resolves how long the credential is banned for a
@@ -3244,10 +3268,77 @@ dispatch:
 		// instead of relaying it.
 		if isStreamingResp && cred.Type != config.ProviderTypeBedrock &&
 			resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
-			currentCloseBody := closeBody // capture for timer closure
-			peekDeadline := startStreamReadDeadline(closerFunc(currentCloseBody), p.requestTimeout)
-			payload := peekStreamStartError(resp)
-			peekDeadline.disarm()
+			// A first-token budget is enforced before anything is forwarded:
+			// the peek below holds the stream until the first generated token
+			// (or the budget) instead of committing at the first SSE frame.
+			// That keeps a transparent retry possible for a provider that sends
+			// headers quickly and then stalls -- the case response_header_timeout
+			// cannot see. With no budget configured this is the previous
+			// first-frame-only peek.
+			firstTokenBudget := p.effectiveFirstTokenTimeout(cred, modelID)
+			// The budget starts only after the response headers, while
+			// request_timeout is the attempt's outer bound; a model/credential
+			// combination (or a request_timeout lowered below the model's
+			// value) must not let the peek outlive it.
+			if p.requestTimeout > 0 && firstTokenBudget > p.requestTimeout {
+				firstTokenBudget = p.requestTimeout
+			}
+			var payload string
+			firstTokenTimedOut := false
+			if firstTokenBudget > 0 {
+				// The timer closes the body through the same once-guarded
+				// closer the rest of this attempt uses, so a budget miss does
+				// not close it a second time here.
+				currentCloseBody := closeBody
+				var firstTokenCapHit bool
+				payload, firstTokenTimedOut, firstTokenCapHit = peekStreamFirstToken(resp, firstTokenBudget, currentCloseBody)
+				if firstTokenCapHit {
+					p.logger.WarnContext(r.Context(), "First-token peek reached its buffer cap, forwarding without the rest of the budget",
+						"credential", cred.Name, "model", modelID,
+						"first_token_timeout", firstTokenBudget,
+						"buffer_limit", streamFirstTokenBufferLimit,
+						"attempt", attempt+1, "request_id", logCtx.RequestID)
+				}
+			} else {
+				currentCloseBody := closeBody // capture for timer closure
+				peekDeadline := startStreamReadDeadline(closerFunc(currentCloseBody), p.requestTimeout)
+				payload = peekStreamStartError(resp)
+				peekDeadline.disarm()
+			}
+			if firstTokenTimedOut {
+				// No generated token arrived within the budget. Nothing reached
+				// the client (the peek holds the stream), so this is retried on
+				// the next credential and banned for this model exactly like a
+				// response_header_timeout miss. resp is cleared so a cascade
+				// that runs out reports the transport-timeout outcome instead
+				// of trying to read the closed body.
+				closeBody()
+				closeBody = nil
+				resp = nil
+				isStreamingResp = false
+				transportErr = fmt.Errorf("upstream first token exceeded first_token_timeout %s: %w", firstTokenBudget, context.DeadlineExceeded)
+				shouldRetry = true
+				retryReason = RetryReasonNetErr
+				timeoutStatus := http.StatusRequestTimeout
+				p.metrics.RecordCredentialAttemptError(cred.Name)
+				retryAfterSeconds := 0
+				if banDuration := p.effectiveAttemptTimeoutBan(cred, modelID); banDuration > 0 {
+					banSeconds := int((banDuration + time.Second - 1) / time.Second)
+					if !p.banDecisionsExternal {
+						p.balancer.BanUntil(cred.Name, modelID, timeoutStatus,
+							time.Now().Add(time.Duration(banSeconds)*time.Second), attemptTimeoutReason)
+					}
+					retryAfterSeconds = banSeconds
+				}
+				p.recordBanSignal(cred, modelID, timeoutStatus, nil)
+				p.reportHealth(string(cred.Type), cred.Name, modelID, timeoutStatus, retryAfterSeconds, nil, attemptTimeoutReason)
+				p.logger.WarnContext(r.Context(), "Upstream first token exceeded budget, will retry",
+					"credential", cred.Name, "model", modelID,
+					"first_token_timeout", firstTokenBudget,
+					"attempt", attempt+1, "max_attempts", p.maxProviderRetries+1,
+					"request_id", logCtx.RequestID)
+				continue
+			}
 			if payload != "" {
 				status := statusCodeFromProviderStreamError(payload)
 				if retry, reason := ShouldRetryWithFallback(status, []byte(payload)); retry {

@@ -102,6 +102,7 @@ type TestProxyConfig struct {
 	ResponseBodyMultiplier int
 	RequestTimeout         time.Duration
 	ResponseHeaderTimeout  time.Duration
+	FirstTokenTimeout      time.Duration
 	Version                string
 	Commit                 string
 	ServiceName            string
@@ -240,6 +241,13 @@ func (b *TestProxyBuilder) WithResponseHeaderTimeout(timeout time.Duration) *Tes
 	return b
 }
 
+// WithFirstTokenTimeout sets the per-attempt first-token budget for streaming
+// responses. Zero (the default) disables it.
+func (b *TestProxyBuilder) WithFirstTokenTimeout(timeout time.Duration) *TestProxyBuilder {
+	b.config.FirstTokenTimeout = timeout
+	return b
+}
+
 // WithModelManager replaces the model manager the proxy resolves per-model
 // settings (loop_gate, reasoning_effort_map, response_header_timeout) through.
 // The default one is empty; use this when a test needs per-model overrides.
@@ -345,6 +353,7 @@ func (b *TestProxyBuilder) Build() *Proxy {
 		ResponseBodyMultiplier: b.config.ResponseBodyMultiplier,
 		RequestTimeout:         b.config.RequestTimeout,
 		ResponseHeaderTimeout:  b.config.ResponseHeaderTimeout,
+		FirstTokenTimeout:      b.config.FirstTokenTimeout,
 		Metrics:                b.config.Metrics,
 		MasterKey:              b.config.MasterKey,
 		RateLimiter:            b.config.RateLimiter,

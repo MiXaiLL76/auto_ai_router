@@ -152,7 +152,16 @@ func (s *ServerConfig) validate() error {
 	if err := validateDurationOverride("server.response_header_timeout", s.ResponseHeaderTimeout); err != nil {
 		return err
 	}
-	if err := validateResponseHeaderTimeout("server.response_header_timeout", s.ResponseHeaderTimeout, s.RequestTimeout); err != nil {
+	if err := validateAttemptBudget("server.response_header_timeout", s.ResponseHeaderTimeout, s.RequestTimeout); err != nil {
+		return err
+	}
+	if err := validateDurationOverride("server.first_token_timeout", s.FirstTokenTimeout); err != nil {
+		return err
+	}
+	if err := validateAttemptBudget("server.first_token_timeout", s.FirstTokenTimeout, s.RequestTimeout); err != nil {
+		return err
+	}
+	if err := validateAttemptBudgetSum("server", s.ResponseHeaderTimeout, s.FirstTokenTimeout, s.RequestTimeout); err != nil {
 		return err
 	}
 
@@ -269,10 +278,19 @@ func (c *Config) validateCredentials() error {
 		if err := validateDurationOverride("credential "+cred.Name+" response_header_timeout", cred.ResponseHeaderTimeout); err != nil {
 			return err
 		}
-		if err := validateResponseHeaderTimeout("credential "+cred.Name+" response_header_timeout", cred.ResponseHeaderTimeout, c.Server.RequestTimeout); err != nil {
+		if err := validateAttemptBudget("credential "+cred.Name+" response_header_timeout", cred.ResponseHeaderTimeout, c.Server.RequestTimeout); err != nil {
 			return err
 		}
 		if err := validateDurationOverride("credential "+cred.Name+" attempt_timeout_ban", cred.AttemptTimeoutBan); err != nil {
+			return err
+		}
+		if err := validateDurationOverride("credential "+cred.Name+" first_token_timeout", cred.FirstTokenTimeout); err != nil {
+			return err
+		}
+		if err := validateAttemptBudget("credential "+cred.Name+" first_token_timeout", cred.FirstTokenTimeout, c.Server.RequestTimeout); err != nil {
+			return err
+		}
+		if err := validateAttemptBudgetSum("credential "+cred.Name, cred.ResponseHeaderTimeout, cred.FirstTokenTimeout, c.Server.RequestTimeout); err != nil {
 			return err
 		}
 		if cred.RoutingID != "" {
@@ -427,10 +445,19 @@ func (c *Config) validateModels() error {
 		if err := validateDurationOverride(label+" response_header_timeout", model.ResponseHeaderTimeout); err != nil {
 			return err
 		}
-		if err := validateResponseHeaderTimeout(label+" response_header_timeout", model.ResponseHeaderTimeout, c.Server.RequestTimeout); err != nil {
+		if err := validateAttemptBudget(label+" response_header_timeout", model.ResponseHeaderTimeout, c.Server.RequestTimeout); err != nil {
 			return err
 		}
 		if err := validateDurationOverride(label+" attempt_timeout_ban", model.AttemptTimeoutBan); err != nil {
+			return err
+		}
+		if err := validateDurationOverride(label+" first_token_timeout", model.FirstTokenTimeout); err != nil {
+			return err
+		}
+		if err := validateAttemptBudget(label+" first_token_timeout", model.FirstTokenTimeout, c.Server.RequestTimeout); err != nil {
+			return err
+		}
+		if err := validateAttemptBudgetSum(label, model.ResponseHeaderTimeout, model.FirstTokenTimeout, c.Server.RequestTimeout); err != nil {
 			return err
 		}
 	}
@@ -480,13 +507,30 @@ func validateDurationOverride(field string, value time.Duration) error {
 	return nil
 }
 
-// validateResponseHeaderTimeout rejects a positive header budget that can never
-// fire because the enclosing request timeout expires first. A request timeout
-// <= 0 means unlimited (or the -1 sentinel), so there is nothing to compare
-// against.
-func validateResponseHeaderTimeout(field string, value, requestTimeout time.Duration) error {
+// validateAttemptBudget rejects a positive per-attempt budget (response
+// headers or first token) that can never fire because the enclosing request
+// timeout expires first. A request timeout <= 0 means unlimited (or the -1
+// sentinel), so there is nothing to compare against.
+func validateAttemptBudget(field string, value, requestTimeout time.Duration) error {
 	if value > 0 && requestTimeout > 0 && value > requestTimeout {
 		return fmt.Errorf("%s: %v exceeds request_timeout %v, so it can never fire", field, value, requestTimeout)
+	}
+	return nil
+}
+
+// validateAttemptBudgetSum rejects a response-header budget and a first-token
+// budget that cannot both fit inside request_timeout. They run sequentially
+// within one attempt (headers first, then the wait for the first token), so
+// their sum is the attempt's worst case; a sum above request_timeout means one
+// of them can never fire in a configuration that uses both. A negative value
+// is an explicit opt-out and a non-positive request_timeout means unlimited,
+// so both are skipped.
+func validateAttemptBudgetSum(field string, headerBudget, firstTokenBudget, requestTimeout time.Duration) error {
+	if headerBudget <= 0 || firstTokenBudget <= 0 || requestTimeout <= 0 {
+		return nil
+	}
+	if headerBudget+firstTokenBudget > requestTimeout {
+		return fmt.Errorf("%s: response_header_timeout %v + first_token_timeout %v exceeds request_timeout %v, so one of them can never fire", field, headerBudget, firstTokenBudget, requestTimeout)
 	}
 	return nil
 }
