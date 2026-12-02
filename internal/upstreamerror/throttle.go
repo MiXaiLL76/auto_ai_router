@@ -91,17 +91,23 @@ func (k ThrottleKind) String() string { return string(k) }
 //     check your plan and billing details" sentence OpenAI uses for "out of
 //     credits", a window. Its quotaId carries "PerMinute", so it lands here
 //     without relying on the retry delay.
-//  2. A daily window: the phrase "per day"/"daily quota" (or the PerDay quota
+//  2. A quota allocation, before the day phrases: Alibaba names the class
+//     outright ("Allocated quota exceeded"), while "per day" can just as well
+//     describe the plan's allowance ("your plan allows 10000 requests per
+//     day") as the window the allocation resets in. The explicit class marker
+//     is the stronger fact; checking the day phrase first filed such a body as
+//     daily_quota, and the worker then waited for a reset the allocation does
+//     not have. The Gemini PerDay body carries no allocation marker, so it
+//     still lands on the daily branch below.
+//  3. A daily window: the phrase "per day"/"daily quota" (or the PerDay quota
 //     id a Vertex body carries), never the bare word "daily" -- a URL path
 //     such as ".../daily" is not a reset window. This runs BEFORE the retry
 //     delay: a free-tier daily 429 can state "retry in 34s" beside a PerDay
 //     quota id, and a 30-second ban on a quota that resets in a day is the
 //     exact failure this classifier exists to prevent.
-//  3. A retry delay stated in seconds, under an hour: a window. "retry in 30
+//  4. A retry delay stated in seconds, under an hour: a window. "retry in 30
 //     days" or "12h" states the opposite and falls through to the branches
 //     below.
-//  4. A quota allocation: its message also says "quota", which the billing
-//     branch would otherwise claim.
 //  5. Billing before the burst limiter: "monthly spending cap ... burst rate"
 //     is a terminal state, and a burst ban would only delay the human action
 //     the cap needs. A burst body carries no billing marker, so nothing is
@@ -133,7 +139,16 @@ func ClassifyThrottle(statusCode int, body []byte) ThrottleKind {
 		return ThrottleKindPerMinute
 	}
 
-	// 2. A daily window, from the message and the codes -- the raw body is
+	// 2. A quota allocation, before the day phrases: the explicit class marker
+	// outranks "per day", which may only describe the plan's allowance.
+	if hasSignal(text,
+		"allocated quota exceeded",
+		"allocated quota",
+		"token-limit") {
+		return ThrottleKindQuotaAllocation
+	}
+
+	// 3. A daily window, from the message and the codes -- the raw body is
 	// included for the PerDay quota id, with its URLs already stripped. Before
 	// the retry delay on purpose: see the comment above.
 	if hasSignal(message, "too many tokens per day", "per day", "perday", "daily quota", "daily limit") ||
@@ -141,18 +156,9 @@ func ClassifyThrottle(statusCode int, body []byte) ThrottleKind {
 		return ThrottleKindDailyQuota
 	}
 
-	// 3. A retry delay stated in seconds and under an hour: a window.
+	// 4. A retry delay stated in seconds and under an hour: a window.
 	if hasShortRetryDelay(text) {
 		return ThrottleKindPerMinute
-	}
-
-	// 4. A quota allocation, before billing: its message also says "quota",
-	// which the billing branch would otherwise claim.
-	if hasSignal(text,
-		"allocated quota exceeded",
-		"allocated quota",
-		"token-limit") {
-		return ThrottleKindQuotaAllocation
 	}
 
 	// 5. Billing, before the burst limiter: a body that states both a spending

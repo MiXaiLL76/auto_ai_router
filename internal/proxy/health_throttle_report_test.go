@@ -3,7 +3,10 @@ package proxy
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/accountevents"
 	"github.com/mixaill76/auto_ai_router/internal/config"
@@ -184,4 +187,44 @@ func TestRecordProviderResponseReportsBedrockBareDailyQuota(t *testing.T) {
 func TestAccountEventReporterFromKeepsDisabledNil(t *testing.T) {
 	assert.Nil(t, accountEventReporterFrom(nil))
 	assert.NotNil(t, accountEventReporterFrom(&accountevents.Publisher{}))
+}
+
+// Proxy/AIR credentials are dynamic relays: their 429 is downstream capacity,
+// not a credential failure, and the router deliberately does not report it to
+// the health worker. executeProxyRequest is only reached for a proxy-like
+// credential -- the dispatcher enters the proxy branch on cred.IsProxyLike(),
+// and the fallback balancer selects with allowOnlyProxy=true -- so the old
+// `if !cred.IsProxyLike()` guard around reportHealth never ran. This pins the
+// intent, so a later "pass the body to reportHealth" change cannot silently
+// start reporting relay throttles (and cannot buffer the stream to do it).
+func TestExecuteProxyRequestDoesNotReportProxyThrottle(t *testing.T) {
+	upstreamServer := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"Rate limit exceeded","code":"rate_limit_exceeded"}}`))
+	}))
+	defer upstreamServer.Close()
+
+	cred := &config.CredentialConfig{
+		Name:    "relay",
+		Type:    config.ProviderTypeProxy,
+		BaseURL: upstreamServer.URL,
+		APIKey:  "key",
+	}
+
+	prx := NewTestProxyBuilder().
+		WithSingleCredential("relay", config.ProviderTypeProxy, upstreamServer.URL, "upstream-key").
+		WithRequestTimeout(5 * time.Second).
+		Build()
+	events := &fakeAccountEvents{}
+	prx.events = events
+
+	upstreamReq := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader("{}"))
+	w := httptest.NewRecorder()
+	proxyResp, err := prx.forwardToProxy(w, upstreamReq, "test-model", cred, []byte(`{}`), time.Now().UTC(), nil)
+
+	require.NoError(t, err)
+	require.NotNil(t, proxyResp)
+	assert.Equal(t, http.StatusTooManyRequests, proxyResp.StatusCode)
+	assert.Empty(t, events.reported, "a proxy relay's 429 must not reach the health worker")
 }

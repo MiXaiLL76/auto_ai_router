@@ -1421,9 +1421,7 @@ func (p *Proxy) executeProxyRequest(
 		// Transport failure on one credential — the caller retries with another
 		// credential or fallback, so this is WARN; the final outcome (success or
 		// exhausted attempts) is logged at the appropriate level by the caller.
-		statusCode := http.StatusBadGateway
 		if isTimeoutError(err) {
-			statusCode = http.StatusRequestTimeout
 			p.logger.WarnContext(r.Context(), "Proxy request timeout",
 				"credential", cred.Name,
 				"model", modelID,
@@ -1438,24 +1436,28 @@ func (p *Proxy) executeProxyRequest(
 				"url", security.RedactURLForLog(targetURL),
 			)
 		}
-		// Proxy/AIR credentials are dynamic relays — don't record them in fail2ban.
-		// Their 429/5xx reflect downstream capacity, not a permanent credential failure.
-		if !cred.IsProxyLike() {
-			p.recordBanSignal(cred, modelID, statusCode, nil)
-			p.reportHealth(string(cred.Type), cred.Name, modelID, statusCode, 0, nil)
-		}
+		// Proxy/AIR credentials are dynamic relays -- their 429/5xx reflect
+		// downstream capacity, not a permanent credential failure, so they are
+		// deliberately not recorded in fail2ban or reported to the health
+		// worker. This function only runs for a proxy-like credential: the
+		// dispatcher enters the proxy branch on cred.IsProxyLike(), and the
+		// fallback balancer selects with allowOnlyProxy=true. The old
+		// `if !cred.IsProxyLike()` guard here was therefore unreachable, and a
+		// 429 on this path was never classified (it could not be, without
+		// buffering the body).
+		//
 		// Per-attempt failure — tracked separately from the client-facing
 		// RequestsTotal/RequestDuration metrics, which the caller records exactly
 		// once per client request at the final outcome (see ProxyRequest/TryFallbackProxy).
 		p.metrics.RecordCredentialAttemptError(cred.Name)
 		return nil, err
 	}
-	// Proxy/AIR credentials are dynamic relays — don't record them in fail2ban.
-	if !cred.IsProxyLike() {
-		p.recordBanSignal(cred, modelID, resp.StatusCode, nil)
-		p.reportHealth(string(cred.Type), cred.Name, modelID, resp.StatusCode,
-			httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")), nil)
-	}
+	// Proxy/AIR credentials are dynamic relays -- their status is not recorded
+	// in fail2ban or reported to the health worker (see the transport-error
+	// branch above). The old guard here tested !IsProxyLike() inside a function
+	// only reached for proxy-like credentials, so it never ran; and the body
+	// is handed to the caller for streaming, so classifying it here would have
+	// meant buffering the stream.
 	if resp.StatusCode != http.StatusOK {
 		p.metrics.RecordCredentialAttemptError(cred.Name)
 	}

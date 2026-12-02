@@ -42,6 +42,23 @@ func TestClassifyThrottle(t *testing.T) {
 			want: ThrottleKindQuotaAllocation,
 		},
 		{
+			// "per day" here describes the plan's allowance, not the window the
+			// allocation resets in. The explicit class marker ("Allocated quota
+			// exceeded") must outrank the generic day phrase; the day check
+			// used to run first and filed this as daily_quota.
+			name: "allocated quota whose plan allowance is stated per day",
+			body: `{"error":{"message":"Allocated quota exceeded: your plan allows 10000 requests per day. Please increase your quota limit.","type":"insufficient_quota","code":"insufficient_quota"}}`,
+			want: ThrottleKindQuotaAllocation,
+		},
+		{
+			// An explicitly stated per-minute window still wins over the
+			// allocation marker: the allocation clears in a minute here, not in
+			// the worker's long-ban window.
+			name: "allocated quota that states a per-minute window",
+			body: `{"error":{"message":"Allocated quota exceeded per minute, please retry in 20s.","code":"insufficient_quota"}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
 			// The wording opens with the same sentence OpenAI uses for "out of
 			// credits"; the per-minute quotaId and the RetryInfo beside it are
 			// what make it a window, so the per-minute branch must run first.
