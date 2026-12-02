@@ -53,12 +53,14 @@ type Event struct {
 	// ThrottleKind is the subtype of a 429, when the router could tell it
 	// from the provider's body (upstreamerror.ThrottleKind: burst,
 	// per_minute, quota_allocation, daily_quota, billing_cap, capacity,
-	// unknown). Empty for every non-429 and for a 429 whose body the router
-	// could not read -- a consumer must treat both the same way, as "no
-	// information", and fall back to its status-only policy. It is a string
-	// on the wire on purpose: an older worker that does not know the field
-	// ignores it (encoding/json drops unknown members), and a newer one can
-	// match new values without a router release.
+	// unknown). Empty for every non-429; a 429 whose body the router could
+	// not read is reported as "unknown", the same value ClassifyThrottle
+	// returns for an empty body -- a consumer must treat "unknown" and an
+	// absent field the same way, as "no information", and fall back to its
+	// status-only policy. It is a string on the wire on purpose: an older
+	// worker that does not know the field ignores it (encoding/json drops
+	// unknown members), and a newer one can match new values without a router
+	// release.
 	ThrottleKind string `json:"throttle_kind,omitempty"`
 	EventID      string `json:"event_id,omitempty"`
 	Timestamp    int64  `json:"timestamp"`

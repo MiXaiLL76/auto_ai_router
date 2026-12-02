@@ -91,6 +91,46 @@ func TestReaderMaterializesAndLiftsBans(t *testing.T) {
 	assert.Equal(t, "gpt-4o", model)
 }
 
+// reconcileBans lifts a worker ban when it expires, but must leave a longer
+// local ban in place: the worker's short 429 ban must not undo a Bedrock
+// daily-quota ban the reader only observed.
+func TestReconcileBansKeepsLongerLocalBan(t *testing.T) {
+	f2b := fail2ban.New(1, 0, []int{429})
+	now := time.Now().UTC()
+
+	// The worker bans the pair for 30s; the reader materializes it.
+	workerUntil := now.Add(30 * time.Second).Unix()
+	applied := reconcileBans(f2b, map[string]int64{}, map[string]banEntry{
+		banKey("cred1", "gpt-4o"): {cred: "cred1", model: "gpt-4o", until: workerUntil, code: 429, reason: "banned by health worker"},
+	})
+	require.True(t, f2b.IsBanned("cred1", "gpt-4o"))
+
+	// The router sets a much longer local ban on the same pair (daily quota).
+	f2b.BanUntil("cred1", "gpt-4o", 429, now.Add(6*time.Hour), "bedrock_daily_token_quota_exhausted")
+
+	// The worker's 30s ban expires and vanishes from the snapshot.
+	reconcileBans(f2b, applied, map[string]banEntry{})
+
+	assert.True(t, f2b.IsBanned("cred1", "gpt-4o"),
+		"a longer local ban must survive the worker's short ban expiring")
+}
+
+// When the worker's ban is the only one, its expiry lifts it as before.
+func TestReconcileBansLiftsWorkerOwnBan(t *testing.T) {
+	f2b := fail2ban.New(1, 0, []int{429})
+	now := time.Now().UTC()
+
+	workerUntil := now.Add(30 * time.Second).Unix()
+	applied := reconcileBans(f2b, map[string]int64{}, map[string]banEntry{
+		banKey("cred1", "gpt-4o"): {cred: "cred1", model: "gpt-4o", until: workerUntil, code: 429, reason: "banned by health worker"},
+	})
+	require.True(t, f2b.IsBanned("cred1", "gpt-4o"))
+
+	reconcileBans(f2b, applied, map[string]banEntry{})
+
+	assert.False(t, f2b.IsBanned("cred1", "gpt-4o"), "the reader's own ban is lifted on expiry")
+}
+
 // A Redis read failure must NOT lift applied bans: a partial snapshot is
 // indistinguishable from "bans disappeared", so the reader aborts the sync
 // and leaves fail2ban untouched (bans live until their own expiry).

@@ -84,56 +84,69 @@ func (k ThrottleKind) String() string { return string(k) }
 //
 // The order of the checks is significant and not alphabetical:
 //
-//  1. Explicit per-minute evidence first: a stated window ("per minute",
-//     limit_requests) or a retry delay stated in seconds. A fact the provider
-//     stated beats a word that may only be part of a doc link -- and it is
-//     what keeps Gemini's per-minute 429, which opens with the same "You
-//     exceeded your current quota, please check your plan and billing
-//     details" sentence OpenAI uses for "out of credits", a window.
-//     The retry delay must be under an hour: a monthly cap that says "retry
-//     in 30 days" states the opposite of a window, and so does one that
-//     states hours.
+//  1. Explicit per-minute markers first: a stated window ("per minute",
+//     limit_requests). A fact the provider stated beats a word that may only
+//     be part of a doc link -- and it is what keeps Gemini's per-minute 429,
+//     which opens with the same "You exceeded your current quota, please
+//     check your plan and billing details" sentence OpenAI uses for "out of
+//     credits", a window. Its quotaId carries "PerMinute", so it lands here
+//     without relying on the retry delay.
 //  2. A daily window: the phrase "per day"/"daily quota" (or the PerDay quota
 //     id a Vertex body carries), never the bare word "daily" -- a URL path
-//     such as ".../daily" is not a reset window.
-//  3. A quota allocation: its message also says "quota", which the billing
+//     such as ".../daily" is not a reset window. This runs BEFORE the retry
+//     delay: a free-tier daily 429 can state "retry in 34s" beside a PerDay
+//     quota id, and a 30-second ban on a quota that resets in a day is the
+//     exact failure this classifier exists to prevent.
+//  3. A retry delay stated in seconds, under an hour: a window. "retry in 30
+//     days" or "12h" states the opposite and falls through to the branches
+//     below.
+//  4. A quota allocation: its message also says "quota", which the billing
 //     branch would otherwise claim.
-//  4. Billing before the burst limiter: "monthly spending cap ... burst rate"
+//  5. Billing before the burst limiter: "monthly spending cap ... burst rate"
 //     is a terminal state, and a burst ban would only delay the human action
 //     the cap needs. A burst body carries no billing marker, so nothing is
 //     lost by checking billing first.
-//  5. A burst limiter: Alibaba states it with a code and a message that never
+//  6. A burst limiter: Alibaba states it with a code and a message that never
 //     says "rate limit" ("scale requests more smoothly"), so the generic
 //     branch below would file it as a per-minute window.
-//  6. Capacity, then the generic "rate limit" wording.
+//  7. Capacity, then the generic "rate limit" wording.
 func ClassifyThrottle(statusCode int, body []byte) ThrottleKind {
 	if statusCode != http.StatusTooManyRequests {
 		return ThrottleKindUnknown
 	}
-	text := throttleText(body)
+	// Parse the body once: both haystacks are views of the same reading, and
+	// re-parsing it for each was measurable on the hot path.
+	info := providerErrorInfoFromBody(body)
+	text := throttleText(info, body)
 	if text == "" {
 		return ThrottleKindUnknown
 	}
-	message := throttleMessageText(body)
+	message := throttleMessageText(info)
 
-	// 1. A stated per-minute window. "retry in 30 days" is not one, and
-	// neither is a delay of an hour or more: see shortRetryDelayMaxSeconds.
+	// 1. A stated per-minute window. The quotaId a body carries ("...PerMinute")
+	// is the same fact as the wording, so it is matched here too.
 	if hasSignal(text,
 		"limit_requests",
 		"per minute",
 		"perminute",
-		"requests rate limit") || hasShortRetryDelay(text) {
+		"requests rate limit") {
 		return ThrottleKindPerMinute
 	}
 
 	// 2. A daily window, from the message and the codes -- the raw body is
-	// included for the PerDay quota id, with its URLs already stripped.
+	// included for the PerDay quota id, with its URLs already stripped. Before
+	// the retry delay on purpose: see the comment above.
 	if hasSignal(message, "too many tokens per day", "per day", "perday", "daily quota", "daily limit") ||
 		hasSignal(text, "perday", "too many tokens per day") {
 		return ThrottleKindDailyQuota
 	}
 
-	// 3. A quota allocation, before billing: its message also says "quota",
+	// 3. A retry delay stated in seconds and under an hour: a window.
+	if hasShortRetryDelay(text) {
+		return ThrottleKindPerMinute
+	}
+
+	// 4. A quota allocation, before billing: its message also says "quota",
 	// which the billing branch would otherwise claim.
 	if hasSignal(text,
 		"allocated quota exceeded",
@@ -142,7 +155,7 @@ func ClassifyThrottle(statusCode int, body []byte) ThrottleKind {
 		return ThrottleKindQuotaAllocation
 	}
 
-	// 4. Billing, before the burst limiter: a body that states both a spending
+	// 5. Billing, before the burst limiter: a body that states both a spending
 	// cap and a burst rate is a terminal state, and a burst ban would only
 	// delay the human action the cap needs.
 	if hasSignal(text,
@@ -156,7 +169,7 @@ func ClassifyThrottle(statusCode int, body []byte) ThrottleKind {
 		return ThrottleKindBillingCap
 	}
 
-	// 5. A burst limiter. "burst" alone is not a marker: it is a word a
+	// 6. A burst limiter. "burst" alone is not a marker: it is a word a
 	// provider's brand or a documentation URL may carry, and the one code
 	// that names it (Throttling.BurstRate) is matched exactly.
 	if hasSignal(text,
@@ -217,10 +230,8 @@ func hasShortRetryDelay(text string) bool {
 // (bounded the same way the body reader bounds it), with URLs removed. The
 // raw copy carries the shapes the structured reader does not descend into --
 // a top-level code, a prose or XML body -- without giving them a separate
-// parser.
-func throttleText(body []byte) string {
-	info := providerErrorInfoFromBody(body)
-
+// parser. info is the body parsed once by the caller.
+func throttleText(info ProviderErrorInfo, body []byte) string {
 	var b strings.Builder
 	for _, signal := range info.Signals {
 		b.WriteString(signal)
@@ -230,6 +241,7 @@ func throttleText(body []byte) string {
 		b.WriteString(code)
 		b.WriteByte(' ')
 	}
+	b.WriteString(throttleMessageText(info))
 	if len(body) > maxProviderErrorSignalBytes {
 		body = body[:maxProviderErrorSignalBytes]
 	}
@@ -244,8 +256,7 @@ func throttleText(body []byte) string {
 // body has no "message" field, and dropping it would lose the one shape
 // Bedrock's daily quota actually arrives in when the proxy compares it as
 // text rather than JSON.
-func throttleMessageText(body []byte) string {
-	info := providerErrorInfoFromBody(body)
+func throttleMessageText(info ProviderErrorInfo) string {
 	message := info.ProviderMessage
 	if message == "" {
 		message = strings.Join(info.Signals, " ")
@@ -262,7 +273,12 @@ func throttleMessageText(body []byte) string {
 // then leaked into the haystack -- "#token-limit" made an ordinary rate limit
 // look like a quota allocation. It requires a slash after the dotted host so
 // that a dotted code (Throttling.BurstRate) is never mistaken for a URL.
-var throttleURLRe = regexp.MustCompile(`(?i)\b(?:https?://|www\.)\S+|\b[a-z0-9-]+(?:\.[a-z0-9-]+)+/\S*`)
+//
+// The character class stops at whitespace, a quote and a backslash, not at
+// anything non-space: in compact JSON the URL is followed by
+// `","details":[{"quotaId":"...PerDay..."}]` with no space, and a \S+ match
+// ate that tail -- taking the only daily marker with it.
+var throttleURLRe = regexp.MustCompile(`(?i)\b(?:https?://|www\.)[^\s"\\]+|\b[a-z0-9-]+(?:\.[a-z0-9-]+)+/[^\s"\\]*`)
 
 func sanitizeThrottleURLs(text string) string {
 	return throttleURLRe.ReplaceAllString(text, " ")

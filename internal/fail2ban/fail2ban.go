@@ -626,6 +626,24 @@ func banUntil(ban *banInfo) time.Time {
 	return ban.banTime.Add(ban.banDuration).UTC()
 }
 
+// BanOutlives reports whether credentialName is banned for modelID beyond t.
+// A permanent ban outlives every t. The banreader uses it to tell a ban it
+// materialized from the worker's snapshot apart from a longer ban the router
+// set itself (a Bedrock daily quota, an admin ban): lifting the latter when
+// the worker's short ban expires would put traffic back on an account that is
+// still exhausted.
+func (f *Fail2Ban) BanOutlives(credentialName, modelID string, t time.Time) bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+
+	ban, exists := f.banned[banKey(credentialName, modelID)]
+	if !exists {
+		return false
+	}
+	until := banUntil(ban)
+	return until.IsZero() || until.After(t)
+}
+
 // RemainingBan returns the time remaining until credentialName becomes
 // available again for modelID, if it is currently under a temporary ban.
 // Used to build a Retry-After hint on a synthesized 429. Permanent bans

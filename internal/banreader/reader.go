@@ -39,7 +39,7 @@ type Reader struct {
 
 	mu      sync.RWMutex
 	dead    map[string]int64 // credential -> wildcard ban until (0 = none)
-	applied map[string]bool  // ban keys currently materialized in fail2ban
+	applied map[string]int64 // ban key -> the worker's ban until (Unix seconds)
 }
 
 // New creates the reader over the shared valkey client. localTypes are the
@@ -69,7 +69,7 @@ func New(client valkey.Client, cfg config.RedisConfig, f2b *fail2ban.Fail2Ban, l
 		interval:     interval,
 		logger:       logger,
 		dead:         map[string]int64{},
-		applied:      map[string]bool{},
+		applied:      map[string]int64{},
 	}
 }
 
@@ -179,23 +179,7 @@ func (r *Reader) sync(ctx context.Context) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	// Apply bans the local cache does not have yet (never shortens).
-	for key, e := range want {
-		if !r.applied[key] {
-			r.f2b.BanUntil(e.cred, e.model, int(e.code), time.Unix(e.until, 0).UTC(), e.reason)
-		}
-	}
-	// Lift bans that disappeared from the worker's snapshot.
-	for key := range r.applied {
-		if _, keep := want[key]; !keep {
-			cred, model := splitBanKey(key)
-			r.f2b.Unban(cred, model)
-		}
-	}
-	r.applied = make(map[string]bool, len(want))
-	for key := range want {
-		r.applied[key] = true
-	}
+	r.applied = reconcileBans(r.f2b, r.applied, want)
 
 	// Wildcard liveness map for the balancer's account-level check.
 	dead := map[string]int64{}
@@ -205,6 +189,38 @@ func (r *Reader) sync(ctx context.Context) {
 		}
 	}
 	r.dead = dead
+}
+
+// reconcileBans applies the worker's snapshot to fail2ban and lifts the bans
+// the worker no longer reports. applied maps a ban key to the worker's ban
+// until (Unix seconds); the returned map replaces it.
+//
+// A ban is lifted only when the reader set it. BanUntil never shortens, so a
+// local ban that outlives the worker's (a Bedrock daily quota, an admin ban)
+// is one the worker merely observed -- lifting it when the worker's short ban
+// expires would put traffic back on an account that is still exhausted.
+func reconcileBans(f2b *fail2ban.Fail2Ban, applied map[string]int64, want map[string]banEntry) map[string]int64 {
+	// Apply bans the local cache does not have yet (never shortens).
+	for key, e := range want {
+		if _, seen := applied[key]; !seen {
+			f2b.BanUntil(e.cred, e.model, int(e.code), time.Unix(e.until, 0).UTC(), e.reason)
+		}
+	}
+	for key, workerUntil := range applied {
+		if _, keep := want[key]; keep {
+			continue
+		}
+		cred, model := splitBanKey(key)
+		if f2b.BanOutlives(cred, model, time.Unix(workerUntil, 0).UTC()) {
+			continue
+		}
+		f2b.Unban(cred, model)
+	}
+	next := make(map[string]int64, len(want))
+	for key, e := range want {
+		next[key] = e.until
+	}
+	return next
 }
 
 // fillDetails reads the ban detail hashes in one pipelined round trip,

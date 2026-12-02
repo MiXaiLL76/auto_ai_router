@@ -156,11 +156,17 @@ func TestClassifyThrottle(t *testing.T) {
 		},
 		{
 			// Providers write prose as often as they emit a code: the delay
-			// is a window whether it says "36s" or "45 seconds", and without
-			// it a daily word elsewhere in the body claimed the message.
+			// is a window whether it says "36s" or "45 seconds".
 			name: "per-minute window with the retry delay spelled out in seconds",
-			body: `{"error":{"message":"You have exceeded your daily quota. Please retry in 45 seconds."}}`,
+			body: `{"error":{"message":"Rate limit exceeded. Please retry in 45 seconds."}}`,
 			want: ThrottleKindPerMinute,
+		},
+		{
+			// The same delay beside an explicit daily marker is a daily
+			// window, not a per-minute one: the daily check runs first.
+			name: "daily quota with a retry delay spelled out in seconds",
+			body: `{"error":{"message":"You have exceeded your daily quota. Please retry in 45 seconds."}}`,
+			want: ThrottleKindDailyQuota,
 		},
 		{
 			// A body that states both a spending cap and a burst rate is a
@@ -169,6 +175,22 @@ func TestClassifyThrottle(t *testing.T) {
 			name: "spending cap that also mentions a burst rate",
 			body: `{"error":{"message":"Monthly spending cap reached and burst rate exceeded."}}`,
 			want: ThrottleKindBillingCap,
+		},
+		{
+			// A free-tier daily 429 can state a short retry delay beside a
+			// PerDay quota id. The daily marker must win over the delay, or
+			// the worker puts a 30-second ban on a quota that resets in a day.
+			name: "gemini free-tier daily quota with a short retry delay",
+			body: `{"error":{"code":429,"message":"You exceeded your current quota. Please retry in 34.5s.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]}}`,
+			want: ThrottleKindDailyQuota,
+		},
+		{
+			// Compact JSON has no whitespace after the URL. Stripping to the
+			// next space used to eat the rest of the object, including the
+			// PerDay quotaId -- the only daily marker in this body.
+			name: "compact JSON: a URL must not eat the PerDay quota id",
+			body: `{"error":{"message":"Quota exceeded. See https://cloud.google.com/docs/quotas","details":[{"violations":[{"quotaId":"RequestsPerDayPerProject"}]}]}}`,
+			want: ThrottleKindDailyQuota,
 		},
 		{
 			// Vertex's TPM quota names no window, and "daily" only appears in
