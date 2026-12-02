@@ -120,6 +120,94 @@ credentials:
 	assert.Equal(t, 45*time.Second, cfg.Models[0].AttemptTimeoutBan)
 }
 
+// baseConfigForTimeoutValidation is the minimal Config that passes every
+// unrelated Validate() check, so each case only varies a timeout field.
+func baseConfigForTimeoutValidation() *Config {
+	return &Config{
+		Server: ServerConfig{
+			Port:           8080,
+			MaxBodySizeMB:  10,
+			MasterKey:      "test-key",
+			RequestTimeout: 5 * time.Second,
+		},
+		Credentials: []CredentialConfig{
+			{Name: "ali", Type: "openai", APIKey: "key", BaseURL: "https://example.com", RPM: 10},
+		},
+		Fail2Ban: Fail2BanConfig{MaxAttempts: 3},
+	}
+}
+
+// TestValidate_TimeoutOverrides pins the two startup checks added for the
+// layered timeout fields: only the canonical -1s opt-out is accepted, and a
+// positive response_header_timeout above request_timeout is rejected because
+// it could never fire.
+func TestValidate_TimeoutOverrides(t *testing.T) {
+	tests := []struct {
+		name        string
+		mutate      func(*Config)
+		errContains string
+	}{
+		{
+			name:        "server header above request_timeout",
+			mutate:      func(c *Config) { c.Server.ResponseHeaderTimeout = 10 * time.Second },
+			errContains: "server.response_header_timeout: 10s exceeds request_timeout 5s",
+		},
+		{
+			name:        "credential header above request_timeout",
+			mutate:      func(c *Config) { c.Credentials[0].ResponseHeaderTimeout = 10 * time.Second },
+			errContains: "credential ali response_header_timeout: 10s exceeds request_timeout 5s",
+		},
+		{
+			name: "model header above request_timeout",
+			mutate: func(c *Config) {
+				c.Models = []ModelRPMConfig{{Name: "ds", Credential: "ali", ResponseHeaderTimeout: 10 * time.Second}}
+			},
+			errContains: "model ds on credential ali response_header_timeout: 10s exceeds request_timeout 5s",
+		},
+		{
+			name:        "server header negative but not canonical",
+			mutate:      func(c *Config) { c.Server.ResponseHeaderTimeout = -2 * time.Second },
+			errContains: "server.response_header_timeout: -2s is invalid",
+		},
+		{
+			name:        "credential header negative but not canonical",
+			mutate:      func(c *Config) { c.Credentials[0].ResponseHeaderTimeout = -2 * time.Second },
+			errContains: "credential ali response_header_timeout: -2s is invalid",
+		},
+		{
+			name: "model ban negative but not canonical",
+			mutate: func(c *Config) {
+				c.Models = []ModelRPMConfig{{Name: "ds", Credential: "ali", AttemptTimeoutBan: -2 * time.Second}}
+			},
+			errContains: "model ds on credential ali attempt_timeout_ban: -2s is invalid",
+		},
+		{
+			name: "canonical opt-outs and equal budget are accepted",
+			mutate: func(c *Config) {
+				c.Server.ResponseHeaderTimeout = -time.Second
+				c.Credentials[0].AttemptTimeoutBan = -time.Second
+				c.Models = []ModelRPMConfig{
+					{Name: "ds", Credential: "ali", ResponseHeaderTimeout: 5 * time.Second, AttemptTimeoutBan: -time.Second},
+				}
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := baseConfigForTimeoutValidation()
+			tc.mutate(cfg)
+			err := cfg.Validate()
+			if tc.errContains == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.errContains)
+		})
+	}
+}
+
 // TestLoad_ModelResponseHeaderTimeout_InsideCredential covers the requested
 // shape end to end: a timeout declared on a model nested under a credential,
 // plus one on a top-level model entry bound to that credential. Both must

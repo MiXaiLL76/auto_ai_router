@@ -166,8 +166,10 @@ credentials:
                                    # this credential; a model entry can override it. Fractional is fine
                                    # (2.5s or 2.5). See docs/getting-started/configuration.md#response-header-timeout
     # attempt_timeout_ban: 30s  # Optional: how long to ban this credential for the model after a
-                                # response_header_timeout miss. Default 30s; a negative value disables
-                                # the ban. A model entry can override it.
+                                # response_header_timeout miss. Default 30s; -1s disables the LOCAL ban
+                                # (other negative values are rejected). With account_events wired, the
+                                # health worker still receives the attempt_timeout signal and its own
+                                # error_code_rules decide independently. A model entry can override it.
 
   - name: "vertex_ai"
     type: "vertex-ai"
@@ -219,9 +221,11 @@ models:
     weight: 200  # Optional: per-model weight override (falls back to credential weight, then 1)
     # response_header_timeout: 2.5s  # Optional: per-model override of the credential's value.
                                      # Fractional durations/seconds are accepted (2.5s or 2.5).
-                                     # A negative value (e.g. -1s) opts this model out.
+                                     # -1s opts this model out; it must not exceed request_timeout.
     # attempt_timeout_ban: 45s       # Optional: per-model ban duration after a header-timeout miss.
-                                     # Default 30s; negative disables the ban for this model.
+                                     # Default 30s; -1s disables the LOCAL ban for this model only.
+                                     # With account_events wired the health worker still decides
+                                     # separately from the attempt_timeout signal.
   - name: "gemini-2.5-pro"
     credential: vertex_ai
     rpm: 100

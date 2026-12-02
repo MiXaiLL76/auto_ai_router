@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/scope"
 )
@@ -148,6 +149,12 @@ func (s *ServerConfig) validate() error {
 	if s.RequestTimeout < 0 && s.RequestTimeout != -1 {
 		return fmt.Errorf("invalid request_timeout: %v", s.RequestTimeout)
 	}
+	if err := validateDurationOverride("server.response_header_timeout", s.ResponseHeaderTimeout); err != nil {
+		return err
+	}
+	if err := validateResponseHeaderTimeout("server.response_header_timeout", s.ResponseHeaderTimeout, s.RequestTimeout); err != nil {
+		return err
+	}
 
 	// A non-positive interval would make the ticker panic; fall back to the default.
 	if s.ModelPricesSyncInterval <= 0 {
@@ -257,6 +264,15 @@ func (c *Config) validateCredentials() error {
 	for i := range c.Credentials {
 		cred := &c.Credentials[i]
 		if err := cred.validate(i); err != nil {
+			return err
+		}
+		if err := validateDurationOverride("credential "+cred.Name+" response_header_timeout", cred.ResponseHeaderTimeout); err != nil {
+			return err
+		}
+		if err := validateResponseHeaderTimeout("credential "+cred.Name+" response_header_timeout", cred.ResponseHeaderTimeout, c.Server.RequestTimeout); err != nil {
+			return err
+		}
+		if err := validateDurationOverride("credential "+cred.Name+" attempt_timeout_ban", cred.AttemptTimeoutBan); err != nil {
 			return err
 		}
 		if cred.RoutingID != "" {
@@ -404,6 +420,19 @@ func (c *Config) validateModels() error {
 		if model.Weight < 0 {
 			return fmt.Errorf("model %s: invalid weight: %d (must be 0 for default or positive number)", model.Name, model.Weight)
 		}
+		label := "model " + model.Name
+		if model.Credential != "" {
+			label += " on credential " + model.Credential
+		}
+		if err := validateDurationOverride(label+" response_header_timeout", model.ResponseHeaderTimeout); err != nil {
+			return err
+		}
+		if err := validateResponseHeaderTimeout(label+" response_header_timeout", model.ResponseHeaderTimeout, c.Server.RequestTimeout); err != nil {
+			return err
+		}
+		if err := validateDurationOverride(label+" attempt_timeout_ban", model.AttemptTimeoutBan); err != nil {
+			return err
+		}
 	}
 
 	// client_model_ids is an explicit product boundary. When present (including
@@ -434,6 +463,30 @@ func (c *Config) validateModels() error {
 				}
 			}
 		}
+	}
+	return nil
+}
+
+// validateDurationOverride enforces the shared sentinel convention for the
+// layered duration overrides: 0 inherits the next level, DurationOptOut (-1s)
+// explicitly disables the override, and any other negative value is a typo
+// (e.g. -999999s) that would otherwise pass silently. This is deliberately
+// narrower than request_timeout's -1 = unlimited convention: here a negative
+// value means "off", not "unbounded".
+func validateDurationOverride(field string, value time.Duration) error {
+	if value < 0 && value != DurationOptOut {
+		return fmt.Errorf("%s: %v is invalid (use 0 to inherit or -1s to disable)", field, value)
+	}
+	return nil
+}
+
+// validateResponseHeaderTimeout rejects a positive header budget that can never
+// fire because the enclosing request timeout expires first. A request timeout
+// <= 0 means unlimited (or the -1 sentinel), so there is nothing to compare
+// against.
+func validateResponseHeaderTimeout(field string, value, requestTimeout time.Duration) error {
+	if value > 0 && requestTimeout > 0 && value > requestTimeout {
+		return fmt.Errorf("%s: %v exceeds request_timeout %v, so it can never fire", field, value, requestTimeout)
 	}
 	return nil
 }

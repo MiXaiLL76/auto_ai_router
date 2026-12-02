@@ -180,8 +180,8 @@ Common fields for all credentials:
 | `proxy_url`        | string | Optional outbound proxy URL for this credential (HTTP, HTTPS, SOCKS5)                                                            |
 | `request_headers`  | map    | Optional fixed headers for upstream requests of direct providers ([details](#fixed-upstream-request-headers))                    |
 | `response_headers` | map    | Optional public headers returned to the caller ([details](#fixed-response-headers))                                              |
-| `response_header_timeout` | duration | Optional cap on waiting for this provider's response headers on one streaming attempt ([details](#response-header-timeout)); fractional values such as `2.5s` are accepted |
-| `attempt_timeout_ban` | duration | Optional ban duration after a `response_header_timeout` miss (default `30s`; negative disables the ban) ([details](#response-header-timeout)) |
+| `response_header_timeout` | duration | Optional cap on waiting for this provider's response headers on one streaming attempt ([details](#response-header-timeout)); fractional values such as `2.5s` are accepted; must not exceed `request_timeout` |
+| `attempt_timeout_ban` | duration | Optional ban duration after a `response_header_timeout` miss (default `30s`; `-1s` disables the **local** ban -- with external ban decisions the health worker still decides on its own rules) ([details](#response-header-timeout)) |
 | `rpm`              | int    | Requests per minute limit (-1 = unlimited); a Vertex AI embeddings request counts each of its upstream calls                     |
 | `tpm`              | int    | Tokens per minute limit (-1 = unlimited)                                                                                         |
 | `is_fallback`      | bool   | Use as fallback when primary credentials are exhausted                                                                           |
@@ -328,15 +328,26 @@ models:
     credential: alibaba-dashscope
     rpm: 120
     response_header_timeout: 5s
-    attempt_timeout_ban: -1s         # retry on timeout, but never ban the credential
+    attempt_timeout_ban: -1s         # retry on timeout, never ban locally (worker may still decide)
 ```
 
 When the budget fires, AIR retries the request on the next credential. By default
 the credential that missed it is then banned for that model for `30s`; set
 `attempt_timeout_ban` on the model or the credential to change that duration,
-or to a negative value to keep it in rotation (the retry still happens). The
+or to `-1s` to keep it in rotation (the retry still happens). `-1s` is the only
+accepted negative value; any other negative value is rejected at startup. The
 resolution order is the same: model -> credential -> built-in `30s`. It accepts
 a Go duration or a bare number of seconds, including fractions (`45`, `2.5`).
+Because retry-after is reported in whole seconds, a fractional ban is rounded up
+(`2.5s` -> `3s`) and the same rounded value is applied locally and sent as the
+hint, so the two never disagree.
+
+`response_header_timeout` must not exceed `request_timeout` (server-level); a
+larger budget can never fire because the request context expires first, so it is
+rejected at startup instead of silently doing nothing.
+
+!!! note "Sentinel values differ by field"
+    `response_header_timeout` and `attempt_timeout_ban` use `0` = inherit the next level and `-1s` = off (and only `-1s`). This is intentionally different from `rpm`/`tpm` and server `request_timeout`, where `-1` means "unlimited". A negative value on these timeout fields never means "unlimited".
 
 If every attempt fails, the client receives `408`. Set the value above the
 provider's normal time-to-first-token distribution: a budget below its p99 turns
@@ -349,7 +360,11 @@ stall in the header phase.
 When `account_events` makes the health worker the ban decision-maker, the
 configured duration is sent as the retry-after hint; the worker's own
 `error_code_rules` (keyed on the `attempt_timeout` marker and the `408` status)
-remain authoritative, so mirror the value there too if you rely on it.
+remain authoritative, so mirror the value there too if you rely on it. In that
+mode `attempt_timeout_ban: -1s` only suppresses a **local** ban: the event is
+still sent with the `attempt_timeout` marker (and no retry-after hint), and the
+worker can still ban on its own rules. To keep a credential out of the worker's
+ban list too, change its `error_code_rules`, not this field.
 
 ### Scoped credential visibility
 
@@ -479,7 +494,7 @@ By default, all models are available through all credentials. Use the `models` s
 
 A model entry can also set `reasoning_effort_map`, which rewrites the client's reasoning effort into a value the model accepts (e.g. `{minimal: low, high: medium, default: low}`). See [Reasoning effort mapping](../advanced/retry.md#reasoning-effort-mapping).
 
-A model entry can set `response_header_timeout` to override the value inherited from its credential (and from the server default) for this one model, and `attempt_timeout_ban` to control how long the credential is banned for this model after a miss. Fractional values such as `2.5s` (or `2.5`) are accepted; see [Response header timeout](#response-header-timeout).
+A model entry can set `response_header_timeout` to override the value inherited from its credential (and from the server default) for this one model, and `attempt_timeout_ban` to control how long the credential is banned for this model after a miss. `0` inherits the next level; `-1s` is the only accepted opt-out (any other negative value is rejected at startup), and a fractional ban is rounded up to whole seconds. Fractional timeouts such as `2.5s` (or `2.5`) are accepted; see [Response header timeout](#response-header-timeout).
 
 By default, models can also be declared directly inside a credential via the `models:` field — they are automatically extracted and added to the global models list with the credential name pre-filled.
 

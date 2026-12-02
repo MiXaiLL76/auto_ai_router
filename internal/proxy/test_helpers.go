@@ -369,8 +369,7 @@ func (b *TestProxyBuilder) Build() *Proxy {
 		RouterResponseLog:      b.config.RouterResponseLog,
 		RouterResponseRedact:   b.config.RouterResponseRedact,
 	})
-	// No streamingClient collapse needed here (unlike before streamingClients
-	// became a lazily-built per-timeout map): attemptClient already returns
+	// No streamingClient collapse needed here: attemptClient already returns
 	// prx.client itself whenever the effective ResponseHeaderTimeout is <= 0,
 	// which is every credential's default with nothing configured -- exactly
 	// the case most tests mock prx.client.Transport for. A test that wants to
