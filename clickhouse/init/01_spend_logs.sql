@@ -409,7 +409,11 @@ WHERE s.status = 'failure';
 
 -- A row for every upstream attempt of a request, from the event's `attempts`,
 -- beside the request's own columns (see
--- clickhouse/migrations/011_attempts.sql for each column).
+-- clickhouse/migrations/011_attempts.sql for each column). `throttle_kind` is
+-- what a 429 was about (see
+-- clickhouse/migrations/013_throttle_kind.sql): the kind of the 429 THAT
+-- attempt carried, so it may stand on a row whose http_status is 200 (a
+-- provider that hides a rate limit in the body of a 200).
 CREATE TABLE air.attempts
 (
     start_time DateTime64(3),
@@ -433,6 +437,7 @@ CREATE TABLE air.attempts
     kind LowCardinality(String),
     retry_reason LowCardinality(String),
     http_status UInt16,
+    throttle_kind LowCardinality(String),
     upstream_request_id String,
     error_type LowCardinality(String),
     error_message String,
@@ -500,6 +505,7 @@ SELECT
     a.kind AS kind,
     a.retry_reason AS retry_reason,
     a.http_status AS http_status,
+    a.throttle_kind AS throttle_kind,
     a.upstream_request_id AS upstream_request_id,
     a.error_type AS error_type,
     a.error_message AS error_message,
@@ -525,7 +531,7 @@ FROM
         model_group,
         status AS request_status,
         http_status AS request_http_status,
-        JSONExtract(attempts, 'Array(Tuple(credential String, exit String, kind String, retry_reason String, http_status UInt16, upstream_request_id String, error_type String, error_message String, start_time String, duration_ms UInt32, ttfb_ms Nullable(UInt32), conn_reused Nullable(UInt8), is_final UInt8))') AS list
+        JSONExtract(attempts, 'Array(Tuple(credential String, exit String, kind String, retry_reason String, http_status UInt16, upstream_request_id String, error_type String, error_message String, start_time String, duration_ms UInt32, ttfb_ms Nullable(UInt32), conn_reused Nullable(UInt8), is_final UInt8, throttle_kind String))') AS list
     FROM air.attempts_kafka
     WHERE length(_error) = 0
 )

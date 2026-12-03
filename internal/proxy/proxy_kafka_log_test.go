@@ -230,6 +230,31 @@ func TestBuildKafkaSpendEvent_UpstreamAttemptsAndExit(t *testing.T) {
 	assert.Contains(t, string(payload), `"is_final":false},{"credential":"openai_primary","kind":"retry","http_status":0,"start_time":"`)
 }
 
+// The attempt's kind travels in the spend event: air.attempts is the history
+// of what the provider said, and a 429 there cannot be told from another 429
+// without its subtype -- a per-minute window and a daily quota need opposite
+// reactions, and the history is where that is looked up.
+func TestSpendAttemptsCarryTheThrottleKind(t *testing.T) {
+	out := spendAttempts([]httputil.Attempt{{
+		Credential: "azure_first", Kind: httputil.AttemptFirst,
+		Status: http.StatusTooManyRequests, ThrottleKind: "per_minute",
+	}})
+	require.Len(t, out, 1)
+	assert.Equal(t, "per_minute", out[0].ThrottleKind)
+
+	payload, err := json.Marshal(out[0])
+	require.NoError(t, err)
+	assert.Contains(t, string(payload), `"throttle_kind":"per_minute"`)
+
+	// An attempt that ended on anything else carries no kind at all: the
+	// field is left out rather than written empty, so an absent kind cannot
+	// be mistaken for the classifier's "unknown".
+	out = spendAttempts([]httputil.Attempt{{Credential: "azure_first", Status: http.StatusOK}})
+	payload, err = json.Marshal(out[0])
+	require.NoError(t, err)
+	assert.NotContains(t, string(payload), "throttle_kind")
+}
+
 // TestBuildKafkaSpendEvent_AirEventIDIsServerEventID guards the dedup key:
 // request_id follows the provider's response id, which two calls can share,
 // while air_event_id must be the server-minted EventID of this call.

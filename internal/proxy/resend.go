@@ -38,6 +38,9 @@ func (e *credentialStatusError) retryable() bool {
 //     it belongs to is already running, so it is never refused or held;
 //   - a Vertex AI access token is fetched again: a long generation can
 //     outlive the first one;
+//   - it is an attempt of its own: its answer, and a 429 it carries with the
+//     kind the router reads out of its body, are recorded on the row of that
+//     call;
 //   - its outcome goes to fail2ban and the attempt error metric, a transport
 //     error as 502 / 408 unless the client is gone.
 //
@@ -64,6 +67,12 @@ func (p *Proxy) resendToCredential(clientCtx context.Context, template *http.Req
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	// The resend is an upstream call of its own, so it gets an attempt of its
+	// own: the answer it gets -- and a 429 it carries, with the kind the
+	// router reads out of its body -- is recorded on the row of that call and
+	// not on the row of the attempt it continues. The attempt is begun before
+	// the call, so the transport writes the round trip to it.
+	attempt := httputil.AttemptsFrom(req.Context()).Resend(cred.Name)
 	resp, err := p.client.Do(req) //nolint:gosec // G704: the URL of the attempt being resent, from the credential's configuration
 	if err != nil {
 		if clientCtx.Err() != nil {
@@ -75,7 +84,7 @@ func (p *Proxy) resendToCredential(clientCtx context.Context, template *http.Req
 			status = http.StatusRequestTimeout
 		}
 		p.recordBanSignal(cred, modelID, status, nil)
-		p.reportHealth(string(cred.Type), cred.Name, modelID, status, 0, nil)
+		p.reportHealth(req.Context(), attempt, string(cred.Type), cred.Name, modelID, status, 0, nil)
 		p.metrics.RecordCredentialAttemptError(cred.Name)
 		return nil, err
 	}
@@ -90,7 +99,7 @@ func (p *Proxy) resendToCredential(clientCtx context.Context, template *http.Req
 		_ = resp.Body.Close()
 	}
 	p.recordBanSignal(cred, modelID, resp.StatusCode, errBody)
-	p.reportHealth(string(cred.Type), cred.Name, modelID, resp.StatusCode,
+	p.reportHealth(req.Context(), attempt, string(cred.Type), cred.Name, modelID, resp.StatusCode,
 		httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")), errBody)
 	if notOK {
 		p.metrics.RecordCredentialAttemptError(cred.Name)

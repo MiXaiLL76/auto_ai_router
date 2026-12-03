@@ -154,3 +154,81 @@ func TestAttempts_NilRecordsNothing(t *testing.T) {
 	_, ok := attempts.Stages("cred-a")
 	assert.False(t, ok)
 }
+
+// The 429's kind belongs to the attempt that carried the 429: the spend row
+// keeps one row an attempt, and the attempt is what tells a per-minute window
+// from a daily quota in the history -- the status alone cannot, they are both
+// a 429.
+//
+// The attempt is named by its number, the one Begin gave it: the caller
+// knows which attempt it is reporting, so the kind lands there by
+// construction and not by a lookup that could find another attempt.
+func TestAttempts_ThrottleKindLandsOnTheNamedAttempt(t *testing.T) {
+	attempts := AttemptsFrom(WithAttempts(context.Background()))
+	first := attempts.Begin("cred-a")
+	attempts.result(first, &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{}}, nil)
+	attempts.Next(AttemptRetry, "rate_limit")
+	second := attempts.Begin("cred-b")
+	attempts.result(second, &http.Response{StatusCode: http.StatusOK, Header: http.Header{}}, nil)
+
+	attempts.Throttle(first, "daily_quota")
+
+	list := attempts.List("cred-b", time.Now())
+	require.Len(t, list, 2)
+	assert.Equal(t, "daily_quota", list[0].ThrottleKind, "the attempt that carried the 429")
+	assert.Empty(t, list[1].ThrottleKind, "the attempt that did not")
+}
+
+// A 429 the router read out of the body of a 200 -- a stream that says "too
+// many tokens per minute" after a 200 -- belongs to the attempt that
+// answered 200: the kind is put on the attempt the caller names, and the
+// attempt's status stays the 200 the provider answered.
+func TestAttempts_ThrottleKindOnAnAttemptThatAnswered200(t *testing.T) {
+	attempts := AttemptsFrom(WithAttempts(context.Background()))
+	number := attempts.Begin("cred-a")
+	attempts.result(number, &http.Response{StatusCode: http.StatusOK, Header: http.Header{}}, nil)
+
+	attempts.Throttle(number, "per_minute")
+
+	list := attempts.List("cred-a", time.Now())
+	require.Len(t, list, 1)
+	assert.Equal(t, http.StatusOK, list[0].Status, "the provider's own status stays")
+	assert.Equal(t, "per_minute", list[0].ThrottleKind, "the kind the router read out of the body")
+}
+
+// A kind for an attempt that does not exist is not put on another one, and an
+// empty kind is not a kind.
+func TestAttempts_ThrottleKindNeedsAnAttempt(t *testing.T) {
+	attempts := AttemptsFrom(WithAttempts(context.Background()))
+	number := attempts.Begin("cred-a")
+	attempts.result(number, &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{}}, nil)
+
+	attempts.Throttle(0, "per_minute")
+	attempts.Throttle(99, "per_minute")
+	attempts.Throttle(number, "")
+
+	list := attempts.List("cred-a", time.Now())
+	require.Len(t, list, 1)
+	assert.Empty(t, list[0].ThrottleKind)
+}
+
+// A resend continues an earlier attempt to the same credential: it is an
+// attempt of its own, with a number of its own, and it does not take the kind
+// and the reason the cascade is holding for the credential it moves on to.
+func TestAttempts_ResendIsAnAttemptOfItsOwn(t *testing.T) {
+	attempts := AttemptsFrom(WithAttempts(context.Background()))
+	attempts.Begin("cred-a")
+	attempts.Next(AttemptRetry, "rate_limit")
+
+	resent := attempts.Resend("cred-a")
+
+	assert.Equal(t, 2, resent)
+	_, current := attempts.current()
+	assert.Equal(t, attempt{credential: "cred-a", kind: AttemptRetry}, said(current),
+		"the resend takes no kind and no reason of its own")
+
+	// The cascade's next credential still takes the held kind and reason.
+	assert.Equal(t, 3, attempts.Begin("cred-b"))
+	_, current = attempts.current()
+	assert.Equal(t, attempt{credential: "cred-b", kind: AttemptRetry, reason: "rate_limit"}, said(current))
+}

@@ -266,7 +266,7 @@ func TestHandleSimulatedNonStream_RetryIsTheNextAttempt(t *testing.T) {
 
 	prx.handleSimulatedNonStream(w, req, resp, &orchestratedRequest{streaming: false}, cred, nil, "gpt-4o", "gpt-4o",
 		logCtx, nil, "http://upstream", []byte(`{"model":"gpt-4o","messages":[]}`),
-		false, false, false, time.Now(), map[string]bool{}, map[string]bool{})
+		false, false, false, time.Now(), map[string]bool{}, map[string]bool{}, 0)
 
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Equal(t, 2, attempts.Count(), "the first send is counted once, by the loop that sent it")
@@ -362,7 +362,7 @@ func TestHandleSimulatedNonStream_StreamErrorEventIsTheRetryReason(t *testing.T)
 
 	prx.handleSimulatedNonStream(w, req, resp, &orchestratedRequest{streaming: false}, cred, nil, "gpt-4o", "gpt-4o",
 		logCtx, nil, "http://upstream", []byte(`{"model":"gpt-4o","messages":[]}`),
-		false, false, false, time.Now(), map[string]bool{}, map[string]bool{})
+		false, false, false, time.Now(), map[string]bool{}, map[string]bool{}, 0)
 
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	request, clients := spans()
@@ -403,7 +403,7 @@ func TestHandleSimulatedNonStream_LastStreamErrorIsTheOutcome(t *testing.T) {
 
 	prx.handleSimulatedNonStream(w, req, resp, &orchestratedRequest{streaming: false}, cred, nil, "gpt-4o", "gpt-4o",
 		logCtx, nil, "http://upstream", []byte(`{"model":"gpt-4o","messages":[]}`),
-		false, false, false, time.Now(), map[string]bool{"primary": true}, map[string]bool{"primary": true})
+		false, false, false, time.Now(), map[string]bool{"primary": true}, map[string]bool{"primary": true}, 0)
 
 	require.GreaterOrEqual(t, w.Code, http.StatusInternalServerError, w.Body.String())
 	assert.Equal(t, "failure", logCtx.Status)
