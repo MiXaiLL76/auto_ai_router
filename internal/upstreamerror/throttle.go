@@ -44,10 +44,13 @@ const (
 	// default 429, and what a generic "rate limit exceeded" means.
 	ThrottleKindPerMinute ThrottleKind = "per_minute"
 	// ThrottleKindQuotaAllocation: a quota allocation smaller than the
-	// nominal one is exhausted (Alibaba's "Allocated quota exceeded ...
-	// #token-limit", insufficient_quota). It usually clears with the window,
-	// but the limit belongs to the account's configuration, not to the
-	// request rate, so a bare per-minute ban can hammer it forever.
+	// nominal one is exhausted (Alibaba's "Allocated quota exceeded",
+	// watsonx's account/project "token_quota_reached"). It usually clears
+	// with the window, but the limit belongs to the account's configuration,
+	// not to the request rate, so a bare per-minute ban can hammer it forever.
+	// OpenAI's insufficient_quota is NOT this: it means the account is out of
+	// credits (ThrottleKindBillingCap), while Alibaba states the same code
+	// beside "Allocated quota exceeded" and is caught by that message first.
 	ThrottleKindQuotaAllocation ThrottleKind = "quota_allocation"
 	// ThrottleKindDailyQuota: the failure resets on a daily boundary
 	// ("Too many tokens per day"). A 30-second ban does nothing for it.
@@ -82,6 +85,15 @@ func (k ThrottleKind) String() string { return string(k) }
 // a word that names a window (".../quotas/daily") without the failure being
 // about that window at all.
 //
+// After the URLs are gone, the separators a code uses are collapsed to spaces
+// in the curated fields (message, signals, codes): a body may carry only
+// "rate_limit_exceeded" with no message at all, and the prose markers below are
+// written with spaces. Doing it after the URL strip matters -- a host name is
+// full of hyphens, and folding them first would break the URL matcher. The raw
+// body is deliberately NOT folded: an unrelated JSON key that happens to spell
+// a marker ("credit_balance_warning_threshold") is not the cause of this 429,
+// and folding the whole body let such a key hijack the class.
+//
 // The order of the checks is significant and not alphabetical:
 //
 //  1. Explicit per-minute markers first: a stated window ("per minute",
@@ -99,23 +111,30 @@ func (k ThrottleKind) String() string { return string(k) }
 //     daily_quota, and the worker then waited for a reset the allocation does
 //     not have. The Gemini PerDay body carries no allocation marker, so it
 //     still lands on the daily branch below.
-//  3. A daily window: the phrase "per day"/"daily quota" (or the PerDay quota
-//     id a Vertex body carries), never the bare word "daily" -- a URL path
-//     such as ".../daily" is not a reset window. This runs BEFORE the retry
-//     delay: a free-tier daily 429 can state "retry in 34s" beside a PerDay
-//     quota id, and a 30-second ban on a quota that resets in a day is the
-//     exact failure this classifier exists to prevent.
-//  4. A retry delay stated in seconds, under an hour: a window. "retry in 30
-//     days" or "12h" states the opposite and falls through to the branches
-//     below.
-//  5. Billing before the burst limiter: "monthly spending cap ... burst rate"
-//     is a terminal state, and a burst ban would only delay the human action
-//     the cap needs. A burst body carries no billing marker, so nothing is
-//     lost by checking billing first.
-//  6. A burst limiter: Alibaba states it with a code and a message that never
+//  3. A daily window: the phrase "per day"/"daily quota"/"daily token" (or the
+//     PerDay quota id a Vertex body carries), never the bare word "daily" -- a
+//     URL path such as ".../daily" is not a reset window. This runs BEFORE the
+//     retry delay: a free-tier daily 429 can state "retry in 34s" beside a
+//     PerDay quota id, and a 30-second ban on a quota that resets in a day is
+//     the exact failure this classifier exists to prevent.
+//  4. An account/project token quota that is not day-scoped: IBM watsonx's
+//     "token_quota_reached". It runs after the day branch so a body that says
+//     "daily token quota" keeps its reset window instead of taking the shorter
+//     allocation ban.
+//  5. Unambiguous billing, before the retry delay: "monthly spending cap ...
+//     retry in 30s" is a terminal state, and a 30-second ban would only delay
+//     the human action the cap needs. The ambiguous "exceeded your current
+//     quota" wording is deliberately NOT here -- Gemini uses the same sentence
+//     for its per-minute quota, and its RetryInfo is what makes that a window.
+//  6. A retry delay stated in seconds or minutes, under an hour: a window.
+//     "retry in 30 days" or "12h" states the opposite and falls through.
+//  7. The ambiguous quota wording, after the delay: OpenAI's out-of-credits
+//     body says "exceeded your current quota", but so does Gemini's per-minute
+//     quota; checking it after the delay keeps the Gemini shape a window.
+//  8. A burst limiter: Alibaba states it with a code and a message that never
 //     says "rate limit" ("scale requests more smoothly"), so the generic
 //     branch below would file it as a per-minute window.
-//  7. Capacity, then the generic "rate limit" wording.
+//  9. Capacity, then the generic "rate limit" wording.
 func ClassifyThrottle(statusCode int, body []byte) ThrottleKind {
 	if statusCode != http.StatusTooManyRequests {
 		return ThrottleKindUnknown
@@ -132,50 +151,78 @@ func ClassifyThrottle(statusCode int, body []byte) ThrottleKind {
 	// 1. A stated per-minute window. The quotaId a body carries ("...PerMinute")
 	// is the same fact as the wording, so it is matched here too.
 	if hasSignal(text,
-		"limit_requests",
+		"limit requests",
 		"per minute",
 		"perminute",
 		"requests rate limit") {
 		return ThrottleKindPerMinute
 	}
 
-	// 2. A quota allocation, before the day phrases: the explicit class marker
-	// outranks "per day", which may only describe the plan's allowance.
+	// 2. A quota allocation, before the day phrases: Alibaba names the class
+	// outright ("Allocated quota exceeded"), while "per day" can just as well
+	// describe the plan's allowance ("your plan allows 10000 requests per
+	// day") as the window the allocation resets in. The explicit class marker
+	// is the stronger fact; checking the day phrase first filed such a body as
+	// daily_quota, and the worker then waited for a reset the allocation does
+	// not have. The Gemini PerDay body carries no allocation marker, so it
+	// still lands on the daily branch below.
 	if hasSignal(text,
 		"allocated quota exceeded",
-		"allocated quota",
-		"token-limit") {
+		"allocated quota") {
 		return ThrottleKindQuotaAllocation
 	}
 
 	// 3. A daily window, from the message and the codes -- the raw body is
 	// included for the PerDay quota id, with its URLs already stripped. Before
-	// the retry delay on purpose: see the comment above.
-	if hasSignal(message, "too many tokens per day", "per day", "perday", "daily quota", "daily limit") ||
-		hasSignal(text, "perday", "too many tokens per day") {
+	// the retry delay on purpose: see the comment above. "daily token" is here
+	// so "daily token quota reached" lands on the day branch, not on the
+	// account-quota branch below.
+	if hasSignal(message, "too many tokens per day", "per day", "perday", "daily quota", "daily limit", "daily token") ||
+		hasSignal(text, "perday", "too many tokens per day", "daily token") {
 		return ThrottleKindDailyQuota
 	}
 
-	// 4. A retry delay stated in seconds and under an hour: a window.
-	if hasShortRetryDelay(text) {
-		return ThrottleKindPerMinute
+	// 4. An account/project token quota that is not day-scoped: IBM watsonx
+	// states it as the code "token_quota_reached" (the raw body keeps the
+	// spelling; the curated text folds it, so match the code form there) and
+	// as "Token quota for the account or project has been reached". This runs
+	// after the day branch so a daily-reset body keeps its reset window.
+	if hasSignal(text, "token_quota_reached") ||
+		hasSignal(message, "token quota for the account", "token quota for the project") {
+		return ThrottleKindQuotaAllocation
 	}
 
-	// 5. Billing, before the burst limiter: a body that states both a spending
-	// cap and a burst rate is a terminal state, and a burst ban would only
-	// delay the human action the cap needs.
+	// 5. Unambiguous billing, before the retry delay: a body that states a
+	// spending cap or an empty balance is terminal even if it also says "retry
+	// in 30s", and a 30-second ban would only delay the human action it needs.
+	// The ambiguous "exceeded your current quota" wording is NOT here: Gemini
+	// uses the same sentence for its per-minute quota, and its RetryInfo beside
+	// it is what makes that a window (step 1 catches the explicit per-minute
+	// markers; the delay below is the fallback for the rest).
 	if hasSignal(text,
 		"monthly spending cap",
 		"spending cap",
 		"billing hard limit",
-		"insufficient_quota",
-		"exceeded your current quota",
+		"insufficient quota",
 		"out of credits",
 		"credit balance") {
 		return ThrottleKindBillingCap
 	}
 
-	// 6. A burst limiter. "burst" alone is not a marker: it is a word a
+	// 6. A retry delay stated in seconds or minutes and under an hour: a window.
+	if hasShortRetryDelay(text) {
+		return ThrottleKindPerMinute
+	}
+
+	// 7. The ambiguous quota wording, after the delay: OpenAI's out-of-credits
+	// body says it, but so does Gemini's per-minute quota. Checking it here
+	// keeps the Gemini shape a window and still files the OpenAI body, which
+	// states no delay, as terminal.
+	if hasSignal(text, "exceeded your current quota") {
+		return ThrottleKindBillingCap
+	}
+
+	// 8. A burst limiter. "burst" alone is not a marker: it is a word a
 	// provider's brand or a documentation URL may carry, and the one code
 	// that names it (Throttling.BurstRate) is matched exactly.
 	if hasSignal(text,
@@ -205,15 +252,28 @@ func ClassifyThrottle(statusCode int, body []byte) ThrottleKind {
 	return ThrottleKindUnknown
 }
 
-// shortRetryDelayRe finds a retry delay the provider stated in SECONDS, in
-// either the wording ("retry in 36.011686672s", "retry in 45 seconds") or the
-// Gemini RetryInfo field ("retryDelay":"36s"). The unit is part of the match
-// on purpose: "30 days" and "12h" are not per-minute windows, and treating
-// them as one is how a monthly cap ended up with a 30-second ban. Spelled-out
-// seconds count because providers write prose as often as they emit a code:
-// "retry in 45 seconds" is the same window as "retry in 45s", and without it
-// a daily word elsewhere in the body claimed the message.
-var shortRetryDelayRe = regexp.MustCompile(`(?i)(?:retry in |retry after |retrydelay"?\s*:?\s*"?)(\d+(?:\.\d+)?)\s*(?:seconds?|secs?|s)\b`)
+// shortRetryDelayRe finds a retry delay the provider stated in seconds or
+// minutes, in either the wording ("retry in 36.011686672s", "retry in 45
+// seconds", "retry in 2 minutes") or the Gemini RetryInfo field
+// ("retryDelay":"36s", "retryDelay":"2m"). The unit is part of the match on
+// purpose: "30 days" and "12h" are not per-minute windows, and treating them
+// as one is how a monthly cap ended up with a 30-second ban. Spelled-out units
+// count because providers write prose as often as they emit a code: "retry in
+// 45 seconds" is the same window as "retry in 45s", and without it a daily word
+// elsewhere in the body claimed the message.
+//
+// The duration is captured as a sequence of components so a compound value
+// ("1m30s", "1 minute 30 seconds") is summed rather than missed. The trailing
+// letter check is done in hasShortRetryDelay, not in the pattern: RE2 has no
+// lookahead, and the unit in "1m30s" is followed by a digit, so a word
+// boundary would miss the very shape this exists for. "wait 60 seconds" counts
+// too -- a body that names the wait instead of the retry is the same window.
+// The retrydelay field needs a non-letter before it so an unrelated key such as
+// "exampleRetryDelay" is not read as the provider's instruction.
+var shortRetryDelayRe = regexp.MustCompile(`(?i)(?:retry in |retry after |\bwait |(?:^|[^a-z])retrydelay"?\s*:?\s*"?)((?:\d+(?:\.\d+)?\s*(?:seconds?|secs?|minutes?|mins?|s|m)\s*)+)`)
+
+// retryDelayComponentRe splits one captured duration into its parts.
+var retryDelayComponentRe = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*(seconds?|secs?|minutes?|mins?|s|m)`)
 
 // shortRetryDelayMaxSeconds is the longest retry delay that still reads as a
 // per-minute window. An hour is the ceiling: a provider that says "retry in
@@ -222,9 +282,29 @@ var shortRetryDelayRe = regexp.MustCompile(`(?i)(?:retry in |retry after |retryd
 const shortRetryDelayMaxSeconds = 3600
 
 func hasShortRetryDelay(text string) bool {
-	for _, match := range shortRetryDelayRe.FindAllStringSubmatch(text, 4) {
-		seconds, err := strconv.ParseFloat(match[1], 64)
-		if err == nil && seconds < shortRetryDelayMaxSeconds {
+	for _, match := range shortRetryDelayRe.FindAllStringSubmatchIndex(text, 4) {
+		start, end := match[2], match[3]
+		duration := text[start:end]
+		total := 0.0
+		for _, part := range retryDelayComponentRe.FindAllStringSubmatchIndex(duration, -1) {
+			// Reject a unit that is really the start of a longer word
+			// ("1month" matches "1m", but the next letter says it is not a
+			// minute). A digit or the end of the text is a valid compound.
+			if at := start + part[1]; at < len(text) {
+				if c := text[at]; c >= 'a' && c <= 'z' {
+					continue
+				}
+			}
+			value, err := strconv.ParseFloat(duration[part[2]:part[3]], 64)
+			if err != nil {
+				continue
+			}
+			if strings.HasPrefix(strings.ToLower(duration[part[4]:part[5]]), "m") {
+				value *= 60
+			}
+			total += value
+		}
+		if total > 0 && total < shortRetryDelayMaxSeconds {
 			return true
 		}
 	}
@@ -235,8 +315,14 @@ func hasShortRetryDelay(text string) bool {
 // against: the provider's structured signals and codes, plus the raw body
 // (bounded the same way the body reader bounds it), with URLs removed. The
 // raw copy carries the shapes the structured reader does not descend into --
-// a top-level code, a prose or XML body -- without giving them a separate
-// parser. info is the body parsed once by the caller.
+// a code under an envelope it does not know ("errors"), a top-level code, a
+// prose or XML body -- without giving them a separate parser. info is the
+// body parsed once by the caller.
+//
+// Only the curated part is separator-folded. The raw body is appended as-is
+// (lowercased, URL-free): an unrelated JSON key such as
+// "credit_balance_warning_threshold" is not the provider's cause of this 429,
+// and folding the whole body let it spell a marker and hijack the class.
 func throttleText(info ProviderErrorInfo, body []byte) string {
 	var b strings.Builder
 	for _, signal := range info.Signals {
@@ -248,11 +334,22 @@ func throttleText(info ProviderErrorInfo, body []byte) string {
 		b.WriteByte(' ')
 	}
 	b.WriteString(throttleMessageText(info))
+	text := normalizeThrottleSeparators(sanitizeThrottleURLs(strings.ToLower(b.String())))
+	if raw := throttleRawText(body); raw != "" {
+		return text + " " + raw
+	}
+	return text
+}
+
+// throttleRawText is the bounded, lowercased, URL-free raw body appended to
+// the curated haystack. It is deliberately NOT separator-folded: the fold
+// exists to match a provider's code spelling, and applying it to arbitrary
+// JSON keys would let an unrelated field spell out a marker.
+func throttleRawText(body []byte) string {
 	if len(body) > maxProviderErrorSignalBytes {
 		body = body[:maxProviderErrorSignalBytes]
 	}
-	b.Write(body)
-	return sanitizeThrottleURLs(strings.ToLower(b.String()))
+	return sanitizeThrottleURLs(strings.ToLower(string(body)))
 }
 
 // throttleMessageText is the provider's own message (or, for a body that is
@@ -267,7 +364,7 @@ func throttleMessageText(info ProviderErrorInfo) string {
 	if message == "" {
 		message = strings.Join(info.Signals, " ")
 	}
-	return sanitizeThrottleURLs(strings.ToLower(message))
+	return normalizeThrottleSeparators(sanitizeThrottleURLs(strings.ToLower(message)))
 }
 
 // throttleURLRe matches a link a provider embeds in its message. Only the
@@ -288,4 +385,21 @@ var throttleURLRe = regexp.MustCompile(`(?i)\b(?:https?://|www\.)[^\s"\\]+|\b[a-
 
 func sanitizeThrottleURLs(text string) string {
 	return throttleURLRe.ReplaceAllString(text, " ")
+}
+
+// normalizeThrottleSeparators folds the separators a code uses to spaces in
+// the curated fields. A body may carry only a code and no message at all
+// ("rate_limit_exceeded"), and the prose markers are written with spaces, so
+// without this the code-only shape falls through to unknown. It runs AFTER
+// sanitizeThrottleURLs on purpose: a host name is full of hyphens, and folding
+// them first would break the URL matcher.
+//
+// The underscore fold is normalizeKeywordSignal's, so the two signal paths
+// cannot drift; this only adds the hyphen, which the throttle codes use too.
+// The ContainsAny guard keeps the common body (no separators) on one pass.
+func normalizeThrottleSeparators(text string) string {
+	if !strings.ContainsAny(text, "_-") {
+		return text
+	}
+	return strings.ReplaceAll(normalizeKeywordSignal(text), "-", " ")
 }

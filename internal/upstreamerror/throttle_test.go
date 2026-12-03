@@ -223,6 +223,137 @@ func TestClassifyThrottle(t *testing.T) {
 			want: ThrottleKindDailyQuota,
 		},
 		{
+			// A body may carry only the code and no message at all. The
+			// separators are folded to spaces, so the generic "rate limit"
+			// wording still matches instead of leaving the body unknown.
+			name: "code only, rate_limit_exceeded without a message",
+			body: `{"error":{"code":"rate_limit_exceeded"}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			name: "type only, rate_limit_error without a message",
+			body: `{"error":{"type":"rate_limit_error"}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			// A spending cap is terminal even when the body also states a
+			// short retry delay: a 30-second ban would only delay the human
+			// action the cap needs, so billing is checked before the delay.
+			name: "monthly cap that also states a retry delay in seconds",
+			body: `{"error":{"message":"Monthly spending cap reached. Please retry in 30s."}}`,
+			want: ThrottleKindBillingCap,
+		},
+		{
+			name: "out of credits that also states a retry delay in seconds",
+			body: `{"error":{"message":"You are out of credits. Retry in 30 seconds."}}`,
+			want: ThrottleKindBillingCap,
+		},
+		{
+			// IBM watsonx states the token quota as a code. It is an
+			// exhausted account/project quota, not a per-minute window.
+			name: "watsonx token_quota_reached, code only",
+			body: `{"errors":[{"code":"token_quota_reached"}]}`,
+			want: ThrottleKindQuotaAllocation,
+		},
+		{
+			name: "watsonx token quota reached with a message",
+			body: `{"error":{"code":"token_quota_reached","message":"Token quota for the account or project has been reached"}}`,
+			want: ThrottleKindQuotaAllocation,
+		},
+		{
+			// Gemini's RetryInfo may state the delay in minutes. It is the
+			// same window as seconds, so the matcher converts rather than
+			// reading "2m" as unknown.
+			name: "retry delay in minutes, RetryInfo field",
+			body: `{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"2m"}]}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			name: "retry delay in minutes, spelled out",
+			body: `{"error":{"message":"Rate limit exceeded. Please retry in 2 minutes."}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			// The ambiguous "exceeded your current quota" sentence alone is
+			// not terminal when a short delay says the window clears: Gemini
+			// uses the same sentence for its per-minute quota.
+			name: "ambiguous quota wording with a short retry delay",
+			body: `{"error":{"message":"You exceeded your current quota. Please retry in 34s."}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			// The same sentence with no delay and no per-minute marker is
+			// OpenAI's out-of-credits body: a human has to pay.
+			name: "ambiguous quota wording with no delay",
+			body: `{"error":{"message":"You exceeded your current quota, please check your plan and billing details."}}`,
+			want: ThrottleKindBillingCap,
+		},
+		{
+			// "daily token quota" is a day-scoped reset even though it also
+			// contains the account-quota words. The day branch must win, or
+			// the worker re-probes hours before the quota resets.
+			name: "daily token quota reached",
+			body: `{"error":{"message":"Your daily token quota reached. Resets at midnight UTC."}}`,
+			want: ThrottleKindDailyQuota,
+		},
+		{
+			// A key in an unrelated metadata object is not the cause of this
+			// 429. Separators are folded only in the curated fields, so the
+			// key cannot spell "credit balance" and steal the class from the
+			// ordinary rate-limit message.
+			name: "unrelated metadata key that would spell a billing marker",
+			body: `{"error":{"message":"Too many requests, please slow down."},"metadata":{"credit_balance_warning_threshold":"80"}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			// "token limit" in prose is not the Alibaba allocation code. The
+			// body names a 60-second wait, so it is a per-minute window, not
+			// an account allocation that needs an hour-long ban.
+			name: "token limit prose with a stated wait",
+			body: `{"error":{"message":"Your token limit has been reached for this request burst, please wait 60 seconds and retry."}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			// The billing markers are terminal even beside a short delay.
+			// Only "spending cap" and "out of credits" were covered before;
+			// these three share the same branch and need the same guarantee.
+			name: "insufficient quota with a short retry delay",
+			body: `{"error":{"type":"insufficient_quota","message":"Please retry after 20 seconds."}}`,
+			want: ThrottleKindBillingCap,
+		},
+		{
+			name: "billing hard limit with a short retry delay",
+			body: `{"error":{"message":"Billing hard limit reached. Please retry in 20 seconds."}}`,
+			want: ThrottleKindBillingCap,
+		},
+		{
+			name: "credit balance with a short retry delay",
+			body: `{"error":{"message":"Your credit balance is too low. Please retry in 20 seconds."}}`,
+			want: ThrottleKindBillingCap,
+		},
+		{
+			// Compound durations are common ("1m30s"); the parts are summed
+			// rather than missed.
+			name: "compound retry delay in minutes and seconds",
+			body: `{"error":{"message":"Please wait, retry in 1m30s"}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			// A unit outside seconds/minutes is a reset, not a window, and
+			// must not be read as one.
+			name: "retry delay in months is not a window",
+			body: `{"error":{"message":"Please retry in 1 month."}}`,
+			want: ThrottleKindUnknown,
+		},
+		{
+			// A delay in an unrelated field must not override the provider's
+			// own instruction: "exampleRetryDelay" is not a retry instruction,
+			// and the stated 30-day reset is not a per-minute window.
+			name: "incidental retry delay in an unrelated field is ignored",
+			body: `{"error":{"message":"Retry after 30 days for your plan reset."},"debug":{"exampleRetryDelay":"45s"}}`,
+			want: ThrottleKindUnknown,
+		},
+		{
 			name: "empty body",
 			body: ``,
 			want: ThrottleKindUnknown,
