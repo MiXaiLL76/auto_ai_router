@@ -38,6 +38,46 @@ func TestIsUnstartedClientAbort(t *testing.T) {
 			want: false,
 		},
 		{
+			name: "499 that produced audio but no usage object",
+			ctx: &RequestLogContext{
+				HTTPStatus: StatusClientClosedRequest,
+				TokenUsage: &converter.TokenUsage{PromptTokens: 1000, AudioOutputTokens: 120},
+			},
+			want: false,
+		},
+		{
+			name: "499 that produced an image but no usage object",
+			ctx: &RequestLogContext{
+				HTTPStatus: StatusClientClosedRequest,
+				TokenUsage: &converter.TokenUsage{PromptTokens: 1000, OutputImageTokens: 400},
+			},
+			want: false,
+		},
+		{
+			name: "499 on an image-generation request that reached the provider",
+			ctx: &RequestLogContext{
+				HTTPStatus: StatusClientClosedRequest,
+				TokenUsage: &converter.TokenUsage{PromptTokens: 1000, ImageCount: 2},
+			},
+			want: false,
+		},
+		{
+			name: "499 that spent reasoning tokens",
+			ctx: &RequestLogContext{
+				HTTPStatus: StatusClientClosedRequest,
+				TokenUsage: &converter.TokenUsage{PromptTokens: 1000, ReasoningTokens: 64},
+			},
+			want: false,
+		},
+		{
+			name: "499 that issued billed web-search calls",
+			ctx: &RequestLogContext{
+				HTTPStatus: StatusClientClosedRequest,
+				TokenUsage: &converter.TokenUsage{PromptTokens: 1000, WebSearchRequests: 1},
+			},
+			want: false,
+		},
+		{
 			name: "499 that streamed output but got no usage object",
 			ctx: &RequestLogContext{
 				HTTPStatus: StatusClientClosedRequest,

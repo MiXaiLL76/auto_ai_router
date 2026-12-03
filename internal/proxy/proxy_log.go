@@ -240,9 +240,15 @@ func litellmCallType(path string) string {
 //   - the client aborted (499): a completed request has real numbers;
 //   - the provider never reported usage: a 499 after the provider answered has
 //     a genuine usage object, and those tokens really were consumed;
-//   - there is no completion side at all: a stream that produced output was
-//     served from that input, so the input is billable even without a usage
-//     object (the completion estimate covers the answer).
+//   - nothing was produced on the output side: a stream that delivered an answer
+//     was served from that input, so the input stays billable even without a
+//     usage object.
+//
+// The output check covers every output-side counter, not just text completion:
+// audio, generated images, reasoning and billed web-search calls all mean the
+// provider did work whose input must be paid for. Checking completion alone
+// would exempt an aborted audio or image stream that produced less text than
+// the accumulator could see.
 func isUnstartedClientAbort(logCtx *RequestLogContext) bool {
 	if logCtx == nil || logCtx.TokenUsage == nil {
 		return false
@@ -253,10 +259,16 @@ func isUnstartedClientAbort(logCtx *RequestLogContext) bool {
 	if logCtx.UsageSource == "provider" {
 		return false
 	}
-	if logCtx.TokenUsage.CompletionTokens > 0 {
+	usage := logCtx.TokenUsage
+	if usage.CompletionTokens > 0 ||
+		usage.AudioOutputTokens > 0 ||
+		usage.OutputImageTokens > 0 ||
+		usage.ReasoningTokens > 0 ||
+		usage.WebSearchRequests > 0 ||
+		usage.ImageCount > 0 {
 		return false
 	}
-	return logCtx.TokenUsage.PromptTokens > 0
+	return usage.PromptTokens > 0
 }
 
 // logSpendToLiteLLMDB logs request to LiteLLM_SpendLogs table and, if enabled,
