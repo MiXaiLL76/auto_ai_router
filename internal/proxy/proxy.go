@@ -4872,6 +4872,21 @@ func (p *Proxy) recordBanSignal(cred *config.CredentialConfig, modelID string, s
 // have one pass it. A caller without one reports the provider's status
 // unchanged -- which is the status it would have reported before.
 func (p *Proxy) reportHealth(provider, credential, model string, statusCode int, retryAfterSeconds int, body []byte, reason ...string) {
+	// The 429 subtype, read here rather than at the caller: every provider
+	// 429 that reaches the worker goes through this function, and the body is
+	// already in hand (the same decoded copy the ban signal reads). A
+	// caller-side tag would have to be repeated at eight call sites and would
+	// drift the first time one of them was added.
+	//
+	// Recorded on the metric even when the event publisher is off: the kind is
+	// what makes a 429 storm diagnosable, and a router with kafka disabled
+	// still needs it in metrics. A content-policy refusal (a 403 the worker is
+	// told to read as 400) is not counted here -- only the raw 429 is.
+	throttleKind := ""
+	if statusCode == http.StatusTooManyRequests {
+		throttleKind = upstreamerror.ClassifyThrottle(statusCode, body).String()
+		monitoring.ThrottleKindTotal.WithLabelValues(throttleKind, credential, model).Inc()
+	}
 	if p.events == nil {
 		return
 	}
@@ -4885,15 +4900,6 @@ func (p *Proxy) reportHealth(provider, credential, model string, statusCode int,
 	marker := ""
 	if len(reason) > 0 {
 		marker = reason[0]
-	}
-	// The 429 subtype, read here rather than at the caller: every provider
-	// 429 that reaches the worker goes through this function, and the body is
-	// already in hand (the same decoded copy the ban signal reads). A
-	// caller-side tag would have to be repeated at eight call sites and would
-	// drift the first time one of them was added.
-	throttleKind := ""
-	if statusCode == http.StatusTooManyRequests {
-		throttleKind = upstreamerror.ClassifyThrottle(statusCode, body).String()
 	}
 	p.events.Report(credential, provider, model, statusCode, retryAfterSeconds, marker, providerStatus, throttleKind)
 }

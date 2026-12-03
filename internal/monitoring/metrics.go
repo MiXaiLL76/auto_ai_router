@@ -221,6 +221,22 @@ var (
 		[]string{"credential"},
 	)
 
+	// ThrottleKindTotal counts provider 429s by the subtype the classifier read
+	// from the body (upstreamerror.ClassifyThrottle: burst, per_minute,
+	// quota_allocation, daily_quota, billing_cap, capacity, unknown). The kind
+	// is the same value published to the health worker in the account event, so
+	// the metric mirrors what the worker sees. It is a metric rather than a log
+	// line on purpose: production runs at logging_level: error, so a per-429
+	// line below Error never reaches the log store, while a counter is scraped
+	// regardless of level.
+	ThrottleKindTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "auto_ai_router_throttle_kind_total",
+			Help: "Provider 429 responses by throttle subtype read from the body",
+		},
+		[]string{"kind", "credential", "model"},
+	)
+
 	ModelRPMCurrent = promauto.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "auto_ai_router_model_rpm_current",

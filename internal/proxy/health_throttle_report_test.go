@@ -1,7 +1,9 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +12,8 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/accountevents"
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/monitoring"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -187,6 +191,56 @@ func TestRecordProviderResponseReportsBedrockBareDailyQuota(t *testing.T) {
 func TestAccountEventReporterFromKeepsDisabledNil(t *testing.T) {
 	assert.Nil(t, accountEventReporterFrom(nil))
 	assert.NotNil(t, accountEventReporterFrom(&accountevents.Publisher{}))
+}
+
+// The throttle kind has to be observable in production even when the account
+// event publisher is off (kafka disabled) and even though the log store only
+// keeps ERROR. The counter is that sink: it is incremented from reportHealth
+// before the p.events == nil fast path, regardless of whether the event is
+// delivered anywhere.
+func TestReportHealthRecordsThrottleKindMetricWithPublisherOff(t *testing.T) {
+	monitoring.ThrottleKindTotal.Reset()
+
+	prx := &Proxy{} // no events, no logger: the metric must still be recorded
+
+	prx.reportHealth("bedrock", "cred-metric", "claude", http.StatusTooManyRequests, 30,
+		[]byte(`{"message":"Too many tokens per day, please wait before trying again."}`))
+
+	got := testutil.ToFloat64(monitoring.ThrottleKindTotal.WithLabelValues("daily_quota", "cred-metric", "claude"))
+	assert.Equal(t, 1.0, got, "the kind must be counted even when the publisher is nil")
+
+	// A non-429 must not count: on a fresh series the value stays 0 even
+	// though the body would classify as daily_quota if it were a 429.
+	prx.reportHealth("openai", "cred-other", "gpt-4o", http.StatusInternalServerError, 0,
+		[]byte(`{"message":"Too many tokens per day"}`))
+	assert.Equal(t, 0.0, testutil.ToFloat64(monitoring.ThrottleKindTotal.WithLabelValues("daily_quota", "cred-other", "gpt-4o")),
+		"a non-429 is not a throttle and must not be counted")
+}
+
+// The kind has to reach the log store the operator actually reads. Production
+// runs at logging_level: error, so a Warn/Info line never arrives; the kind
+// therefore rides on the ERROR record logUpstreamError already emits for a
+// failed upstream response.
+func TestLogUpstreamErrorCarriesThrottleKind(t *testing.T) {
+	var buf bytes.Buffer
+	prx := &Proxy{logger: slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelError}))}
+
+	prx.logUpstreamError(context.Background(), "Upstream request completed with error status",
+		http.StatusTooManyRequests, &config.CredentialConfig{Name: "qwen-cred", Type: config.ProviderTypeOpenAI},
+		"qwen-max",
+		[]byte(`{"code":"Throttling.BurstRate","message":"Request rate increased too quickly."}`))
+
+	out := buf.String()
+	assert.Contains(t, out, `"throttle_kind":"burst"`, "the ERROR line must carry the classified kind")
+	assert.Contains(t, out, `"credential":"qwen-cred"`)
+	assert.Contains(t, out, `"error_code":429`)
+
+	// A non-429 line must stay free of the field, so a reader can grep it.
+	buf.Reset()
+	prx.logUpstreamError(context.Background(), "Upstream request completed with error status",
+		http.StatusBadGateway, &config.CredentialConfig{Name: "qwen-cred", Type: config.ProviderTypeOpenAI},
+		"qwen-max", []byte(`{"error":{"message":"Bad gateway"}}`))
+	assert.NotContains(t, buf.String(), "throttle_kind")
 }
 
 // Proxy/AIR credentials are dynamic relays: their 429 is downstream capacity,

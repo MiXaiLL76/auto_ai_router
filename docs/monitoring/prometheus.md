@@ -30,6 +30,7 @@ The same metrics can also be **pushed** to an OTLP collector instead of (or in a
 | `auto_ai_router_loop_gate_recovered_total`          | Counter   | Restarted generations that finished without a cut            |
 | `auto_ai_router_loop_gate_cuts_total`               | Counter   | Streams the loop gate cut short (enforce)                    |
 | `auto_ai_router_spend_dropped_total`                | Counter   | Spend rows dropped before the Postgres queue, by `reason`    |
+| `auto_ai_router_throttle_kind_total`                | Counter   | Provider 429 responses by throttle subtype, credential, model |
 
 `auto_ai_router_time_to_first_token_seconds` runs from the start of the request to the first content, reasoning or tool-call delta of the stream (not its first byte). It has a sample for every request that streamed one: a client's own stream, and, with `server.force_stream_for_ttft`, a non-streamed request AIR sent upstream as a stream. `model` is the name the client asked for, so a model served by several credentials (replicas of a self-hosted model) is read as one series, next to the per-model TTFT of the model server and of the gateway in front of AIR:
 
@@ -38,6 +39,12 @@ histogram_quantile(0.95, sum by (le, model) (rate(auto_ai_router_time_to_first_t
 ```
 
 The `reason` of `auto_ai_router_spend_dropped_total` is `queue_full_timeout` when the queue stayed full for `litellm_db.log_queue_full_timeout`, and `queue_full_no_wait` when that timeout is `0`.
+
+`auto_ai_router_throttle_kind_total` labels each provider 429 with the subtype AIR's classifier read from the response body: `burst`, `per_minute`, `quota_allocation`, `daily_quota`, `billing_cap`, `capacity`, or `unknown` when the body carries no recognised marker. It counts the same kind that is sent to the health worker in the account event, so an operator can see which kinds are driving a 429 storm. The kind is also added as `throttle_kind` to the `ERROR` line of a failed upstream request (`"Upstream request completed with error status"`), which is the level production keeps — a per-429 `INFO` line would be filtered out at the default `logging_level: error`.
+
+```promql
+sum by (kind) (rate(auto_ai_router_throttle_kind_total[5m]))
+```
 
 ## Per-Key Metrics
 
