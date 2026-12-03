@@ -232,6 +232,33 @@ func litellmCallType(path string) string {
 	return spendlog.LiteLLMCallTypeForPath(path)
 }
 
+// isUnstartedClientAbort reports whether this request ended because the client
+// left before the provider produced any usage, so the prompt-token count is a
+// local estimate rather than provider-reported consumption.
+//
+// Three conditions together, each narrowing the rule:
+//   - the client aborted (499): a completed request has real numbers;
+//   - the provider never reported usage: a 499 after the provider answered has
+//     a genuine usage object, and those tokens really were consumed;
+//   - there is no completion side at all: a stream that produced output was
+//     served from that input, so the input is billable even without a usage
+//     object (the completion estimate covers the answer).
+func isUnstartedClientAbort(logCtx *RequestLogContext) bool {
+	if logCtx == nil || logCtx.TokenUsage == nil {
+		return false
+	}
+	if logCtx.HTTPStatus != StatusClientClosedRequest {
+		return false
+	}
+	if logCtx.UsageSource == "provider" {
+		return false
+	}
+	if logCtx.TokenUsage.CompletionTokens > 0 {
+		return false
+	}
+	return logCtx.TokenUsage.PromptTokens > 0
+}
+
 // logSpendToLiteLLMDB logs request to LiteLLM_SpendLogs table and, if enabled,
 // publishes an expanded copy of the same event to Kafka for ClickHouse
 // analytics (internal/kafkalog). The two write-paths are independent: either
@@ -367,6 +394,30 @@ func (p *Proxy) logSpendToLiteLLMDB(logCtx *RequestLogContext) error {
 	logCtx.finalizeImageUsage(status)
 	logCtx.applyWebSearchUsageDefaults(status)
 	logCtx.TokenUsage.Normalize()
+
+	// A request the provider never started answering must not be billed for its
+	// input. When a client disconnects before the provider sends a single token,
+	// no usage object exists, so the prompt-token count is a local tokenizer
+	// estimate of the request body — and because nothing reports a cache split,
+	// the whole estimate is charged at the uncached input rate. On DeepSeek that
+	// is ~21x the cache-read rate, while its successful traffic runs at 91-97%
+	// cache hits: the estimate alone inflated one key by ~1.2k USD in October.
+	//
+	// The condition is deliberately narrow, so real consumption stays billed:
+	// the request ended as a client abort (499) AND the provider never reported
+	// any usage (UsageSource is not "provider") AND the whole usage is the
+	// prompt-side estimate with no completion. A 499 that already carries
+	// provider-reported usage — the provider did answer, then the client left —
+	// keeps its numbers.
+	if isUnstartedClientAbort(logCtx) {
+		p.logger.DebugContext(logCtx.Context(), "Not billing input for a request the provider never started",
+			"request_id", logCtx.RequestID,
+			"estimated_prompt_tokens", logCtx.TokenUsage.PromptTokens,
+			"model", logCtx.ModelID,
+		)
+		logCtx.TokenUsage.PromptTokens = 0
+		logCtx.TokenUsage.Normalize()
+	}
 
 	// What the router ANSWERED, published to its own topic (see
 	// KafkaRouterResponsesConfig). Unlike the raw bodies above, this is not
