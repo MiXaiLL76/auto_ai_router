@@ -2,7 +2,7 @@ package proxy
 
 import dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 
-func (p *Proxy) deniedCredentialNames(info *dbmodels.TokenInfo, modelIDs ...string) ([]string, error) {
+func (p *Proxy) deniedCredentialNames(info *dbmodels.TokenInfo, publicModelID string) ([]string, error) {
 	canonical := func(model string) string {
 		if p.modelManager != nil {
 			if target, alias, err := p.modelManager.ResolvePublicModelAlias(model); err == nil && alias {
@@ -11,21 +11,19 @@ func (p *Proxy) deniedCredentialNames(info *dbmodels.TokenInfo, modelIDs ...stri
 		}
 		return model
 	}
+	requested := canonical(publicModelID)
 	return info.DeniedCredentialNames(func(models []string) bool {
 		for _, model := range models {
-			for _, candidate := range modelIDs {
-				if canonical(model) == canonical(candidate) {
-					return true
-				}
+			if canonical(model) == requested {
+				return true
 			}
 		}
 		return false
 	})
 }
 
-func (p *Proxy) credentialDenialExclusions(logCtx *RequestLogContext, modelID string) (map[string]bool, error) {
-	names, err := p.deniedCredentialNames(logCtx.TokenInfo,
-		logCtx.PublicModelID, logCtx.CanonicalModelID, logCtx.publicAliasTarget, modelID)
+func (p *Proxy) credentialDenialExclusions(logCtx *RequestLogContext) (map[string]bool, error) {
+	names, err := p.deniedCredentialNames(logCtx.TokenInfo, logCtx.PublicModelID)
 	if err != nil || len(names) == 0 {
 		return nil, err
 	}

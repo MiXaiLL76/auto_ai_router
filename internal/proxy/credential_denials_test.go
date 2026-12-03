@@ -104,11 +104,11 @@ func TestCredentialDenialPreservesOrganizationMappingAndPrice(t *testing.T) {
 	t.Cleanup(server.Close)
 	credential := directDenylistCredential("provider", server.URL)
 	info := &dbmodels.TokenInfo{Token: "key-hash", UserID: "user", OrganizationID: "org-1", DirectOrganizationID: "org-1",
-		Metadata: credentialDenialMetadata([]string{"other-model"}, credential.Name)}
+		Metadata: credentialDenialMetadata([]string{"route-b"}, credential.Name)}
 	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{"key": info}}
 	p := newOrganizationPolicyProxyWithCredential(t, db, []config.OrganizationPolicyConfig{{
 		OrganizationID: "org-1", PriceProfileID: "profile-1",
-		ModelPricesLink: writeProxyPolicyPrices(t, `{"public/shared":{"input_cost_per_token":0.001,"output_cost_per_token":0.002}}`),
+		ModelPricesLink: writeProxyPolicyPrices(t, `{"public/shared":{"input_cost_per_token":0.001,"output_cost_per_token":0.002},"route-b":{"input_cost_per_token":0.001,"output_cost_per_token":0.002}}`),
 		ModelMappings:   map[string]string{"public/shared": "route-b"},
 	}}, credential)
 	response := requestCredentialAllowlist(p, "key", "public/shared", "")
@@ -116,6 +116,10 @@ func TestCredentialDenialPreservesOrganizationMappingAndPrice(t *testing.T) {
 	require.EqualValues(t, 1, calls.Load())
 	require.Len(t, db.logs, 1)
 	require.InDelta(t, 0.020, db.logs[0].Spend, 1e-9)
+	// The public route-b is denied, but public/shared remains available even
+	// though its organization mapping uses route-b internally.
+	require.NotEqual(t, http.StatusOK, requestCredentialAllowlist(p, "key", "route-b", "").Code)
+	require.EqualValues(t, 1, calls.Load())
 	info.Metadata = credentialDenialMetadata([]string{"public/shared"}, credential.Name)
 	for _, request := range []struct{ path, body string }{
 		{"/v1/chat/completions", `{"model":"public/shared","messages":[]}`},

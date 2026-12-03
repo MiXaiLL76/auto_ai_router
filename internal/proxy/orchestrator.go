@@ -192,7 +192,7 @@ func (p *Proxy) orchestrateRequest(
 		}
 		routingExclusions[credentialName] = true
 	}
-	keyExclusions, err := p.credentialDenialExclusions(logCtx, modelID)
+	keyExclusions, err := p.credentialDenialExclusions(logCtx)
 	if err != nil {
 		logCtx.Status = "failure"
 		logCtx.HTTPStatus = http.StatusServiceUnavailable

@@ -48,8 +48,9 @@ catalog, operators can set `air_route_denials` in the same server-managed metada
 
 The first rule excludes two credentials only for model-a; the second excludes
 provider-c for every model. Use exact public model names; accepted public aliases resolve to
-their canonical names. Organization model mappings retain the requested public
-name for matching. Omitted or null `models` means all models; an empty list is
+their canonical names. Match the requested public name, not the organization's
+internal mapping target: different public models sharing a target stay independent.
+Omitted or null `models` means all models; an empty list is
 invalid. Wildcards are not supported. An absent, null or empty policy changes
 nothing; malformed rules fail before sending upstream, even on an unrelated model.
 Matching denials union across organization, team and key. They never widen
