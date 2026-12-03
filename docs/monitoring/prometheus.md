@@ -13,23 +13,23 @@ The same metrics can also be **pushed** to an OTLP collector instead of (or in a
 
 ## Available Metrics
 
-| Metric                                              | Type      | Description                                                  |
-| --------------------------------------------------- | --------- | ------------------------------------------------------------ |
-| `auto_ai_router_credential_rpm_current`             | Gauge     | Current RPM usage per credential                             |
-| `auto_ai_router_credential_tpm_current`             | Gauge     | Current TPM usage per credential                             |
-| `auto_ai_router_credential_banned`                  | Gauge     | Ban status per credential (1 = banned)                       |
-| `auto_ai_router_requests_total`                     | Counter   | Total requests processed                                     |
-| `auto_ai_router_requests_duration_seconds`          | Histogram | Request latency distribution                                 |
-| `auto_ai_router_time_to_first_token_seconds`        | Histogram | Time to first token, by credential, model and endpoint       |
-| `auto_ai_router_aborted_requests_total`             | Counter   | Client-aborted requests by credential, model, and endpoint   |
-| `auto_ai_router_requests_shed_total`                | Counter   | API requests refused at `server.max_in_flight_requests`      |
-| `auto_ai_router_loop_gate_streams_total`            | Counter   | Streams watched by the [loop gate](../advanced/loop_gate.md) |
-| `auto_ai_router_loop_gate_firings_total`            | Counter   | Looping generations seen by the loop gate, by channel        |
-| `auto_ai_router_loop_gate_words_after_firing_total` | Counter   | Words generated after a loop gate firing                     |
-| `auto_ai_router_loop_gate_restarts_total`           | Counter   | Looping generations the loop gate restarted (enforce)        |
-| `auto_ai_router_loop_gate_recovered_total`          | Counter   | Restarted generations that finished without a cut            |
-| `auto_ai_router_loop_gate_cuts_total`               | Counter   | Streams the loop gate cut short (enforce)                    |
-| `auto_ai_router_spend_dropped_total`                | Counter   | Spend rows dropped before the Postgres queue, by `reason`    |
+| Metric                                              | Type      | Description                                                   |
+| --------------------------------------------------- | --------- | ------------------------------------------------------------- |
+| `auto_ai_router_credential_rpm_current`             | Gauge     | Current RPM usage per credential                              |
+| `auto_ai_router_credential_tpm_current`             | Gauge     | Current TPM usage per credential                              |
+| `auto_ai_router_credential_banned`                  | Gauge     | Ban status per credential (1 = banned)                        |
+| `auto_ai_router_requests_total`                     | Counter   | Total requests processed                                      |
+| `auto_ai_router_requests_duration_seconds`          | Histogram | Request latency distribution                                  |
+| `auto_ai_router_time_to_first_token_seconds`        | Histogram | Time to first token, by credential, model and endpoint        |
+| `auto_ai_router_aborted_requests_total`             | Counter   | Client-aborted requests by credential, model, and endpoint    |
+| `auto_ai_router_requests_shed_total`                | Counter   | API requests refused at `server.max_in_flight_requests`       |
+| `auto_ai_router_loop_gate_streams_total`            | Counter   | Streams watched by the [loop gate](../advanced/loop_gate.md)  |
+| `auto_ai_router_loop_gate_firings_total`            | Counter   | Looping generations seen by the loop gate, by channel         |
+| `auto_ai_router_loop_gate_words_after_firing_total` | Counter   | Words generated after a loop gate firing                      |
+| `auto_ai_router_loop_gate_restarts_total`           | Counter   | Looping generations the loop gate restarted (enforce)         |
+| `auto_ai_router_loop_gate_recovered_total`          | Counter   | Restarted generations that finished without a cut             |
+| `auto_ai_router_loop_gate_cuts_total`               | Counter   | Streams the loop gate cut short (enforce)                     |
+| `auto_ai_router_spend_dropped_total`                | Counter   | Spend rows dropped before the Postgres queue, by `reason`     |
 | `auto_ai_router_throttle_kind_total`                | Counter   | Provider 429 responses by throttle subtype, credential, model |
 
 `auto_ai_router_time_to_first_token_seconds` runs from the start of the request to the first content, reasoning or tool-call delta of the stream (not its first byte). It has a sample for every request that streamed one: a client's own stream, and, with `server.force_stream_for_ttft`, a non-streamed request AIR sent upstream as a stream. `model` is the name the client asked for, so a model served by several credentials (replicas of a self-hosted model) is read as one series, next to the per-model TTFT of the model server and of the gateway in front of AIR:
