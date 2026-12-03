@@ -20,6 +20,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/spendlog"
 	"github.com/mixaill76/auto_ai_router/internal/logger"
 	"github.com/mixaill76/auto_ai_router/internal/security"
+	"github.com/mixaill76/auto_ai_router/internal/upstreamerror"
 	"github.com/mixaill76/auto_ai_router/internal/utils"
 )
 
@@ -31,12 +32,21 @@ import (
 // error_code, credential (+provider), model, response_body.
 // extra accepts additional context pairs (request_id, url, error, ...).
 func (p *Proxy) logUpstreamError(ctx context.Context, msg string, errorCode int, cred *config.CredentialConfig, modelID string, responseBody []byte, extra ...any) {
-	args := make([]any, 0, 10+len(extra))
+	args := make([]any, 0, 12+len(extra))
 	args = append(args, "error_code", errorCode)
 	if cred != nil {
 		args = append(args, "credential", cred.Name, "provider", string(cred.Type))
 	}
 	args = append(args, "model", modelID)
+	// The 429 subtype, on the ERROR line itself: this is the one level that
+	// survives the production logging_level: error, so a per-request record
+	// of the kind has to ride along here rather than on a Warn/Info line.
+	// The metric (reportHealth) answers "how many of each kind"; this answers
+	// "which kind did THIS request end on", with the credential and model
+	// already on the same line.
+	if errorCode == http.StatusTooManyRequests {
+		args = append(args, "throttle_kind", upstreamerror.ClassifyThrottle(errorCode, responseBody).String())
+	}
 	if len(responseBody) > 0 {
 		args = appendResponseBodyForLogs(args, cred, string(responseBody))
 	}
