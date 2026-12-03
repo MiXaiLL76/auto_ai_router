@@ -154,3 +154,53 @@ func TestAttempts_NilRecordsNothing(t *testing.T) {
 	_, ok := attempts.Stages("cred-a")
 	assert.False(t, ok)
 }
+
+// The 429's kind belongs to the attempt that carried the 429: the spend row
+// keeps one row an attempt, and the attempt is what tells a per-minute window
+// from a daily quota in the history -- the status alone cannot, they are both
+// a 429.
+func TestAttempts_ThrottleKindLandsOnThe429Attempt(t *testing.T) {
+	attempts := AttemptsFrom(WithAttempts(context.Background()))
+	attempts.Begin("cred-a")
+	attempts.result(1, &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{}}, nil)
+	attempts.Next(AttemptRetry, "rate_limit")
+	attempts.Begin("cred-b")
+	attempts.result(2, &http.Response{StatusCode: http.StatusOK, Header: http.Header{}}, nil)
+
+	attempts.Throttle("cred-a", "daily_quota")
+
+	list := attempts.List("cred-b", time.Now())
+	require.Len(t, list, 2)
+	assert.Equal(t, "daily_quota", list[0].ThrottleKind, "the attempt that carried the 429")
+	assert.Empty(t, list[1].ThrottleKind, "the attempt that did not")
+}
+
+// An attempt that ended on anything else keeps no kind. The classifier's
+// "unknown" is a kind of a 429 (a body nobody could read), not of a 502, and
+// writing it on an attempt without a 429 would put a lie in the spend row.
+func TestAttempts_ThrottleKindNeedsA429(t *testing.T) {
+	attempts := AttemptsFrom(WithAttempts(context.Background()))
+	attempts.Begin("cred-a")
+	attempts.result(1, &http.Response{StatusCode: http.StatusBadGateway, Header: http.Header{}}, nil)
+
+	attempts.Throttle("cred-a", "per_minute")
+
+	list := attempts.List("cred-a", time.Now())
+	require.Len(t, list, 1)
+	assert.Empty(t, list[0].ThrottleKind)
+}
+
+// A credential that was never tried has no attempt to carry the kind, and an
+// empty kind is not a kind.
+func TestAttempts_ThrottleKindOnAnUntriedCredential(t *testing.T) {
+	attempts := AttemptsFrom(WithAttempts(context.Background()))
+	attempts.Begin("cred-a")
+	attempts.result(1, &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{}}, nil)
+
+	attempts.Throttle("never-tried", "per_minute")
+	attempts.Throttle("cred-a", "")
+
+	list := attempts.List("cred-a", time.Now())
+	require.Len(t, list, 1)
+	assert.Empty(t, list[0].ThrottleKind)
+}

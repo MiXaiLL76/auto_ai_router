@@ -40,6 +40,13 @@ type attempt struct {
 	errType     string // the type of the error that left it without a response
 	errText     string // that error's text
 	retryReason string // why the next attempt followed it
+	// throttleKind is the subtype of the provider's 429 this attempt ended
+	// on -- what the failure was about (a per-minute window, a daily quota,
+	// an exhausted budget), read from the response body by the caller. It
+	// is a plain string here on purpose: this package does not own the
+	// vocabulary (the router's classifier does), and "" means the attempt
+	// ended on anything but a 429.
+	throttleKind string
 }
 
 // Attempt is what a spend row keeps of one attempt.
@@ -52,11 +59,18 @@ type Attempt struct {
 	UpstreamRequestID string
 	ErrorType         string
 	ErrorMessage      string
-	Began             time.Time
-	Duration          time.Duration
-	TTFB              *time.Duration
-	Reused            *bool
-	IsFinal           bool
+	// ThrottleKind is the subtype of the provider's 429 this attempt ended
+	// on -- "per_minute", "daily_quota", "billing_cap" and the rest of the
+	// classifier's vocabulary. It is "" for an attempt that ended on
+	// anything else, and for a 429 whose body said nothing a rule
+	// recognizes ("unknown" is the classifier's own value for that, and it
+	// is kept as it is: a 429 nobody could classify is still a 429).
+	ThrottleKind string
+	Began        time.Time
+	Duration     time.Duration
+	TTFB         *time.Duration
+	Reused       *bool
+	IsFinal      bool
 }
 
 // Stages is how a request's time divided around one of its attempts.
@@ -197,6 +211,7 @@ func (a *Attempts) List(credential string, end time.Time) []Attempt {
 			UpstreamRequestID: at.requestID,
 			ErrorType:         at.errType,
 			ErrorMessage:      at.errText,
+			ThrottleKind:      at.throttleKind,
 			Began:             at.began,
 			Duration:          max(until.Sub(at.began), 0),
 			TTFB:              at.ttfb,
@@ -205,6 +220,35 @@ func (a *Attempts) List(credential string, end time.Time) []Attempt {
 		})
 	}
 	return list
+}
+
+// Throttle records the kind of the provider's 429 for the attempt sent to
+// credential -- the subtype the caller read from that attempt's response body
+// (the router's 429 classifier: a per-minute window, a daily quota, an
+// exhausted budget and so on). The kind belongs to the attempt that carried
+// the 429, so it lands on the last attempt sent to that credential: a
+// credential is tried at most once per request, so that attempt is the one in
+// question.
+//
+// An attempt that ended on anything else keeps no kind -- the classifier's
+// "unknown" is a kind of a 429 (a body nobody could read), not of a 502, and
+// writing it on an attempt without a 429 would put a lie in the spend row.
+func (a *Attempts) Throttle(credential, kind string) {
+	if a == nil || kind == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for i := len(a.attempts) - 1; i >= 0; i-- {
+		at := &a.attempts[i]
+		if at.credential != credential {
+			continue
+		}
+		if at.status == http.StatusTooManyRequests {
+			at.throttleKind = kind
+		}
+		return
+	}
 }
 
 // current is the attempt in flight and its number from 1, 0 before the first Begin.

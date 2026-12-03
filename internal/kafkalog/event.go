@@ -233,11 +233,21 @@ type SpendEvent struct {
 
 // Attempt is one upstream attempt of a request.
 type Attempt struct {
-	Credential        string    `json:"credential"`
-	Exit              string    `json:"exit,omitempty"`
-	Kind              string    `json:"kind"` // "first" | "retry" | "fallback"
-	RetryReason       string    `json:"retry_reason,omitempty"`
-	HTTPStatus        int       `json:"http_status"`
+	Credential  string `json:"credential"`
+	Exit        string `json:"exit,omitempty"`
+	Kind        string `json:"kind"` // "first" | "retry" | "fallback"
+	RetryReason string `json:"retry_reason,omitempty"`
+	HTTPStatus  int    `json:"http_status"`
+	// ThrottleKind is the subtype of the provider's 429 this attempt ended
+	// on -- "per_minute", "daily_quota", "billing_cap", "capacity" and the
+	// rest of the classifier's vocabulary (see the router's 429
+	// classifier). It is "" for an attempt that ended on anything else.
+	//
+	// The status alone cannot tell a window that clears in seconds from a
+	// quota that clears tomorrow, and the two need opposite reactions, so
+	// the kind travels with the attempt: it is what makes the history in
+	// air.attempts say WHICH limit was hit.
+	ThrottleKind      string    `json:"throttle_kind,omitempty"`
 	UpstreamRequestID string    `json:"upstream_request_id,omitempty"`
 	ErrorType         string    `json:"error_type,omitempty"`
 	ErrorMessage      string    `json:"error_message,omitempty"`

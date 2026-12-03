@@ -12,6 +12,7 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/accountevents"
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/httputil"
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -92,7 +93,7 @@ func TestReportHealthTagsThrottleKind(t *testing.T) {
 			events := &fakeAccountEvents{}
 			prx := &Proxy{events: events}
 
-			prx.reportHealth("bedrock", "cred-1", "claude", http.StatusTooManyRequests, 30, []byte(tc.body))
+			prx.reportHealth(context.Background(), "bedrock", "cred-1", "claude", http.StatusTooManyRequests, 30, []byte(tc.body))
 
 			require.Len(t, events.reported, 1)
 			assert.Equal(t, tc.want, events.reported[0].throttleKind)
@@ -105,7 +106,7 @@ func TestReportHealthHasNoThrottleKindOutside429(t *testing.T) {
 	events := &fakeAccountEvents{}
 	prx := &Proxy{events: events}
 
-	prx.reportHealth("openai", "cred-1", "gpt-4o", http.StatusInternalServerError, 0,
+	prx.reportHealth(context.Background(), "openai", "cred-1", "gpt-4o", http.StatusInternalServerError, 0,
 		[]byte(`{"error":{"message":"Rate limit exceeded"}}`))
 
 	require.Len(t, events.reported, 1)
@@ -185,6 +186,41 @@ func TestRecordProviderResponseReportsBedrockBareDailyQuota(t *testing.T) {
 	assert.Equal(t, http.StatusTooManyRequests, events.reported[0].statusCode)
 }
 
+// The kind has to reach the attempt that carried the 429, not only the event
+// and the metric: the spend row keeps one row an attempt, and the attempt is
+// what tells a per-minute window from a daily quota in the history -- both
+// are a 429 there.
+func TestThrottleKindLandsOnTheAttemptThatCarriedThe429(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"message":"Too many tokens per day, please wait before trying again."}`))
+	}))
+	defer upstream.Close()
+
+	ctx := httputil.WithAttempts(context.Background())
+	attempts := httputil.AttemptsFrom(ctx)
+	attempts.Begin("bedrock-a")
+
+	// A real round trip, so the attempt carries the provider's own status:
+	// the kind is only written on an attempt that answered with a 429.
+	client := httputil.NewHTTPClient(httputil.DefaultHTTPClientConfig())
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, upstream.URL, nil)
+	require.NoError(t, err)
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	prx := &Proxy{}
+	prx.reportHealth(ctx, "bedrock", "bedrock-a", "claude", http.StatusTooManyRequests, 0,
+		[]byte(`{"message":"Too many tokens per day, please wait before trying again."}`))
+
+	list := attempts.List("bedrock-a", time.Now())
+	require.Len(t, list, 1)
+	assert.Equal(t, http.StatusTooManyRequests, list[0].Status)
+	assert.Equal(t, "daily_quota", list[0].ThrottleKind)
+}
+
 // A disabled publisher must leave the field nil, not an interface holding a
 // nil *Publisher: the latter makes the p.events == nil fast path dead and
 // runs the body classification on every error with the feature off.
@@ -203,7 +239,7 @@ func TestReportHealthRecordsThrottleKindMetricWithPublisherOff(t *testing.T) {
 
 	prx := &Proxy{} // no events, no logger: the metric must still be recorded
 
-	prx.reportHealth("bedrock", "cred-metric", "claude", http.StatusTooManyRequests, 30,
+	prx.reportHealth(context.Background(), "bedrock", "cred-metric", "claude", http.StatusTooManyRequests, 30,
 		[]byte(`{"message":"Too many tokens per day, please wait before trying again."}`))
 
 	got := testutil.ToFloat64(monitoring.ThrottleKindTotal.WithLabelValues("daily_quota", "cred-metric", "claude"))
@@ -211,7 +247,7 @@ func TestReportHealthRecordsThrottleKindMetricWithPublisherOff(t *testing.T) {
 
 	// A non-429 must not count: on a fresh series the value stays 0 even
 	// though the body would classify as daily_quota if it were a 429.
-	prx.reportHealth("openai", "cred-other", "gpt-4o", http.StatusInternalServerError, 0,
+	prx.reportHealth(context.Background(), "openai", "cred-other", "gpt-4o", http.StatusInternalServerError, 0,
 		[]byte(`{"message":"Too many tokens per day"}`))
 	assert.Equal(t, 0.0, testutil.ToFloat64(monitoring.ThrottleKindTotal.WithLabelValues("daily_quota", "cred-other", "gpt-4o")),
 		"a non-429 is not a throttle and must not be counted")

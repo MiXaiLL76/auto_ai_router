@@ -75,7 +75,7 @@ func (p *Proxy) resendToCredential(clientCtx context.Context, template *http.Req
 			status = http.StatusRequestTimeout
 		}
 		p.recordBanSignal(cred, modelID, status, nil)
-		p.reportHealth(string(cred.Type), cred.Name, modelID, status, 0, nil)
+		p.reportHealth(clientCtx, string(cred.Type), cred.Name, modelID, status, 0, nil)
 		p.metrics.RecordCredentialAttemptError(cred.Name)
 		return nil, err
 	}
@@ -90,7 +90,7 @@ func (p *Proxy) resendToCredential(clientCtx context.Context, template *http.Req
 		_ = resp.Body.Close()
 	}
 	p.recordBanSignal(cred, modelID, resp.StatusCode, errBody)
-	p.reportHealth(string(cred.Type), cred.Name, modelID, resp.StatusCode,
+	p.reportHealth(clientCtx, string(cred.Type), cred.Name, modelID, resp.StatusCode,
 		httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")), errBody)
 	if notOK {
 		p.metrics.RecordCredentialAttemptError(cred.Name)

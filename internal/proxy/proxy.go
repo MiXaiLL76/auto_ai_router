@@ -2249,7 +2249,7 @@ func (p *Proxy) sendToCredential(
 				"model", modelID, "error", tokenErr)
 			// Token error is retryable (different credential may have valid token)
 			p.recordBanSignal(cred, modelID, http.StatusInternalServerError, nil)
-			p.reportHealth(string(cred.Type), cred.Name, modelID, http.StatusInternalServerError, 0, nil)
+			p.reportHealth(r.Context(), string(cred.Type), cred.Name, modelID, http.StatusInternalServerError, 0, nil)
 			// Per-attempt failure only — the client-facing RequestsTotal/RequestDuration
 			// metrics are recorded exactly once at the final outcome below.
 			p.metrics.RecordCredentialAttemptError(cred.Name)
@@ -2512,7 +2512,7 @@ func (p *Proxy) sendToCredential(
 				"credential", cred.Name, "model", modelID, "error", upstreamErrorForLog(doErr, targetURL), "url", security.RedactURLForLog(targetURL))
 		}
 		p.recordBanSignal(cred, modelID, statusCode, nil)
-		p.reportHealth(string(cred.Type), cred.Name, modelID, statusCode, retryAfterSeconds, nil, reason)
+		p.reportHealth(r.Context(), string(cred.Type), cred.Name, modelID, statusCode, retryAfterSeconds, nil, reason)
 		// Per-attempt failure only — the client-facing RequestsTotal/RequestDuration
 		// metrics are recorded exactly once at the final outcome below.
 		p.metrics.RecordCredentialAttemptError(cred.Name)
@@ -3652,7 +3652,7 @@ dispatch:
 						retryAfterSeconds = banSeconds
 					}
 					p.recordBanSignal(cred, modelID, timeoutStatus, nil)
-					p.reportHealth(string(cred.Type), cred.Name, modelID, timeoutStatus, retryAfterSeconds, nil, attemptTimeoutReason)
+					p.reportHealth(r.Context(), string(cred.Type), cred.Name, modelID, timeoutStatus, retryAfterSeconds, nil, attemptTimeoutReason)
 				}
 				p.logger.WarnContext(r.Context(), "Upstream first token exceeded budget, will retry",
 					"credential", cred.Name, "model", modelID,
@@ -3713,7 +3713,7 @@ dispatch:
 		if readErr != nil {
 			closeBody()
 			p.recordBanSignal(cred, modelID, resp.StatusCode, nil)
-			p.reportHealth(string(cred.Type), cred.Name, modelID, resp.StatusCode,
+			p.reportHealth(r.Context(), string(cred.Type), cred.Name, modelID, resp.StatusCode,
 				httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")), nil)
 			// This attempt genuinely failed (got a response, then lost the body).
 			// Only record here if the earlier `resp.StatusCode != http.StatusOK`
@@ -5200,7 +5200,11 @@ func (p *Proxy) recordBanSignal(cred *config.CredentialConfig, modelID string, s
 // The provider's body is needed to tell the two apart, so the callers that
 // have one pass it. A caller without one reports the provider's status
 // unchanged -- which is the status it would have reported before.
-func (p *Proxy) reportHealth(provider, credential, model string, statusCode int, retryAfterSeconds int, body []byte, reason ...string) {
+//
+// ctx is the request's own context: the 429's kind also belongs to the
+// attempt that carried the 429, and the attempts live there (the spend row
+// keeps one row an attempt).
+func (p *Proxy) reportHealth(ctx context.Context, provider, credential, model string, statusCode int, retryAfterSeconds int, body []byte, reason ...string) {
 	// The 429 subtype, read here rather than at the caller: every provider
 	// 429 that reaches the worker goes through this function, and the body is
 	// already in hand (the same decoded copy the ban signal reads). A
@@ -5215,6 +5219,11 @@ func (p *Proxy) reportHealth(provider, credential, model string, statusCode int,
 	if statusCode == http.StatusTooManyRequests {
 		throttleKind = upstreamerror.ClassifyThrottle(statusCode, body).String()
 		monitoring.ThrottleKindTotal.WithLabelValues(throttleKind, credential, model).Inc()
+		// The same kind on the attempt the 429 came on: the spend row keeps
+		// one row an attempt, and the attempt is what tells a per-minute
+		// window from a daily quota in the history -- the status alone
+		// cannot, and both look the same in air.attempts.
+		httputil.AttemptsFrom(ctx).Throttle(credential, throttleKind)
 	}
 	if p.events == nil {
 		return
