@@ -66,8 +66,14 @@ func appendResponseBodyForLogs(args []any, cred *config.CredentialConfig, body s
 // diagnostics when there was no provider body; classify provider failures from
 // the body using the allowlisted classifier so reflected free text never reaches this sink.
 func errorMessageForLog(logCtx *RequestLogContext) string {
-	if logCtx.ErrorBodyRaw != "" {
-		return classifiedErrorMessage(logCtx.HTTPStatus, []byte(logCtx.ErrorBodyRaw))
+	// The classifier reads the UNTRUNCATED copy -- the same one the status came
+	// from. ErrorBodyRaw is bounded for the log, and that bound cuts a large
+	// provider event mid-string, leaving JSON that does not parse; classifying
+	// the truncated copy logged a generic-but-status-appropriate message while
+	// the client's status came from the full body, so the two disagreed and the
+	// specific detail (a param, a sub-code) was lost.
+	if payload := streamErrorPayloadForClassification(logCtx); payload != "" {
+		return classifiedErrorMessage(logCtx.HTTPStatus, []byte(payload))
 	}
 	return logCtx.ErrorMsg
 }

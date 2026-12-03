@@ -1373,11 +1373,11 @@ func simulatedRetryReason(status int, emptyStream bool) RetryReason {
 
 // resetSimulatedAttemptState clears the outcome fields a failed attempt may
 // have set on logCtx via markStreamFailure or markProxyProviderStreamError
-// (Status, StreamOutcome, ErrorMsg, ErrorBodyRaw, ClientResponseBody,
-// ErrorOrigin, HTTPStatus) plus CompletionStartTime, so a dead attempt on a
-// credential that handleSimulatedNonStream's retry loop moves past never
-// leaks into the outcome of a later attempt on the same logCtx. It returns
-// the stream outcome it cleared.
+// (Status, StreamOutcome, ErrorMsg, ErrorBodyRaw, StreamErrorPayload,
+// ClientResponseBody, ErrorOrigin, HTTPStatus) plus CompletionStartTime, so a
+// dead attempt on a credential that handleSimulatedNonStream's retry loop
+// moves past never leaks into the outcome of a later attempt on the same
+// logCtx. It returns the stream outcome it cleared.
 func resetSimulatedAttemptState(logCtx *RequestLogContext) (outcome string) {
 	if logCtx == nil {
 		return ""
@@ -1387,6 +1387,14 @@ func resetSimulatedAttemptState(logCtx *RequestLogContext) (outcome string) {
 	logCtx.StreamOutcome = ""
 	logCtx.ErrorMsg = ""
 	logCtx.ErrorBodyRaw = ""
+	// StreamErrorPayload is the untruncated copy the classifier reads (see its
+	// doc comment), so it must be cleared with ErrorBodyRaw and for the same
+	// reason: it is the dead attempt's own failure. Left set, the next attempt
+	// on another credential would be classified from THIS credential's error
+	// even when its own failure carried no payload at all -- a transport reset
+	// says nothing, markStreamFailure sets no payload, and the accessor prefers
+	// this field over the (correctly emptied) ErrorBodyRaw.
+	logCtx.StreamErrorPayload = ""
 	logCtx.ClientResponseBody = ""
 	logCtx.ErrorOrigin = ""
 	logCtx.HTTPStatus = 0

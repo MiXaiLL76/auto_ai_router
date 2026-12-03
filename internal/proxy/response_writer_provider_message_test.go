@@ -345,3 +345,45 @@ func TestStreamErrorPayloadPreferredByClassifier(t *testing.T) {
 		"without an untruncated copy the fallback keeps the old behaviour")
 	assert.Equal(t, "", streamErrorPayloadForClassification(nil))
 }
+
+// TestResetSimulatedAttemptStateClearsStreamErrorPayload pins that the
+// untruncated classifier payload is cleared with the rest of a dead attempt's
+// outcome.
+//
+// The field is the copy the classifier prefers, so leaving it set would carry
+// credential A's error into credential B's attempt: a transport reset on B
+// carries no payload of its own, markStreamFailure sets none, and the accessor
+// would then classify B from A's unrelated failure -- the status, the message
+// and the ban decision all derived from a different credential.
+func TestResetSimulatedAttemptStateClearsStreamErrorPayload(t *testing.T) {
+	logCtx := &RequestLogContext{}
+	markProxyProviderStreamError(logCtx, http.StatusTooManyRequests,
+		`{"type":"error","error":{"code":"rate_limit_exceeded","message":"slow down"}}`, "seen")
+	require.NotEmpty(t, logCtx.StreamErrorPayload, "the attempt must record its payload first")
+
+	resetSimulatedAttemptState(logCtx)
+
+	assert.Empty(t, logCtx.StreamErrorPayload,
+		"a dead attempt's payload must not survive into the next credential's attempt")
+	assert.Empty(t, streamErrorPayloadForClassification(logCtx),
+		"the classifier must see no payload for an attempt that carried none")
+}
+
+// TestErrorMessageForLogUsesUntruncatedPayload pins that the LOGGED message is
+// classified from the same untruncated body the client's status came from.
+// Classifying the log-bounded copy meant the two could disagree on a large
+// event, and the specific detail was lost.
+func TestErrorMessageForLogUsesUntruncatedPayload(t *testing.T) {
+	head := `{"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded",` +
+		`"message":"exceeded token rate limit","param":"max_tokens"},"tools":[`
+	big := head + `{"x":"` + strings.Repeat("A", 17000) + `"}]}}`
+	require.Greater(t, len(big), maxErrorBodyRawBytes)
+
+	logCtx := &RequestLogContext{
+		HTTPStatus:         http.StatusTooManyRequests,
+		StreamErrorPayload: big,
+		ErrorBodyRaw:       extractErrorBodyRaw([]byte(big)), // truncated, unparseable
+	}
+	assert.Equal(t, "Rate limit exceeded", errorMessageForLog(logCtx),
+		"the log message must be classified from the untruncated payload")
+}
