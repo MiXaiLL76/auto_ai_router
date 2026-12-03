@@ -195,6 +195,7 @@ func (p *Proxy) orchestrateRequest(
 	keyExclusions := p.credentialDenialExclusions(logCtx)
 	logCtx.Scope = p.keyCredentialScope(logCtx.TokenInfo, logCtx.PublicModelID, logCtx.Scope)
 	if len(keyExclusions) > 0 {
+		logCtx.Scope = logCtx.Scope.RestrictToDirectCredentials()
 		if routingExclusions == nil {
 			routingExclusions = make(map[string]bool)
 		}

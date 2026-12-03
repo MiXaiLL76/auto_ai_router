@@ -59,6 +59,8 @@ func TestCredentialVisibleToRoutingRestriction(t *testing.T) {
 func TestCredentialVisibleToNameRestriction(t *testing.T) {
 	cred := CredentialConfig{Name: "account-a", Type: ProviderTypeOpenAI, Scopes: []string{"team-a"}}
 	visibility := scope.NewContext([]string{"team-a"}, nil).RestrictCredentialNames([]string{"account-a"})
+	direct := scope.NewContext([]string{"team-a"}, nil).RestrictToDirectCredentials()
+	require.True(t, cred.VisibleTo(direct))
 	require.True(t, cred.VisibleTo(visibility)) // No routing ID needed.
 	require.False(t, cred.VisibleTo(visibility.RestrictCredentialNames([]string{"account-b"})))
 	require.False(t, cred.VisibleTo(scope.PublicContext().RestrictCredentialNames([]string{"account-a"})))
@@ -68,5 +70,6 @@ func TestCredentialVisibleToNameRestriction(t *testing.T) {
 	for _, typ := range []ProviderType{ProviderTypeAIR, ProviderTypeProxy} {
 		cred.Type = typ
 		require.False(t, cred.VisibleTo(visibility))
+		require.False(t, cred.VisibleTo(direct))
 	}
 }

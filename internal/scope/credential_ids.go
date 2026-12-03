@@ -9,6 +9,7 @@ var credentialRoutingIDPattern = regexp.MustCompile(`^route-[0-9]{1,12}$`)
 func (c Context) WithoutCredentialRestriction() Context {
 	c.credentialIDs = nil
 	c.credentialNames = nil
+	c.directOnly = false
 	return c
 }
 
@@ -31,7 +32,13 @@ func (c Context) RestrictCredentialIDs(ids []string) Context {
 }
 
 func (c Context) HasCredentialRestriction() bool {
-	return c.credentialIDs != nil || c.credentialNames != nil
+	return c.credentialIDs != nil || c.credentialNames != nil || c.directOnly
+}
+
+// RestrictToDirectCredentials excludes remote routers without restricting account names.
+func (c Context) RestrictToDirectCredentials() Context {
+	c.directOnly = true
+	return c
 }
 
 func (c Context) AllowsCredentialID(id string) bool {

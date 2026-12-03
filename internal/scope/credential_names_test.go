@@ -30,4 +30,10 @@ func TestCredentialNameRestriction(t *testing.T) {
 	require.False(t, combined.AllowsCredentialName("account-c"))
 	require.NotEqual(t, first.Key(), combined.Key())
 	require.Equal(t, public.Key(), combined.WithoutCredentialRestriction().Key())
+	direct := public.RestrictToDirectCredentials()
+	require.True(t, direct.HasCredentialRestriction())
+	require.True(t, direct.AllowsCredentialName("new-account"))
+	require.True(t, direct.AllowsCredentialID(""))
+	require.NotEqual(t, public.Key(), direct.Key())
+	require.Equal(t, public.Key(), direct.WithoutCredentialRestriction().Key())
 }

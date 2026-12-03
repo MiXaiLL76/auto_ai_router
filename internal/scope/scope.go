@@ -15,6 +15,7 @@ type Context struct {
 
 	credentialIDs   map[string]struct{} // nil means unrestricted, empty means no credentials
 	credentialNames map[string]struct{} // nil means unrestricted, empty means no credentials
+	directOnly      bool
 }
 
 func AdminContext() Context {
@@ -96,6 +97,9 @@ func (c Context) Key() string {
 	}
 	if c.credentialNames != nil {
 		prefix += "n:" + encodeKeyValues(setToList(c.credentialNames)) + "|"
+	}
+	if c.directOnly {
+		prefix += "local|"
 	}
 	if c.Admin {
 		return prefix + "admin"

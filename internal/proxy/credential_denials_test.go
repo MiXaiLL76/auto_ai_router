@@ -302,3 +302,39 @@ func TestModelCredentialAllowlistRetriesWithoutEscape(t *testing.T) {
 	require.NotEqual(t, http.StatusOK, requestCredentialAllowlist(p, "key", "route-a", "").Code)
 	require.EqualValues(t, 1, outsideCalls.Load()) // Unknown names and proxy hops cannot widen access.
 }
+
+func TestCredentialDenialRejectsProxyAddedDuringRequest(t *testing.T) {
+	var outsideCalls atomic.Int32
+	var unused atomic.Bool
+	var current atomic.Pointer[Proxy]
+	outside := denylistProvider(t, &outsideCalls, &unused)
+	t.Cleanup(outside.Close)
+	peer := proxyCred("late-peer", outside.URL, 100)
+	peer.IsFallback = true
+	peer.ProviderScopeKnown = true
+	peer.ProviderScopeExpression = &scope.Expression{Alternatives: []scope.Alternative{{}}}
+	provider := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		p := current.Load()
+		p.balancer.UpdateDBCredentials([]config.CredentialConfig{peer})
+		p.modelManager.SetCredentials(p.balancer.GetCredentialsSnapshot())
+		registerTestModel(p, peer.Name, "route-a")
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	t.Cleanup(provider.Close)
+	main := directDenylistCredential("main", provider.URL)
+	p := NewTestProxyBuilder().WithCredentials(main).Build()
+	current.Store(p)
+	p.LiteLLMDB = &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{
+		"key": {Token: "key-hash", UserID: "user"},
+	}}
+	registerTestModel(p, main.Name, "route-a")
+	setTestModelPrice(p, "route-a", &routermodels.ModelPrice{})
+	p.keyCredentialDenials = credentialDenialRules("key-hash", []string{"route-a"}, "blocked-account")
+	response := requestCredentialAllowlist(p, "key", "route-a", "")
+	require.NotEqual(t, http.StatusOK, response.Code, response.Body.String())
+	require.Zero(t, outsideCalls.Load())
+	p.keyCredentialDenials = nil
+	response = requestCredentialAllowlist(p, "key", "route-a", "")
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	require.EqualValues(t, 1, outsideCalls.Load())
+}
