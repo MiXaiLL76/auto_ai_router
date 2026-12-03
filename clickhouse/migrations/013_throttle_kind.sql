@@ -14,6 +14,17 @@
 -- list of objects, one an attempt): the router's event carries it, the Kafka
 -- engine reads the list as text (air.attempts_kafka) and the view parses it.
 --
+-- The column is the kind of the 429 THAT attempt carried, so it may stand on
+-- a row whose http_status is 200: a provider that hides a rate limit in the
+-- body of a 200 (a stream that opens with an error event) is a 429 the
+-- router read out of the body, and the attempt's own status stays the 200
+-- the provider answered. A resend (the loop gate's restart, the Gemini
+-- long-decode follow-up) is an attempt of its own and has its own row, so
+-- its 429 is on its row and not on the row of the attempt it continues. The
+-- embeddings fan-out sends one upstream call per input, and those calls are
+-- one attempt: one row for all of them, with the kind of the call that got
+-- the 429.
+--
 -- The view's tuple reads the list BY NAME (JSONExtract of a named tuple: the
 -- fields are matched by their names, not by their positions), so a field the
 -- tuple does not know is ignored and a field the tuple names but the event

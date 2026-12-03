@@ -184,8 +184,15 @@ func (t *bedrockDailyQuotaTracker) reset(credential, model string) {
 	t.mu.Unlock()
 }
 
+// recordProviderResponse records the provider's answer to one attempt: the
+// ban signal, the health worker's report and the router's own long-ban
+// bookkeeping for the Bedrock daily token quota.
+//
+// attempt is the number of the attempt the answer came on (see
+// reportHealth): the 429's kind is put on that attempt by that number.
 func (p *Proxy) recordProviderResponse(
 	ctx context.Context,
+	attempt int,
 	credential *config.CredentialConfig,
 	model string,
 	providerModel string,
@@ -258,7 +265,7 @@ func (p *Proxy) recordProviderResponse(
 		// puts the pair in the worker's ban window; see the banreader guard in
 		// reconcile, which must not lift this longer local ban when the
 		// worker's short one expires.
-		p.reportHealth(ctx, string(credential.Type), credential.Name, model, statusCode, retryAfterSeconds, classificationBody)
+		p.reportHealth(ctx, attempt, string(credential.Type), credential.Name, model, statusCode, retryAfterSeconds, classificationBody)
 		return true
 	}
 
@@ -266,7 +273,7 @@ func (p *Proxy) recordProviderResponse(
 		p.bedrockDailyQuota.reset(credential.Name, bedrockDailyQuotaProviderModelKey(model, providerModel))
 	}
 	p.recordBanSignal(credential, model, statusCode, classificationBody)
-	p.reportHealth(ctx, string(credential.Type), credential.Name, model, statusCode, retryAfterSeconds, classificationBody)
+	p.reportHealth(ctx, attempt, string(credential.Type), credential.Name, model, statusCode, retryAfterSeconds, classificationBody)
 	return false
 }
 

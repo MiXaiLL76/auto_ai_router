@@ -224,7 +224,7 @@ func TestRecordProviderResponseBansOnlyBedrockCredentialModelPair(t *testing.T) 
 	proxy := NewTestProxyBuilder().WithCredentials(credentials...).Build()
 	body := []byte(`{"__type":"ThrottlingException","message":"Too many tokens per day"}`)
 
-	matched := proxy.recordProviderResponse(context.Background(), &credentials[0], "claude-opus", "anthropic.claude-opus-v1:0", http.StatusTooManyRequests,
+	matched := proxy.recordProviderResponse(context.Background(), 0, &credentials[0], "claude-opus", "anthropic.claude-opus-v1:0", http.StatusTooManyRequests,
 		http.Header{"Retry-After": []string{"3600"}}, body)
 
 	assert.True(t, matched)
@@ -242,7 +242,7 @@ func TestRecordProviderResponseBansOnlyBedrockCredentialModelPair(t *testing.T) 
 
 	// A regular Bedrock 429 follows the existing generic rules and is not
 	// mistaken for the daily token quota error.
-	matched = proxy.recordProviderResponse(context.Background(), &credentials[1], "claude-sonnet", "anthropic.claude-sonnet-v1:0", http.StatusTooManyRequests,
+	matched = proxy.recordProviderResponse(context.Background(), 0, &credentials[1], "claude-sonnet", "anthropic.claude-sonnet-v1:0", http.StatusTooManyRequests,
 		nil, []byte(`{"__type":"ThrottlingException","message":"Rate exceeded"}`))
 	assert.False(t, matched)
 	assert.False(t, proxy.balancer.IsBanned("bedrock-b", "claude-sonnet"))
@@ -263,6 +263,7 @@ func TestRecordProviderResponseBansAliasesForSameBedrockModelID(t *testing.T) {
 
 	matched := proxy.recordProviderResponse(
 		context.Background(),
+		0,
 		&credential,
 		"opus-primary",
 		"anthropic.claude-opus-v1:0",

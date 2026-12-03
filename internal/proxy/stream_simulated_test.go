@@ -177,7 +177,7 @@ func TestHandleSimulatedNonStream_CapturesTTFT(t *testing.T) {
 
 	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "gpt-4o", "gpt-4o",
 		logCtx, nil, "http://upstream", []byte(`{"model":"gpt-4o","messages":[]}`),
-		false, false, false, start, map[string]bool{}, map[string]bool{})
+		false, false, false, start, map[string]bool{}, map[string]bool{}, 0)
 
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
@@ -475,7 +475,7 @@ func TestHandleSimulatedNonStream_MidStreamTransportError(t *testing.T) {
 
 	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "gpt-4o", "gpt-4o",
 		logCtx, nil, "http://upstream", []byte(`{"model":"gpt-4o","messages":[]}`),
-		false, false, false, start, map[string]bool{}, map[string]bool{})
+		false, false, false, start, map[string]bool{}, map[string]bool{}, 0)
 
 	require.Equal(t, "west", w.Result().Header.Get("X-Pool"))
 	require.Equal(t, http.StatusBadGateway, w.Code)
@@ -545,7 +545,7 @@ func TestHandleSimulatedNonStream_TimeoutClassifiesAsGatewayTimeout(t *testing.T
 
 	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "gpt-4o", "gpt-4o",
 		logCtx, nil, "http://upstream", []byte(`{"model":"gpt-4o","messages":[]}`),
-		false, false, false, time.Now(), map[string]bool{}, map[string]bool{})
+		false, false, false, time.Now(), map[string]bool{}, map[string]bool{}, 0)
 
 	assert.Equal(t, http.StatusGatewayTimeout, w.Code)
 	assert.Equal(t, http.StatusGatewayTimeout, logCtx.HTTPStatus)
@@ -617,7 +617,7 @@ func TestHandleSimulatedNonStream_WebSearchHiddenAndClientResponseID(t *testing.
 
 	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "gpt-4o", "gpt-4o",
 		logCtx, nil, "http://upstream", []byte(`{"model":"gpt-4o","messages":[]}`),
-		false, false, false, time.Now(), map[string]bool{}, map[string]bool{})
+		false, false, false, time.Now(), map[string]bool{}, map[string]bool{}, 0)
 
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.NotContains(t, w.Body.String(), "web_search", "hidden web_search must be stripped")
@@ -746,7 +746,7 @@ func TestSimulatedResponsesUsesCurrentCredential(t *testing.T) {
 		resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(stream))}
 		w := httptest.NewRecorder()
 		prx.handleSimulatedNonStream(w, req, resp, prepared, cred, converter, "m", "m", logCtx, nil, "http://upstream", nil,
-			false, false, false, logCtx.StartTime, nil, nil)
+			false, false, false, logCtx.StartTime, nil, nil, 0)
 		return w, logCtx
 	}
 
@@ -815,7 +815,7 @@ func TestHandleSimulatedNativeNonStream_CapturesTTFT(t *testing.T) {
 
 	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, provResponses, "claude-haiku-4.5", "claude-haiku-4.5",
 		logCtx, nil, "http://upstream", prepared.body,
-		false, false, false, start, map[string]bool{}, map[string]bool{})
+		false, false, false, start, map[string]bool{}, map[string]bool{}, 0)
 
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
@@ -885,7 +885,7 @@ func TestHandleSimulatedNativeNonStream_SavesResponse(t *testing.T) {
 
 	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, provResponses, "claude-haiku-4.5", "claude-haiku-4.5",
 		logCtx, saveResponseFn, "http://upstream", prepared.body,
-		false, false, false, time.Now(), map[string]bool{}, map[string]bool{})
+		false, false, false, time.Now(), map[string]bool{}, map[string]bool{}, 0)
 
 	require.Equal(t, http.StatusOK, w.Code)
 	require.NotNil(t, saved, "saveResponseFn must be called so store: true responses are retrievable later")
@@ -948,7 +948,7 @@ func TestHandleSimulatedPassthroughNonStream_CapturesTTFT(t *testing.T) {
 	w := httptest.NewRecorder()
 
 	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "gpt-4o-mini", "gpt-4o-mini", logCtx, nil, "http://upstream", prepared.body,
-		false, false, false, start, map[string]bool{}, map[string]bool{})
+		false, false, false, start, map[string]bool{}, map[string]bool{}, 0)
 
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
@@ -1006,7 +1006,7 @@ func TestSimulatedPassthrough_TerminalEventWithoutTypedResponse(t *testing.T) {
 			w := httptest.NewRecorder()
 
 			prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "m", "m", logCtx, saveFn, "http://x", prepared.body,
-				false, false, false, time.Now(), map[string]bool{}, map[string]bool{})
+				false, false, false, time.Now(), map[string]bool{}, map[string]bool{}, 0)
 
 			require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
 			var out struct {
@@ -1475,7 +1475,7 @@ func TestSimulatedPassthrough_DataWithoutSpace(t *testing.T) {
 	w := httptest.NewRecorder()
 
 	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "m", "m", logCtx, nil, "http://x", prepared.body,
-		false, false, false, time.Now(), map[string]bool{}, map[string]bool{})
+		false, false, false, time.Now(), map[string]bool{}, map[string]bool{}, 0)
 
 	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
 	var out struct {
@@ -1644,7 +1644,7 @@ func TestHandleSimulatedNonStream_OverflowDoesNotRetry(t *testing.T) {
 
 	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "gpt-4o", "gpt-4o",
 		logCtx, nil, "http://upstream", []byte(`{"model":"gpt-4o","messages":[]}`),
-		false, false, false, time.Now(), map[string]bool{}, map[string]bool{})
+		false, false, false, time.Now(), map[string]bool{}, map[string]bool{}, 0)
 
 	require.Equal(t, http.StatusBadGateway, w.Code)
 	assert.Equal(t, int32(0), secondaryHits.Load(), "overflow must not retry on another credential")
@@ -1730,7 +1730,7 @@ func TestHandleSimulatedNonStream_SuccessfulRetryLogsSuccess(t *testing.T) {
 
 	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "gpt-4o", "gpt-4o",
 		logCtx, nil, "http://upstream", []byte(`{"model":"gpt-4o","messages":[]}`),
-		false, false, false, time.Now(), map[string]bool{}, map[string]bool{})
+		false, false, false, time.Now(), map[string]bool{}, map[string]bool{}, 0)
 
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Equal(t, int32(1), secondaryHits.Load())
@@ -1786,7 +1786,7 @@ func TestHandleSimulatedNonStream_SuccessfulRetryDoesNotLeakTokenUsage(t *testin
 
 	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "gpt-4o", "gpt-4o",
 		logCtx, nil, "http://upstream", []byte(`{"model":"gpt-4o","messages":[]}`),
-		false, false, false, time.Now(), map[string]bool{}, map[string]bool{})
+		false, false, false, time.Now(), map[string]bool{}, map[string]bool{}, 0)
 
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Equal(t, int32(1), secondaryHits.Load())
@@ -2157,7 +2157,7 @@ func TestHandleSimulatedNativeNonStream_TransportFailureRetriesOnNextCredential(
 	triedCreds := map[string]bool{"primary": true}
 	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, provResponses, "claude-haiku-4.5", "claude-haiku-4.5",
 		logCtx, nil, "http://upstream", prepared.body,
-		false, false, false, time.Now(), triedCreds, map[string]bool{"primary": true})
+		false, false, false, time.Now(), triedCreds, map[string]bool{"primary": true}, 0)
 
 	require.Equal(t, http.StatusTooManyRequests, w.Code, w.Body.String())
 	assert.Equal(t, int32(1), secondaryHits.Load(), "a transport break on the first credential must retry on the next one")
@@ -2228,7 +2228,7 @@ func testSimulatedResponsesRetry(t *testing.T, format string) {
 	w := httptest.NewRecorder()
 
 	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "gpt-4o-mini", "gpt-4o-mini", logCtx, nil, "http://upstream", prepared.body,
-		false, false, false, time.Now(), map[string]bool{}, map[string]bool{})
+		false, false, false, time.Now(), map[string]bool{}, map[string]bool{}, 0)
 
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Equal(t, int32(1), secondaryHits.Load())
@@ -2568,7 +2568,7 @@ func TestHandleSimulatedNativeNonStream_ClientAbortReturns499(t *testing.T) {
 	go func() { time.Sleep(200 * time.Millisecond); cancel() }()
 	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, &errPropagatingProviderResponses{}, "m", "m",
 		logCtx, nil, "http://upstream", prepared.body,
-		false, false, false, start, map[string]bool{}, map[string]bool{})
+		false, false, false, start, map[string]bool{}, map[string]bool{}, 0)
 
 	require.Equal(t, StatusClientClosedRequest, w.Code, "body: %s", w.Body.String())
 	assert.Equal(t, "client_aborted", logCtx.StreamOutcome)
@@ -2596,7 +2596,7 @@ func TestHandleSimulatedPassthroughNonStream_ClientAbortReturns499(t *testing.T)
 
 	go func() { time.Sleep(200 * time.Millisecond); cancel() }()
 	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "m", "m", logCtx, nil, "http://upstream", prepared.body,
-		false, false, false, start, map[string]bool{}, map[string]bool{})
+		false, false, false, start, map[string]bool{}, map[string]bool{}, 0)
 
 	require.Equal(t, StatusClientClosedRequest, w.Code, "body: %s", w.Body.String())
 	assert.Equal(t, "client_aborted", logCtx.StreamOutcome)
@@ -2637,7 +2637,7 @@ func TestHandleSimulatedPassthroughNonStream_RateLimitErrorReturns429(t *testing
 	w := httptest.NewRecorder()
 
 	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, nil, "m", "m", logCtx, nil, "http://upstream", prepared.body,
-		false, false, false, start, map[string]bool{}, map[string]bool{})
+		false, false, false, start, map[string]bool{}, map[string]bool{}, 0)
 
 	require.Equal(t, "west", w.Result().Header.Get("X-Pool"))
 	require.Equal(t, http.StatusTooManyRequests, w.Code, "body: %s", w.Body.String())
@@ -2668,7 +2668,7 @@ func TestHandleSimulatedNativeNonStream_RateLimitErrorReturns429(t *testing.T) {
 
 	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, &errPropagatingProviderResponses{}, "m", "m",
 		logCtx, nil, "http://upstream", prepared.body,
-		false, false, false, start, map[string]bool{}, map[string]bool{})
+		false, false, false, start, map[string]bool{}, map[string]bool{}, 0)
 
 	require.Equal(t, "west", w.Result().Header.Get("X-Pool"))
 	require.Equal(t, http.StatusTooManyRequests, w.Code, "body: %s", w.Body.String())

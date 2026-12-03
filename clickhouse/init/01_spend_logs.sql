@@ -411,7 +411,9 @@ WHERE s.status = 'failure';
 -- beside the request's own columns (see
 -- clickhouse/migrations/011_attempts.sql for each column). `throttle_kind` is
 -- what a 429 was about (see
--- clickhouse/migrations/013_throttle_kind.sql).
+-- clickhouse/migrations/013_throttle_kind.sql): the kind of the 429 THAT
+-- attempt carried, so it may stand on a row whose http_status is 200 (a
+-- provider that hides a rate limit in the body of a 200).
 CREATE TABLE air.attempts
 (
     start_time DateTime64(3),

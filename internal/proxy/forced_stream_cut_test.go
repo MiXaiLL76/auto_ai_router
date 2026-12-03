@@ -196,7 +196,7 @@ func TestHandleSimulatedNativeNonStream_CutStreamRetriesOnNextCredential(t *test
 	w := httptest.NewRecorder()
 	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, provResponses, "claude-haiku-4.5", "claude-haiku-4.5",
 		logCtx, nil, "http://upstream", prepared.body,
-		false, false, false, time.Now(), map[string]bool{"primary": true}, map[string]bool{"primary": true})
+		false, false, false, time.Now(), map[string]bool{"primary": true}, map[string]bool{"primary": true}, 0)
 
 	require.Equal(t, http.StatusTooManyRequests, w.Code, w.Body.String())
 	assert.Equal(t, int32(1), secondaryHits.Load(), "a cut stream on the first credential must retry on the next one")

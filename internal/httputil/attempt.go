@@ -116,23 +116,54 @@ func (a *Attempts) Next(kind, reason string) {
 	}
 }
 
-// Begin records that an attempt is being sent to credential. Without a Next
-// before it, the first is AttemptFirst and a later one AttemptRetry.
-func (a *Attempts) Begin(credential string) {
+// Begin records that an attempt is being sent to credential and returns its
+// number from 1 (0 when there is nothing to number). Without a Next before
+// it, the first is AttemptFirst and a later one AttemptRetry.
+//
+// The number is the attempt's address: it is what the transport writes the
+// round trip to, and what the caller of a later report names, so an outcome
+// is put on the attempt it belongs to by construction rather than by looking
+// the attempt up afterwards.
+func (a *Attempts) Begin(credential string) int {
+	return a.begin(credential, true)
+}
+
+// Resend records an attempt that continues an earlier one to the same
+// credential: a loop-gate restart, a Gemini long-decode follow-up. It returns
+// the new attempt's number.
+//
+// The resend is an upstream call of its own, so it is an attempt of its own:
+// its answer, and a 429 it carries, belong to it and are recorded on it. It
+// is not the cascade's next attempt, though -- the kind and the reason Next
+// is holding belong to the credential the cascade moves on to -- so this
+// attempt does not take them.
+func (a *Attempts) Resend(credential string) int {
+	return a.begin(credential, false)
+}
+
+// begin records an attempt and returns its number. takeNext says whether the
+// attempt takes the kind and the reason Next is holding.
+func (a *Attempts) begin(credential string, takeNext bool) int {
 	if a == nil {
-		return
+		return 0
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	kind := a.nextKind
+	kind, reason := a.nextKind, a.nextReason
+	if !takeNext {
+		kind, reason = "", ""
+	}
 	if kind == "" {
 		kind = AttemptFirst
 		if len(a.attempts) > 0 {
 			kind = AttemptRetry
 		}
 	}
-	a.attempts = append(a.attempts, attempt{credential: credential, kind: kind, reason: a.nextReason, began: time.Now()})
-	a.nextKind, a.nextReason = "", ""
+	a.attempts = append(a.attempts, attempt{credential: credential, kind: kind, reason: reason, began: time.Now()})
+	if takeNext {
+		a.nextKind, a.nextReason = "", ""
+	}
+	return len(a.attempts)
 }
 
 // Count is the number of attempts sent.
@@ -222,33 +253,34 @@ func (a *Attempts) List(credential string, end time.Time) []Attempt {
 	return list
 }
 
-// Throttle records the kind of the provider's 429 for the attempt sent to
-// credential -- the subtype the caller read from that attempt's response body
-// (the router's 429 classifier: a per-minute window, a daily quota, an
-// exhausted budget and so on). The kind belongs to the attempt that carried
-// the 429, so it lands on the last attempt sent to that credential: a
-// credential is tried at most once per request, so that attempt is the one in
-// question.
+// Throttle records the kind of the provider's 429 the attempt with that
+// number carried -- the subtype the caller read from that attempt's response
+// body (the router's 429 classifier: a per-minute window, a daily quota, an
+// exhausted budget and so on).
 //
-// An attempt that ended on anything else keeps no kind -- the classifier's
-// "unknown" is a kind of a 429 (a body nobody could read), not of a 502, and
-// writing it on an attempt without a 429 would put a lie in the spend row.
-func (a *Attempts) Throttle(credential, kind string) {
+// The attempt is named by its number, the number Begin gave it: the caller
+// knows which attempt it is reporting, and says so. Nothing here looks the
+// attempt up by credential and nothing here checks the attempt's status --
+// the caller has the 429 in hand, and the attempt it names is the one that
+// carried it. A status check would drop the case this is here for: a
+// provider that hides a rate limit in the body of a 200 (a stream that says
+// "too many tokens per minute" after a 200) is a 429 the router read out of
+// the body, and the attempt's status stays the 200 the provider answered.
+//
+// A kind on an attempt that carried no 429 would be a lie in the spend row,
+// so the decision is the caller's: it only calls this for a 429 it
+// classified. The classifier's own "unknown" is a kind of a 429 (a body
+// nobody could read), not of a 502, and it is kept as it is.
+func (a *Attempts) Throttle(number int, kind string) {
 	if a == nil || kind == "" {
 		return
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for i := len(a.attempts) - 1; i >= 0; i-- {
-		at := &a.attempts[i]
-		if at.credential != credential {
-			continue
-		}
-		if at.status == http.StatusTooManyRequests {
-			at.throttleKind = kind
-		}
+	if number < 1 || number > len(a.attempts) {
 		return
 	}
+	a.attempts[number-1].throttleKind = kind
 }
 
 // current is the attempt in flight and its number from 1, 0 before the first Begin.

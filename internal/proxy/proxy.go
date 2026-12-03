@@ -1960,6 +1960,11 @@ type credentialSendOutcome struct {
 	loopGateForced   *loopGateForcedStream
 	fanOutInputFault bool
 	fannedOut        bool
+	// attempt is the number of the attempt this outcome belongs to: the one
+	// Begin gave it when it was sent. The outcome is reported for that
+	// attempt, and the 429's kind is put on it by that number (see
+	// reportHealth), so the outcome and the attempt cannot drift apart.
+	attempt int
 }
 
 // sendToCredential builds and sends the actual upstream request for cred --
@@ -2249,7 +2254,10 @@ func (p *Proxy) sendToCredential(
 				"model", modelID, "error", tokenErr)
 			// Token error is retryable (different credential may have valid token)
 			p.recordBanSignal(cred, modelID, http.StatusInternalServerError, nil)
-			p.reportHealth(r.Context(), string(cred.Type), cred.Name, modelID, http.StatusInternalServerError, 0, nil)
+			// No attempt was begun for this credential (the token is fetched
+			// before the request is built), so the outcome belongs to no
+			// attempt: 0 says so, and no kind is put on one.
+			p.reportHealth(r.Context(), 0, string(cred.Type), cred.Name, modelID, http.StatusInternalServerError, 0, nil)
 			// Per-attempt failure only — the client-facing RequestsTotal/RequestDuration
 			// metrics are recorded exactly once at the final outcome below.
 			p.metrics.RecordCredentialAttemptError(cred.Name)
@@ -2357,7 +2365,10 @@ func (p *Proxy) sendToCredential(
 	fannedOut := false
 	attemptedCreds[cred.Name] = true
 	p.stampFirstUpstreamSend(logCtx)
-	httputil.AttemptsFrom(proxyReq.Context()).Begin(cred.Name)
+	// The attempt's number is what its outcome is reported for: the
+	// transport writes the round trip to that number, and the 429's kind
+	// lands on it by the same number (see reportHealth).
+	attemptNumber := httputil.AttemptsFrom(proxyReq.Context()).Begin(cred.Name)
 	// useFastHeaderClient: true only when this attempt's body actually carries
 	// "stream": true to the provider — the client asked for it, or
 	// force_stream_for_ttft injected it (forcedChatNonStream/forcedNativeNonStream/
@@ -2512,7 +2523,7 @@ func (p *Proxy) sendToCredential(
 				"credential", cred.Name, "model", modelID, "error", upstreamErrorForLog(doErr, targetURL), "url", security.RedactURLForLog(targetURL))
 		}
 		p.recordBanSignal(cred, modelID, statusCode, nil)
-		p.reportHealth(r.Context(), string(cred.Type), cred.Name, modelID, statusCode, retryAfterSeconds, nil, reason)
+		p.reportHealth(r.Context(), attemptNumber, string(cred.Type), cred.Name, modelID, statusCode, retryAfterSeconds, nil, reason)
 		// Per-attempt failure only — the client-facing RequestsTotal/RequestDuration
 		// metrics are recorded exactly once at the final outcome below.
 		p.metrics.RecordCredentialAttemptError(cred.Name)
@@ -2535,6 +2546,7 @@ func (p *Proxy) sendToCredential(
 		loopGateForced:   loopGateForced,
 		fanOutInputFault: fanOutInputFault,
 		fannedOut:        fannedOut,
+		attempt:          attemptNumber,
 	}, false, false, false, "", nil
 }
 
@@ -3339,6 +3351,10 @@ dispatch:
 		// fannedOut: this attempt sent an embeddings fan-out, which consumes
 		// the tokens of its replies on the credentials that served them.
 		fannedOut bool
+		// attemptNumber is the number of the attempt the loop is on: the
+		// attempt the response came on. Every report of that attempt is made
+		// for it, and the 429's kind is put on it by this number.
+		attemptNumber int
 	)
 	// A failure that ends the request anywhere below still bills the replies
 	// a fan-out kept (the final error response bills them itself before it
@@ -3475,6 +3491,9 @@ dispatch:
 		fanOutInputFault := sendOutcome.fanOutInputFault
 		fannedOut = sendOutcome.fannedOut
 		loopGateForced := sendOutcome.loopGateForced
+		// The attempt this outcome belongs to. Every report below is about
+		// this attempt, and the 429's kind is put on it by this number.
+		attemptNumber = sendOutcome.attempt
 		if loopGateForced != nil {
 			resp = p.collectLoopGateStream(r.Context(), logCtx, resp, loopGateForced)
 		}
@@ -3652,7 +3671,7 @@ dispatch:
 						retryAfterSeconds = banSeconds
 					}
 					p.recordBanSignal(cred, modelID, timeoutStatus, nil)
-					p.reportHealth(r.Context(), string(cred.Type), cred.Name, modelID, timeoutStatus, retryAfterSeconds, nil, attemptTimeoutReason)
+					p.reportHealth(r.Context(), attemptNumber, string(cred.Type), cred.Name, modelID, timeoutStatus, retryAfterSeconds, nil, attemptTimeoutReason)
 				}
 				p.logger.WarnContext(r.Context(), "Upstream first token exceeded budget, will retry",
 					"credential", cred.Name, "model", modelID,
@@ -3675,7 +3694,7 @@ dispatch:
 					responseBody = []byte(payload)
 					// Status was 200, so the per-attempt error check above didn't count it.
 					p.metrics.RecordCredentialAttemptError(cred.Name)
-					p.recordProviderResponse(r.Context(), cred, modelID, realModelID, status, resp.Header, responseBody)
+					p.recordProviderResponse(r.Context(), attemptNumber, cred, modelID, realModelID, status, resp.Header, responseBody)
 					shouldRetry, retryReason = true, reason
 					retryLogArgs := []any{
 						"error_code", status, "credential", cred.Name,
@@ -3698,7 +3717,7 @@ dispatch:
 			if continuation != nil {
 				resp.Body = continuation.stream(resp.Body)
 			}
-			p.recordProviderResponse(r.Context(), cred, modelID, realModelID, resp.StatusCode, resp.Header, nil)
+			p.recordProviderResponse(r.Context(), attemptNumber, cred, modelID, realModelID, resp.StatusCode, resp.Header, nil)
 			// Cannot retry streaming responses
 			logCtx.TargetURL = targetURL
 			break
@@ -3713,7 +3732,7 @@ dispatch:
 		if readErr != nil {
 			closeBody()
 			p.recordBanSignal(cred, modelID, resp.StatusCode, nil)
-			p.reportHealth(r.Context(), string(cred.Type), cred.Name, modelID, resp.StatusCode,
+			p.reportHealth(r.Context(), attemptNumber, string(cred.Type), cred.Name, modelID, resp.StatusCode,
 				httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")), nil)
 			// This attempt genuinely failed (got a response, then lost the body).
 			// Only record here if the earlier `resp.StatusCode != http.StatusOK`
@@ -3770,7 +3789,7 @@ dispatch:
 			providerRequestRejectedCred = cred
 		}
 
-		p.recordProviderResponse(r.Context(), cred, modelID, realModelID, resp.StatusCode, resp.Header, responseBody)
+		p.recordProviderResponse(r.Context(), attemptNumber, cred, modelID, realModelID, resp.StatusCode, resp.Header, responseBody)
 		if loopGateForced == nil && !streaming && resp.StatusCode == http.StatusOK {
 			p.observeLoopGateBody(r.Context(), logCtx, modelID, responseBody)
 		}
@@ -4051,7 +4070,7 @@ dispatch:
 		chatResponse := p.forceStreamForTTFT && !streaming && !prepared.nativeResponses && !prepared.passthroughResponses
 		if (chatResponse || prepared.forcedNativeNonStream || prepared.forcedPassthroughNonStream) && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
 			p.handleSimulatedNonStream(w, r, resp, prepared, cred, provResponses, modelID, realModelID, logCtx, saveResponseFn, targetURL, body,
-				streaming, isEmbeddings, isImageEdit, start, triedCreds, attemptedCreds)
+				streaming, isEmbeddings, isImageEdit, start, triedCreds, attemptedCreds, attemptNumber)
 			return
 		}
 		p.logger.DebugContext(r.Context(), "Response is streaming", "credential", cred.Name)
@@ -5204,7 +5223,16 @@ func (p *Proxy) recordBanSignal(cred *config.CredentialConfig, modelID string, s
 // ctx is the request's own context: the 429's kind also belongs to the
 // attempt that carried the 429, and the attempts live there (the spend row
 // keeps one row an attempt).
-func (p *Proxy) reportHealth(ctx context.Context, provider, credential, model string, statusCode int, retryAfterSeconds int, body []byte, reason ...string) {
+//
+// attempt is the number of that attempt -- the number Begin gave it when it
+// was sent (0 when the outcome belongs to no attempt: a credential that
+// failed before its request was sent). The kind is put on the attempt by
+// that number, so the outcome and the attempt it is reported for cannot
+// drift apart: the caller knows which attempt it is reporting, and the
+// attempt's own status is not consulted (a provider that hides a rate limit
+// in the body of a 200 is a 429 the router read out of the body, and the
+// attempt's status stays the 200 the provider answered).
+func (p *Proxy) reportHealth(ctx context.Context, attempt int, provider, credential, model string, statusCode int, retryAfterSeconds int, body []byte, reason ...string) {
 	// The 429 subtype, read here rather than at the caller: every provider
 	// 429 that reaches the worker goes through this function, and the body is
 	// already in hand (the same decoded copy the ban signal reads). A
@@ -5223,7 +5251,7 @@ func (p *Proxy) reportHealth(ctx context.Context, provider, credential, model st
 		// one row an attempt, and the attempt is what tells a per-minute
 		// window from a daily quota in the history -- the status alone
 		// cannot, and both look the same in air.attempts.
-		httputil.AttemptsFrom(ctx).Throttle(credential, throttleKind)
+		httputil.AttemptsFrom(ctx).Throttle(attempt, throttleKind)
 	}
 	if p.events == nil {
 		return
