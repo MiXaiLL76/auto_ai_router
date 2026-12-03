@@ -104,6 +104,23 @@ func TestVideoPrincipalResolverUsesOrganizationPolicyPrice(t *testing.T) {
 		}
 	})
 
+	t.Run("model credential denial does not restrict unrelated video", func(t *testing.T) {
+		info := db.tokens["video-key"]
+		t.Cleanup(func() { info.Metadata = nil })
+		resolver := NewVideoPrincipalResolver(prx)
+		for _, model := range []string{"other-model", "runway/gen4_turbo"} {
+			info.Metadata = credentialDenialMetadata([]string{model}, "route-01")
+			request := httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+			request.Header.Set("Authorization", "Bearer video-key")
+			_, err := resolver.ResolvePrincipal(httptest.NewRecorder(), request, "runway/gen4_turbo")
+			if model == "other-model" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, errNoPermittedCredential)
+			}
+		}
+	})
+
 	limit := 10.0
 	db.tokens["video-key"].MaxBudget = &limit
 	limitedRequest := httptest.NewRequest(http.MethodPost, "/v1/videos", nil)

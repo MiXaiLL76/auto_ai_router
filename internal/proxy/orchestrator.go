@@ -192,6 +192,20 @@ func (p *Proxy) orchestrateRequest(
 		}
 		routingExclusions[credentialName] = true
 	}
+	keyExclusions, err := p.credentialDenialExclusions(logCtx, modelID)
+	if err != nil {
+		logCtx.Status = "failure"
+		logCtx.HTTPStatus = http.StatusServiceUnavailable
+		logCtx.ErrorMsg = "Invalid routing policy"
+		WriteErrorServiceUnavailable(w, logCtx.ErrorMsg)
+		return nil, false
+	}
+	if len(keyExclusions) > 0 {
+		if routingExclusions == nil {
+			routingExclusions = make(map[string]bool)
+		}
+		maps.Copy(routingExclusions, keyExclusions)
+	}
 	// The System One API and every other endpoint are served by disjoint
 	// credentials (system_one); a model that has none for this endpoint is
 	// refused here rather than reported as out of credentials.

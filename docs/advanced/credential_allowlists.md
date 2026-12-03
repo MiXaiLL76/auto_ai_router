@@ -31,3 +31,39 @@ The metadata contains neutral IDs. The association with provider account names l
 - Health and trace keep their existing visibility rules. They do not filter named account diagnostics by `allowed_cred`.
 
 Before setting these fields, deploy a compatible version to every ingress that accepts the affected key, team or organization. Protect `allowed_cred` on every LiteLLM and admin management API and database writer. Only operators may assign, replace or remove it. Preserve it when a customer replaces their ordinary metadata. Neutral IDs protect account names in metadata reads. Write protection is required to prevent a customer from removing an assigned restriction. Apply normal authentication cache invalidation or wait for expiry when editing a binding.
+
+## Model-specific credential denials
+
+To exclude particular routes without maintaining an allowlist for the entire
+catalog, operators can set `air_route_denials` in the same server-managed metadata:
+
+```json
+{
+  "air_route_denials": [
+    {"models": ["public/model-a"], "routing_ids": ["route-01", "route-02"]},
+    {"routing_ids": ["route-03"]}
+  ]
+}
+```
+
+The first rule excludes two routes only for model-a; the second excludes route-03
+for every model. Use exact public model names; accepted public aliases resolve to
+their canonical names. Organization model mappings retain the requested public
+name for matching. Omitted or null `models` means all models; an empty list is
+invalid. Wildcards are not supported. An absent, null or empty policy changes
+nothing; malformed rules fail before sending upstream, even on an unrelated model.
+Matching denials union across organization, team and key. They never widen
+`allowed_cred`, scopes, organization denies, quotas or bans.
+
+Only excluded credentials need routing IDs. Unlabelled direct credentials and
+new models outside the rules remain available. Retired IDs exclude nothing;
+operators must validate bindings when assigning or changing IDs. A matching rule
+also excludes AIR and generic proxy credentials, as with `allowed_cred`; direct
+credentials using `proxy_url` remain supported. First selection, sticky bindings,
+retries and native Responses WebSocket turns share the exclusions. A matching
+denial prevents starting asynchronous video jobs, whose global client cannot
+enforce credential selection. Catalog, health and trace visibility is unchanged.
+
+Protect `air_route_denials` on every metadata writer just like `allowed_cred`.
+Deploy support to every affected ingress before assigning rules. Existing narrow
+allowlists must be explicitly migrated; adding a denial does not cancel them.
