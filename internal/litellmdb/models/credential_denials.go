@@ -7,19 +7,19 @@ import (
 	"maps"
 	"slices"
 	"strings"
-
-	"github.com/mixaill76/auto_ai_router/internal/scope"
+	"unicode"
+	"unicode/utf8"
 )
 
 type credentialDenial struct {
-	Models     []string `json:"models"`
-	RoutingIDs []string `json:"routing_ids"`
+	Models      []string `json:"models"`
+	Credentials []string `json:"credentials"`
 }
 
-// DeniedCredentialRoutingIDs unions matching operator rules across the key,
+// DeniedCredentialNames unions matching operator rules across the key,
 // team and organization. A nil models field applies to every model. Validate
 // every rule, including unmatched ones, so malformed policy never fails open.
-func (t *TokenInfo) DeniedCredentialRoutingIDs(matches func([]string) bool) ([]string, error) {
+func (t *TokenInfo) DeniedCredentialNames(matches func([]string) bool) ([]string, error) {
 	if t == nil || t.IsMasterKey {
 		return nil, nil
 	}
@@ -41,7 +41,7 @@ func (t *TokenInfo) DeniedCredentialRoutingIDs(matches func([]string) bool) ([]s
 			return nil, invalid
 		}
 		for _, rule := range rules {
-			if len(rule.RoutingIDs) == 0 || len(rule.RoutingIDs) > 1024 || (rule.Models != nil && len(rule.Models) == 0) {
+			if len(rule.Credentials) == 0 || len(rule.Credentials) > 1024 || (rule.Models != nil && len(rule.Models) == 0) {
 				return nil, invalid
 			}
 			for _, model := range rule.Models {
@@ -49,14 +49,15 @@ func (t *TokenInfo) DeniedCredentialRoutingIDs(matches func([]string) bool) ([]s
 					return nil, invalid
 				}
 			}
-			for _, id := range rule.RoutingIDs {
-				if !scope.ValidCredentialRoutingID(id) {
+			for _, name := range rule.Credentials {
+				if name == "" || len(name) > 256 || strings.TrimSpace(name) != name ||
+					!utf8.ValidString(name) || strings.ContainsFunc(name, unicode.IsControl) {
 					return nil, invalid
 				}
 			}
 			if rule.Models == nil || matches(rule.Models) {
-				for _, id := range rule.RoutingIDs {
-					denied[id] = struct{}{}
+				for _, name := range rule.Credentials {
+					denied[name] = struct{}{}
 				}
 			}
 		}

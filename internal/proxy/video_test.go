@@ -109,7 +109,7 @@ func TestVideoPrincipalResolverUsesOrganizationPolicyPrice(t *testing.T) {
 		t.Cleanup(func() { info.Metadata = nil })
 		resolver := NewVideoPrincipalResolver(prx)
 		for _, model := range []string{"other-model", "runway/gen4_turbo"} {
-			info.Metadata = credentialDenialMetadata([]string{model}, "route-01")
+			info.Metadata = credentialDenialMetadata([]string{model}, "video-provider")
 			request := httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
 			request.Header.Set("Authorization", "Bearer video-key")
 			_, err := resolver.ResolvePrincipal(httptest.NewRecorder(), request, "runway/gen4_turbo")
