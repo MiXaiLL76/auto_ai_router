@@ -225,7 +225,7 @@ func (p *Proxy) attemptSimulatedNonStream(
 		// isClientCanceledTransportError). A provider-side ECONNRESET/reset must
 		// stay a retryable transport failure, so it must not match here.
 		clientAborted = isClientCanceledTransportError(logCtx.Request, streamErr)
-		if payload := logCtx.ErrorBodyRaw; payload != "" {
+		if payload := streamErrorPayloadForClassification(logCtx); payload != "" {
 			if status := statusCodeFromProviderStreamError(payload); status >= http.StatusBadRequest {
 				classifiedStatus = status
 				classifiedPayload = []byte(payload)
@@ -970,7 +970,7 @@ func (p *Proxy) attemptSimulatedNativeNonStream(
 		// with. The chat-shaped sibling (attemptSimulatedNonStream) already
 		// classifies it this way; without it the native Responses path
 		// reported every provider-side rate limit as a bare 502.
-		if payload := logCtx.ErrorBodyRaw; payload != "" {
+		if payload := streamErrorPayloadForClassification(logCtx); payload != "" {
 			if status := statusCodeFromProviderStreamError(payload); status >= http.StatusBadRequest {
 				classifiedStatus = status
 				classifiedPayload = []byte(payload)
@@ -1173,7 +1173,7 @@ func (p *Proxy) attemptSimulatedPassthroughNonStream(
 		// with. The chat-shaped sibling (attemptSimulatedNonStream) already
 		// classifies it this way; without it the passthrough Responses path
 		// reported every provider-side rate limit as a bare 502.
-		if payload := logCtx.ErrorBodyRaw; payload != "" {
+		if payload := streamErrorPayloadForClassification(logCtx); payload != "" {
 			if status := statusCodeFromProviderStreamError(payload); status >= http.StatusBadRequest {
 				classifiedStatus = status
 				classifiedPayload = []byte(payload)

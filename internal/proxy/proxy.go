@@ -458,17 +458,30 @@ type RequestLogContext struct {
 	// request's usage after the streaming log has written its figures, so the
 	// loop's steps are billed (the log reads the last chunk's usage, which
 	// carries only the last step's).
-	DeepSeekToolUsage  *converter.TokenUsage
-	PublicModelID      string      // Client-facing model before alias resolution
-	CanonicalModelID   string      // Organization canonical public model after scoped admission
-	ModelID            string      // Model alias name (what client requested)
-	PublicAliasID      string      // Client-requested name when it was a public model alias (LiteLLM model_group_alias); ModelID then holds its target
-	publicAliasTarget  string      // Intermediate public alias target for model margins
-	RealModelID        string      // Real model name sent to provider (for price lookup; equals ModelID if no alias)
-	Status             string      // "success" or "failure"
-	HTTPStatus         int         // HTTP response status code
-	ErrorMsg           string      // Error message (added to metadata on failure)
-	ErrorBodyRaw       string      // Untruncated upstream provider error body, captured BEFORE any client-facing masking (maskedUpstreamErrorBody/clientResponseBodyForCredential) is applied. Only ever set on failure paths. Feeds kafkalog.RawBodyEvent.ResponseBody, not SpendEvent.
+	DeepSeekToolUsage *converter.TokenUsage
+	PublicModelID     string // Client-facing model before alias resolution
+	CanonicalModelID  string // Organization canonical public model after scoped admission
+	ModelID           string // Model alias name (what client requested)
+	PublicAliasID     string // Client-requested name when it was a public model alias (LiteLLM model_group_alias); ModelID then holds its target
+	publicAliasTarget string // Intermediate public alias target for model margins
+	RealModelID       string // Real model name sent to provider (for price lookup; equals ModelID if no alias)
+	Status            string // "success" or "failure"
+	HTTPStatus        int    // HTTP response status code
+	ErrorMsg          string // Error message (added to metadata on failure)
+	ErrorBodyRaw      string // Upstream provider error body, captured BEFORE any client-facing masking (maskedUpstreamErrorBody/clientResponseBodyForCredential) is applied, and bounded to maxErrorBodyRawBytes for the log. Only ever set on failure paths. Feeds kafkalog.RawBodyEvent.ResponseBody, not SpendEvent. The CLASSIFIER must not read this: the bound can cut a large event mid-string and leave JSON that no longer parses (see StreamErrorPayload).
+	// StreamErrorPayload is the provider's terminal stream-error event exactly
+	// as it arrived, UNBOUNDED -- the copy the classifier reads.
+	//
+	// ErrorBodyRaw truncates at maxErrorBodyRawBytes, and that truncation cut
+	// a provider's error event mid-string: the event echoed a tool schema back
+	// (17 KB and up) and the surviving JSON no longer parsed, so the status fell
+	// to the bare 502 catch-all even though the provider's own code said
+	// rate_limit_exceeded. Keeping the untruncated copy for classification
+	// leaves the bound a log concern and stops it from deciding a status.
+	//
+	// Never published: it lives only between the capture and the classification
+	// in the same attempt.
+	StreamErrorPayload string      // The untruncated terminal stream-error event; see above
 	ClientResponseBody string      // What the client actually received for this failure, AFTER masking (identical to ErrorBodyRaw when nothing was masked, e.g. mid-stream errors detected after the response already committed -- see markProxyProviderStreamError's clientSaw param). Feeds kafkalog.RawBodyEvent.ClientResponseBody.
 	ErrorOrigin        ErrorOrigin // Which code path produced this failure (see ErrorOrigin's doc comment) -- a fixed, filterable tag distinct from ErrorMsg's free text. Empty when the cause is already self-evident from HTTPStatus/ErrorBodyRaw alone. Feeds kafkalog SpendEvent.ErrorOrigin/RawBodyEvent.ErrorOrigin and LiteLLM_SpendLogs.metadata.error_information.error_origin.
 	RequestBodyRaw     string      // Untruncated client request body, captured only when kafka.raw_bodies.store_raw_body is enabled (see readRequestBodyAndSelectModel). Feeds kafkalog.RawBodyEvent.RequestBody. Empty whenever the toggle is off, so it never holds prompt content by default.
