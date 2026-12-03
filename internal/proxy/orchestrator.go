@@ -193,6 +193,7 @@ func (p *Proxy) orchestrateRequest(
 		routingExclusions[credentialName] = true
 	}
 	keyExclusions := p.credentialDenialExclusions(logCtx)
+	logCtx.Scope = p.keyCredentialScope(logCtx.TokenInfo, logCtx.PublicModelID, logCtx.Scope)
 	if len(keyExclusions) > 0 {
 		if routingExclusions == nil {
 			routingExclusions = make(map[string]bool)

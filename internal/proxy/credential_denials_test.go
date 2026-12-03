@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,14 +13,21 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/scope"
 	"github.com/stretchr/testify/require"
 )
 
-func credentialDenialRules(keyHash string, models []string, names ...string) []config.KeyCredentialDenial {
-	return []config.KeyCredentialDenial{{KeyHash: keyHash, Models: models, Credentials: names}}
+func credentialDenialRules(keyHash string, models []string, names ...string) []config.KeyCredentialRule {
+	return []config.KeyCredentialRule{{KeyHash: keyHash, Models: models, Credentials: names}}
 }
 
 func TestCredentialDenialIsKeyAndModelScopedIncludingStickyAndAliases(t *testing.T) {
+	for _, mode := range []string{"deny", "allow-only"} {
+		t.Run(mode, func(t *testing.T) { testKeyCredentialPolicyRouting(t, mode) })
+	}
+}
+
+func testKeyCredentialPolicyRouting(t *testing.T, mode string) {
 	var mainCalls, reserveCalls, peerCalls atomic.Int32
 	var unused atomic.Bool
 	mainServer := denylistProvider(t, &mainCalls, &unused)
@@ -36,6 +44,13 @@ func TestCredentialDenialIsKeyAndModelScopedIncludingStickyAndAliases(t *testing
 	peer.Priority = 3
 	p := NewTestProxyBuilder().WithCredentials(main, reserve, peer).WithSessionSticky(5 * time.Minute).Build()
 	info := &dbmodels.TokenInfo{Token: "key-hash", UserID: "user"}
+	applyRule := func(models []string) {
+		if mode == "deny" {
+			p.keyCredentialDenials = credentialDenialRules(info.Token, models, main.Name)
+		} else {
+			p.keyCredentialAllows = credentialDenialRules(info.Token, models, reserve.Name)
+		}
+	}
 	p.LiteLLMDB = &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{
 		"key": info, "control": {Token: "control-hash", UserID: "user"},
 	}}
@@ -48,7 +63,7 @@ func TestCredentialDenialIsKeyAndModelScopedIncludingStickyAndAliases(t *testing
 	require.Equal(t, http.StatusOK, requestCredentialAllowlist(p, "key", "route-a", "session").Code)
 	require.EqualValues(t, 1, mainCalls.Load())
 
-	p.keyCredentialDenials = credentialDenialRules(info.Token, []string{"route-a"}, main.Name)
+	applyRule([]string{"route-a"})
 	registerTestModel(p, peer.Name, "route-a")
 	for _, model := range []string{"route-a", "alias-a"} {
 		response := requestCredentialAllowlist(p, "key", model, "session")
@@ -69,7 +84,7 @@ func TestCredentialDenialIsKeyAndModelScopedIncludingStickyAndAliases(t *testing
 	require.EqualValues(t, 2, reserveCalls.Load())
 
 	// An alias in policy must also match requests using the canonical name.
-	p.keyCredentialDenials = credentialDenialRules(info.Token, []string{"alias-a"}, main.Name)
+	applyRule([]string{"alias-a"})
 	// Renaming a key or replacing its metadata cannot remove an infra rule.
 	info.KeyName, info.KeyAlias = "renamed", "renamed"
 	info.Metadata = map[string]any{"air_route_denials": nil}
@@ -85,7 +100,7 @@ func TestCredentialDenialIsKeyAndModelScopedIncludingStickyAndAliases(t *testing
 	p.priceRegistry.Update(map[string]*routermodels.ModelPrice{"route-new": {}})
 	require.Equal(t, http.StatusOK, requestCredentialAllowlist(p, "key", "route-new", "").Code)
 	require.EqualValues(t, 5, mainCalls.Load())
-	p.keyCredentialDenials = credentialDenialRules(info.Token, nil, main.Name)
+	applyRule(nil)
 	failure := requestCredentialAllowlist(p, "key", "route-new", "")
 	require.NotEqual(t, http.StatusOK, failure.Code)
 	require.EqualValues(t, 5, mainCalls.Load())
@@ -93,6 +108,12 @@ func TestCredentialDenialIsKeyAndModelScopedIncludingStickyAndAliases(t *testing
 }
 
 func TestCredentialDenialPreservesOrganizationMappingAndPrice(t *testing.T) {
+	for _, mode := range []string{"deny", "allow-only"} {
+		t.Run(mode, func(t *testing.T) { testKeyCredentialPolicyOrganizationMapping(t, mode) })
+	}
+}
+
+func testKeyCredentialPolicyOrganizationMapping(t *testing.T, mode string) {
 	var calls atomic.Int32
 	var unused atomic.Bool
 	server := denylistProvider(t, &calls, &unused)
@@ -105,7 +126,14 @@ func TestCredentialDenialPreservesOrganizationMappingAndPrice(t *testing.T) {
 		ModelPricesLink: writeProxyPolicyPrices(t, `{"public/shared":{"input_cost_per_token":0.001,"output_cost_per_token":0.002},"route-b":{"input_cost_per_token":0.001,"output_cost_per_token":0.002}}`),
 		ModelMappings:   map[string]string{"public/shared": "route-b"},
 	}}, credential)
-	p.keyCredentialDenials = credentialDenialRules(info.Token, []string{"route-b"}, credential.Name)
+	applyRule := func(model string) {
+		if mode == "deny" {
+			p.keyCredentialDenials = credentialDenialRules(info.Token, []string{model}, credential.Name)
+		} else {
+			p.keyCredentialAllows = credentialDenialRules(info.Token, []string{model}, "missing-account")
+		}
+	}
+	applyRule("route-b")
 	response := requestCredentialAllowlist(p, "key", "public/shared", "")
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	require.EqualValues(t, 1, calls.Load())
@@ -115,7 +143,7 @@ func TestCredentialDenialPreservesOrganizationMappingAndPrice(t *testing.T) {
 	// though its organization mapping uses route-b internally.
 	require.NotEqual(t, http.StatusOK, requestCredentialAllowlist(p, "key", "route-b", "").Code)
 	require.EqualValues(t, 1, calls.Load())
-	p.keyCredentialDenials = credentialDenialRules(info.Token, []string{"public/shared"}, credential.Name)
+	applyRule("public/shared")
 	for _, request := range []struct{ path, body string }{
 		{"/v1/chat/completions", `{"model":"public/shared","messages":[]}`},
 		{"/v1/messages", `{"model":"public/shared","messages":[],"max_tokens":10}`},
@@ -182,13 +210,19 @@ func TestCredentialDenialPreservesRetryAllowlistAndOrganizationDenylist(t *testi
 
 func TestCredentialDenialConfigListsAndIdentity(t *testing.T) {
 	builder := NewTestProxyBuilder()
-	builder.config.KeyCredentialDenials = []config.KeyCredentialDenial{
+	builder.config.KeyCredentialDenials = []config.KeyCredentialRule{
 		{KeyHash: "key-hash", Models: []string{"route-a", "route-b"}, Credentials: []string{"first", "second"}},
 		{KeyHash: "key-hash", Models: []string{"route-b"}, Credentials: []string{"third"}},
 		{KeyHash: "other-hash", Credentials: []string{"other"}},
 	}
+	builder.config.KeyCredentialAllows = builder.config.KeyCredentialDenials
 	p := builder.Build()
 	info := &dbmodels.TokenInfo{Token: "key-hash", KeyAlias: "portal"}
+	visibility := p.keyCredentialScope(info, "route-a", scope.PublicContext())
+	require.True(t, visibility.AllowsCredentialName("first"))
+	require.False(t, visibility.AllowsCredentialName("third"))
+	require.False(t, p.keyCredentialScope(info, "route-b", scope.PublicContext()).AllowsCredentialName("first"))
+	require.False(t, p.keyCredentialScope(info, "new-model", scope.PublicContext()).HasCredentialRestriction())
 	require.ElementsMatch(t, []string{"first", "second"}, p.deniedCredentialNames(info, "route-a"))
 	require.ElementsMatch(t, []string{"first", "second", "third"}, p.deniedCredentialNames(info, "route-b"))
 	require.Empty(t, p.deniedCredentialNames(info, "new-model"))
@@ -198,4 +232,73 @@ func TestCredentialDenialConfigListsAndIdentity(t *testing.T) {
 	require.Empty(t, p.deniedCredentialNames(nil, "route-a"))
 	info.IsMasterKey = true
 	require.Empty(t, p.deniedCredentialNames(info, "route-a"))
+}
+
+func TestModelCredentialAllowlistRetriesWithoutEscape(t *testing.T) {
+	var mainCalls, reserveCalls, outsideCalls atomic.Int32
+	var unused, reserveFails atomic.Bool
+	var current atomic.Pointer[Proxy]
+	outsideServer := denylistProvider(t, &outsideCalls, &unused)
+	t.Cleanup(outsideServer.Close)
+	late := directDenylistCredential("late-account", outsideServer.URL)
+	late.Priority = 2
+	mainServer := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mainCalls.Add(1)
+		p := current.Load()
+		p.balancer.UpdateDBCredentials([]config.CredentialConfig{late})
+		registerTestModel(p, late.Name, "route-a")
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	t.Cleanup(mainServer.Close)
+	reserveServer := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		reserveCalls.Add(1)
+		if reserveFails.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(createMockChatCompletionResponse("test", "route-a", "ok"))
+	}))
+	t.Cleanup(reserveServer.Close)
+	main := directDenylistCredential("main", mainServer.URL)
+	main.Priority = 1
+	reserve := directDenylistCredential("reserve", reserveServer.URL)
+	reserve.Priority = 3
+	peer := proxyCred("peer", outsideServer.URL, 100)
+	peer.IsFallback = true
+	info := &dbmodels.TokenInfo{Token: "key-hash", UserID: "user"}
+	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{
+		"key": info, "control": {Token: "control-hash", UserID: "user"},
+	}}
+	p := newLocalDenylistPolicyProxy(t, []config.CredentialConfig{main, reserve, peer}, db, nil, true)
+	current.Store(p)
+	p.maxProviderRetries = 3
+	setTestModelPrice(p, "route-a", &routermodels.ModelPrice{})
+	p.keyCredentialAllows = credentialDenialRules(info.Token, []string{"route-a", "route-b"}, main.Name, reserve.Name)
+	response := requestCredentialAllowlist(p, "key", "route-a", "")
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	require.EqualValues(t, 1, mainCalls.Load())
+	require.EqualValues(t, 1, reserveCalls.Load())
+	require.Zero(t, outsideCalls.Load()) // Even the account added during the retry is excluded.
+
+	p.keyCredentialAllows = append(p.keyCredentialAllows, credentialDenialRules(info.Token, []string{"route-a"}, reserve.Name)...)
+	require.Equal(t, http.StatusOK, requestCredentialAllowlist(p, "key", "route-a", "").Code)
+	require.EqualValues(t, 1, mainCalls.Load()) // Matching allowlists intersect.
+	require.EqualValues(t, 2, reserveCalls.Load())
+	p.keyCredentialDenials = credentialDenialRules(info.Token, []string{"route-a"}, reserve.Name)
+	require.NotEqual(t, http.StatusOK, requestCredentialAllowlist(p, "key", "route-a", "").Code)
+	require.EqualValues(t, 2, reserveCalls.Load()) // Deny wins.
+	p.keyCredentialDenials = nil
+	p.keyCredentialAllows = p.keyCredentialAllows[:1]
+	reserveFails.Store(true)
+	require.NotEqual(t, http.StatusOK, requestCredentialAllowlist(p, "key", "route-a", "").Code)
+	require.EqualValues(t, 2, mainCalls.Load())
+	require.EqualValues(t, 3, reserveCalls.Load())
+	require.Zero(t, outsideCalls.Load()) // Both permitted accounts failed; no escape.
+
+	require.Equal(t, http.StatusOK, requestCredentialAllowlist(p, "control", "route-a", "").Code)
+	require.EqualValues(t, 1, outsideCalls.Load()) // The ordinary cascade still reaches the new account.
+	p.keyCredentialAllows = credentialDenialRules(info.Token, []string{"route-a"}, "missing-account", peer.Name)
+	require.NotEqual(t, http.StatusOK, requestCredentialAllowlist(p, "key", "route-a", "").Code)
+	require.EqualValues(t, 1, outsideCalls.Load()) // Unknown names and proxy hops cannot widen access.
 }

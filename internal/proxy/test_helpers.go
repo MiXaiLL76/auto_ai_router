@@ -117,7 +117,8 @@ type TestProxyConfig struct {
 	ResponseHeaderMode     config.ResponseHeaderMode
 	CredentialNameAsTeamID bool
 	OrganizationPolicies   *models.OrganizationPolicyRegistry
-	KeyCredentialDenials   []config.KeyCredentialDenial
+	KeyCredentialDenials   []config.KeyCredentialRule
+	KeyCredentialAllows    []config.KeyCredentialRule
 	VisionFallback         config.VisionFallbackConfig
 	LoopGate               config.LoopGateConfig
 	RouterResponseLog      kafkalog.RouterResponseManager
@@ -375,6 +376,7 @@ func (b *TestProxyBuilder) Build() *Proxy {
 		CredentialNameAsTeamID: b.config.CredentialNameAsTeamID,
 		OrganizationPolicies:   b.config.OrganizationPolicies,
 		KeyCredentialDenials:   b.config.KeyCredentialDenials,
+		KeyCredentialAllows:    b.config.KeyCredentialAllows,
 		VisionFallback:         b.config.VisionFallback,
 		LoopGate:               b.config.LoopGate,
 		RouterResponseLog:      b.config.RouterResponseLog,

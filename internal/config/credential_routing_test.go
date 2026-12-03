@@ -55,3 +55,18 @@ func TestCredentialVisibleToRoutingRestriction(t *testing.T) {
 	require.False(t, cred.VisibleTo(team.RestrictCredentialIDs([]string{"route-01"})))
 	require.True(t, cred.VisibleTo(team))
 }
+
+func TestCredentialVisibleToNameRestriction(t *testing.T) {
+	cred := CredentialConfig{Name: "account-a", Type: ProviderTypeOpenAI, Scopes: []string{"team-a"}}
+	visibility := scope.NewContext([]string{"team-a"}, nil).RestrictCredentialNames([]string{"account-a"})
+	require.True(t, cred.VisibleTo(visibility)) // No routing ID needed.
+	require.False(t, cred.VisibleTo(visibility.RestrictCredentialNames([]string{"account-b"})))
+	require.False(t, cred.VisibleTo(scope.PublicContext().RestrictCredentialNames([]string{"account-a"})))
+	require.False(t, cred.VisibleTo(visibility.RestrictCredentialIDs([]string{"route-01"})))
+	cred.RoutingID = "route-01"
+	require.True(t, cred.VisibleTo(visibility.RestrictCredentialIDs([]string{"route-01"})))
+	for _, typ := range []ProviderType{ProviderTypeAIR, ProviderTypeProxy} {
+		cred.Type = typ
+		require.False(t, cred.VisibleTo(visibility))
+	}
+}

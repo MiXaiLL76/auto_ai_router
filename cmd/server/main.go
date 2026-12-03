@@ -382,6 +382,7 @@ func main() {
 		PriceRegistry:                priceRegistry,
 		OrganizationPolicies:         organizationPolicies,
 		KeyCredentialDenials:         cfg.KeyCredentialDenials,
+		KeyCredentialAllows:          cfg.KeyCredentialAllows,
 		MaxProviderRetries:           cfg.Server.MaxProviderRetries,
 		Retry:                        cfg.Retry,
 		MaxFallbackAttempts:          cfg.Server.MaxFallbackAttempts,

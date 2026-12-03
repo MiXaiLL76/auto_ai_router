@@ -1,8 +1,12 @@
 package proxy
 
-import dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
+import (
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
+	"github.com/mixaill76/auto_ai_router/internal/scope"
+)
 
-func (p *Proxy) deniedCredentialNames(info *dbmodels.TokenInfo, publicModelID string) []string {
+func (p *Proxy) matchingCredentialRules(info *dbmodels.TokenInfo, publicModelID string, rules []config.KeyCredentialRule) [][]string {
 	if info == nil || info.IsMasterKey {
 		return nil
 	}
@@ -15,8 +19,8 @@ func (p *Proxy) deniedCredentialNames(info *dbmodels.TokenInfo, publicModelID st
 		return model
 	}
 	requested := canonical(publicModelID)
-	var denied []string
-	for _, rule := range p.keyCredentialDenials {
+	var matched [][]string
+	for _, rule := range rules {
 		if rule.KeyHash != info.Token {
 			continue
 		}
@@ -28,10 +32,25 @@ func (p *Proxy) deniedCredentialNames(info *dbmodels.TokenInfo, publicModelID st
 			}
 		}
 		if matches {
-			denied = append(denied, rule.Credentials...)
+			matched = append(matched, rule.Credentials)
 		}
 	}
+	return matched
+}
+
+func (p *Proxy) deniedCredentialNames(info *dbmodels.TokenInfo, model string) []string {
+	var denied []string
+	for _, names := range p.matchingCredentialRules(info, model, p.keyCredentialDenials) {
+		denied = append(denied, names...)
+	}
 	return denied
+}
+
+func (p *Proxy) keyCredentialScope(info *dbmodels.TokenInfo, model string, visibility scope.Context) scope.Context {
+	for _, names := range p.matchingCredentialRules(info, model, p.keyCredentialAllows) {
+		visibility = visibility.RestrictCredentialNames(names)
+	}
+	return visibility
 }
 
 func (p *Proxy) credentialDenialExclusions(logCtx *RequestLogContext) map[string]bool {

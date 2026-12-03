@@ -104,19 +104,26 @@ func TestVideoPrincipalResolverUsesOrganizationPolicyPrice(t *testing.T) {
 		}
 	})
 
-	t.Run("model credential denial does not restrict unrelated video", func(t *testing.T) {
+	t.Run("model credential policy does not restrict unrelated video", func(t *testing.T) {
 		info := db.tokens["video-key"]
-		t.Cleanup(func() { prx.keyCredentialDenials = nil })
+		t.Cleanup(func() { prx.keyCredentialDenials, prx.keyCredentialAllows = nil, nil })
 		resolver := NewVideoPrincipalResolver(prx)
-		for _, model := range []string{"other-model", "runway/gen4_turbo"} {
-			prx.keyCredentialDenials = credentialDenialRules(info.Token, []string{model}, "video-provider")
-			request := httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
-			request.Header.Set("Authorization", "Bearer video-key")
-			_, err := resolver.ResolvePrincipal(httptest.NewRecorder(), request, "runway/gen4_turbo")
-			if model == "other-model" {
-				require.NoError(t, err)
-			} else {
-				require.ErrorIs(t, err, errNoPermittedCredential)
+		for _, allowOnly := range []bool{false, true} {
+			for _, model := range []string{"other-model", "runway/gen4_turbo"} {
+				prx.keyCredentialDenials, prx.keyCredentialAllows = nil, nil
+				if allowOnly {
+					prx.keyCredentialAllows = credentialDenialRules(info.Token, []string{model}, "video-provider")
+				} else {
+					prx.keyCredentialDenials = credentialDenialRules(info.Token, []string{model}, "video-provider")
+				}
+				request := httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+				request.Header.Set("Authorization", "Bearer video-key")
+				_, err := resolver.ResolvePrincipal(httptest.NewRecorder(), request, "runway/gen4_turbo")
+				if model == "other-model" {
+					require.NoError(t, err)
+				} else {
+					require.ErrorIs(t, err, errNoPermittedCredential)
+				}
 			}
 		}
 	})
