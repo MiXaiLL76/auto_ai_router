@@ -259,6 +259,11 @@ func markProxyProviderStreamError(logCtx *RequestLogContext, statusCode int, pay
 	logCtx.HTTPStatus = statusCode
 	logCtx.ErrorMsg = payload
 	logCtx.ErrorBodyRaw = extractErrorBodyRaw([]byte(payload))
+	// The classifier reads THIS, not ErrorBodyRaw: the log copy above truncates
+	// at maxErrorBodyRawBytes, which cut a large provider event mid-string
+	// (a tool schema echoed back in the error) and left JSON that no longer
+	// parsed, so a stated rate_limit_exceeded became a bare 502.
+	logCtx.StreamErrorPayload = payload
 	logCtx.ClientResponseBody = extractErrorBodyRaw([]byte(clientSaw))
 	// statusCode only ever lands on 502 here via statusCodeFromErrorSignals'
 	// own catch-all (no known keyword in the stream's terminal error event
@@ -801,4 +806,22 @@ func itoa(v int) string {
 		buf[i] = '-'
 	}
 	return string(buf[i:])
+}
+
+// streamErrorPayloadForClassification returns the provider's terminal
+// stream-error event for the CLASSIFIER to read.
+//
+// It prefers StreamErrorPayload -- the untruncated copy that
+// markProxyProviderStreamError keeps -- and falls back to ErrorBodyRaw for the callers that never went
+// through that function. Reading ErrorBodyRaw alone is what turned a stated
+// rate_limit_exceeded into a 502: the field is bounded for the log, and the
+// bound cut the JSON mid-string.
+func streamErrorPayloadForClassification(logCtx *RequestLogContext) string {
+	if logCtx == nil {
+		return ""
+	}
+	if logCtx.StreamErrorPayload != "" {
+		return logCtx.StreamErrorPayload
+	}
+	return logCtx.ErrorBodyRaw
 }
