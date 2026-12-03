@@ -512,6 +512,8 @@ type Manager struct {
 	modelResponseHeaderTimeouts     credScoped[time.Duration]              // alias -> credential ("" = every credential) -> response_header_timeout from config.yaml
 	modelAttemptTimeoutBans         credScoped[time.Duration]              // alias -> credential ("" = every credential) -> attempt_timeout_ban from config.yaml
 	modelFirstTokenTimeouts         credScoped[time.Duration]              // alias -> credential ("" = every credential) -> first_token_timeout from config.yaml
+	modelCommitDeadlines            credScoped[time.Duration]              // alias -> credential ("" = every credential) -> commit_deadline from config.yaml
+	modelAttemptReserves            credScoped[time.Duration]              // alias -> credential ("" = every credential) -> attempt_reserve from config.yaml
 	staticVisionSupport             map[string]bool                        // model name -> supports_vision from config.yaml
 	modelVisionSupport              map[string]bool                        // model name -> effective supports_vision (static + DB model_info)
 	credentialMappingsReady         bool                                   // true after static/DB credential mappings have been initialized
@@ -551,6 +553,8 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 		modelResponseHeaderTimeouts:     make(credScoped[time.Duration]),
 		modelAttemptTimeoutBans:         make(credScoped[time.Duration]),
 		modelFirstTokenTimeouts:         make(credScoped[time.Duration]),
+		modelCommitDeadlines:            make(credScoped[time.Duration]),
+		modelAttemptReserves:            make(credScoped[time.Duration]),
 		staticVisionSupport:             collectVisionSupport(staticModels),
 		modelWebSocketResponses:         make(map[string]bool),
 		modelPassthroughResponses:       make(map[string]*bool),
@@ -617,6 +621,12 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 			}
 			if staticModel.FirstTokenTimeout != 0 {
 				m.modelFirstTokenTimeouts.set(staticModel.Name, staticModel.Credential, staticModel.FirstTokenTimeout)
+			}
+			if staticModel.CommitDeadline != 0 {
+				m.modelCommitDeadlines.set(staticModel.Name, staticModel.Credential, staticModel.CommitDeadline)
+			}
+			if staticModel.AttemptReserve != 0 {
+				m.modelAttemptReserves.set(staticModel.Name, staticModel.Credential, staticModel.AttemptReserve)
 			}
 			// Register explicit passthrough_responses override if set
 			if staticModel.PassthroughResponses != nil {
@@ -805,6 +815,28 @@ func (m *Manager) GetFirstTokenTimeout(alias, credential string) time.Duration {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.modelFirstTokenTimeouts.get(alias, credential)
+}
+
+// GetCommitDeadline returns the per-model commit_deadline configured for a model
+// alias served by a credential: the entry bound to that credential, else the
+// entry without a credential. Zero means the model has no override of its own
+// and the caller falls through to the credential's value and then the
+// server-level default.
+func (m *Manager) GetCommitDeadline(alias, credential string) time.Duration {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.modelCommitDeadlines.get(alias, credential)
+}
+
+// GetAttemptReserve returns the per-model attempt_reserve configured for a model
+// alias served by a credential: the entry bound to that credential, else the
+// entry without a credential. Zero means the model has no override of its own
+// and the caller falls through to the credential's value and then the
+// server-level default.
+func (m *Manager) GetAttemptReserve(alias, credential string) time.Duration {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.modelAttemptReserves.get(alias, credential)
 }
 
 // GetAliasesForCredentialRealModel returns route-visible model IDs on a

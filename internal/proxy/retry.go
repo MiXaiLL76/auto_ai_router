@@ -291,6 +291,7 @@ func (p *Proxy) TryFallbackProxy(
 	r *http.Request,
 	modelID string,
 	originalCredName string,
+	commitCred *config.CredentialConfig,
 	originalStatus int,
 	originalReason RetryReason,
 	body []byte,
@@ -299,6 +300,29 @@ func (p *Proxy) TryFallbackProxy(
 ) (bool, string) {
 	ctx := r.Context()
 	triedCreds := GetTried(ctx)
+
+	// A fallback proxy is one more upstream call with no budget cap of its own
+	// (it may itself stream). If the commit_deadline has already run out,
+	// starting it would only push the answer further past the deadline, so
+	// decline and let the caller report the miss.
+	//
+	// commitCred is the credential the caller's own gate resolved the budget
+	// with (the just-exhausted one), NOT nil: resolving with a nil credential
+	// would ignore a credential-level commit_deadline override and disagree
+	// with the main retry loop's !commitDeadlineExceeded gate, which IS computed
+	// with the real credential -- one path could skip a fallback the other
+	// would have run, or vice versa.
+	if deadline, ok := p.commitDeadlineInstant(start, commitCred, modelID); ok && !time.Now().Before(deadline) {
+		p.logger.WarnContext(r.Context(), "Commit deadline exhausted, skipping fallback proxy",
+			"original_credential", originalCredName, "model", modelID,
+			"commit_deadline", p.effectiveCommitDeadline(commitCred, modelID))
+		// This is a commit-deadline-exhaustion site like every other one in the
+		// package; record the miss here too, so a decline on this path is not
+		// the one silent hole in latency_deadline_misses_total. The caller
+		// reaches here only when its own gate did NOT already count the miss.
+		p.metrics.RecordLatencyDeadlineMiss(originalCredName, modelID, "commit")
+		return false, "commit_deadline_exhausted"
+	}
 
 	maxAttempts := p.maxFallbackAttempts
 	if maxAttempts <= 0 {

@@ -181,6 +181,20 @@ var (
 		[]string{"credential", "model", "channel"},
 	)
 
+	// LatencyDeadlineMissesTotal counts every firing of the per-model commit
+	// latency SLA: no first token within the wall-clock budget summed over the
+	// whole cascade (streaming) or no response headers within it (buffered). It
+	// is the direct signal that the budget is doing something, so an operator
+	// can tell a budget that never fires (too loose) from one that fires
+	// constantly (too tight).
+	LatencyDeadlineMissesTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "auto_ai_router_latency_deadline_misses_total",
+			Help: "Total number of latency-deadline misses, by stage (commit = no first token/headers in budget)",
+		},
+		[]string{"credential", "model", "stage"},
+	)
+
 	LoopGateRecoveredTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "auto_ai_router_loop_gate_recovered_total",
@@ -762,6 +776,16 @@ func (m *Metrics) RecordLoopGateCut(credential, model, channel string) {
 		return
 	}
 	LoopGateCutsTotal.WithLabelValues(credential, model, channel).Inc()
+}
+
+// RecordLatencyDeadlineMiss records one firing of a model's commit latency SLA.
+// stage is "commit" (no first token / response headers within the end-to-end
+// budget).
+func (m *Metrics) RecordLatencyDeadlineMiss(credential, model, stage string) {
+	if !m.isEnabled() {
+		return
+	}
+	LatencyDeadlineMissesTotal.WithLabelValues(credential, model, stage).Inc()
 }
 
 // RecordLoopGateRestart counts a looping generation the loop gate restarted.

@@ -164,6 +164,9 @@ func (s *ServerConfig) validate() error {
 	if err := validateAttemptBudgetSum("server", s.ResponseHeaderTimeout, s.FirstTokenTimeout, s.RequestTimeout); err != nil {
 		return err
 	}
+	if err := validateLatencyBudget("server", s.CommitDeadline, s.AttemptReserve, s.RequestTimeout); err != nil {
+		return err
+	}
 
 	// A non-positive interval would make the ticker panic; fall back to the default.
 	if s.ModelPricesSyncInterval <= 0 {
@@ -291,6 +294,9 @@ func (c *Config) validateCredentials() error {
 			return err
 		}
 		if err := validateAttemptBudgetSum("credential "+cred.Name, cred.ResponseHeaderTimeout, cred.FirstTokenTimeout, c.Server.RequestTimeout); err != nil {
+			return err
+		}
+		if err := validateLatencyBudget("credential "+cred.Name, cred.CommitDeadline, cred.AttemptReserve, c.Server.RequestTimeout); err != nil {
 			return err
 		}
 		if cred.RoutingID != "" {
@@ -460,6 +466,12 @@ func (c *Config) validateModels() error {
 		if err := validateAttemptBudgetSum(label, model.ResponseHeaderTimeout, model.FirstTokenTimeout, c.Server.RequestTimeout); err != nil {
 			return err
 		}
+		if err := validateLatencyBudget(label, model.CommitDeadline, model.AttemptReserve, c.Server.RequestTimeout); err != nil {
+			return err
+		}
+		if err := c.validateEffectiveLatencyBudget(label, model); err != nil {
+			return err
+		}
 	}
 
 	// client_model_ids is an explicit product boundary. When present (including
@@ -531,6 +543,73 @@ func validateAttemptBudgetSum(field string, headerBudget, firstTokenBudget, requ
 	}
 	if headerBudget+firstTokenBudget > requestTimeout {
 		return fmt.Errorf("%s: response_header_timeout %v + first_token_timeout %v exceeds request_timeout %v, so one of them can never fire", field, headerBudget, firstTokenBudget, requestTimeout)
+	}
+	return nil
+}
+
+// validateLatencyBudget checks the cross-field rules of a model's commit
+// latency budget: commit_deadline and attempt_reserve. Each is a positive
+// opt-in budget (negative other than the -1s opt-out is rejected), and
+// commit_deadline must fit inside request_timeout or it could never fire.
+// attempt_reserve may be set at one level while the commit_deadline it reserves
+// from is inherited from another, so the two cannot always be compared here --
+// an reserve with no effective commit_deadline is a no-op at enforcement. But
+// when both are set at the same level, reserve must be strictly below commit:
+// a reserve >= commit would leave a first attempt no budget at all.
+func validateLatencyBudget(field string, commit, reserve, requestTimeout time.Duration) error {
+	if err := validateDurationOverride(field+" commit_deadline", commit); err != nil {
+		return err
+	}
+	if err := validateDurationOverride(field+" attempt_reserve", reserve); err != nil {
+		return err
+	}
+	if err := validateAttemptBudget(field+" commit_deadline", commit, requestTimeout); err != nil {
+		return err
+	}
+	if commit > 0 && reserve >= commit {
+		return fmt.Errorf("%s attempt_reserve %v must be less than commit_deadline %v, or no attempt could run", field, reserve, commit)
+	}
+	return nil
+}
+
+// resolveLayeredDuration mirrors the runtime resolveDurationOverride used by
+// the proxy: the first non-zero value wins along model -> credential -> server.
+// A DurationOptOut (-1s) is non-zero and therefore an explicit opt-out, exactly
+// as at runtime.
+func resolveLayeredDuration(modelValue, credentialValue, fallback time.Duration) time.Duration {
+	if modelValue != 0 {
+		return modelValue
+	}
+	if credentialValue != 0 {
+		return credentialValue
+	}
+	return fallback
+}
+
+// validateEffectiveLatencyBudget compares attempt_reserve with commit_deadline
+// AFTER resolving both across config levels (model -> credential -> server).
+// validateLatencyBudget only catches a reserve >= commit conflict when both are
+// set at the same level; a model-level attempt_reserve with an inherited
+// credential- or server-level commit_deadline slips through and, at runtime,
+// leaves the reserve gate no room to ever start a retry (silently disabling
+// multi-attempt fallback). Resolving the layered values here turns that silent
+// misconfiguration into a startup error. Either value <= 0 means "not active"
+// (no commit budget, or nothing reserved), so nothing is compared.
+func (c *Config) validateEffectiveLatencyBudget(label string, model ModelRPMConfig) error {
+	var credentialCommit, credentialReserve time.Duration
+	if model.Credential != "" {
+		for i := range c.Credentials {
+			if c.Credentials[i].Name == model.Credential {
+				credentialCommit = c.Credentials[i].CommitDeadline
+				credentialReserve = c.Credentials[i].AttemptReserve
+				break
+			}
+		}
+	}
+	effectiveCommit := resolveLayeredDuration(model.CommitDeadline, credentialCommit, c.Server.CommitDeadline)
+	effectiveReserve := resolveLayeredDuration(model.AttemptReserve, credentialReserve, c.Server.AttemptReserve)
+	if effectiveCommit > 0 && effectiveReserve > 0 && effectiveReserve >= effectiveCommit {
+		return fmt.Errorf("%s attempt_reserve %v must be less than commit_deadline %v after applying model/credential/server overrides, or no attempt could run", label, effectiveReserve, effectiveCommit)
 	}
 	return nil
 }
