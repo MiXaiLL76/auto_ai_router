@@ -192,14 +192,7 @@ func (p *Proxy) orchestrateRequest(
 		}
 		routingExclusions[credentialName] = true
 	}
-	keyExclusions, err := p.credentialDenialExclusions(logCtx)
-	if err != nil {
-		logCtx.Status = "failure"
-		logCtx.HTTPStatus = http.StatusServiceUnavailable
-		logCtx.ErrorMsg = "Invalid routing policy"
-		WriteErrorServiceUnavailable(w, logCtx.ErrorMsg)
-		return nil, false
-	}
+	keyExclusions := p.credentialDenialExclusions(logCtx)
 	if len(keyExclusions) > 0 {
 		if routingExclusions == nil {
 			routingExclusions = make(map[string]bool)

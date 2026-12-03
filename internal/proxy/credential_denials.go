@@ -2,7 +2,10 @@ package proxy
 
 import dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 
-func (p *Proxy) deniedCredentialNames(info *dbmodels.TokenInfo, publicModelID string) ([]string, error) {
+func (p *Proxy) deniedCredentialNames(info *dbmodels.TokenInfo, publicModelID string) []string {
+	if info == nil || info.IsMasterKey {
+		return nil
+	}
 	canonical := func(model string) string {
 		if p.modelManager != nil {
 			if target, alias, err := p.modelManager.ResolvePublicModelAlias(model); err == nil && alias {
@@ -12,20 +15,29 @@ func (p *Proxy) deniedCredentialNames(info *dbmodels.TokenInfo, publicModelID st
 		return model
 	}
 	requested := canonical(publicModelID)
-	return info.DeniedCredentialNames(func(models []string) bool {
-		for _, model := range models {
+	var denied []string
+	for _, rule := range p.keyCredentialDenials {
+		if rule.KeyHash != info.Token {
+			continue
+		}
+		matches := rule.Models == nil
+		for _, model := range rule.Models {
 			if canonical(model) == requested {
-				return true
+				matches = true
+				break
 			}
 		}
-		return false
-	})
+		if matches {
+			denied = append(denied, rule.Credentials...)
+		}
+	}
+	return denied
 }
 
-func (p *Proxy) credentialDenialExclusions(logCtx *RequestLogContext) (map[string]bool, error) {
-	names, err := p.deniedCredentialNames(logCtx.TokenInfo, logCtx.PublicModelID)
-	if err != nil || len(names) == 0 {
-		return nil, err
+func (p *Proxy) credentialDenialExclusions(logCtx *RequestLogContext) map[string]bool {
+	names := p.deniedCredentialNames(logCtx.TokenInfo, logCtx.PublicModelID)
+	if len(names) == 0 {
+		return nil
 	}
 	excluded := make(map[string]bool, len(names))
 	for _, name := range names {
@@ -36,5 +48,5 @@ func (p *Proxy) credentialDenialExclusions(logCtx *RequestLogContext) (map[strin
 	for _, credential := range p.balancer.GetProxyCredentials() {
 		excluded[credential.Name] = true
 	}
-	return excluded, nil
+	return excluded
 }

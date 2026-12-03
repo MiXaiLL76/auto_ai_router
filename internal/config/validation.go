@@ -242,6 +242,9 @@ func (c *Config) validateAccess() error {
 	if err := ValidateOrganizationPolicies(c.OrganizationPolicies); err != nil {
 		return err
 	}
+	if err := validateKeyCredentialDenials(c.KeyCredentialDenials); err != nil {
+		return err
+	}
 	return c.Fail2Ban.validateErrorCodeRules()
 }
 

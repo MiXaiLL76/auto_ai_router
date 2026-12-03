@@ -34,26 +34,34 @@ Before setting these fields, deploy a compatible version to every ingress that a
 
 ## Model-specific credential denials
 
-To exclude particular routes without maintaining an allowlist for the entire
-catalog, operators can set `air_route_denials` in the same server-managed metadata:
+To exclude particular credentials for selected models of one key, configure
+`key_credential_denials` in the AIR server configuration managed by your infra:
 
-```json
-{
-  "air_route_denials": [
-    {"models": ["public/model-a"], "credentials": ["provider-a", "provider-b"]},
-    {"credentials": ["provider-c"]}
-  ]
-}
+```yaml
+key_credential_denials:
+  - key_hash: os.environ/CLIENT_KEY_HASH
+    models: [public/model-a, public/model-b]
+    credentials: [provider-a, provider-b]
+  - key_hash: os.environ/CLIENT_KEY_HASH
+    credentials: [provider-c]
 ```
 
-The first rule excludes two credentials only for model-a; the second excludes
-provider-c for every model. Use exact public model names; accepted public aliases resolve to
+`CLIENT_KEY_HASH` contains the key's existing lowercase SHA-256 identifier from
+LiteLLM's verification-token directory, not the API key itself. Supply it through
+your normal secret/config injection. Matching uses the authenticated token hash;
+renaming a key or replacing its metadata cannot change this policy. Key rotation
+requires updating the binding. No LiteLLM metadata, client request fields or
+credential routing IDs need to be configured for this feature.
+
+The first rule excludes two credentials for model-a and model-b on that key;
+the second excludes provider-c for all of that key's models. Other keys keep their
+normal routing. Use exact public model names; accepted public aliases resolve to
 their canonical names. Match the requested public name, not the organization's
 internal mapping target: different public models sharing a target stay independent.
 Omitted or null `models` means all models; an empty list is
 invalid. Wildcards are not supported. An absent, null or empty policy changes
-nothing; malformed rules fail before sending upstream, even on an unrelated model.
-Matching denials union across organization, team and key. They never widen
+nothing; invalid rules or an unset key hash fail configuration validation at startup.
+Matching rules for the same key combine. They never widen
 `allowed_cred`, scopes, organization denies, quotas or bans.
 
 Use existing `credentials[].name` values from the rendered AIR configuration,
@@ -67,9 +75,8 @@ retries and native Responses WebSocket turns share the exclusions. A matching
 denial prevents starting asynchronous video jobs, whose global client cannot
 enforce credential selection. Catalog, health and trace visibility is unchanged.
 
-Protect `air_route_denials` on every metadata writer just like `allowed_cred`.
-Credential names are visible to anyone who can read this metadata; use account
-names, never API keys or other secrets. The existing `allowed_cred` field still
-uses routing IDs and is unchanged.
-Deploy support to every affected ingress before assigning rules. Existing narrow
+These rules are operator-owned server configuration, independent of all LiteLLM
+metadata. Use credential names, never provider API keys. The existing `allowed_cred`
+field still uses metadata and routing IDs and is unchanged.
+Deploy support and the rules to every ingress accepting the affected key. Existing narrow
 allowlists must be explicitly migrated; adding a denial does not cancel them.

@@ -15,12 +15,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func credentialDenialMetadata(models []string, names ...string) map[string]any {
-	rule := map[string]any{"credentials": names}
-	if models != nil {
-		rule["models"] = models
-	}
-	return map[string]any{"air_route_denials": []map[string]any{rule}}
+func credentialDenialRules(keyHash string, models []string, names ...string) []config.KeyCredentialDenial {
+	return []config.KeyCredentialDenial{{KeyHash: keyHash, Models: models, Credentials: names}}
 }
 
 func TestCredentialDenialIsKeyAndModelScopedIncludingStickyAndAliases(t *testing.T) {
@@ -52,7 +48,7 @@ func TestCredentialDenialIsKeyAndModelScopedIncludingStickyAndAliases(t *testing
 	require.Equal(t, http.StatusOK, requestCredentialAllowlist(p, "key", "route-a", "session").Code)
 	require.EqualValues(t, 1, mainCalls.Load())
 
-	info.Metadata = credentialDenialMetadata([]string{"route-a"}, main.Name)
+	p.keyCredentialDenials = credentialDenialRules(info.Token, []string{"route-a"}, main.Name)
 	registerTestModel(p, peer.Name, "route-a")
 	for _, model := range []string{"route-a", "alias-a"} {
 		response := requestCredentialAllowlist(p, "key", model, "session")
@@ -73,7 +69,10 @@ func TestCredentialDenialIsKeyAndModelScopedIncludingStickyAndAliases(t *testing
 	require.EqualValues(t, 2, reserveCalls.Load())
 
 	// An alias in policy must also match requests using the canonical name.
-	info.Metadata = credentialDenialMetadata([]string{"alias-a"}, main.Name)
+	p.keyCredentialDenials = credentialDenialRules(info.Token, []string{"alias-a"}, main.Name)
+	// Renaming a key or replacing its metadata cannot remove an infra rule.
+	info.KeyName, info.KeyAlias = "renamed", "renamed"
+	info.Metadata = map[string]any{"air_route_denials": nil}
 	require.Equal(t, http.StatusOK, requestCredentialAllowlist(p, "key", "route-a", "").Code)
 	require.EqualValues(t, 3, reserveCalls.Load())
 	require.Equal(t, http.StatusOK, requestCredentialAllowlist(p, "key", "route-b", "").Code)
@@ -81,20 +80,16 @@ func TestCredentialDenialIsKeyAndModelScopedIncludingStickyAndAliases(t *testing
 	require.Equal(t, http.StatusOK, requestCredentialAllowlist(p, "control", "route-a", "").Code)
 	require.EqualValues(t, 4, mainCalls.Load())
 
-	// A newly available model keeps working without adding its route to metadata.
+	// A newly available model keeps working without editing the rule.
 	registerTestModel(p, main.Name, "route-new")
 	p.priceRegistry.Update(map[string]*routermodels.ModelPrice{"route-new": {}})
 	require.Equal(t, http.StatusOK, requestCredentialAllowlist(p, "key", "route-new", "").Code)
 	require.EqualValues(t, 5, mainCalls.Load())
-	info.Metadata = credentialDenialMetadata(nil, main.Name)
+	p.keyCredentialDenials = credentialDenialRules(info.Token, nil, main.Name)
 	failure := requestCredentialAllowlist(p, "key", "route-new", "")
 	require.NotEqual(t, http.StatusOK, failure.Code)
 	require.EqualValues(t, 5, mainCalls.Load())
 	require.Zero(t, peerCalls.Load())
-	info.Metadata = map[string]any{"air_route_denials": "invalid"}
-	failure = requestCredentialAllowlist(p, "key", "route-a", "")
-	require.Equal(t, http.StatusServiceUnavailable, failure.Code)
-	require.EqualValues(t, 3, reserveCalls.Load())
 }
 
 func TestCredentialDenialPreservesOrganizationMappingAndPrice(t *testing.T) {
@@ -103,14 +98,14 @@ func TestCredentialDenialPreservesOrganizationMappingAndPrice(t *testing.T) {
 	server := denylistProvider(t, &calls, &unused)
 	t.Cleanup(server.Close)
 	credential := directDenylistCredential("provider", server.URL)
-	info := &dbmodels.TokenInfo{Token: "key-hash", UserID: "user", OrganizationID: "org-1", DirectOrganizationID: "org-1",
-		Metadata: credentialDenialMetadata([]string{"route-b"}, credential.Name)}
+	info := &dbmodels.TokenInfo{Token: "key-hash", UserID: "user", OrganizationID: "org-1", DirectOrganizationID: "org-1"}
 	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{"key": info}}
 	p := newOrganizationPolicyProxyWithCredential(t, db, []config.OrganizationPolicyConfig{{
 		OrganizationID: "org-1", PriceProfileID: "profile-1",
 		ModelPricesLink: writeProxyPolicyPrices(t, `{"public/shared":{"input_cost_per_token":0.001,"output_cost_per_token":0.002},"route-b":{"input_cost_per_token":0.001,"output_cost_per_token":0.002}}`),
 		ModelMappings:   map[string]string{"public/shared": "route-b"},
 	}}, credential)
+	p.keyCredentialDenials = credentialDenialRules(info.Token, []string{"route-b"}, credential.Name)
 	response := requestCredentialAllowlist(p, "key", "public/shared", "")
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	require.EqualValues(t, 1, calls.Load())
@@ -120,7 +115,7 @@ func TestCredentialDenialPreservesOrganizationMappingAndPrice(t *testing.T) {
 	// though its organization mapping uses route-b internally.
 	require.NotEqual(t, http.StatusOK, requestCredentialAllowlist(p, "key", "route-b", "").Code)
 	require.EqualValues(t, 1, calls.Load())
-	info.Metadata = credentialDenialMetadata([]string{"public/shared"}, credential.Name)
+	p.keyCredentialDenials = credentialDenialRules(info.Token, []string{"public/shared"}, credential.Name)
 	for _, request := range []struct{ path, body string }{
 		{"/v1/chat/completions", `{"model":"public/shared","messages":[]}`},
 		{"/v1/messages", `{"model":"public/shared","messages":[],"max_tokens":10}`},
@@ -157,11 +152,11 @@ func TestCredentialDenialPreservesRetryAllowlistAndOrganizationDenylist(t *testi
 	reserve := directDenylistCredential("reserve", reserveServer.URL)
 	reserve.RoutingID, reserve.Priority = "route-03", 3
 	info := &dbmodels.TokenInfo{Token: "key-hash", UserID: "user", OrganizationID: "org-1", DirectOrganizationID: "org-1",
-		Metadata: credentialDenialMetadata([]string{"route-a"}, denied.Name)}
-	info.Metadata["allowed_cred"] = []string{"route-01", "route-02", "route-03"}
+		Metadata: map[string]any{"allowed_cred": []string{"route-01", "route-02", "route-03"}}}
 	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{"key": info}}
 	credentials := []config.CredentialConfig{main, denied, reserve}
 	p := newLocalDenylistPolicyProxy(t, credentials, db, nil, true)
+	p.keyCredentialDenials = credentialDenialRules(info.Token, []string{"route-a"}, denied.Name)
 	p.maxProviderRetries = 2
 	setTestModelPrice(p, "route-a", &routermodels.ModelPrice{})
 	response := requestCredentialAllowlist(p, "key", "route-a", "")
@@ -171,6 +166,7 @@ func TestCredentialDenialPreservesRetryAllowlistAndOrganizationDenylist(t *testi
 	require.Zero(t, deniedCalls.Load())
 
 	p = newLocalDenylistPolicyProxy(t, credentials, db, []string{reserve.Name}, true)
+	p.keyCredentialDenials = credentialDenialRules(info.Token, []string{"route-a"}, denied.Name)
 	p.maxProviderRetries = 2
 	setTestModelPrice(p, "route-a", &routermodels.ModelPrice{})
 	require.Equal(t, http.StatusInternalServerError, requestCredentialAllowlist(p, "key", "route-a", "").Code)
@@ -182,4 +178,24 @@ func TestCredentialDenialPreservesRetryAllowlistAndOrganizationDenylist(t *testi
 	require.EqualValues(t, 2, mainCalls.Load())
 	require.EqualValues(t, 1, reserveCalls.Load())
 	require.Zero(t, deniedCalls.Load())
+}
+
+func TestCredentialDenialConfigListsAndIdentity(t *testing.T) {
+	builder := NewTestProxyBuilder()
+	builder.config.KeyCredentialDenials = []config.KeyCredentialDenial{
+		{KeyHash: "key-hash", Models: []string{"route-a", "route-b"}, Credentials: []string{"first", "second"}},
+		{KeyHash: "key-hash", Models: []string{"route-b"}, Credentials: []string{"third"}},
+		{KeyHash: "other-hash", Credentials: []string{"other"}},
+	}
+	p := builder.Build()
+	info := &dbmodels.TokenInfo{Token: "key-hash", KeyAlias: "portal"}
+	require.ElementsMatch(t, []string{"first", "second"}, p.deniedCredentialNames(info, "route-a"))
+	require.ElementsMatch(t, []string{"first", "second", "third"}, p.deniedCredentialNames(info, "route-b"))
+	require.Empty(t, p.deniedCredentialNames(info, "new-model"))
+	// A different key with the same alias does not inherit the rule.
+	require.Empty(t, p.deniedCredentialNames(&dbmodels.TokenInfo{Token: "control", KeyAlias: "portal"}, "route-a"))
+	require.Equal(t, []string{"other"}, p.deniedCredentialNames(&dbmodels.TokenInfo{Token: "other-hash"}, "new-model"))
+	require.Empty(t, p.deniedCredentialNames(nil, "route-a"))
+	info.IsMasterKey = true
+	require.Empty(t, p.deniedCredentialNames(info, "route-a"))
 }

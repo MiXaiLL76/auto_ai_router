@@ -717,6 +717,7 @@ type Config struct {
 	BanDecisionsExternal      bool
 	PriceRegistry             *models.ModelPriceRegistry // Model pricing information (optional)
 	OrganizationPolicies      *models.OrganizationPolicyRegistry
+	KeyCredentialDenials      []config.KeyCredentialDenial
 	MaxProviderRetries        int                        // Max same-type credential retries (default: 2)
 	ImageDownload             config.ImageDownloadConfig // Limits on the images the router fetches for a client
 	MaxFallbackAttempts       int                        // Max fallback proxy hops per request chain (default: 5)
@@ -850,6 +851,7 @@ type Proxy struct {
 	banDecisionsExternal         bool                           // external ban source wired (see recordBanSignal)
 	priceRegistry                *models.ModelPriceRegistry     // Model pricing information (optional)
 	organizationPolicies         *models.OrganizationPolicyRegistry
+	keyCredentialDenials         []config.KeyCredentialDenial
 	maxProviderRetries           int                        // Max same-type credential retries on provider errors
 	imageDownload                config.ImageDownloadConfig // Limits on the images the router fetches for a client
 	retryPolicy                  *retryPolicy               // compiled Config.Retry
@@ -1005,6 +1007,7 @@ func New(cfg *Config) *Proxy {
 		banDecisionsExternal:             cfg.BanDecisionsExternal,
 		priceRegistry:                    cfg.PriceRegistry,
 		organizationPolicies:             cfg.OrganizationPolicies,
+		keyCredentialDenials:             cfg.KeyCredentialDenials,
 		maxProviderRetries:               cfg.MaxProviderRetries,
 		imageDownload:                    cfg.ImageDownload,
 		maxFallbackAttempts:              cfg.MaxFallbackAttempts,

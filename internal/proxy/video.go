@@ -55,8 +55,7 @@ func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *ht
 	}
 	// The video worker uses its own provider client. It cannot enforce
 	// credential visibility for a new job.
-	denied, denialErr := r.proxy.deniedCredentialNames(tokenInfo, model)
-	if visibility.HasCredentialRestriction() || denialErr != nil || len(denied) > 0 {
+	if visibility.HasCredentialRestriction() || len(r.proxy.deniedCredentialNames(tokenInfo, model)) > 0 {
 		WriteErrorServiceUnavailable(w, errNoPermittedCredential.Error())
 		return video.Principal{}, errNoPermittedCredential
 	}
