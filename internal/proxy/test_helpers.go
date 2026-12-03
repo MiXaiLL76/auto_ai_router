@@ -103,6 +103,8 @@ type TestProxyConfig struct {
 	RequestTimeout         time.Duration
 	ResponseHeaderTimeout  time.Duration
 	FirstTokenTimeout      time.Duration
+	CommitDeadline         time.Duration
+	AttemptReserve         time.Duration
 	Version                string
 	Commit                 string
 	ServiceName            string
@@ -248,6 +250,20 @@ func (b *TestProxyBuilder) WithFirstTokenTimeout(timeout time.Duration) *TestPro
 	return b
 }
 
+// WithCommitDeadline sets the end-to-end (all attempts) budget from request
+// arrival to the first generated token. Zero (the default) disables it.
+func (b *TestProxyBuilder) WithCommitDeadline(timeout time.Duration) *TestProxyBuilder {
+	b.config.CommitDeadline = timeout
+	return b
+}
+
+// WithAttemptReserve sets the minimum commit budget that must remain before
+// another retry attempt is started. Zero (the default) reserves nothing.
+func (b *TestProxyBuilder) WithAttemptReserve(reserve time.Duration) *TestProxyBuilder {
+	b.config.AttemptReserve = reserve
+	return b
+}
+
 // WithModelManager replaces the model manager the proxy resolves per-model
 // settings (loop_gate, reasoning_effort_map, response_header_timeout) through.
 // The default one is empty; use this when a test needs per-model overrides.
@@ -354,6 +370,8 @@ func (b *TestProxyBuilder) Build() *Proxy {
 		RequestTimeout:         b.config.RequestTimeout,
 		ResponseHeaderTimeout:  b.config.ResponseHeaderTimeout,
 		FirstTokenTimeout:      b.config.FirstTokenTimeout,
+		CommitDeadline:         b.config.CommitDeadline,
+		AttemptReserve:         b.config.AttemptReserve,
 		Metrics:                b.config.Metrics,
 		MasterKey:              b.config.MasterKey,
 		RateLimiter:            b.config.RateLimiter,

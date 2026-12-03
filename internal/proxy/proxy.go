@@ -180,6 +180,7 @@ func (p *Proxy) applyCredentialCompatibilityRouting(
 		requestWithPath(r, prepared.proxyPath),
 		modelID,
 		cred.Name,
+		cred,
 		http.StatusBadRequest,
 		RetryReasonServerErr,
 		prepared.proxyBody,
@@ -703,6 +704,8 @@ type Config struct {
 	IdleConnTimeout              time.Duration
 	ResponseHeaderTimeout        time.Duration // Per-attempt budget for connect+response-headers only; only applied when an attempt is sent upstream with "stream": true (default: 4s)
 	FirstTokenTimeout            time.Duration // Per-attempt budget for the first generated token on a streaming response (default: 0, off)
+	CommitDeadline               time.Duration // Wall-clock budget from request arrival to the first generated token, summed across every retry attempt (default: 0, off)
+	AttemptReserve               time.Duration // Minimum commit budget that must remain before another retry attempt starts (default: 0, no reserve)
 	HTTP2IdlePingTimeout         time.Duration // See httputil.HTTPClientConfig.HTTP2IdlePingTimeout (default: 15s)
 	HTTP2PingTimeout             time.Duration // See httputil.HTTPClientConfig.HTTP2PingTimeout (default: 10s)
 	MaxConnectionLifetime        time.Duration // See httputil.HTTPClientConfig.MaxConnectionLifetime (default: 0, connections are kept while reused)
@@ -838,7 +841,15 @@ type Proxy struct {
 	// globalFirstTokenTimeout mirrors Config.FirstTokenTimeout (the server-level
 	// default): a credential without its own override falls back to this. <= 0
 	// means off, same convention as the per-credential field.
-	globalFirstTokenTimeout      time.Duration
+	globalFirstTokenTimeout time.Duration
+	// globalCommitDeadline mirrors Config.CommitDeadline (the server-level
+	// default): the wall-clock budget from request arrival to the first
+	// generated token, summed across every retry attempt. <= 0 means off.
+	globalCommitDeadline time.Duration
+	// globalAttemptReserve mirrors Config.AttemptReserve (the server-level
+	// default): the minimum commit budget that must remain before another retry
+	// attempt is started. Only meaningful with a positive commit deadline.
+	globalAttemptReserve         time.Duration
 	logger                       *slog.Logger
 	maxBodySizeMB                int
 	maxResponseBodySize          int64 // Pre-computed max response body size in bytes
@@ -1055,6 +1066,8 @@ func New(cfg *Config) *Proxy {
 		streamingClients:                 make(map[time.Duration]*http.Client),
 		globalResponseHeaderTimeout:      cfg.ResponseHeaderTimeout,
 		globalFirstTokenTimeout:          cfg.FirstTokenTimeout,
+		globalCommitDeadline:             cfg.CommitDeadline,
+		globalAttemptReserve:             cfg.AttemptReserve,
 		version:                          cfg.Version,
 		commit:                           cfg.Commit,
 		serviceName:                      cfg.ServiceName,
@@ -1166,6 +1179,151 @@ func (p *Proxy) effectiveFirstTokenTimeout(cred *config.CredentialConfig, modelI
 		modelValue = p.modelManager.GetFirstTokenTimeout(modelID, credentialName)
 	}
 	return resolveDurationOverride(modelValue, credentialValue, p.globalFirstTokenTimeout)
+}
+
+// effectiveCommitDeadline resolves the commit_deadline budget that applies to
+// a request for a model served by cred: the wall-clock budget from request
+// arrival to the first generated token, summed across every retry attempt. The
+// chain is model -> credential -> server default; see resolveDurationOverride
+// for the zero/negative rules. A result <= 0 means the feature is off. Unlike
+// effectiveFirstTokenTimeout this budget is NOT reset per attempt -- it is the
+// outer bound the retry loop must fit every attempt inside.
+func (p *Proxy) effectiveCommitDeadline(cred *config.CredentialConfig, modelID string) time.Duration {
+	var credentialValue time.Duration
+	credentialName := ""
+	if cred != nil {
+		credentialName = cred.Name
+		credentialValue = cred.CommitDeadline
+	}
+	var modelValue time.Duration
+	if p.modelManager != nil && modelID != "" {
+		modelValue = p.modelManager.GetCommitDeadline(modelID, credentialName)
+	}
+	return resolveDurationOverride(modelValue, credentialValue, p.globalCommitDeadline)
+}
+
+// effectiveAttemptReserve resolves the attempt_reserve that applies to a
+// request for a model served by cred: the minimum commit budget that must
+// remain before another retry attempt is started. The chain is model ->
+// credential -> server default; see resolveDurationOverride for the
+// zero/negative rules. A result <= 0 reserves nothing. Only meaningful with a
+// positive effectiveCommitDeadline.
+func (p *Proxy) effectiveAttemptReserve(cred *config.CredentialConfig, modelID string) time.Duration {
+	var credentialValue time.Duration
+	credentialName := ""
+	if cred != nil {
+		credentialName = cred.Name
+		credentialValue = cred.AttemptReserve
+	}
+	var modelValue time.Duration
+	if p.modelManager != nil && modelID != "" {
+		modelValue = p.modelManager.GetAttemptReserve(modelID, credentialName)
+	}
+	return resolveDurationOverride(modelValue, credentialValue, p.globalAttemptReserve)
+}
+
+// commitDeadlineInstant returns the absolute moment a request that started at
+// start must reach its commit point (first generated token for a stream, the
+// complete buffered response otherwise) under the model's commit_deadline.
+// ok is false when no commit_deadline is configured for this model/credential.
+func (p *Proxy) commitDeadlineInstant(start time.Time, cred *config.CredentialConfig, modelID string) (deadline time.Time, ok bool) {
+	budget := p.effectiveCommitDeadline(cred, modelID)
+	if budget <= 0 {
+		return time.Time{}, false
+	}
+	return start.Add(budget), true
+}
+
+// commitStopAt is the single rule every retry cascade uses to decide whether
+// the commit_deadline leaves room to start another attempt. It takes the
+// already-resolved remaining budget and attempt_reserve so the callers that
+// also log those values resolve them only once (see bug about repeated
+// re-resolution on the hot retry path).
+//
+// While another attempt could still follow (lastAttempt=false) the cascade
+// must keep attempt_reserve of budget back for it, so it stops when
+// remaining <= reserve. On the last allowed attempt there is no future attempt
+// whose budget must be protected -- attemptPeekBudget likewise skips the
+// reserve then -- so it only stops when the budget is genuinely gone
+// (remaining <= 0). A reserve <= 0 reserves nothing (an inherited opt-out).
+func commitStopAt(remaining, reserve time.Duration, lastAttempt bool) bool {
+	if lastAttempt {
+		return remaining <= 0
+	}
+	return remaining <= reserve
+}
+
+// commitCascadeExhausted reports whether the commit_deadline leaves no room to
+// start another attempt. It resolves the current credential's budget and
+// reserve and applies commitStopAt, so the proxy-like dispatch loop, the
+// simulated non-stream retry loop and the post-peek reclassification all use
+// the exact same exhaustion definition as the main retry loop (previously those
+// paths only checked remaining <= 0 and silently ignored attempt_reserve).
+// active is false when no commit_deadline is configured for this model/cred.
+func (p *Proxy) commitCascadeExhausted(start time.Time, cred *config.CredentialConfig, modelID string, lastAttempt bool) (exhausted, active bool) {
+	remaining, active := p.commitBudgetRemaining(start, cred, modelID)
+	if !active {
+		return false, false
+	}
+	var reserve time.Duration
+	if !lastAttempt {
+		reserve = p.effectiveAttemptReserve(cred, modelID)
+	}
+	return commitStopAt(remaining, reserve, lastAttempt), true
+}
+
+// commitBudgetRemaining reports how much of the model's commit_deadline budget
+// is left, measured from the moment the client's request arrived (start), not
+// from the current attempt's send -- the whole point of commit_deadline is to
+// bound the sum over every retry attempt, so pre-send time on earlier attempts
+// must count against it. active is false when no commit_deadline is configured
+// for this model/credential (the feature is off). A negative remaining means
+// the budget is already exhausted.
+func (p *Proxy) commitBudgetRemaining(start time.Time, cred *config.CredentialConfig, modelID string) (remaining time.Duration, active bool) {
+	deadline := p.effectiveCommitDeadline(cred, modelID)
+	if deadline <= 0 {
+		return 0, false
+	}
+	return deadline - time.Since(start), true
+}
+
+// attemptPeekBudget computes the first-token peek budget for one streaming
+// attempt under the model's commit_deadline. It never lets the attempt run past
+// the commit deadline: with T the commit budget, e the time already spent and r
+// the attempt_reserve, the attempt is capped at T-e-r while another attempt
+// could still follow (so a miss leaves r for it), or T-e on the last attempt.
+// A configured first_token_timeout still applies when it is smaller. ok is
+// false only when the budget is genuinely exhausted (T-e <= 0), in which case
+// the caller must stop rather than send another attempt.
+//
+// The reserve is a *lower bound on what must remain to start another attempt*,
+// never a reason to abort an attempt that can still run: subtracting it is
+// clamped so it can never drive the budget to zero or negative (a reserve >=
+// the commit budget, possible when the two are configured at different levels,
+// used to abort a healthy first attempt solely from reserve arithmetic). A
+// negative reserve (an explicit opt-out inherited from a higher level) reserves
+// nothing.
+//
+// When no commit_deadline is configured the caller's per-attempt
+// first_token_timeout is returned unchanged.
+func (p *Proxy) attemptPeekBudget(start time.Time, cred *config.CredentialConfig, modelID string, firstTokenBudget time.Duration, lastAttempt bool) (budget time.Duration, ok bool) {
+	remaining, active := p.commitBudgetRemaining(start, cred, modelID)
+	if !active {
+		return firstTokenBudget, true
+	}
+	if remaining <= 0 {
+		return 0, false
+	}
+	peekCap := remaining
+	if !lastAttempt {
+		if reserve := p.effectiveAttemptReserve(cred, modelID); reserve > 0 && reserve < remaining {
+			peekCap = remaining - reserve
+		}
+	}
+	if firstTokenBudget > 0 && firstTokenBudget < peekCap {
+		return firstTokenBudget, true
+	}
+	return peekCap, true
 }
 
 // effectiveAttemptTimeoutBan resolves how long the credential is banned for a
@@ -2219,6 +2377,20 @@ func (p *Proxy) sendToCredential(
 	// normal time-to-first-token between credentials is common here, so one
 	// value is never safe for all of them at once).
 	sendClient, responseHeaderTimeoutEnabled := p.attemptClient(cred, modelID, useFastHeaderClient)
+	// A buffered (non-streaming) client sees nothing until its whole response
+	// has been read, so the model's commit_deadline bounds this attempt end to
+	// end: the absolute deadline is start+commit_deadline, measured from
+	// request arrival so every earlier attempt counts against it. A streaming
+	// client is bounded to its first token by attemptPeekBudget instead and
+	// must NOT be cut after commit, so it gets no context deadline here.
+	var commitCancel context.CancelFunc
+	if !streaming && !isEmbeddings && !logCtx.IsImageGeneration && !isImageEdit {
+		if deadline, ok := p.commitDeadlineInstant(start, cred, modelID); ok {
+			ctx, cancel := context.WithDeadline(proxyReq.Context(), deadline)
+			proxyReq = proxyReq.WithContext(ctx)
+			commitCancel = cancel
+		}
+	}
 	if fanOut := embeddingFanOutBodies(conv); len(fanOut) > 1 {
 		// Vertex AI embedContent takes one content per call: one call per
 		// input, each within cred's rate limits, answered as a single
@@ -2236,6 +2408,9 @@ func (p *Proxy) sendToCredential(
 		resp, doErr = sendClient.Do(proxyReq) //nolint:gosec,bodyclose // G704: same targetURL as the request built above, host isn't attacker-controlled; resp.Body is closed by sendToCredential's caller (closeBody), once returned here via credentialSendOutcome
 	}
 	if doErr != nil {
+		if commitCancel != nil {
+			commitCancel()
+		}
 		if isClientCanceledTransportError(r, doErr) {
 			// The client is already gone -- trying another credential
 			// would just fail the same way against a dead context, and
@@ -2342,6 +2517,12 @@ func (p *Proxy) sendToCredential(
 		// metrics are recorded exactly once at the final outcome below.
 		p.metrics.RecordCredentialAttemptError(cred.Name)
 		return credentialSendOutcome{}, false, false, true, RetryReasonNetErr, doErr
+	}
+	if commitCancel != nil {
+		// The attempt answered inside its commit budget: cancel the deadline
+		// once the body is closed, so an early finish does not leave the timer
+		// armed for the rest of the window.
+		resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: commitCancel}
 	}
 
 	return credentialSendOutcome{
@@ -2599,6 +2780,25 @@ dispatch:
 
 		for attempt := retryStart; attempt <= p.maxProviderRetries; attempt++ {
 			if attempt > retryStart {
+				// The commit_deadline bounds the whole cascade, including this
+				// proxy-like leg: once what is left cannot fit another attempt
+				// (respecting attempt_reserve, exactly like the main loop), stop
+				// rather than start a doomed one. A proxy-like attempt cannot be
+				// capped mid-flight (it may itself stream), so the only safe
+				// enforcement here is to decline to start another.
+				lastAttempt := attempt >= p.maxProviderRetries
+				if exhausted, active := p.commitCascadeExhausted(start, cred, modelID, lastAttempt); active && exhausted {
+					shouldRetry = false
+					budget := p.effectiveCommitDeadline(cred, modelID)
+					lastProxyErr = fmt.Errorf("commit_deadline %s exhausted before another proxy attempt: %w",
+						budget, context.DeadlineExceeded)
+					p.metrics.RecordLatencyDeadlineMiss(cred.Name, modelID, "commit")
+					p.logger.WarnContext(r.Context(), "Commit deadline exhausted before another proxy attempt, stopping cascade",
+						"credential", cred.Name, "model", modelID,
+						"commit_deadline", budget,
+						"attempt", attempt+1, "request_id", logCtx.RequestID)
+					break
+				}
 				nextCred, nextReq, ok, _, prepFault := p.nextCrossTypeRetryCredential(r, prepared, logCtx, cred, triedCreds, attemptedCreds, attempt, true)
 				if prepFault != nil {
 					// The request itself is at fault: no other credential can
@@ -2689,7 +2889,7 @@ dispatch:
 			p.logger.InfoContext(r.Context(), "All retry credentials exhausted, attempting fallback proxy",
 				"credential", cred.Name, "model", modelID,
 				"last_status", fallbackStatus, "reason", retryReason)
-			success, fallbackReason := p.TryFallbackProxy(w, r, modelID, cred.Name, fallbackStatus, retryReason, proxyBody, start, logCtx)
+			success, fallbackReason := p.TryFallbackProxy(w, r, modelID, cred.Name, cred, fallbackStatus, retryReason, proxyBody, start, logCtx)
 			if success {
 				return
 			}
@@ -3077,6 +3277,12 @@ dispatch:
 
 	// Track embeddings requests (once, before retry loop)
 	isEmbeddings := strings.Contains(r.URL.Path, "/embeddings")
+	// commitDeadlineApplies: the commit_deadline bounds the client-visible time
+	// to the commit point -- the first generated token for a stream, or the
+	// complete buffered response for a plain stream:false request. It does not
+	// apply to embeddings or image requests, whose latency is not a chat TTFT
+	// and whose generation can legitimately take far longer.
+	commitDeadlineApplies := !isEmbeddings && !logCtx.IsImageGeneration && !isImageEdit
 
 	var (
 		resp            *http.Response
@@ -3089,6 +3295,11 @@ dispatch:
 		shouldRetry     bool
 		retryReason     RetryReason
 		transportErr    error
+		// commitDeadlineExceeded records that the model's commit_deadline ran
+		// out before any credential produced a first token. The miss is
+		// reported as the timeout it is (408), never as a fabricated empty
+		// success.
+		commitDeadlineExceeded bool
 		// rateLimitExhausted: the credential cascade ran out because every
 		// candidate was rate-limited (RPM/TPM saturated), not because there
 		// was no candidate. It only matters when no response was obtained at
@@ -3140,6 +3351,41 @@ dispatch:
 
 	for attempt := retryStart; attempt <= p.maxProviderRetries; attempt++ {
 		if attempt > retryStart {
+			// The commit_deadline bounds the whole cascade, not one attempt:
+			// once what is left of it can no longer fit another attempt (less
+			// than attempt_reserve), stop retrying and report the miss rather
+			// than spending the last of the budget on a doomed attempt. On the
+			// last allowed attempt there is no future attempt to protect, so
+			// the reserve is not held back and a still-positive budget is used
+			// (matching attemptPeekBudget's lastAttempt handling) -- the router
+			// must not give up on a request it is itself willing to let run.
+			if commitDeadlineApplies {
+				if budget := p.effectiveCommitDeadline(cred, modelID); budget > 0 {
+					remaining := budget - time.Since(start)
+					lastAttempt := attempt >= p.maxProviderRetries
+					reserve := time.Duration(0)
+					if !lastAttempt {
+						reserve = p.effectiveAttemptReserve(cred, modelID)
+					}
+					if commitStopAt(remaining, reserve, lastAttempt) {
+						commitDeadlineExceeded = true
+						shouldRetry = false
+						if closeBody != nil {
+							closeBody()
+							closeBody = nil
+						}
+						transportErr = fmt.Errorf("commit_deadline %s exceeded before another attempt: %w",
+							budget, context.DeadlineExceeded)
+						p.metrics.RecordLatencyDeadlineMiss(cred.Name, modelID, "commit")
+						p.logger.WarnContext(r.Context(), "Commit deadline exhausted before another attempt, stopping cascade",
+							"credential", cred.Name, "model", modelID,
+							"commit_deadline", budget,
+							"remaining", remaining, "attempt_reserve", reserve,
+							"attempt", attempt+1, "request_id", logCtx.RequestID)
+						break
+					}
+				}
+			}
 			// Check for next credential BEFORE resetting resp/responseBody.
 			// If no credential is available, break while preserving the last HTTP response
 			// (e.g. a 429 from the provider) so the caller returns it instead of 502.
@@ -3296,19 +3542,45 @@ dispatch:
 			if p.requestTimeout > 0 && firstTokenBudget > p.requestTimeout {
 				firstTokenBudget = p.requestTimeout
 			}
+			// Cap this attempt at what is left of the model's commit_deadline,
+			// which is measured from request arrival (start) and therefore
+			// counts pre-send time and every earlier attempt. budgetOK=false
+			// means the budget is already exhausted: do not wait on this
+			// attempt at all, stop the cascade and degrade.
+			peekBudget, budgetOK := firstTokenBudget, true
+			if commitDeadlineApplies {
+				peekBudget, budgetOK = p.attemptPeekBudget(start, cred, modelID, firstTokenBudget, attempt >= p.maxProviderRetries)
+			}
+			if !budgetOK {
+				closeBody()
+				closeBody = nil
+				resp = nil
+				isStreamingResp = false
+				commitDeadlineExceeded = true
+				shouldRetry = false
+				budget := p.effectiveCommitDeadline(cred, modelID)
+				transportErr = fmt.Errorf("commit_deadline %s exhausted before the first token: %w",
+					budget, context.DeadlineExceeded)
+				p.metrics.RecordLatencyDeadlineMiss(cred.Name, modelID, "commit")
+				p.logger.WarnContext(r.Context(), "Commit deadline exhausted before the first token, stopping cascade",
+					"credential", cred.Name, "model", modelID,
+					"commit_deadline", budget,
+					"attempt", attempt+1, "request_id", logCtx.RequestID)
+				break
+			}
 			var payload string
 			firstTokenTimedOut := false
-			if firstTokenBudget > 0 {
+			if peekBudget > 0 {
 				// The timer closes the body through the same once-guarded
 				// closer the rest of this attempt uses, so a budget miss does
 				// not close it a second time here.
 				currentCloseBody := closeBody
 				var firstTokenCapHit bool
-				payload, firstTokenTimedOut, firstTokenCapHit = peekStreamFirstToken(resp, firstTokenBudget, currentCloseBody)
+				payload, firstTokenTimedOut, firstTokenCapHit = peekStreamFirstToken(resp, peekBudget, currentCloseBody)
 				if firstTokenCapHit {
 					p.logger.WarnContext(r.Context(), "First-token peek reached its buffer cap, forwarding without the rest of the budget",
 						"credential", cred.Name, "model", modelID,
-						"first_token_timeout", firstTokenBudget,
+						"first_token_timeout", peekBudget,
 						"buffer_limit", streamFirstTokenBufferLimit,
 						"attempt", attempt+1, "request_id", logCtx.RequestID)
 				}
@@ -3320,11 +3592,11 @@ dispatch:
 			}
 			if firstTokenTimedOut {
 				// No generated token arrived within the budget. Nothing reached
-				// the client (the peek holds the stream), so this is retried on
-				// the next credential and banned for this model exactly like a
-				// response_header_timeout miss. resp is cleared so a cascade
-				// that runs out reports the transport-timeout outcome instead
-				// of trying to read the closed body.
+				// the client (the peek holds the stream), so this is normally
+				// retried on the next credential and banned for this model
+				// exactly like a response_header_timeout miss. resp is cleared
+				// so a cascade that runs out reports the transport-timeout
+				// outcome instead of trying to read the closed body.
 				closeBody()
 				closeBody = nil
 				resp = nil
@@ -3332,22 +3604,62 @@ dispatch:
 				transportErr = fmt.Errorf("upstream first token exceeded first_token_timeout %s: %w", firstTokenBudget, context.DeadlineExceeded)
 				shouldRetry = true
 				retryReason = RetryReasonNetErr
-				timeoutStatus := http.StatusRequestTimeout
-				p.metrics.RecordCredentialAttemptError(cred.Name)
-				retryAfterSeconds := 0
-				if banDuration := p.effectiveAttemptTimeoutBan(cred, modelID); banDuration > 0 {
-					banSeconds := int((banDuration + time.Second - 1) / time.Second)
-					if !p.banDecisionsExternal {
-						p.balancer.BanUntil(cred.Name, modelID, timeoutStatus,
-							time.Now().Add(time.Duration(banSeconds)*time.Second), attemptTimeoutReason)
+				// Resolve the commit budget once; it used to be re-derived in
+				// the reclassification below and again in the log line.
+				commitBudget := p.effectiveCommitDeadline(cred, modelID)
+				// commitMiss: the peek was cut short by the router's own
+				// end-to-end commit_deadline, not by this credential being
+				// unusually slow. It applies the same reserve- and last-attempt-
+				// aware rule as the pre-attempt gate, so the same budget state
+				// is classified identically on both paths (the pre-gate used
+				// remaining <= reserve while this path used remaining <= 0).
+				commitMiss := false
+				if commitDeadlineApplies && commitBudget > 0 {
+					remaining := commitBudget - time.Since(start)
+					lastAttempt := attempt >= p.maxProviderRetries
+					reserve := time.Duration(0)
+					if !lastAttempt {
+						reserve = p.effectiveAttemptReserve(cred, modelID)
 					}
-					retryAfterSeconds = banSeconds
+					if commitStopAt(remaining, reserve, lastAttempt) {
+						commitDeadlineExceeded = true
+						commitMiss = true
+						// On the last attempt there is no next iteration whose
+						// pre-attempt check would record the miss, so record
+						// it here; otherwise that check counts it exactly once.
+						if lastAttempt {
+							p.metrics.RecordLatencyDeadlineMiss(cred.Name, modelID, "commit")
+						}
+					}
 				}
-				p.recordBanSignal(cred, modelID, timeoutStatus, nil)
-				p.reportHealth(string(cred.Type), cred.Name, modelID, timeoutStatus, retryAfterSeconds, nil, attemptTimeoutReason)
+				// A commit-deadline miss is the router's shared budget running
+				// out on this credential's turn -- possibly after earlier,
+				// unrelated credentials already consumed it -- not evidence
+				// that THIS credential is slow. Banning or health-penalizing it
+				// would degrade a healthy credential for a cross-credential
+				// budget problem, so those signals are recorded only for a
+				// genuine per-credential first-token timeout.
+				if !commitMiss {
+					timeoutStatus := http.StatusRequestTimeout
+					p.metrics.RecordCredentialAttemptError(cred.Name)
+					retryAfterSeconds := 0
+					if banDuration := p.effectiveAttemptTimeoutBan(cred, modelID); banDuration > 0 {
+						banSeconds := int((banDuration + time.Second - 1) / time.Second)
+						if !p.banDecisionsExternal {
+							p.balancer.BanUntil(cred.Name, modelID, timeoutStatus,
+								time.Now().Add(time.Duration(banSeconds)*time.Second), attemptTimeoutReason)
+						}
+						retryAfterSeconds = banSeconds
+					}
+					p.recordBanSignal(cred, modelID, timeoutStatus, nil)
+					p.reportHealth(string(cred.Type), cred.Name, modelID, timeoutStatus, retryAfterSeconds, nil, attemptTimeoutReason)
+				}
 				p.logger.WarnContext(r.Context(), "Upstream first token exceeded budget, will retry",
 					"credential", cred.Name, "model", modelID,
 					"first_token_timeout", firstTokenBudget,
+					"peek_budget", peekBudget,
+					"commit_deadline", commitBudget,
+					"commit_miss", commitMiss,
 					"attempt", attempt+1, "max_attempts", p.maxProviderRetries+1,
 					"request_id", logCtx.RequestID)
 				continue
@@ -3492,8 +3804,12 @@ dispatch:
 		p.logger.WarnContext(r.Context(), "Provider returned retryable error, will retry", retryLogArgs...)
 	}
 
-	// After retry loop: try proxy fallback as last resort
-	if shouldRetry && !isStreamingResp {
+	// After retry loop: try proxy fallback as last resort -- unless the
+	// model's commit_deadline already ran out, in which case a further
+	// upstream call (with no budget left to bound it) would only push the
+	// answer further past the deadline. The miss is reported as a timeout
+	// below instead.
+	if shouldRetry && !isStreamingResp && !commitDeadlineExceeded {
 		fallbackStatus := 0
 		if resp == nil && priorRetryResp != nil {
 			fallbackStatus = priorRetryResp.StatusCode
@@ -3513,7 +3829,7 @@ dispatch:
 			"credential", cred.Name, "model", modelID,
 			"last_status", fallbackStatus, "reason", retryReason)
 		fallbackReq := requestWithPath(r, prepared.proxyPath)
-		success, fallbackReason := p.TryFallbackProxy(w, fallbackReq, modelID, cred.Name, fallbackStatus, retryReason, proxyBody, start, logCtx)
+		success, fallbackReason := p.TryFallbackProxy(w, fallbackReq, modelID, cred.Name, cred, fallbackStatus, retryReason, proxyBody, start, logCtx)
 		if success {
 			if closeBody != nil {
 				closeBody()

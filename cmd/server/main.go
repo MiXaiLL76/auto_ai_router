@@ -357,6 +357,8 @@ func main() {
 		IdleConnTimeout:              cfg.Server.IdleConnTimeout,
 		ResponseHeaderTimeout:        cfg.Server.ResponseHeaderTimeout,
 		FirstTokenTimeout:            cfg.Server.FirstTokenTimeout,
+		CommitDeadline:               cfg.Server.CommitDeadline,
+		AttemptReserve:               cfg.Server.AttemptReserve,
 		HTTP2IdlePingTimeout:         cfg.Server.HTTP2IdlePingTimeout,
 		HTTP2PingTimeout:             cfg.Server.HTTP2PingTimeout,
 		MaxConnectionLifetime:        cfg.Server.MaxConnectionLifetime,

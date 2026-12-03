@@ -183,6 +183,8 @@ Common fields for all credentials:
 | `response_header_timeout` | duration | Optional cap on waiting for this provider's response headers on one streaming attempt ([details](#response-header-timeout)); fractional values such as `2.5s` are accepted; must not exceed `request_timeout`                        |
 | `attempt_timeout_ban`     | duration | Optional ban duration after a `response_header_timeout` miss (default `30s`; `-1s` disables the **local** ban -- with external ban decisions the health worker still decides on its own rules) ([details](#response-header-timeout)) |
 | `first_token_timeout`     | duration | Optional cap on time-to-first-token for streaming attempts ([details](#first-token-timeout)); `0` inherits, `-1s` opts out, must not exceed `request_timeout`                                                                        |
+| `commit_deadline`         | duration | Optional end-to-end budget from request arrival to the commit point, summed across every attempt ([details](#latency-deadline-commit)); `0` inherits, `-1s` opts out, must not exceed `request_timeout`                              |
+| `attempt_reserve`         | duration | Optional minimum `commit_deadline` that must remain before another retry attempt is started ([details](#latency-deadline-commit)); only meaningful with `commit_deadline`                                                            |
 | `rpm`                     | int      | Requests per minute limit (-1 = unlimited); a Vertex AI embeddings request counts each of its upstream calls                                                                                                                         |
 | `tpm`                     | int      | Tokens per minute limit (-1 = unlimited)                                                                                                                                                                                             |
 | `is_fallback`             | bool     | Use as fallback when primary credentials are exhausted                                                                                                                                                                               |
@@ -465,6 +467,65 @@ models:
     rpm: 120
     first_token_timeout: -1s        # this model gets no first-token budget
 ```
+
+### Latency deadline (commit)
+
+`first_token_timeout` is a **per-attempt** budget: every retry gets a fresh
+one, so a request that cascades over several slow credentials can still take
+`attempts × budget`. The latency deadline adds an **end-to-end** SLA per model,
+measured from the moment the request arrives:
+
+| Field             | Window                         | What it bounds                                                                       |
+| ----------------- | ------------------------------ | ------------------------------------------------------------------------------------ |
+| `commit_deadline` | request arrival → commit point | Total time the client waits for the answer to commit, **summed over every attempt**. |
+| `attempt_reserve` | —                              | Minimum `commit_deadline` left before another attempt is started.                    |
+
+The commit point is the first generated token for a streamed answer. For a
+plain `stream: false` request the client sees nothing until the whole buffered
+response is read, so the same budget bounds that attempt end to end.
+
+The commit budget is measured from request arrival (the moment the proxy
+receives the request), not from the attempt's send, so pre-send time and every
+earlier attempt count against it. This is what makes it an end-to-end bound
+rather than another per-attempt timeout.
+
+**Cascade stop.** With `commit_deadline: T` and `attempt_reserve: R`, an
+attempt is capped at `T − elapsed − R` while another attempt could follow, so a
+miss leaves `R` for it; the last attempt is capped at `T − elapsed`. When less
+than `R` remains, the router stops retrying instead of spending the last of the
+budget on a doomed attempt. The reserve is never a reason to abort a first
+attempt that can still run: subtracting it is clamped so it cannot drive the
+budget to zero. `attempt_reserve` without an effective `commit_deadline` is a
+no-op, and when both are set at the same level `attempt_reserve` must be
+strictly below `commit_deadline`.
+
+**On a miss** the request is reported as the timeout it is (`408` for a
+direct provider, `502`/`504` for a proxy-like chain). The router never
+fabricates an empty success: an SLA-bound client that asked for a deadline sees
+an honest error when no credential could answer in time.
+
+**Chain and parsing.** Both fields follow the same three-level chain as the
+other timeout fields (`models[]` → `credentials[]` → `server`). Durations accept
+a Go duration (`1.2s`) or bare seconds (`1.2`). `0`/omitted inherits; `-1s` is
+an explicit opt-out; any other negative value is rejected. A positive
+`commit_deadline` must not exceed `request_timeout`.
+
+```yaml
+server:
+  commit_deadline: 3s       # fleet default
+  attempt_reserve: 1s
+
+models:
+  - name: deepseek-flash
+    credential: alibaba-dashscope
+    rpm: 120
+    commit_deadline: 1.2s   # tighter SLA for this model, wall-clock from arrival
+    attempt_reserve: 0.4s
+```
+
+`commit_deadline` applies to chat completions (streamed or buffered). It is
+not applied to embeddings or image requests, whose latency is not a chat
+time-to-first-token and whose generation can legitimately take far longer.
 
 ### Scoped credential visibility
 

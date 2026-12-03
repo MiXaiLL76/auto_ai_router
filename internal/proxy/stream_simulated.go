@@ -19,6 +19,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -357,6 +358,32 @@ func (p *Proxy) handleSimulatedNonStream(
 		lastOutcome := resetSimulatedAttemptState(logCtx)
 
 		if attempt > 0 {
+			// The commit_deadline bounds the whole cascade, including this
+			// simulated non-stream retry loop: once what is left cannot fit
+			// another attempt, stop and report the timeout instead of starting
+			// a doomed one. Each attempt's own read is already bounded by the
+			// absolute deadline sendToCredential puts on a buffered request.
+			lastAttempt := attempt >= p.maxProviderRetries
+			if exhausted, active := p.commitCascadeExhausted(start, cred, modelID, lastAttempt); active && exhausted {
+				budget := p.effectiveCommitDeadline(cred, modelID)
+				p.metrics.RecordLatencyDeadlineMiss(cred.Name, modelID, "commit")
+				label := streamingProviderLabel(cred, prepared.convertedMessages)
+				if prepared.nativeResponses {
+					label = "native_responses"
+				} else if prepared.passthroughResponses {
+					label = "openai"
+				}
+				p.logger.WarnContext(r.Context(), "Commit deadline exhausted before another simulated non-stream attempt, stopping cascade",
+					"credential", cred.Name, "model", modelID,
+					"commit_deadline", budget,
+					"attempt", attempt+1, "request_id", logCtx.RequestID)
+				result = simulatedNonStreamAttemptResult{
+					streamErr:        fmt.Errorf("commit_deadline %s exceeded: %w", budget, context.DeadlineExceeded),
+					transportFailure: true,
+					providerLabel:    label,
+				}
+				break
+			}
 			nextCred, nextReq, ready, rateLimited, prepFault := p.nextRetryCredential(
 				r, logCtx, modelID, cred, prepared, streaming, attempt, triedCreds, attemptedCreds,
 			)

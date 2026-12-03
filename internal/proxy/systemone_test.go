@@ -324,7 +324,7 @@ func TestSystemOne_ProxyFallbackWithoutUsageBillsEstimate(t *testing.T) {
 	logCtx := &RequestLogContext{RequestID: "so-fallback", IsSystemOne: true, Scope: scope.PublicContext(), Logged: true}
 	w := httptest.NewRecorder()
 
-	success, reason := prx.TryFallbackProxy(w, systemOneRequest("/v1/systemone", systemOneTestBody), "typesafe/jev-1.14", "primary",
+	success, reason := prx.TryFallbackProxy(w, systemOneRequest("/v1/systemone", systemOneTestBody), "typesafe/jev-1.14", "primary", nil,
 		http.StatusServiceUnavailable, RetryReasonServerErr, []byte(systemOneTestBody), time.Now().UTC(), logCtx)
 
 	require.True(t, success, reason)

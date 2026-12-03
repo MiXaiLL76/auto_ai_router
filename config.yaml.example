@@ -5,6 +5,8 @@ server:
   response_compatibility: native  # native | litellm; use litellm while migrating clients from LiteLLM Proxy
   request_timeout: 60s  # Request timeout (default: 60s)
   # first_token_timeout: 5s  # Optional fleet default: max time for a streaming attempt to produce its first generated token (time-to-first-token) before the attempt is abandoned and retried on the next credential. Catches a provider that sends headers fast and then stalls, which response_header_timeout cannot see. Unset/0 = off; -1s = explicit opt-out; response_header_timeout + first_token_timeout must fit within request_timeout. A credential or model entry can override it. See docs/getting-started/configuration.md#first-token-timeout
+  # commit_deadline: 3s  # Optional fleet default: end-to-end budget from request arrival to the commit point (first generated token for a stream, complete buffered response for stream:false), summed across every retry attempt (unlike the per-attempt first_token_timeout). Stops the cascade when the budget cannot fit another attempt; a miss is reported as a timeout, never a fabricated empty success. Unset/0 = off; -1s = opt-out. See docs/getting-started/configuration.md#latency-deadline-commit
+  # attempt_reserve: 1s  # Optional fleet default: minimum commit budget that must remain before another retry attempt is started. Only meaningful with commit_deadline, and must stay below it.
   write_timeout: 60s  # HTTP server write timeout (default: 60s)
   idle_timeout: 2m  # HTTP server idle timeout (default: 2*write_timeout)
   shutdown_delay: 5s  # After SIGTERM, keep serving while not ready so the load balancer stops sending requests (default: 5s)
@@ -178,6 +180,11 @@ credentials:
                                # -1s opts this credential out; response_header_timeout + this value must
                                # fit within request_timeout. A model entry can override it. See
                                # docs/getting-started/configuration.md#first-token-timeout
+    # commit_deadline: 3s  # Optional: end-to-end budget from request arrival to the commit point,
+                           # summed across every retry attempt. Stops the cascade when the remaining
+                           # budget cannot fit another attempt; a miss is reported as a timeout.
+                           # A model entry can override it.
+    # attempt_reserve: 1s  # Optional: minimum commit budget that must remain before another attempt.
 
   - name: "vertex_ai"
     type: "vertex-ai"
@@ -238,6 +245,9 @@ models:
                                      # credential/server value. Unset/0 inherits; -1s opts this model out;
                                      # response_header_timeout + this value must fit within request_timeout.
                                      # Fractional values (5 or 5s) work.
+    # commit_deadline: 2.5s          # Optional: per-model end-to-end commit budget (wins over the
+                                     # credential/server value). Unset/0 inherits; -1s opts out.
+    # attempt_reserve: 0.8s          # Optional: per-model reserve before another retry attempt.
   - name: "gemini-2.5-pro"
     credential: vertex_ai
     rpm: 100

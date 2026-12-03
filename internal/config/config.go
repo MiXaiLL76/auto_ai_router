@@ -211,6 +211,32 @@ type ModelRPMConfig struct {
 	// bare number of seconds ("5").
 	FirstTokenTimeout time.Duration `yaml:"first_token_timeout,omitempty"`
 
+	// CommitDeadline bounds the wall-clock time from request arrival to the
+	// first generated token, summed across every retry attempt -- unlike
+	// FirstTokenTimeout, which is a per-attempt budget and therefore does not
+	// bound a request that cascades over several slow credentials. It is the
+	// commitment half of this model's latency SLA: a request cannot reach its
+	// first token later than this no matter how many attempts it took, so the
+	// client-visible ttft is bounded end to end. Unset (0) disables the whole
+	// mechanism for this model (the server default may still apply); a
+	// positive value must be <= request_timeout. A miss is retried on the next
+	// credential and banned like an attempt_timeout, but only while the budget
+	// can still fit another attempt: see AttemptReserve. When the budget is
+	// exhausted and every attempt still stalled, the request is reported as a
+	// timeout -- the router never fabricates an empty success. Accepts a Go
+	// duration ("1.2s") or bare seconds ("1.2").
+	CommitDeadline time.Duration `yaml:"commit_deadline,omitempty"`
+
+	// AttemptReserve is the minimum budget that must remain before another
+	// retry attempt is started. It keeps a miss from burning the last of the
+	// commit budget on an attempt that is already guaranteed to answer past
+	// the deadline. With CommitDeadline T and elapsed e, a retry starts only
+	// while T-e >= AttemptReserve; the attempt itself is then capped at
+	// T-e-AttemptReserve (never below a 1ms floor). Unset (0) reserves nothing
+	// and every retry is capped at the bare remaining budget. Only meaningful
+	// together with CommitDeadline. Accepts a duration ("2s") or seconds.
+	AttemptReserve time.Duration `yaml:"attempt_reserve,omitempty"`
+
 	// PassthroughResponses controls whether Responses API requests for this model
 	// are forwarded as-is to the provider's native /v1/responses endpoint instead
 	// of being converted to Chat Completions format.
@@ -282,6 +308,8 @@ func (m *ModelRPMConfig) UnmarshalYAML(value *yaml.Node) error {
 		ResponseHeaderTimeout string              `yaml:"response_header_timeout,omitempty"`
 		AttemptTimeoutBan     string              `yaml:"attempt_timeout_ban,omitempty"`
 		FirstTokenTimeout     string              `yaml:"first_token_timeout,omitempty"`
+		CommitDeadline        string              `yaml:"commit_deadline,omitempty"`
+		AttemptReserve        string              `yaml:"attempt_reserve,omitempty"`
 		PassthroughResponses  string              `yaml:"passthrough_responses,omitempty"`
 		WebSocketResponses    string              `yaml:"websocket_responses,omitempty"`
 		PassthroughMessages   string              `yaml:"passthrough_messages,omitempty"`
@@ -328,6 +356,12 @@ func (m *ModelRPMConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if m.FirstTokenTimeout, err = parseField(temp.FirstTokenTimeout, 0, parseDurationOrSeconds, "first_token_timeout for model '"+m.Name+"'"); err != nil {
+		return err
+	}
+	if m.CommitDeadline, err = parseField(temp.CommitDeadline, 0, parseDurationOrSeconds, "commit_deadline for model '"+m.Name+"'"); err != nil {
+		return err
+	}
+	if m.AttemptReserve, err = parseField(temp.AttemptReserve, 0, parseDurationOrSeconds, "attempt_reserve for model '"+m.Name+"'"); err != nil {
 		return err
 	}
 
@@ -952,6 +986,8 @@ type ServerConfig struct {
 	IdleConnTimeout            time.Duration         `yaml:"idle_conn_timeout"`
 	ResponseHeaderTimeout      time.Duration         `yaml:"response_header_timeout"`           // Max time to wait for a provider's response headers on one upstream attempt, not counting body/stream read. Only enforced for attempts actually sent upstream with "stream": true (see Proxy.streamingClient) — a credential that misses this is retried with the next one and, when external ban decisions aren't wired, banned for this model for 30s. Opt-in: unset (default 0) falls back to request_timeout, i.e. no behavior change — a short value (e.g. 4s) is only safe to pick with enough fallback credentials per model that one false-positive retry doesn't surface as an error. DurationOptOut (-1s) is the same as unset but explicit; any other negative value is rejected at startup, as is a positive value above request_timeout (it could never fire). Accepts a Go duration ("2.5s") or a bare number of seconds ("2.5").
 	FirstTokenTimeout          time.Duration         `yaml:"first_token_timeout"`               // Max time for a streaming attempt to produce its first generated token (time-to-first-token), not counting response headers or the rest of the stream. Unlike response_header_timeout this catches a provider that answers quickly and then stalls before the first token. Opt-in: unset (default 0) disables it; DurationOptOut (-1s) is the same as unset but explicit; any other negative value is rejected at startup, as is a positive value above request_timeout (it could never fire) or one whose sum with response_header_timeout exceeds request_timeout (both run sequentially in one attempt). A credential that misses it is retried with the next one and, when external ban decisions aren't wired, banned for this model for 30s. Per-credential and per-model overrides share the model -> credential -> server chain. Not enforced on Bedrock credentials, the loop-gate restart path, or the native Responses WebSocket transport. Accepts a Go duration ("5s") or a bare number of seconds ("5").
+	CommitDeadline             time.Duration         `yaml:"commit_deadline"`                   // Fleet-wide default for a model's commit_deadline: the wall-clock budget from request arrival to the first generated token, summed across every retry attempt. Bounds client-visible TTFT end to end no matter how many attempts a request cascaded over, which first_token_timeout (a per-attempt budget) cannot. Opt-in: unset (default 0) disables it; DurationOptOut (-1s) is the same as unset but explicit; any other negative value is rejected at startup, as is a positive value above request_timeout (it could never fire). Per-model and per-credential overrides share the model -> credential -> server chain. On a miss the request is reported as a timeout (408), never as a fabricated empty success. Accepts a Go duration ("1.2s") or bare seconds ("1.2").
+	AttemptReserve             time.Duration         `yaml:"attempt_reserve"`                   // Fleet-wide default for a model's attempt_reserve: the minimum commit budget that must remain before another retry attempt is started, so a miss cannot burn the last of the budget on an attempt already destined to answer past the deadline. Unset (0) reserves nothing. Only meaningful with commit_deadline. Accepts a duration ("2s") or seconds.
 	HTTP2IdlePingTimeout       time.Duration         `yaml:"http2_idle_ping_timeout"`           // How long a provider HTTP/2 connection may go without any frame before a liveness PING is sent (default: 15s; a negative duration, e.g. -1s, disables the check — either this or http2_ping_timeout alone turns it off)
 	HTTP2PingTimeout           time.Duration         `yaml:"http2_ping_timeout"`                // How long to wait for a liveness PING to be acked before closing the connection (default: 10s; a negative duration, e.g. -1s, disables the check — same as http2_idle_ping_timeout, either field alone turns it off)
 	MaxConnectionLifetime      time.Duration         `yaml:"max_connection_lifetime"`           // How long a provider connection takes new requests; it closes once its last request ends (default: 0, reused for as long as requests come)
@@ -1077,6 +1113,8 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 		IdleConnTimeout            string                `yaml:"idle_conn_timeout"`
 		ResponseHeaderTimeout      string                `yaml:"response_header_timeout"`
 		FirstTokenTimeout          string                `yaml:"first_token_timeout"`
+		CommitDeadline             string                `yaml:"commit_deadline"`
+		AttemptReserve             string                `yaml:"attempt_reserve"`
 		HTTP2IdlePingTimeout       string                `yaml:"http2_idle_ping_timeout"`
 		HTTP2PingTimeout           string                `yaml:"http2_ping_timeout"`
 		MaxConnectionLifetime      string                `yaml:"max_connection_lifetime"`
@@ -1167,6 +1205,12 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if s.FirstTokenTimeout, err = parseField(temp.FirstTokenTimeout, 0, parseDurationOrSeconds, "first_token_timeout"); err != nil {
+		return err
+	}
+	if s.CommitDeadline, err = parseField(temp.CommitDeadline, 0, parseDurationOrSeconds, "commit_deadline"); err != nil {
+		return err
+	}
+	if s.AttemptReserve, err = parseField(temp.AttemptReserve, 0, parseDurationOrSeconds, "attempt_reserve"); err != nil {
 		return err
 	}
 	if s.HTTP2IdlePingTimeout, err = parseField(temp.HTTP2IdlePingTimeout, 15*time.Second, time.ParseDuration, "http2_idle_ping_timeout"); err != nil {
@@ -1345,7 +1389,23 @@ type CredentialConfig struct {
 	// restart path, or the native Responses WebSocket transport. A model entry
 	// can override it per model (see ModelRPMConfig.FirstTokenTimeout). Accepts
 	// a Go duration ("5s") or a bare number of seconds ("5").
-	FirstTokenTimeout       time.Duration     `yaml:"first_token_timeout,omitempty"`
+	FirstTokenTimeout time.Duration `yaml:"first_token_timeout,omitempty"`
+
+	// CommitDeadline overrides server.commit_deadline for this one credential:
+	// the wall-clock budget from request arrival to the first generated token,
+	// summed across every retry attempt (see ModelRPMConfig.CommitDeadline for
+	// the mechanism). Unset (0) inherits the server-level value; a positive
+	// value replaces it; DurationOptOut (-1s) opts this credential out even if
+	// the server-level default is later turned on fleet-wide. A model entry can
+	// override it per model. Accepts a Go duration ("1.2s") or bare seconds.
+	CommitDeadline time.Duration `yaml:"commit_deadline,omitempty"`
+
+	// AttemptReserve overrides server.attempt_reserve for this one credential:
+	// the minimum budget that must remain before another retry attempt starts
+	// (see ModelRPMConfig.AttemptReserve). Unset (0) inherits the server-level
+	// value; a model entry can override it per model.
+	AttemptReserve time.Duration `yaml:"attempt_reserve,omitempty"`
+
 	ReasoningOnly           bool              `yaml:"reasoning_only,omitempty"`
 	Scopes                  []string          `yaml:"scopes,omitempty"`
 	DeniedScopes            []string          `yaml:"denied_scopes,omitempty"`
@@ -1514,6 +1574,8 @@ func (c *CredentialConfig) UnmarshalYAML(value *yaml.Node) error {
 		ResponseHeaderTimeout string           `yaml:"response_header_timeout,omitempty"`
 		AttemptTimeoutBan     string           `yaml:"attempt_timeout_ban,omitempty"`
 		FirstTokenTimeout     string           `yaml:"first_token_timeout,omitempty"`
+		CommitDeadline        string           `yaml:"commit_deadline,omitempty"`
+		AttemptReserve        string           `yaml:"attempt_reserve,omitempty"`
 		Scopes                []string         `yaml:"scopes,omitempty"`
 		DeniedScopes          []string         `yaml:"denied_scopes,omitempty"`
 		ForbiddenScopes       []string         `yaml:"forbidden_scopes,omitempty"`
@@ -1591,6 +1653,12 @@ func (c *CredentialConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if c.FirstTokenTimeout, err = parseField(temp.FirstTokenTimeout, 0, parseDurationOrSeconds, "first_token_timeout for credential '"+c.Name+"'"); err != nil {
+		return err
+	}
+	if c.CommitDeadline, err = parseField(temp.CommitDeadline, 0, parseDurationOrSeconds, "commit_deadline for credential '"+c.Name+"'"); err != nil {
+		return err
+	}
+	if c.AttemptReserve, err = parseField(temp.AttemptReserve, 0, parseDurationOrSeconds, "attempt_reserve for credential '"+c.Name+"'"); err != nil {
 		return err
 	}
 	if c.SystemOne, err = parseField(temp.SystemOne, false, strconv.ParseBool, "system_one for credential '"+c.Name+"'"); err != nil {
