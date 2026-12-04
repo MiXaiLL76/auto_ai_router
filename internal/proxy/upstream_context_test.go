@@ -19,7 +19,7 @@ func TestUpstreamRequestContext_DrainDisabled(t *testing.T) {
 	defer cancelReq()
 	r := httptest.NewRequest(http.MethodGet, "/v1/chat/completions", nil).WithContext(reqCtx)
 
-	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r)
+	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r, nil, "")
 	defer cancelUpstream()
 
 	if upstreamCtx != reqCtx {
@@ -47,7 +47,7 @@ func TestUpstreamRequestContext_DrainEnabled_SurvivesClientAbort(t *testing.T) {
 	reqCtx = context.WithValue(reqCtx, testTraceKey{}, "trace-123")
 	r := httptest.NewRequest(http.MethodGet, "/v1/chat/completions", nil).WithContext(reqCtx)
 
-	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r)
+	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r, nil, "")
 	defer cancelUpstream()
 
 	if v, _ := upstreamCtx.Value(testTraceKey{}).(string); v != "trace-123" {
@@ -76,7 +76,7 @@ func TestUpstreamRequestContext_DrainEnabled_CancelFuncStopsImmediately(t *testi
 	p := NewTestProxyBuilder().WithDrainUpstreamOnAbort(true).Build()
 
 	r := httptest.NewRequest(http.MethodGet, "/v1/chat/completions", nil)
-	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r)
+	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r, nil, "")
 
 	cancelUpstream()
 

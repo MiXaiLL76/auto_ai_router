@@ -906,6 +906,7 @@ type Proxy struct {
 	stickyAutoCacheCtrl              bool                // Auto-inject Anthropic cache_control when session is active
 	stickyPromptHash                 bool                // Bind cache_control requests without a session marker by prompt prefix hash
 	drainUpstreamOnAbort             bool                // Keep reading upstream after client disconnect to get real usage chunk
+	drainTimeout                     time.Duration       // How long a drain may keep reading upstream after a client disconnect; resolved per model/credential, StreamDrainTimeout when unset
 	forceStreamForTTFT               bool                // Force stream:true upstream for non-streaming chat requests and reassemble the response back to non-stream JSON (TTFT on every request)
 	tiktokenEnabled                  bool                // Local tiktoken-based prompt/completion token fallback estimation
 	strictAllTeamModelsACL           bool
@@ -1179,6 +1180,59 @@ func (p *Proxy) effectiveFirstTokenTimeout(cred *config.CredentialConfig, modelI
 		modelValue = p.modelManager.GetFirstTokenTimeout(modelID, credentialName)
 	}
 	return resolveDurationOverride(modelValue, credentialValue, p.globalFirstTokenTimeout)
+}
+
+// effectiveDrainUpstreamOnAbort resolves whether this attempt should keep
+// reading the upstream response after the client disconnects. The chain is
+// model -> credential -> server default, the same shape as the timeout
+// overrides above; each level carries a Set flag because a bool has no "unset".
+// The server default covers every credential, which is why the narrower levels
+// exist: holding every aborted upstream open is only right for a provider that
+// keeps generating (and billing) after its client leaves.
+func (p *Proxy) effectiveDrainUpstreamOnAbort(cred *config.CredentialConfig, modelID string) bool {
+	credentialName := ""
+	var credentialValue bool
+	credentialSet := false
+	if cred != nil {
+		credentialName = cred.Name
+		credentialValue = cred.DrainUpstreamOnAbort
+		credentialSet = cred.DrainUpstreamOnAbortSet
+	}
+	if p.modelManager != nil && modelID != "" {
+		if modelValue, ok := p.modelManager.GetDrainUpstreamOnAbort(modelID, credentialName); ok {
+			return modelValue
+		}
+	}
+	if credentialSet {
+		return credentialValue
+	}
+	return p.drainUpstreamOnAbort
+}
+
+// effectiveDrainTimeout resolves how long a drain may keep reading the upstream
+// after the client disconnects, for a model served by cred. The chain is
+// model -> credential -> server default, the same shape as the other overrides;
+// a non-positive result at every level falls back to StreamDrainTimeout.
+//
+// The budget has to outlast the provider's generation tail, not the client's
+// patience: a client that aborts at 300s while the model needs 430s to finish
+// leaves 130s of generation to wait out, and the 60s default would give up
+// long before the usage chunk lands.
+func (p *Proxy) effectiveDrainTimeout(cred *config.CredentialConfig, modelID string) time.Duration {
+	var credentialValue time.Duration
+	credentialName := ""
+	if cred != nil {
+		credentialName = cred.Name
+		credentialValue = cred.DrainTimeout
+	}
+	var modelValue time.Duration
+	if p.modelManager != nil && modelID != "" {
+		modelValue = p.modelManager.GetDrainTimeout(modelID, credentialName)
+	}
+	if resolved := resolveDurationOverride(modelValue, credentialValue, p.drainTimeout); resolved > 0 {
+		return resolved
+	}
+	return StreamDrainTimeout
 }
 
 // effectiveCommitDeadline resolves the commit_deadline budget that applies to
@@ -1561,8 +1615,8 @@ func (b *cancelOnCloseBody) Close() error {
 // the pool. The detached call is still bounded — it gets canceled
 // StreamDrainTimeout after the client goes away, and always via the returned
 // cancel func once the request finishes normally.
-func (p *Proxy) upstreamRequestContext(r *http.Request) (context.Context, context.CancelFunc) {
-	if !p.drainUpstreamOnAbort {
+func (p *Proxy) upstreamRequestContext(r *http.Request, cred *config.CredentialConfig, modelID string) (context.Context, context.CancelFunc) {
+	if !p.effectiveDrainUpstreamOnAbort(cred, modelID) {
 		return r.Context(), func() {}
 	}
 
@@ -1570,7 +1624,7 @@ func (p *Proxy) upstreamRequestContext(r *http.Request) (context.Context, contex
 	go func() {
 		select {
 		case <-r.Context().Done():
-			timer := time.NewTimer(StreamDrainTimeout)
+			timer := time.NewTimer(p.effectiveDrainTimeout(cred, modelID))
 			defer timer.Stop()
 			select {
 			case <-timer.C:
@@ -1633,7 +1687,7 @@ func (p *Proxy) executeProxyRequest(
 	// non-streaming body read), but a streaming caller drains — and closes —
 	// the body well after this function returns, so canceling here would tear
 	// down the connection before a single chunk is read.
-	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r)
+	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r, cred, modelID)
 	cancelOwned := true
 	defer func() {
 		if cancelOwned {
@@ -2265,7 +2319,7 @@ func (p *Proxy) sendToCredential(
 		}
 	}
 
-	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r)
+	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r, cred, modelID)
 	defer cancelUpstream()
 	// Record only the tier, from the final outgoing body, on this attempt's span.
 	// Do not retain prompts or replace the ingress-only RequestBodyRaw snapshot.

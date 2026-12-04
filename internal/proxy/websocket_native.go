@@ -37,6 +37,39 @@ type nativeWSMessage struct {
 	body []byte
 	err  error
 }
+
+// drainOnAbort resolves drain_upstream_on_abort for the turn currently in
+// flight: a WebSocket session serves one credential and one model per turn, so
+// the per-model/per-credential override applies exactly as on the HTTP paths.
+func (s *nativeWSSession) drainOnAbort() bool {
+	turn := s.active
+	if turn == nil {
+		turn = s.pending
+	}
+	if turn == nil || turn.log == nil {
+		return false
+	}
+	return s.proxy.effectiveDrainUpstreamOnAbort(turn.log.Credential, turn.log.ModelID)
+}
+
+// drainTimeout resolves the drain budget for the turn currently in flight, by
+// the same model -> credential -> server chain as drainOnAbort.
+//
+// Known limitation: it consults only the active and pending turns. A retiring
+// turn (s.retiring) can be on a different model or credential, but it is
+// already finished from the client's point of view and never starts a new
+// drain, so the session-level timer it shares uses this turn's budget.
+func (s *nativeWSSession) drainTimeout() time.Duration {
+	turn := s.active
+	if turn == nil {
+		turn = s.pending
+	}
+	if turn == nil || turn.log == nil {
+		return s.proxy.effectiveDrainTimeout(nil, "")
+	}
+	return s.proxy.effectiveDrainTimeout(turn.log.Credential, turn.log.ModelID)
+}
+
 type nativeWSTurn struct {
 	log         *RequestLogContext
 	id          string
@@ -114,7 +147,7 @@ func (p *Proxy) handleNativeResponsesWebSocket(client *websocket.Conn, r *http.R
 		s.clientAborted = true
 		clientMessages = nil
 		if drainTimer == nil {
-			drainTimer = time.NewTimer(StreamDrainTimeout)
+			drainTimer = time.NewTimer(s.drainTimeout())
 			drainDone = drainTimer.C
 		}
 	}
@@ -127,7 +160,7 @@ func (p *Proxy) handleNativeResponsesWebSocket(client *websocket.Conn, r *http.R
 		case msg := <-clientMessages:
 			if msg.err != nil {
 				s.clientAborted = true
-				if p.drainUpstreamOnAbort && (s.active != nil || s.pending != nil || len(s.retiring) != 0) {
+				if s.drainOnAbort() && (s.active != nil || s.pending != nil || len(s.retiring) != 0) {
 					startDrain()
 					continue
 				}
@@ -145,7 +178,7 @@ func (p *Proxy) handleNativeResponsesWebSocket(client *websocket.Conn, r *http.R
 				return
 			}
 			if s.clientAborted {
-				if !p.drainUpstreamOnAbort || (s.active == nil && s.pending == nil && len(s.retiring) == 0) {
+				if !s.drainOnAbort() || (s.active == nil && s.pending == nil && len(s.retiring) == 0) {
 					return
 				}
 				startDrain()

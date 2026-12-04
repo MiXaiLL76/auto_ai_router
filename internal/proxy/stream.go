@@ -1184,10 +1184,10 @@ func (p *Proxy) handleStreamingWithTokens(w http.ResponseWriter, resp *http.Resp
 	if err := p.streamToClient(respCtx(resp), w, clientReader, credName, metricModelID(modelID, logCtx), endpointFromLogContext(logCtx), resp.StatusCode, onChunk, nil, logCtx); err != nil {
 		p.logStreamHandlerError(respCtx(resp), "streamToClient error in handleStreamingWithTokens", err,
 			"credential", credName, "model", modelID, "chunks_received", chunkCount)
-		if p.drainUpstreamOnAbort {
+		if p.effectiveDrainUpstreamOnAbort(logCtx.Credential, modelID) {
 			// Keep reading upstream to capture the real usage chunk.
 			// The provider charges for the full generation regardless of client disconnect.
-			drainCtx, cancel := context.WithTimeout(context.Background(), StreamDrainTimeout)
+			drainCtx, cancel := context.WithTimeout(context.Background(), p.effectiveDrainTimeout(logCtx.Credential, modelID))
 			defer cancel()
 			p.drainUpstream(drainCtx, clientReader, onChunk, credName)
 		}
@@ -2433,8 +2433,8 @@ func (p *Proxy) handlePassthroughResponsesStreaming(
 	if err := p.streamToClient(respCtx(resp), w, clientReader, credName, metricModelID(modelID, logCtx), endpointFromLogContext(logCtx), resp.StatusCode, onChunk, nil, logCtx); err != nil {
 		p.logStreamHandlerError(respCtx(resp), "streamToClient error in handlePassthroughResponsesStreaming", err,
 			"credential", credName, "model", modelID, "chunks_received", chunkCount)
-		if p.drainUpstreamOnAbort {
-			drainCtx, cancel := context.WithTimeout(context.Background(), StreamDrainTimeout)
+		if p.effectiveDrainUpstreamOnAbort(logCtx.Credential, modelID) {
+			drainCtx, cancel := context.WithTimeout(context.Background(), p.effectiveDrainTimeout(logCtx.Credential, modelID))
 			defer cancel()
 			p.drainUpstream(drainCtx, clientReader, onChunk, credName)
 		}
