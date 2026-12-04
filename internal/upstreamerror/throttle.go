@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // ThrottleKind names the kind of failure behind a provider's 429.
@@ -141,7 +142,93 @@ func ClassifyThrottle(statusCode int, body []byte) ThrottleKind {
 	}
 	// Parse the body once: both haystacks are views of the same reading, and
 	// re-parsing it for each was measurable on the hot path.
+	return classifyThrottleInfo(providerErrorInfoFromBody(body), body)
+}
+
+// ThrottleDetail is the router's full reading of a provider's 429: the kind
+// that decides the ban, and the provider's own code and message.
+//
+// The kind is a fixed vocabulary the worker matches on; the code and message
+// are evidence, kept as the provider wrote them. They exist because the kind
+// is lossy: "per_minute" does not say whether the provider called it
+// "rate_limit_exceeded" or "Throttling.BurstRate", and when a limit reaches a
+// client on a request whose body was not kept, the provider's own words are
+// the only way to tell what happened. The attempt's history keeps them beside
+// the kind (air.attempts.throttle_code/throttle_message).
+type ThrottleDetail struct {
+	Kind    ThrottleKind
+	Code    string
+	Message string
+}
+
+// maxThrottleMessageBytes bounds the message kept on an attempt. The body may
+// be a whole JSON dump; the history column is for a human reading one row, not
+// a copy of raw_bodies.
+const maxThrottleMessageBytes = 1024
+
+// ClassifyThrottleDetail is ClassifyThrottle plus the provider's own code and
+// message from the same parse. A non-429 has no detail: its kind is unknown
+// and both strings are empty (the caller records detail only for a 429, but
+// an empty answer is the only honest one here).
+func ClassifyThrottleDetail(statusCode int, body []byte) ThrottleDetail {
+	if statusCode != http.StatusTooManyRequests {
+		return ThrottleDetail{Kind: ThrottleKindUnknown}
+	}
 	info := providerErrorInfoFromBody(body)
+	return ThrottleDetail{
+		Kind:    classifyThrottleInfo(info, body),
+		Code:    lastThrottleCode(info.Codes),
+		Message: truncateThrottleMessage(info.ProviderMessage),
+	}
+}
+
+// envelopeThrottleCodes are the words a provider uses to say "this is an
+// error", not to name it: Anthropic's body opens with a top-level
+// {"type":"error"} around the real error object. A body whose only code is
+// one of them reports no code rather than a word that names nothing.
+var envelopeThrottleCodes = map[string]bool{
+	"error":          true,
+	"error_response": true,
+	"errorresponse":  true,
+}
+
+// lastThrottleCode is the provider's own code for the failure: the LAST
+// code-shaped value its body carried, which is the most specific one. The
+// signals reader walks the body outside in (a wrapper's "type":"error" first,
+// then the error object's own "type"/"code"), so the first value is often the
+// envelope and the last is the one that names the failure: Anthropic's
+// ["error", "rate_limit_error"], DeepInfra's ["invalid_request_error",
+// "engine_overloaded"]. A body with no code-shaped field reports nothing --
+// the message still says what happened, and the kind still decides the ban.
+func lastThrottleCode(codes []string) string {
+	for i := len(codes) - 1; i >= 0; i-- {
+		code := strings.TrimSpace(codes[i])
+		if code == "" || envelopeThrottleCodes[strings.ToLower(code)] {
+			continue
+		}
+		return code
+	}
+	return ""
+}
+
+// truncateThrottleMessage cuts the message to the history bound on a rune
+// boundary: a byte cut could leave half a UTF-8 sequence, and the column is
+// read as text.
+func truncateThrottleMessage(message string) string {
+	if len(message) <= maxThrottleMessageBytes {
+		return message
+	}
+	cut := maxThrottleMessageBytes
+	for cut > 0 && !utf8.RuneStart(message[cut]) {
+		cut--
+	}
+	return message[:cut]
+}
+
+// classifyThrottleInfo is the classifier proper: the exported entry points
+// differ only in what they return beside the kind, and both parse the body
+// once and hand the result here.
+func classifyThrottleInfo(info ProviderErrorInfo, body []byte) ThrottleKind {
 	text := throttleText(info, body)
 	if text == "" {
 		return ThrottleKindUnknown
