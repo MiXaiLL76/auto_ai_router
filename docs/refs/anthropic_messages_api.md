@@ -57,6 +57,12 @@ ______________________________________________________________________
 | `tool_choice`    | object       | —       | Tool selection policy.                                                     |
 | `metadata`       | object       | —       | `{"user_id": "..."}` for abuse tracking.                                   |
 | `thinking`       | object       | —       | Extended thinking configuration (see below).                               |
+| `speed`          | string       | —       | Any value but `"standard"` is ignored and removed (see note below).        |
+
+!!! note "Fast mode is not supported"
+`speed` other than `"standard"` (fast mode, `"fast"`) is ignored and removed by Auto AI Router, so the
+request runs at the standard speed and price. The provider bills fast mode at a premium the router does not
+price.
 
 ______________________________________________________________________
 

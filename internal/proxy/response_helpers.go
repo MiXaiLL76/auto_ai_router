@@ -329,8 +329,8 @@ func streamOptionsRaw(reqBody map[string]goccyjson.RawMessage) map[string]goccyj
 //   - search_parameters: xAI's legacy Live Search, billed per source by xAI
 //     but not priced by the router.
 //
-// Responses background mode is the same kind of parameter; see
-// deleteBackgroundMode.
+// Responses background mode and Anthropic fast mode are the same kind of
+// parameter; see deleteBackgroundMode and deleteSpeedMode.
 var clientControlledBillingParams = []string{"service_tier", "deferred", "search_parameters"}
 
 // isClientControlledBillingFormField reports whether a multipart field name
@@ -344,11 +344,14 @@ func isClientControlledBillingFormField(name string) bool {
 	return false
 }
 
-// deleteClientControlledBillingParams removes clientControlledBillingParams
-// and Responses background mode from one JSON object level, reporting whether
-// anything was removed.
+// deleteClientControlledBillingParams removes clientControlledBillingParams,
+// Responses background mode and Anthropic fast mode from one JSON object
+// level, reporting whether anything was removed.
 func deleteClientControlledBillingParams(object map[string]goccyjson.RawMessage) bool {
 	changed := deleteBackgroundMode(object)
+	if deleteSpeedMode(object) {
+		changed = true
+	}
 	for _, param := range clientControlledBillingParams {
 		if _, exists := object[param]; exists {
 			delete(object, param)
@@ -373,6 +376,21 @@ func deleteBackgroundMode(object map[string]goccyjson.RawMessage) bool {
 	return true
 }
 
+// deleteSpeedMode removes an Anthropic Messages API "speed" from one JSON
+// object level unless it asks for the standard speed, reporting whether it was
+// removed. "fast" (fast mode) is billed by the provider at a premium the router
+// does not price, and any other value may name a premium speed added later;
+// "standard" is the regular rate and stays. Only a string is removed: OpenAI's
+// text-to-speech "speed" is a number, so it cannot be a
+// clientControlledBillingParams entry.
+func deleteSpeedMode(object map[string]goccyjson.RawMessage) bool {
+	if speed, ok := rawJSONString(object["speed"]); !ok || speed == "standard" {
+		return false
+	}
+	delete(object, "speed")
+	return true
+}
+
 // appendServiceTier appends object's service_tier to tiers when it is a
 // non-empty string.
 func appendServiceTier(tiers []string, object map[string]goccyjson.RawMessage) []string {
@@ -382,12 +400,13 @@ func appendServiceTier(tiers []string, object map[string]goccyjson.RawMessage) [
 	return tiers
 }
 
-// stripClientControlledBillingParams removes clientControlledBillingParams
-// and Responses background mode from the two request locations through which
-// clients may set them: the top level and extra_body. It is intentionally not
-// recursive: the same names in metadata, messages, or tool schemas are user
-// data and must be preserved. It returns the service tiers it removed, so they
-// can still be checked against the model they reach (see clientServiceTiers).
+// stripClientControlledBillingParams removes clientControlledBillingParams,
+// Responses background mode and Anthropic fast mode from the two request
+// locations through which clients may set them: the top level and extra_body.
+// It is intentionally not recursive: the same names in metadata, messages, or
+// tool schemas are user data and must be preserved. It returns the service
+// tiers it removed, so they can still be checked against the model they reach
+// (see clientServiceTiers).
 func stripClientControlledBillingParams(reqBody map[string]goccyjson.RawMessage) (bool, []string, error) {
 	serviceTiers := appendServiceTier(nil, reqBody)
 	changed := deleteClientControlledBillingParams(reqBody)
