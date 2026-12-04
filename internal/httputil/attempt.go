@@ -47,6 +47,13 @@ type attempt struct {
 	// vocabulary (the router's classifier does), and "" means the attempt
 	// ended on anything but a 429.
 	throttleKind string
+	// throttleCode and throttleMessage are the provider's own words from
+	// the same body: its error code and message, kept beside the kind. They
+	// are what a recovered 429 leaves behind -- a request a retry saved has
+	// no saved body, so without them the history would say only "per_minute"
+	// and lose what the provider actually said.
+	throttleCode    string
+	throttleMessage string
 }
 
 // Attempt is what a spend row keeps of one attempt.
@@ -66,11 +73,18 @@ type Attempt struct {
 	// recognizes ("unknown" is the classifier's own value for that, and it
 	// is kept as it is: a 429 nobody could classify is still a 429).
 	ThrottleKind string
-	Began        time.Time
-	Duration     time.Duration
-	TTFB         *time.Duration
-	Reused       *bool
-	IsFinal      bool
+	// ThrottleCode and ThrottleMessage are the provider's own error code and
+	// message for that 429, as the classifier read them. They are evidence
+	// beside the kind, not a vocabulary: a provider may change them, and
+	// they are what makes a recovered 429's row say what happened even
+	// though its body was never saved.
+	ThrottleCode    string
+	ThrottleMessage string
+	Began           time.Time
+	Duration        time.Duration
+	TTFB            *time.Duration
+	Reused          *bool
+	IsFinal         bool
 }
 
 // Stages is how a request's time divided around one of its attempts.
@@ -243,6 +257,8 @@ func (a *Attempts) List(credential string, end time.Time) []Attempt {
 			ErrorType:         at.errType,
 			ErrorMessage:      at.errText,
 			ThrottleKind:      at.throttleKind,
+			ThrottleCode:      at.throttleCode,
+			ThrottleMessage:   at.throttleMessage,
 			Began:             at.began,
 			Duration:          max(until.Sub(at.began), 0),
 			TTFB:              at.ttfb,
@@ -253,10 +269,11 @@ func (a *Attempts) List(credential string, end time.Time) []Attempt {
 	return list
 }
 
-// Throttle records the kind of the provider's 429 the attempt with that
-// number carried -- the subtype the caller read from that attempt's response
-// body (the router's 429 classifier: a per-minute window, a daily quota, an
-// exhausted budget and so on).
+// Throttle records what the provider's 429 on the attempt with that number
+// said: the subtype that decides the ban, and the provider's own code and
+// message from the same body (the router's 429 classifier). The code and
+// message are kept beside the kind because a recovered 429 leaves no saved
+// body -- the row still has to say what the provider actually said.
 //
 // The attempt is named by its number, the number Begin gave it: the caller
 // knows which attempt it is reporting, and says so. Nothing here looks the
@@ -271,7 +288,7 @@ func (a *Attempts) List(credential string, end time.Time) []Attempt {
 // so the decision is the caller's: it only calls this for a 429 it
 // classified. The classifier's own "unknown" is a kind of a 429 (a body
 // nobody could read), not of a 502, and it is kept as it is.
-func (a *Attempts) Throttle(number int, kind string) {
+func (a *Attempts) Throttle(number int, kind, code, message string) {
 	if a == nil || kind == "" {
 		return
 	}
@@ -280,7 +297,10 @@ func (a *Attempts) Throttle(number int, kind string) {
 	if number < 1 || number > len(a.attempts) {
 		return
 	}
-	a.attempts[number-1].throttleKind = kind
+	attempt := &a.attempts[number-1]
+	attempt.throttleKind = kind
+	attempt.throttleCode = code
+	attempt.throttleMessage = message
 }
 
 // current is the attempt in flight and its number from 1, 0 before the first Begin.

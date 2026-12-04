@@ -5255,13 +5255,17 @@ func (p *Proxy) reportHealth(ctx context.Context, attempt int, provider, credent
 	// told to read as 400) is not counted here -- only the raw 429 is.
 	throttleKind := ""
 	if statusCode == http.StatusTooManyRequests {
-		throttleKind = upstreamerror.ClassifyThrottle(statusCode, body).String()
+		detail := upstreamerror.ClassifyThrottleDetail(statusCode, body)
+		throttleKind = detail.Kind.String()
 		monitoring.ThrottleKindTotal.WithLabelValues(throttleKind, credential, model).Inc()
-		// The same kind on the attempt the 429 came on: the spend row keeps
-		// one row an attempt, and the attempt is what tells a per-minute
-		// window from a daily quota in the history -- the status alone
-		// cannot, and both look the same in air.attempts.
-		httputil.AttemptsFrom(ctx).Throttle(attempt, throttleKind)
+		// The same kind on the attempt the 429 came on, beside the provider's
+		// own code and message: the spend row keeps one row an attempt, and
+		// the attempt is what tells a per-minute window from a daily quota in
+		// the history -- the status alone cannot, and both look the same in
+		// air.attempts. The code and message matter for the recovered 429s:
+		// their body is never saved, so this is the only record of what the
+		// provider said.
+		httputil.AttemptsFrom(ctx).Throttle(attempt, throttleKind, detail.Code, detail.Message)
 	}
 	if p.events == nil {
 		return

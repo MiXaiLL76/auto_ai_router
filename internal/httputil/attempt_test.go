@@ -171,12 +171,16 @@ func TestAttempts_ThrottleKindLandsOnTheNamedAttempt(t *testing.T) {
 	second := attempts.Begin("cred-b")
 	attempts.result(second, &http.Response{StatusCode: http.StatusOK, Header: http.Header{}}, nil)
 
-	attempts.Throttle(first, "daily_quota")
+	attempts.Throttle(first, "daily_quota", "QuotaExceeded", "Too many tokens per day")
 
 	list := attempts.List("cred-b", time.Now())
 	require.Len(t, list, 2)
 	assert.Equal(t, "daily_quota", list[0].ThrottleKind, "the attempt that carried the 429")
+	assert.Equal(t, "QuotaExceeded", list[0].ThrottleCode, "the provider's code travels with the kind")
+	assert.Equal(t, "Too many tokens per day", list[0].ThrottleMessage, "and so does its message")
 	assert.Empty(t, list[1].ThrottleKind, "the attempt that did not")
+	assert.Empty(t, list[1].ThrottleCode)
+	assert.Empty(t, list[1].ThrottleMessage)
 }
 
 // A 429 the router read out of the body of a 200 -- a stream that says "too
@@ -188,7 +192,7 @@ func TestAttempts_ThrottleKindOnAnAttemptThatAnswered200(t *testing.T) {
 	number := attempts.Begin("cred-a")
 	attempts.result(number, &http.Response{StatusCode: http.StatusOK, Header: http.Header{}}, nil)
 
-	attempts.Throttle(number, "per_minute")
+	attempts.Throttle(number, "per_minute", "", "")
 
 	list := attempts.List("cred-a", time.Now())
 	require.Len(t, list, 1)
@@ -203,13 +207,15 @@ func TestAttempts_ThrottleKindNeedsAnAttempt(t *testing.T) {
 	number := attempts.Begin("cred-a")
 	attempts.result(number, &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{}}, nil)
 
-	attempts.Throttle(0, "per_minute")
-	attempts.Throttle(99, "per_minute")
-	attempts.Throttle(number, "")
+	attempts.Throttle(0, "per_minute", "", "")
+	attempts.Throttle(99, "per_minute", "", "")
+	attempts.Throttle(number, "", "code", "message")
 
 	list := attempts.List("cred-a", time.Now())
 	require.Len(t, list, 1)
 	assert.Empty(t, list[0].ThrottleKind)
+	assert.Empty(t, list[0].ThrottleCode)
+	assert.Empty(t, list[0].ThrottleMessage)
 }
 
 // A resend continues an earlier attempt to the same credential: it is an
