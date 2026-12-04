@@ -13,8 +13,8 @@ import (
 //   - Removes "model" (supplied in the URL path instead)
 //   - Removes "stream" (endpoint choice controls streaming)
 //   - Adds "anthropic_version": "bedrock-2023-05-31"
-func ResponsesRequestToBedrock(body []byte, model string, budget *converterutil.ImageFetchBudget) ([]byte, error) {
-	anthropicBody, err := anthropicresponses.ResponsesRequestToAnthropic(body, model, budget)
+func ResponsesRequestToBedrock(body []byte, model string, budget *converterutil.ImageFetchBudget, nativeAdaptive ...bool) ([]byte, error) {
+	anthropicBody, err := anthropicresponses.ResponsesRequestToAnthropic(body, model, budget, nativeAdaptive...)
 	if err != nil {
 		return nil, err
 	}

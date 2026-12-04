@@ -56,6 +56,7 @@ type orchestratedRequest struct {
 	passthroughResponses bool // true for codex/OpenAI models: Responses API forwarded as-is (no conversion)
 	passthroughMessages  bool // true when /v1/messages is forwarded natively (no Messages->Chat->Messages round trip)
 	nativeResponses      bool // true when using Phase 4 ProviderResponses converter (Vertex/Anthropic)
+	nativeAdaptive       bool
 	// forcedNativeNonStream is true when force_stream_for_ttft forced the
 	// native-Responses upstream request to stream:true for a client that asked
 	// for a non-streaming response. The response path then consumes the
@@ -118,6 +119,7 @@ type credentialPreparedRequest struct {
 	passthroughResponses       bool
 	passthroughMessages        bool
 	nativeResponses            bool
+	nativeAdaptive             bool
 	forcedNativeNonStream      bool // see orchestratedRequest.forcedNativeNonStream
 	forcedPassthroughNonStream bool // see orchestratedRequest.forcedPassthroughNonStream
 	forcedChatNonStream        bool // see orchestratedRequest.forcedChatNonStream
@@ -417,6 +419,7 @@ func (p *Proxy) orchestrateRequest(
 		passthroughResponses:       credentialReq.passthroughResponses,
 		passthroughMessages:        credentialReq.passthroughMessages,
 		nativeResponses:            credentialReq.nativeResponses,
+		nativeAdaptive:             credentialReq.nativeAdaptive,
 		forcedNativeNonStream:      credentialReq.forcedNativeNonStream,
 		forcedPassthroughNonStream: credentialReq.forcedPassthroughNonStream,
 		forcedChatNonStream:        credentialReq.forcedChatNonStream,
@@ -467,7 +470,7 @@ func (p *Proxy) prepareRequestForCredential(
 				return req, fmt.Errorf("%w: requires an OpenAI-compatible Chat or Responses route", errServiceTierConfiguration)
 			}
 			// Recheck the resolved model: DB mappings can change after startup.
-			if err := anthropicconv.ValidateServiceTier(tier, req.realModelID); err != nil {
+			if err := anthropicconv.ValidateServiceTier(tier, req.realModelID, req.nativeAdaptive); err != nil {
 				return req, fmt.Errorf("%w: %s", errServiceTierConfiguration, err)
 			}
 			req.body = openai.ApplyDefaultParams(req.body, map[string]any{"service_tier": tier})
@@ -811,11 +814,13 @@ func (p *Proxy) buildCredentialRequestInner(
 	if err := anthropicconv.ValidateToolChoice(body, realModelID, requestAPI); err != nil {
 		return credentialPreparedRequest{}, err
 	}
-	if err := anthropicconv.ValidateThinkingControls(body, realModelID, requestAPI); err != nil {
+	nativeAdaptive := p.modelManager != nil &&
+		p.modelManager.GetReasoningProfile(modelID, cred.Name) == config.ReasoningProfileNativeAdaptive
+	if err := anthropicconv.ValidateThinkingControls(body, realModelID, requestAPI, nativeAdaptive); err != nil {
 		return credentialPreparedRequest{}, err
 	}
 	for _, tier := range clientServiceTiers(r.Context()) {
-		if err := anthropicconv.ValidateServiceTier(tier, realModelID); err != nil {
+		if err := anthropicconv.ValidateServiceTier(tier, realModelID, nativeAdaptive); err != nil {
 			return credentialPreparedRequest{}, err
 		}
 	}
@@ -854,6 +859,7 @@ func (p *Proxy) buildCredentialRequestInner(
 		// (proxy.go) re-checks after the Responses->Anthropic/Bedrock
 		// conversion and fills this in for that case; see its own comment.
 		cacheControlOutcome: string(cacheControlOutcome),
+		nativeAdaptive:      nativeAdaptive,
 	}
 	if basePath == "/v1/messages" {
 		if cred.IsProxyLike() {
@@ -873,7 +879,7 @@ func (p *Proxy) buildCredentialRequestInner(
 			// renamed): proxy.go and handleMessagesAPIStreaming skip ChatToMessages
 			// when passthroughMessages is set; non-stream billing still reads the
 			// Chat form ResponseTo builds.
-			passthroughBody, err := anthropicconv.NormalizeMessagesForPassthrough(body, realModelID, cred.Type == config.ProviderTypeAnthropic)
+			passthroughBody, err := anthropicconv.NormalizeMessagesForPassthrough(body, realModelID, cred.Type == config.ProviderTypeAnthropic, nativeAdaptive)
 			if err != nil {
 				return req, err
 			}
@@ -889,7 +895,7 @@ func (p *Proxy) buildCredentialRequestInner(
 			// building the Chat-shaped body, so that's the only place it survives.)
 			return req, nil
 		}
-		chatBody, metadata, err := anthropicconv.MessagesToChat(body)
+		chatBody, metadata, err := anthropicconv.MessagesToChat(body, nativeAdaptive)
 		if err != nil {
 			return req, err
 		}

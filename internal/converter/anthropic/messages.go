@@ -55,7 +55,7 @@ func SamplingRemoved(model string) bool {
 //   - service_tier / store: not supported
 //   - parallel_tool_calls: Anthropic always allows parallel tool calls
 //   - prediction / verbosity / prompt_cache_key: not supported
-func OpenAIToAnthropic(openAIBody []byte, model string, isRealAnthropicBackend bool, budget *converterutil.ImageFetchBudget) ([]byte, error) {
+func OpenAIToAnthropic(openAIBody []byte, model string, isRealAnthropicBackend bool, budget *converterutil.ImageFetchBudget, nativeAdaptive ...bool) ([]byte, error) {
 	var req openai.OpenAIRequest
 	if err := json.Unmarshal(openAIBody, &req); err != nil {
 		return nil, converterutil.RequestJSONValidationError(err)
@@ -83,7 +83,7 @@ func OpenAIToAnthropic(openAIBody []byte, model string, isRealAnthropicBackend b
 
 	// Sampling params (temperature / top_p / top_k) are dropped for models that
 	// no longer accept them (Claude Opus 4.7+ — see SamplingRemoved).
-	dropSampling := SamplingRemoved(model)
+	dropSampling := !IsNativeAdaptiveModel(model, nativeAdaptive...) && SamplingRemoved(model)
 
 	// Temperature
 	if req.Temperature != nil && !dropSampling {
@@ -128,7 +128,7 @@ func OpenAIToAnthropic(openAIBody []byte, model string, isRealAnthropicBackend b
 		thinkingParam = req.Thinking
 	}
 	reasoningEffort := openAIReasoningEffort(req)
-	tc, oc := mapThinkingConfig(thinkingParam, reasoningEffort, anthropicReq.Model)
+	tc, oc := mapThinkingConfig(thinkingParam, reasoningEffort, anthropicReq.Model, nativeAdaptive...)
 	effort := ""
 	if oc != nil {
 		effort = oc.Effort
@@ -136,13 +136,13 @@ func OpenAIToAnthropic(openAIBody []byte, model string, isRealAnthropicBackend b
 	if err := validateBetweenTools(tc, effort); err != nil {
 		return nil, err
 	}
-	if err := validateThinkingOffEffort(tc, effort, anthropicReq.Model); err != nil {
+	if err := validateThinkingOffEffort(tc, effort, anthropicReq.Model, nativeAdaptive...); err != nil {
 		return nil, err
 	}
 	if tc != nil {
 		anthropicReq.Thinking = tc
 		anthropicReq.OutputConfig = oc
-		maxTokens, betas, temp := applyThinkingSideEffects(tc, oc, anthropicReq.Model, anthropicReq.MaxTokens, anthropicReq.AnthropicBeta)
+		maxTokens, betas, temp := applyThinkingSideEffects(tc, oc, anthropicReq.Model, anthropicReq.MaxTokens, anthropicReq.AnthropicBeta, nativeAdaptive...)
 		anthropicReq.MaxTokens = maxTokens
 		anthropicReq.AnthropicBeta = betas
 		// Do not re-introduce temperature on models that reject sampling params.
@@ -161,7 +161,7 @@ func OpenAIToAnthropic(openAIBody []byte, model string, isRealAnthropicBackend b
 		// converter applies via disableThinkingConfig). Send an explicit
 		// disable so every backend gets the same unambiguous signal.
 		// Claude models that can't run without thinking get none (nil): see thinkingOff.
-		anthropicReq.Thinking = thinkingOff(model, "")
+		anthropicReq.Thinking = thinkingOff(model, "", nativeAdaptive...)
 	}
 
 	// user → metadata.user_id
@@ -559,11 +559,11 @@ func toContentBlocks(content interface{}) []ContentBlock {
 // format. It reuses the Anthropic converter and then:
 //   - Removes the "model" field (Bedrock gets model from the URL path)
 //   - Adds "anthropic_version": "bedrock-2023-05-31"
-func OpenAIToBedrock(openAIBody []byte, model string, budget *converterutil.ImageFetchBudget) ([]byte, error) {
+func OpenAIToBedrock(openAIBody []byte, model string, budget *converterutil.ImageFetchBudget, nativeAdaptive ...bool) ([]byte, error) {
 	// Bedrock only ever serves Anthropic models here (converter.go gates this call
 	// behind isAnthropicBedrockModel), so the thinking-disable safeguard in
 	// OpenAIToAnthropic never needs to fire.
-	anthropicBody, err := OpenAIToAnthropic(openAIBody, model, true, budget)
+	anthropicBody, err := OpenAIToAnthropic(openAIBody, model, true, budget, nativeAdaptive...)
 	if err != nil {
 		return nil, err
 	}

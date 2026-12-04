@@ -70,12 +70,12 @@ const (
 )
 
 // IsNativeAdaptiveModel reports whether model is a non-Claude model that takes adaptive
-// thinking controls as they are (MiniMax-M3.1-Flash): thinking.type "adaptive", or no
+// thinking controls as they are: thinking.type "adaptive", or no
 // thinking field, which means the same, with output_config.effort "low" to "max" and the
 // model's own default effort when none is sent. It always thinks, has no budget_tokens
 // form, and answers "disabled", effort "none" and a service tier with a 400.
-func IsNativeAdaptiveModel(model string) bool {
-	return converterutil.IsNativeAdaptiveModel(model)
+func IsNativeAdaptiveModel(model string, nativeAdaptive ...bool) bool {
+	return converterutil.IsNativeAdaptiveModel(model, nativeAdaptive...)
 }
 
 // nativeAdaptiveEfforts are the output_config.effort values a native adaptive model takes.
@@ -87,8 +87,8 @@ var nativeAdaptiveEfforts = map[string]bool{"low": true, "medium": true, "high":
 // "low" to "max" (Chat and Responses may also send "minimal", converted to "low").
 // Upstream 400 bodies reach the client masked and are retried on other credentials, so
 // the router answers these itself. body is the client request in the api shape.
-func ValidateThinkingControls(body []byte, model string, api RequestAPI) error {
-	if !IsNativeAdaptiveModel(model) {
+func ValidateThinkingControls(body []byte, model string, api RequestAPI, nativeAdaptive ...bool) error {
+	if !IsNativeAdaptiveModel(model, nativeAdaptive...) {
 		return nil
 	}
 	var request struct {
@@ -154,12 +154,12 @@ func ValidateThinkingControls(body []byte, model string, api RequestAPI) error {
 // (see IsNativeAdaptiveModel) for another tier than the standard one: it has none, and
 // the router strips client service tiers, so the request would run at the standard
 // tier without a word.
-func ValidateServiceTier(tier, model string) error {
-	return converterutil.ValidateServiceTier(tier, model)
+func ValidateServiceTier(tier, model string, nativeAdaptive ...bool) error {
+	return converterutil.ValidateServiceTier(tier, model, nativeAdaptive...)
 }
 
-func thinkingOffModeFor(model string) thinkingOffMode {
-	if strings.Contains(strings.ToLower(model), "mythos") || IsNativeAdaptiveModel(model) {
+func thinkingOffModeFor(model string, nativeAdaptive ...bool) thinkingOffMode {
+	if strings.Contains(strings.ToLower(model), "mythos") || IsNativeAdaptiveModel(model, nativeAdaptive...) {
 		return thinkingAlwaysOn
 	}
 	family, major, minor, ok := claudeVersion(model)
@@ -182,9 +182,9 @@ func thinkingOffModeFor(model string) thinkingOffMode {
 // the model runs adaptive): Opus 5.5, Fable and Mythos never can; Sonnet 5.5, Opus 5 and
 // Haiku 5.5 not above effort high. Sonnet 5.5 rejects "disabled" and takes
 // "between_tools" in its place.
-func thinkingOff(model, effort string) *AnthropicThinking {
+func thinkingOff(model, effort string, nativeAdaptive ...bool) *AnthropicThinking {
 	aboveHigh := effort == "xhigh" || effort == "max"
-	switch thinkingOffModeFor(model) {
+	switch thinkingOffModeFor(model, nativeAdaptive...) {
 	case thinkingAlwaysOn:
 		return nil
 	case thinkingOffBetweenTools:
@@ -241,9 +241,9 @@ func reasoningEffortOff(effort string) bool {
 // Claude 4+:  returns (*AnthropicThinking{Type:"adaptive"}, *AnthropicOutputConfig{Effort:E}),
 // with a nil OutputConfig when no effort was given, so the model default applies.
 // Claude Sonnet 5.5 asked for no thinking: returns (*AnthropicThinking{Type:"between_tools"}, nil).
-func mapThinkingConfig(thinking interface{}, reasoningEffort string, modelName string) (*AnthropicThinking, *AnthropicOutputConfig) {
-	adaptive := isAdaptiveThinkingModel(modelName)
-	mode := thinkingOffModeFor(modelName)
+func mapThinkingConfig(thinking interface{}, reasoningEffort string, modelName string, nativeAdaptive ...bool) (*AnthropicThinking, *AnthropicOutputConfig) {
+	adaptive := isAdaptiveThinkingModel(modelName, nativeAdaptive...)
+	mode := thinkingOffModeFor(modelName, nativeAdaptive...)
 	betweenTools := mode == thinkingOffBetweenTools
 	// disabledUpToHigh models (Claude Haiku 5.5, Claude Opus 5) take an
 	// explicit "disabled" to turn thinking off, but only up to effort high.
@@ -267,7 +267,7 @@ func mapThinkingConfig(thinking interface{}, reasoningEffort string, modelName s
 						if effort == "" {
 							effort = budgetTokensToEffort(int(budgetTokens))
 						}
-						return derivedAdaptiveThinking(modelName, blockBinding), &AnthropicOutputConfig{Effort: effort}
+						return derivedAdaptiveThinking(modelName, blockBinding, nativeAdaptive...), &AnthropicOutputConfig{Effort: effort}
 					}
 					return &AnthropicThinking{Type: "enabled", BudgetTokens: int(budgetTokens), BlockBinding: blockBinding}, nil
 				}
@@ -369,7 +369,7 @@ func mapThinkingConfig(thinking interface{}, reasoningEffort string, modelName s
 		if adaptive {
 			effort := mapReasoningEffortToEffort(reasoningEffort)
 			if effort != "" {
-				return derivedAdaptiveThinking(modelName, nil), &AnthropicOutputConfig{Effort: effort}
+				return derivedAdaptiveThinking(modelName, nil, nativeAdaptive...), &AnthropicOutputConfig{Effort: effort}
 			}
 		} else {
 			budget := mapReasoningEffortToBudget(reasoningEffort)
@@ -386,9 +386,9 @@ func mapThinkingConfig(thinking interface{}, reasoningEffort string, modelName s
 // budget. Claude gets display "summarized" (Claude 4.7+ omits the thinking text by
 // default); a native adaptive model returns its thinking anyway and gets the documented
 // fields only.
-func derivedAdaptiveThinking(model string, blockBinding interface{}) *AnthropicThinking {
+func derivedAdaptiveThinking(model string, blockBinding interface{}, nativeAdaptive ...bool) *AnthropicThinking {
 	thinking := &AnthropicThinking{Type: "adaptive", BlockBinding: blockBinding}
-	if !IsNativeAdaptiveModel(model) {
+	if !IsNativeAdaptiveModel(model, nativeAdaptive...) {
 		thinking.Display = "summarized"
 	}
 	return thinking
@@ -404,9 +404,9 @@ func derivedAdaptiveThinking(model string, blockBinding interface{}) *AnthropicT
 // the returned values into whatever request representation they use (typed struct vs raw
 // JSON map) and for actually setting thinking/output_config themselves. A nil temperature
 // leaves the client's as sent.
-func applyThinkingSideEffects(tc *AnthropicThinking, oc *AnthropicOutputConfig, model string, maxTokens int, betas []string) (newMaxTokens int, newBetas []string, temperature *float64) {
+func applyThinkingSideEffects(tc *AnthropicThinking, oc *AnthropicOutputConfig, model string, maxTokens int, betas []string, nativeAdaptive ...bool) (newMaxTokens int, newBetas []string, temperature *float64) {
 	newMaxTokens = EnsureMaxTokensForThinking(maxTokens, tc)
-	if IsNativeAdaptiveModel(model) {
+	if IsNativeAdaptiveModel(model, nativeAdaptive...) {
 		// Adaptive thinking is the model's own control, not an Anthropic API feature:
 		// no Anthropic beta, and the client's temperature stands.
 		return newMaxTokens, betas, nil
@@ -455,11 +455,11 @@ func validateBetweenTools(tc *AnthropicThinking, effort string) error {
 // through, for the same reason it validates the Sonnet 5.5 case: the client
 // gets an error that names the field and the fix, instead of one it cannot
 // act on.
-func validateThinkingOffEffort(tc *AnthropicThinking, effort, model string) error {
+func validateThinkingOffEffort(tc *AnthropicThinking, effort, model string, nativeAdaptive ...bool) error {
 	if tc == nil || tc.Type != "disabled" {
 		return nil
 	}
-	if thinkingOffModeFor(model) != thinkingOffDisabledUpToHigh {
+	if thinkingOffModeFor(model, nativeAdaptive...) != thinkingOffDisabledUpToHigh {
 		return nil
 	}
 	if effort == "xhigh" || effort == "max" {
@@ -481,8 +481,8 @@ func appendBetaUnique(slice []string, s string) []string {
 
 // MapThinkingConfigFromEffort is the public entry point for packages (e.g. responses converter)
 // that only have an effort string and model name, without a raw thinking param.
-func MapThinkingConfigFromEffort(effort, modelName string) (*AnthropicThinking, *AnthropicOutputConfig) {
-	return mapThinkingConfig(nil, effort, modelName)
+func MapThinkingConfigFromEffort(effort, modelName string, nativeAdaptive ...bool) (*AnthropicThinking, *AnthropicOutputConfig) {
+	return mapThinkingConfig(nil, effort, modelName, nativeAdaptive...)
 }
 
 // EnsureMaxTokensForThinking raises max_tokens when legacy thinking uses a
@@ -499,8 +499,8 @@ func EnsureMaxTokensForThinking(maxTokens int, thinking *AnthropicThinking) int 
 }
 
 // isAdaptiveThinkingModel reports whether the model uses adaptive thinking.
-func isAdaptiveThinkingModel(model string) bool {
-	if strings.Contains(strings.ToLower(model), "mythos") || IsNativeAdaptiveModel(model) {
+func isAdaptiveThinkingModel(model string, nativeAdaptive ...bool) bool {
+	if strings.Contains(strings.ToLower(model), "mythos") || IsNativeAdaptiveModel(model, nativeAdaptive...) {
 		return true
 	}
 	_, major, minor, ok := claudeVersion(model)

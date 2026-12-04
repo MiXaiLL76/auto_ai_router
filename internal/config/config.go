@@ -152,6 +152,11 @@ func TrimVLLMProviderPrefix(model string) string {
 	return model
 }
 
+// ReasoningProfile selects the upstream reasoning request behavior for a model.
+type ReasoningProfile string
+
+const ReasoningProfileNativeAdaptive ReasoningProfile = "native_adaptive"
+
 // ModelRPMConfig represents RPM and TPM limits for a specific model
 type ModelRPMConfig struct {
 	Name       string `yaml:"name"`
@@ -287,6 +292,9 @@ type ModelRPMConfig struct {
 	// reasoning.effort) into a value this model accepts. nil = sent as is.
 	ReasoningEffortMap *ReasoningEffortMap `yaml:"reasoning_effort_map,omitempty"`
 
+	// ReasoningProfile overrides behavior inferred from the upstream model ID.
+	ReasoningProfile ReasoningProfile `yaml:"reasoning_profile,omitempty"`
+
 	// ResponsesOnly marks a model whose upstream only accepts OpenAI's native
 	// /v1/responses endpoint and rejects /v1/chat/completions outright (some
 	// OpenAI reasoning-tier deployments are Responses-API-exclusive). When
@@ -345,6 +353,7 @@ func (m *ModelRPMConfig) UnmarshalYAML(value *yaml.Node) error {
 		PassthroughMessages   string              `yaml:"passthrough_messages,omitempty"`
 		ResponsesOnly         string              `yaml:"responses_only,omitempty"`
 		ReasoningEffortMap    *ReasoningEffortMap `yaml:"reasoning_effort_map,omitempty"`
+		ReasoningProfile      string              `yaml:"reasoning_profile,omitempty"`
 		SupportsVision        string              `yaml:"supports_vision,omitempty"`
 		LoopGate              *LoopGateOverride   `yaml:"loop_gate,omitempty"`
 	}
@@ -358,6 +367,7 @@ func (m *ModelRPMConfig) UnmarshalYAML(value *yaml.Node) error {
 	m.Model = resolveEnvString(temp.Model)
 	m.Credential = resolveEnvString(temp.Credential)
 	m.ServiceTier = resolveEnvString(temp.ServiceTier)
+	m.ReasoningProfile = ReasoningProfile(resolveEnvString(temp.ReasoningProfile))
 	m.LoopGate = temp.LoopGate
 	m.ReasoningEffortMap = nil
 	if !temp.ReasoningEffortMap.IsEmpty() {

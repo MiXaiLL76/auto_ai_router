@@ -310,6 +310,7 @@ func (prepared *orchestratedRequest) useCredential(cred *config.CredentialConfig
 	prepared.passthroughResponses = nextReq.passthroughResponses
 	prepared.passthroughMessages = nextReq.passthroughMessages
 	prepared.nativeResponses = nextReq.nativeResponses
+	prepared.nativeAdaptive = nextReq.nativeAdaptive
 	prepared.forcedNativeNonStream = nextReq.forcedNativeNonStream
 	prepared.forcedPassthroughNonStream = nextReq.forcedPassthroughNonStream
 	prepared.forcedChatNonStream = nextReq.forcedChatNonStream
@@ -2078,6 +2079,7 @@ func (p *Proxy) sendToCredential(
 			ModelID:        realModelID,
 			DisplayModelID: modelID,
 			IsStreaming:    nativeStreaming,
+			NativeAdaptive: prepared.nativeAdaptive,
 			ImageBudget:    prepared.imageBudget,
 		}
 		provResponses = responses.NewProviderResponses(cred.EffectiveProviderType(), mode)
@@ -2154,6 +2156,7 @@ func (p *Proxy) sendToCredential(
 			IsSystemOne:         logCtx.IsSystemOne,
 			MessagesPassthrough: prepared.passthroughMessages,
 			ModelID:             realModelID,
+			NativeAdaptive:      prepared.nativeAdaptive,
 			DisplayModelID:      modelID,
 			ContentType:         r.Header.Get("Content-Type"),
 			BaseURL:             cred.BaseURL,

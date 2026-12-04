@@ -440,6 +440,13 @@ func (cred *CredentialConfig) validateLimits() error {
 }
 
 func (c *Config) validateModels() error {
+	for _, model := range c.Models {
+		switch model.ReasoningProfile {
+		case "", ReasoningProfileNativeAdaptive:
+		default:
+			return fmt.Errorf("model %q: invalid reasoning_profile %q (want %q)", model.Name, model.ReasoningProfile, ReasoningProfileNativeAdaptive)
+		}
+	}
 	if err := c.validateServiceTiers(); err != nil {
 		return err
 	}
