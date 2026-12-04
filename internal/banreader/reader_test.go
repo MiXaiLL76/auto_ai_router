@@ -13,6 +13,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/fail2ban"
 	"github.com/mixaill76/auto_ai_router/internal/ratelimit"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valkey-io/valkey-go"
@@ -172,4 +173,83 @@ func TestReaderKeepsBansOnRedisFailure(t *testing.T) {
 
 	assert.True(t, f2b.IsBanned("cred1", "gpt-4o"),
 		"a failed snapshot read must not unban live bans")
+}
+
+// The worker's snapshot is published as gauges, so that a ban explains itself
+// from the metrics: the code the worker was told, who decided it and why. The
+// API in the cluster is otherwise the only place those three live, and asking
+// it needs a port-forward.
+func TestReaderPublishesBansAsMetrics(t *testing.T) {
+	client, cfg, ok := readerClient(t, "brm:")
+	if !ok {
+		t.Skip("VALKEY_ADDR not set, skipping Redis integration test")
+		return
+	}
+	now := time.Now().UTC().Unix()
+	seedBan(t, client, cfg, "cred-metric|gpt-6.1-sol", now+120)
+	seedBanDetails(t, client, cfg, "cred-metric|gpt-6.1-sol", 403, "status 403")
+
+	f2b := fail2ban.New(3, 0, []int{})
+	r := New(client, cfg, f2b, []string{"openai"}, 200*time.Millisecond, slog.Default())
+	r.sync(context.Background())
+
+	value, found := gaugeFor("cred-metric", "gpt-6.1-sol")
+	require.True(t, found, "the ban must be published as a gauge")
+	assert.Equal(t, float64(1), value)
+	assert.Equal(t, "403", labelOf("cred-metric", "gpt-6.1-sol", "status_code"))
+	assert.Equal(t, "fail2ban", labelOf("cred-metric", "gpt-6.1-sol", "origin"))
+	assert.Equal(t, "status 403", labelOf("cred-metric", "gpt-6.1-sol", "reason"))
+
+	// The ban goes away in Redis: the next sync must delete the series, not
+	// leave a stale 1 behind for every future scrape to report.
+	err := client.Do(context.Background(),
+		client.B().Zrem().Key(cfg.HealthKeyPrefix+"openai:bans").Member("cred-metric|gpt-6.1-sol").Build()).Error()
+	require.NoError(t, err)
+	r.sync(context.Background())
+
+	_, found = gaugeFor("cred-metric", "gpt-6.1-sol")
+	assert.False(t, found, "a lifted ban must leave no series behind")
+}
+
+// gaugeFor reads the value of the published ban gauge for one pair, and
+// whether the series exists at all (a lifted ban deletes it).
+func gaugeFor(credential, model string) (float64, bool) {
+	return collectBanGauge(func(labels map[string]string) bool {
+		return labels["credential"] == credential && labels["model"] == model
+	})
+}
+
+// labelOf reads one label of the published series for a pair.
+func labelOf(credential, model, name string) string {
+	_, labels := collectBanGaugeLabels(func(l map[string]string) bool {
+		return l["credential"] == credential && l["model"] == model
+	})
+	return labels[name]
+}
+
+func collectBanGauge(match func(map[string]string) bool) (float64, bool) {
+	value, _ := collectBanGaugeLabels(match)
+	return value, value == 1
+}
+
+func collectBanGaugeLabels(match func(map[string]string) bool) (float64, map[string]string) {
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		return 0, nil
+	}
+	for _, family := range families {
+		if family.GetName() != "auto_ai_router_ban_active" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			labels := map[string]string{}
+			for _, pair := range metric.GetLabel() {
+				labels[pair.GetName()] = pair.GetValue()
+			}
+			if match(labels) {
+				return metric.GetGauge().GetValue(), labels
+			}
+		}
+	}
+	return 0, nil
 }

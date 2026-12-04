@@ -213,6 +213,31 @@ var (
 		[]string{"credential"},
 	)
 
+	// BanActive is the health worker's live view of one ban, mirrored from the
+	// shared Redis: 1 while the credential|model pair is banned, absent once
+	// the ban is gone. It carries what the worker's own API reports and the
+	// router used to keep to itself -- the code the worker was told, who
+	// decided the ban, and why -- so that a ban can be explained from the
+	// metrics alone instead of port-forwarding to the worker's API.
+	//
+	// The labels are the worker's, not the router's: `status_code` is the code
+	// the worker received (a content-policy refusal arrives as 400, which no
+	// ban rule counts, while an account-level block arrives as 401/403),
+	// `origin` is "fail2ban" for a decision the worker's rules made and
+	// "multi_model" for its whole-account trigger, and `reason` is the
+	// worker's own wording ("status 403", "attempt_timeout", "admin: ...").
+	//
+	// A wildcard ban -- the whole account -- appears with model "*". It is
+	// emitted beside the per-model bans rather than instead of them, because
+	// the worker keeps both and only the wildcard one makes the account dead.
+	BanActive = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "auto_ai_router_ban_active",
+			Help: "Live health-worker bans (1 per active credential|model pair; model=\"*\" = whole account)",
+		},
+		[]string{"credential", "model", "status_code", "origin", "reason"},
+	)
+
 	CredentialErrorsTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "auto_ai_router_credential_errors_total",
