@@ -396,6 +396,8 @@ type Config struct {
 	PublicModelAlias     map[string]string          `yaml:"public_model_alias,omitempty"`
 	AcceptedModelAlias   map[string]string          `yaml:"accepted_model_alias,omitempty"`
 	OrganizationPolicies []OrganizationPolicyConfig `yaml:"organization_policies,omitempty"`
+	KeyCredentialDenials []KeyCredentialRule        `yaml:"key_credential_denials,omitempty"`
+	KeyCredentialAllows  []KeyCredentialRule        `yaml:"key_credential_allowlists,omitempty"`
 	LiteLLMDB            LiteLLMDBConfig            `yaml:"litellm_db,omitempty"`
 	Redis                RedisConfig                `yaml:"redis,omitempty"`
 	// AccountEvents configures publishing outcome events to the health
@@ -442,6 +444,8 @@ func (c *Config) UnmarshalYAML(value *yaml.Node) error {
 		PublicModelAlias     map[string]string          `yaml:"public_model_alias,omitempty"`
 		AcceptedModelAlias   map[string]string          `yaml:"accepted_model_alias,omitempty"`
 		OrganizationPolicies []OrganizationPolicyConfig `yaml:"organization_policies,omitempty"`
+		KeyCredentialDenials []KeyCredentialRule        `yaml:"key_credential_denials,omitempty"`
+		KeyCredentialAllows  []KeyCredentialRule        `yaml:"key_credential_allowlists,omitempty"`
 		LiteLLMDB            LiteLLMDBConfig            `yaml:"litellm_db,omitempty"`
 		Redis                RedisConfig                `yaml:"redis,omitempty"`
 		AccountEvents        AccountEventsConfig        `yaml:"account_events,omitempty"`
@@ -473,6 +477,8 @@ func (c *Config) UnmarshalYAML(value *yaml.Node) error {
 	c.PublicModelAlias = raw.PublicModelAlias
 	c.AcceptedModelAlias = raw.AcceptedModelAlias
 	c.OrganizationPolicies = raw.OrganizationPolicies
+	c.KeyCredentialDenials = raw.KeyCredentialDenials
+	c.KeyCredentialAllows = raw.KeyCredentialAllows
 	c.LiteLLMDB = raw.LiteLLMDB
 	c.Redis = raw.Redis
 	c.AccountEvents = raw.AccountEvents
@@ -1457,7 +1463,7 @@ type CredentialConfig struct {
 
 func (c CredentialConfig) VisibleTo(visibility scope.Context) bool {
 	if visibility.HasCredentialRestriction() &&
-		(c.IsProxyLike() || c.RoutingID == "" || !visibility.AllowsCredentialID(c.RoutingID)) {
+		(c.IsProxyLike() || !visibility.AllowsCredentialID(c.RoutingID) || !visibility.AllowsCredentialName(c.Name)) {
 		return false
 	}
 	return visibility.AllowsExpression(c.ScopeExpression())
