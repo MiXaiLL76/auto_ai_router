@@ -1,6 +1,7 @@
 package fail2ban
 
 import (
+	"github.com/prometheus/client_golang/prometheus"
 	"sort"
 	"sync"
 	"testing"
@@ -895,4 +896,78 @@ func TestSetCredentialOverrides_ReplacesPreviousOverrides(t *testing.T) {
 	f2b.RecordResponse("cometapi-pool-1", "claude-haiku-4-5", 400)
 	f2b.RecordResponse("cometapi-pool-1", "claude-haiku-4-5", 400)
 	assert.False(t, f2b.IsBanned("cometapi-pool-1", "claude-haiku-4-5"))
+}
+
+// The histogram the dashboard panel is built on must actually receive
+// observations: a HistogramVec whose WithLabelValues is never called has no
+// child series at all, so the metric would not even appear in /metrics.
+func TestBanDurationIsObserved(t *testing.T) {
+	const cred, model = "obs-duration", "gpt-6.1-sol"
+	before := histogramSampleCount(cred, model, OriginFail2Ban)
+
+	f2b := New(3, 0, []int{429})
+	f2b.BanUntil(cred, model, 429, time.Now().UTC().Add(90*time.Second), "status 429")
+
+	after := histogramSampleCount(cred, model, OriginFail2Ban)
+	assert.Equal(t, before+1, after, "a ban must be observed in the duration histogram")
+
+	sum := histogramSum(cred, model, OriginFail2Ban)
+	assert.Greater(t, sum, float64(0), "the observed duration must be positive")
+}
+
+// A permanent ban has no finite duration; observing it as some large number
+// would flatten every real ban in the same histogram.
+func TestPermanentBanIsNotObserved(t *testing.T) {
+	const cred, model = "obs-permanent", "gpt-6.1-sol"
+	before := histogramSampleCount(cred, model, OriginAdmin)
+
+	f2b := New(3, 0, []int{429})
+	f2b.AdminBan(cred, model, 0, "test")
+
+	assert.Equal(t, before, histogramSampleCount(cred, model, OriginAdmin),
+		"a permanent ban must not be observed as a duration")
+}
+
+func histogramSampleCount(cred, model, origin string) uint64 {
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		return 0
+	}
+	for _, family := range families {
+		if family.GetName() != "auto_ai_router_ban_duration_seconds" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			m := map[string]string{}
+			for _, pair := range metric.GetLabel() {
+				m[pair.GetName()] = pair.GetValue()
+			}
+			if m["credential"] == cred && m["model"] == model && m["origin"] == origin {
+				return metric.GetHistogram().GetSampleCount()
+			}
+		}
+	}
+	return 0
+}
+
+func histogramSum(cred, model, origin string) float64 {
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		return 0
+	}
+	for _, family := range families {
+		if family.GetName() != "auto_ai_router_ban_duration_seconds" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			m := map[string]string{}
+			for _, pair := range metric.GetLabel() {
+				m[pair.GetName()] = pair.GetValue()
+			}
+			if m["credential"] == cred && m["model"] == model && m["origin"] == origin {
+				return metric.GetHistogram().GetSampleSum()
+			}
+		}
+	}
+	return 0
 }

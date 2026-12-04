@@ -252,6 +252,23 @@ var (
 		[]string{"credential", "model", "status_code", "origin", "reason"},
 	)
 
+	// BanRemainingSeconds is how long a live ban has left, refreshed on every
+	// sync. The worker's API reports the same number; the point of mirroring it
+	// is to answer "is this ban about to lift, or did it just start" from a
+	// dashboard, which a 1/0 gauge cannot.
+	//
+	// 0 means permanent, matching the worker's API (where `until` 0 is
+	// "permanent" and `remaining_seconds` 0 alongside it). A reader must
+	// therefore not treat 0 as "expired": an expired ban is not published at
+	// all, so its series disappears instead.
+	BanRemainingSeconds = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "auto_ai_router_ban_remaining_seconds",
+			Help: "Seconds left on a live health-worker ban (0 = permanent)",
+		},
+		[]string{"credential", "model", "origin"},
+	)
+
 	CredentialErrorsTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "auto_ai_router_credential_errors_total",
@@ -305,7 +322,26 @@ var (
 			Name: "auto_ai_router_credential_ban_events_total",
 			Help: "Total number of ban events for credential+model pairs",
 		},
-		[]string{"credential", "model", "error_code"},
+		[]string{"credential", "model", "error_code", "origin"},
+	)
+
+	// BanDurationSeconds is how long each ban was set for, observed when it is
+	// created. A histogram rather than a gauge: the question is the shape of
+	// the distribution ("most bans are 30s, a few are hours"), which needs the
+	// buckets, not the last value.
+	//
+	// A permanent ban -- an operator's, or a credential the worker gave up on
+	// -- is not observed here: it has no finite duration, and folding it in as
+	// some very large number would flatten everything else in the histogram.
+	// It is still visible as a ban_active series and in ban_remaining_seconds
+	// (which reports 0 for "permanent", matching the worker's API).
+	BanDurationSeconds = promauto.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name:    "auto_ai_router_ban_duration_seconds",
+			Help:    "Duration a health-worker ban was created with, in seconds",
+			Buckets: []float64{15, 30, 60, 120, 300, 600, 1800, 3600, 7200, 86400},
+		},
+		[]string{"credential", "model", "origin"},
 	)
 
 	CredentialUnbanEvents = promauto.NewCounterVec(

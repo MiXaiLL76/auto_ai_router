@@ -253,3 +253,153 @@ func collectBanGaugeLabels(match func(map[string]string) bool) (float64, map[str
 	}
 	return 0, nil
 }
+
+// The origin the worker recorded must reach the ban-event counter, not be
+// flattened to the router's own "fail2ban": the whole point of the label is to
+// tell the worker's rule decision apart from its whole-account trigger, in
+// history as well as in the live gauge.
+func TestReaderKeepsTheWorkersOrigin(t *testing.T) {
+	client, cfg, ok := readerClient(t, "bro:")
+	if !ok {
+		t.Skip("VALKEY_ADDR not set, skipping Redis integration test")
+		return
+	}
+	now := time.Now().UTC().Unix()
+	seedBan(t, client, cfg, "cred-origin|gpt-6.1-sol", now+300)
+	err := client.Do(context.Background(),
+		client.B().Hset().Key(cfg.HealthKeyPrefix+"openai:ban:cred-origin|gpt-6.1-sol").FieldValue().
+			FieldValue("until", "0").
+			FieldValue("code", "403").
+			FieldValue("reason", "status 403").
+			FieldValue("origin", "multi_model").
+			Build()).Error()
+	require.NoError(t, err)
+
+	f2b := fail2ban.New(3, 0, []int{})
+	r := New(client, cfg, f2b, []string{"openai"}, 200*time.Millisecond, slog.Default())
+	r.sync(context.Background())
+
+	assert.Equal(t, "multi_model", labelOf("cred-origin", "gpt-6.1-sol", "origin"))
+
+	// The counter carries it too -- that is the series a dashboard queries for
+	// "how many bans of each origin yesterday", so a wrong origin there is a
+	// wrong answer for every past day, not just for this scrape.
+	assert.Equal(t, float64(1), banEventCount("cred-origin", "gpt-6.1-sol", "403", "multi_model"),
+		"the ban event must be counted under the worker's own origin")
+	assert.Equal(t, float64(0), banEventCount("cred-origin", "gpt-6.1-sol", "403", "fail2ban"),
+		"and not under the router's default")
+
+	// The remaining-seconds series exists and counts down from the ban's until.
+	got := remainingFor("cred-origin", "gpt-6.1-sol", "multi_model")
+	assert.Greater(t, got, float64(0), "a live ban must report its remaining time")
+	assert.LessOrEqual(t, got, float64(300))
+}
+
+// remainingFor reads the BanRemainingSeconds value for one triple.
+func remainingFor(credential, model, origin string) float64 {
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		return -1
+	}
+	for _, family := range families {
+		if family.GetName() != "auto_ai_router_ban_remaining_seconds" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			m := map[string]string{}
+			for _, pair := range metric.GetLabel() {
+				m[pair.GetName()] = pair.GetValue()
+			}
+			if m["credential"] == credential && m["model"] == model && m["origin"] == origin {
+				return metric.GetGauge().GetValue()
+			}
+		}
+	}
+	return -1
+}
+
+// banEventCount reads one series of the ban-event counter.
+func banEventCount(credential, model, code, origin string) float64 {
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		return -1
+	}
+	for _, family := range families {
+		if family.GetName() != "auto_ai_router_credential_ban_events_total" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			m := map[string]string{}
+			for _, pair := range metric.GetLabel() {
+				m[pair.GetName()] = pair.GetValue()
+			}
+			if m["credential"] == credential && m["model"] == model &&
+				m["error_code"] == code && m["origin"] == origin {
+				return metric.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
+}
+
+// A ban whose mutable labels change while it stays active is a DIFFERENT
+// series. The old one must be deleted: a key-only check would leave it frozen
+// in Prometheus forever, since the ban key itself never disappeared.
+func TestReaderDeletesStaleSeriesWhenLabelsChange(t *testing.T) {
+	client, cfg, ok := readerClient(t, "brc:")
+	if !ok {
+		t.Skip("VALKEY_ADDR not set, skipping Redis integration test")
+		return
+	}
+	const cred, model = "cred-mutable", "gpt-6.1-sol"
+	now := time.Now().UTC().Unix()
+	seedBan(t, client, cfg, cred+"|"+model, now+300)
+	setDetails := func(origin, reason string) {
+		err := client.Do(context.Background(),
+			client.B().Hset().Key(cfg.HealthKeyPrefix+"openai:ban:"+cred+"|"+model).FieldValue().
+				FieldValue("until", "0").
+				FieldValue("code", "403").
+				FieldValue("reason", reason).
+				FieldValue("origin", origin).
+				Build()).Error()
+		require.NoError(t, err)
+	}
+
+	setDetails("fail2ban", "status 403")
+	f2b := fail2ban.New(3, 0, []int{})
+	r := New(client, cfg, f2b, []string{"openai"}, 200*time.Millisecond, slog.Default())
+	r.sync(context.Background())
+	assert.Equal(t, "fail2ban", labelOf(cred, model, "origin"), "precondition: first origin published")
+
+	// The worker re-decides the same ban under a different origin, keeping it
+	// active (same until).
+	setDetails("multi_model", "status 403")
+	r.sync(context.Background())
+
+	assert.Equal(t, "multi_model", labelOf(cred, model, "origin"), "new labels published")
+	assert.False(t, seriesExists(cred, model, "fail2ban"),
+		"the series under the old origin must be deleted, not left frozen")
+}
+
+// seriesExists reports whether a BanActive series still carries this origin.
+func seriesExists(credential, model, origin string) bool {
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		return false
+	}
+	for _, family := range families {
+		if family.GetName() != "auto_ai_router_ban_active" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			m := map[string]string{}
+			for _, pair := range metric.GetLabel() {
+				m[pair.GetName()] = pair.GetValue()
+			}
+			if m["credential"] == credential && m["model"] == model && m["origin"] == origin {
+				return true
+			}
+		}
+	}
+	return false
+}
