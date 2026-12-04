@@ -253,3 +253,91 @@ func collectBanGaugeLabels(match func(map[string]string) bool) (float64, map[str
 	}
 	return 0, nil
 }
+
+// The origin the worker recorded must reach the ban-event counter, not be
+// flattened to the router's own "fail2ban": the whole point of the label is to
+// tell the worker's rule decision apart from its whole-account trigger, in
+// history as well as in the live gauge.
+func TestReaderKeepsTheWorkersOrigin(t *testing.T) {
+	client, cfg, ok := readerClient(t, "bro:")
+	if !ok {
+		t.Skip("VALKEY_ADDR not set, skipping Redis integration test")
+		return
+	}
+	now := time.Now().UTC().Unix()
+	seedBan(t, client, cfg, "cred-origin|gpt-6.1-sol", now+300)
+	err := client.Do(context.Background(),
+		client.B().Hset().Key(cfg.HealthKeyPrefix+"openai:ban:cred-origin|gpt-6.1-sol").FieldValue().
+			FieldValue("until", "0").
+			FieldValue("code", "403").
+			FieldValue("reason", "status 403").
+			FieldValue("origin", "multi_model").
+			Build()).Error()
+	require.NoError(t, err)
+
+	f2b := fail2ban.New(3, 0, []int{})
+	r := New(client, cfg, f2b, []string{"openai"}, 200*time.Millisecond, slog.Default())
+	r.sync(context.Background())
+
+	assert.Equal(t, "multi_model", labelOf("cred-origin", "gpt-6.1-sol", "origin"))
+
+	// The counter carries it too -- that is the series a dashboard queries for
+	// "how many bans of each origin yesterday", so a wrong origin there is a
+	// wrong answer for every past day, not just for this scrape.
+	assert.Equal(t, float64(1), banEventCount("cred-origin", "gpt-6.1-sol", "403", "multi_model"),
+		"the ban event must be counted under the worker's own origin")
+	assert.Equal(t, float64(0), banEventCount("cred-origin", "gpt-6.1-sol", "403", "fail2ban"),
+		"and not under the router's default")
+
+	// The remaining-seconds series exists and counts down from the ban's until.
+	got := remainingFor("cred-origin", "gpt-6.1-sol", "multi_model")
+	assert.Greater(t, got, float64(0), "a live ban must report its remaining time")
+	assert.LessOrEqual(t, got, float64(300))
+}
+
+// remainingFor reads the BanRemainingSeconds value for one triple.
+func remainingFor(credential, model, origin string) float64 {
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		return -1
+	}
+	for _, family := range families {
+		if family.GetName() != "auto_ai_router_ban_remaining_seconds" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			m := map[string]string{}
+			for _, pair := range metric.GetLabel() {
+				m[pair.GetName()] = pair.GetValue()
+			}
+			if m["credential"] == credential && m["model"] == model && m["origin"] == origin {
+				return metric.GetGauge().GetValue()
+			}
+		}
+	}
+	return -1
+}
+
+// banEventCount reads one series of the ban-event counter.
+func banEventCount(credential, model, code, origin string) float64 {
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		return -1
+	}
+	for _, family := range families {
+		if family.GetName() != "auto_ai_router_credential_ban_events_total" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			m := map[string]string{}
+			for _, pair := range metric.GetLabel() {
+				m[pair.GetName()] = pair.GetValue()
+			}
+			if m["credential"] == credential && m["model"] == model &&
+				m["error_code"] == code && m["origin"] == origin {
+				return metric.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
+}

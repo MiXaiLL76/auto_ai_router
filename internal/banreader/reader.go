@@ -42,9 +42,11 @@ type Reader struct {
 	mu      sync.RWMutex
 	dead    map[string]int64 // credential -> wildcard ban until (0 = none)
 	applied map[string]int64 // ban key -> the worker's ban until (Unix seconds)
-	// published is the label set BanActive holds from the previous sync, so
-	// the bans that disappeared can be deleted instead of lingering.
-	published map[string][]string
+	// published and publishedRemaining are the label sets BanActive and
+	// BanRemainingSeconds hold from the previous sync, so the bans that
+	// disappeared can be deleted instead of lingering.
+	published          map[string][]string
+	publishedRemaining map[string][]string
 }
 
 // New creates the reader over the shared valkey client. localTypes are the
@@ -197,8 +199,9 @@ func (r *Reader) sync(ctx context.Context) {
 	// the cache is consistent, and from `want` rather than from fail2ban: this
 	// is the worker's view, including the code and origin it decided on, which
 	// fail2ban does not carry.
-	publishBanMetrics(r.published, want)
+	publishBanMetrics(r.published, r.publishedRemaining, want, now)
 	r.published = banMetricLabels(want)
+	r.publishedRemaining = remainingMetricLabels(want)
 
 	// Wildcard liveness map for the balancer's account-level check.
 	dead := map[string]int64{}
@@ -222,7 +225,7 @@ func reconcileBans(f2b *fail2ban.Fail2Ban, applied map[string]int64, want map[st
 	// Apply bans the local cache does not have yet (never shortens).
 	for key, e := range want {
 		if _, seen := applied[key]; !seen {
-			f2b.BanUntil(e.cred, e.model, int(e.code), time.Unix(e.until, 0).UTC(), e.reason)
+			f2b.BanUntilFromWorker(e.cred, e.model, int(e.code), time.Unix(e.until, 0).UTC(), e.reason, e.origin)
 		}
 	}
 	for key, workerUntil := range applied {
@@ -259,17 +262,45 @@ func banMetricValues(e banEntry) []string {
 
 // publishBanMetrics sets one gauge per live ban and removes the ones that are
 // no longer there. previously is the last published set (label values by ban
-// key); a ban that stayed keeps its series, so it is set again rather than
-// deleted and re-created.
-func publishBanMetrics(previously map[string][]string, want map[string]banEntry) {
+// key, and the same for the remaining-seconds series); a ban that stayed keeps
+// its series, so it is set again rather than deleted and re-created.
+func publishBanMetrics(previously, previouslyRemaining map[string][]string, want map[string]banEntry, now int64) {
 	for key, values := range previously {
 		if _, keep := want[key]; !keep {
 			monitoring.BanActive.DeleteLabelValues(values...)
 		}
 	}
-	for _, e := range want {
+	remaining := make(map[string][]string, len(want))
+	for key, e := range want {
 		monitoring.BanActive.WithLabelValues(banMetricValues(e)...).Set(1)
+		values := remainingValues(e)
+		monitoring.BanRemainingSeconds.WithLabelValues(values...).Set(remainingSeconds(e, now))
+		remaining[key] = values
 	}
+	// Delete the remaining-seconds series of bans that are gone, so a stale
+	// countdown does not outlive the ban it described.
+	for key, values := range previouslyRemaining {
+		if _, keep := remaining[key]; !keep {
+			monitoring.BanRemainingSeconds.DeleteLabelValues(values...)
+		}
+	}
+}
+
+// remainingValues is one ban as its remaining-seconds labels.
+func remainingValues(e banEntry) []string {
+	return []string{e.cred, e.model, e.origin}
+}
+
+// remainingSeconds is how long a ban has left, 0 for a permanent one (the
+// worker's own convention: `until` 0 and `remaining_seconds` 0 together).
+func remainingSeconds(e banEntry, now int64) float64 {
+	if e.until <= 0 {
+		return 0
+	}
+	if left := e.until - now; left > 0 {
+		return float64(left)
+	}
+	return 0
 }
 
 // fillDetails reads the ban detail hashes in one pipelined round trip,
@@ -334,4 +365,14 @@ func atoiSafe(s string) int64 {
 func stringFromMsg(m valkey.ValkeyMessage) string {
 	bs, _ := m.AsBytes()
 	return string(bs)
+}
+
+// remainingMetricLabels is the set of label combinations BanRemainingSeconds
+// holds, so the series of a lifted ban can be deleted.
+func remainingMetricLabels(want map[string]banEntry) map[string][]string {
+	out := make(map[string][]string, len(want))
+	for key, e := range want {
+		out[key] = remainingValues(e)
+	}
+	return out
 }
