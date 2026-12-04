@@ -104,7 +104,8 @@ func TestProxyRequestDeploymentServiceTier(t *testing.T) {
 			builder.config.ModelManager = models.New(builder.config.Logger, 50, deployments)
 			builder.config.ModelManager.LoadModelsFromConfig(builder.config.Credentials)
 			prx := builder.Build()
-			req := httptest.NewRequest(http.MethodPost, tt.clientPath, strings.NewReader(`{"model":"`+tt.model+`",`+tt.clientPayload+`}`))
+			ctx, clientSpans := recordClientSpans(t)
+			req := httptest.NewRequest(http.MethodPost, tt.clientPath, strings.NewReader(`{"model":"`+tt.model+`",`+tt.clientPayload+`}`)).WithContext(ctx)
 			req.Header.Set("Authorization", "Bearer master-key")
 			req.Header.Set("Content-Type", "application/json")
 			w := httptest.NewRecorder()
@@ -115,6 +116,14 @@ func TestProxyRequestDeploymentServiceTier(t *testing.T) {
 				assert.Contains(t, w.Body.String(), `"type":"message"`)
 			}
 			require.Len(t, requests, 2)
+			attempts := clientSpans()
+			require.Len(t, attempts, 2)
+			if tt.model == "priority-model" {
+				assert.Equal(t, "priority", attempts[0]["aar.request.service_tier"])
+			} else {
+				assert.NotContains(t, attempts[0], "aar.request.service_tier")
+			}
+			assert.NotContains(t, attempts[1], "aar.request.service_tier", "the fallback must not inherit the previous attempt's tier")
 			first, second := <-requests, <-requests
 			assert.Equal(t, tt.upstreamPath, first.path)
 			assert.Equal(t, tt.upstreamPath, second.path)
@@ -134,6 +143,110 @@ func TestProxyRequestDeploymentServiceTier(t *testing.T) {
 					assert.NotContains(t, extraBody, "service_tier")
 				}
 			}
+		})
+	}
+}
+
+func TestPrepareDeploymentServiceTierCompatibility(t *testing.T) {
+	for _, tt := range []struct {
+		name, realModel, path string
+		passthrough           bool
+	}{
+		{"minimax after mapping", "MiniMaxAI/MiniMax-M3.1-Flash", "/v1/chat/completions", false},
+		{"messages passthrough", "upstream-model", "/v1/messages", true},
+		{"unsupported endpoint", "upstream-model", "/v1/embeddings", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cred := config.CredentialConfig{Name: "primary", Type: config.ProviderTypeOpenAI, RPM: 100}
+			builder := NewTestProxyBuilder().WithCredentials(cred)
+			builder.config.ModelManager = models.New(builder.config.Logger, 50, []config.ModelRPMConfig{
+				{Name: "alias", Model: tt.realModel, Credential: cred.Name, ServiceTier: "priority", PassthroughMessages: &tt.passthrough},
+			})
+			builder.config.ModelManager.LoadModelsFromConfig(builder.config.Credentials)
+			prx := builder.Build()
+			body := []byte(`{"model":"alias","messages":[{"role":"user","content":"test"}],"max_tokens":32}`)
+			r := httptest.NewRequest(http.MethodPost, tt.path, nil)
+			_, err := prx.prepareRequestForCredential(r, body, body, "alias", "alias", tt.path, false, &cred, false, false, false, false, false)
+			require.ErrorIs(t, err, errServiceTierConfiguration)
+			assert.False(t, isClientRequestFault(err), "an operator setting must not be blamed on client input")
+			r = httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader(string(body)))
+			r.Header.Set("Authorization", "Bearer master-key")
+			r.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			prx.ProxyRequest(w, r)
+			require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+			assert.Contains(t, w.Body.String(), "Invalid route configuration")
+		})
+	}
+}
+
+func TestDeploymentServiceTierBilling(t *testing.T) {
+	const realModel = "accounts/fireworks/models/deepseek-v4p1-flash-1017"
+	upstream := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		assert.Equal(t, realModel, body["model"])
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-1","object":"chat.completion","model":"`+realModel+`","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`)
+	}))
+	defer upstream.Close()
+	builder := NewTestProxyBuilder().WithCredentials(config.CredentialConfig{
+		Name: "primary", Type: config.ProviderTypeOpenAI, BaseURL: upstream.URL, APIKey: "provider-key", RPM: 100,
+	})
+	builder.config.ModelManager = models.New(builder.config.Logger, 50, []config.ModelRPMConfig{
+		{Name: "priority-model", Model: realModel, Credential: "primary", ServiceTier: "priority"},
+		{Name: "standard-model", Model: realModel, Credential: "primary"},
+	})
+	builder.config.ModelManager.LoadModelsFromConfig(builder.config.Credentials)
+	prx := builder.Build()
+	prx.priceRegistry = models.NewModelPriceRegistry()
+	prx.priceRegistry.Update(map[string]*models.ModelPrice{
+		realModel:        {InputCostPerToken: 1e-8, OutputCostPerToken: 2e-8},
+		"priority-model": {InputCostPerToken: 2e-6, OutputCostPerToken: 4e-6},
+		"standard-model": {InputCostPerToken: 1e-6, OutputCostPerToken: 2e-6},
+	})
+	events := &stubKafkaManager{enabled: true}
+	prx.kafkaLog = events
+	for _, tt := range []struct {
+		model string
+		cost  float64
+	}{{"priority-model", 40e-6}, {"standard-model", 20e-6}} {
+		r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"`+tt.model+`","messages":[{"role":"user","content":"test"}]}`))
+		r.Header.Set("Authorization", "Bearer master-key")
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		prx.ProxyRequest(w, r)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.NotEmpty(t, events.events)
+		assert.InDelta(t, tt.cost, events.events[len(events.events)-1].TotalCost, 1e-12, tt.model)
+	}
+}
+
+func TestDeploymentServiceTierVLLMDefaults(t *testing.T) {
+	for _, configured := range []string{"priority", ""} {
+		t.Run("configured="+configured, func(t *testing.T) {
+			cred := config.CredentialConfig{Name: "vllm", Type: config.ProviderTypeVLLM}
+			builder := NewTestProxyBuilder().WithCredentials(cred)
+			manager := models.New(builder.config.Logger, 50, []config.ModelRPMConfig{
+				{Name: "alias", Credential: cred.Name, ServiceTier: configured},
+			})
+			manager.UpdateDBModels([]config.ModelRPMConfig{
+				{Name: "alias", Credential: cred.Name, DefaultParams: map[string]any{"service_tier": "default", "temperature": 0.3}},
+			}, nil, []config.CredentialConfig{cred})
+			builder.config.ModelManager = manager
+			prx := builder.Build()
+			body := []byte(`{"model":"alias","messages":[{"role":"user","content":"test"}]}`)
+			r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			prepared, err := prx.prepareRequestForCredential(r, body, body, "alias", "alias", r.URL.Path, false, &cred, false, false, false, false, false)
+			require.NoError(t, err)
+			var outgoing map[string]any
+			require.NoError(t, json.Unmarshal(prepared.body, &outgoing))
+			want := configured
+			if want == "" {
+				want = "default"
+			}
+			assert.Equal(t, want, outgoing["service_tier"])
+			assert.Equal(t, 0.3, outgoing["temperature"], "other DB defaults still apply")
 		})
 	}
 }

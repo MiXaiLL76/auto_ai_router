@@ -27,6 +27,8 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/security"
 )
 
+var errServiceTierConfiguration = errors.New("invalid configured service_tier")
+
 type orchestratedRequest struct {
 	request *http.Request
 	// imageBudget bounds the image downloads performed while converting this
@@ -357,7 +359,9 @@ func (p *Proxy) orchestrateRequest(
 		var validationErr *converterutil.RequestValidationError
 		isValidationErr := errors.As(prepErr, &validationErr)
 		status := http.StatusBadRequest
-		if isValidationErr {
+		if errors.Is(prepErr, errServiceTierConfiguration) {
+			status = http.StatusInternalServerError
+		} else if isValidationErr {
 			status = statusForValidationError(validationErr)
 		}
 		apiName := "request"
@@ -374,7 +378,9 @@ func (p *Proxy) orchestrateRequest(
 		logCtx.Status = "failure"
 		logCtx.HTTPStatus = status
 		logCtx.ErrorMsg = "Failed to convert " + apiName + ": " + prepErr.Error()
-		if isValidationErr {
+		if status == http.StatusInternalServerError {
+			WriteErrorInternal(w, "Invalid route configuration")
+		} else if isValidationErr {
 			writeValidationError(w, validationErr, prepErr.Error())
 		} else {
 			WriteErrorBadRequest(w, "Failed to convert "+apiName)
@@ -454,9 +460,16 @@ func (p *Proxy) prepareRequestForCredential(
 	req.body = p.sanitizeClientParams(r, modelID, cred, req)
 	// Ingress strips client-supplied tiers. Use the outgoing path: a Messages
 	// request can become Chat Completions. Leave retry and proxy bodies untouched.
-	if p.modelManager != nil && cred.EffectiveProviderType() == config.ProviderTypeOpenAI &&
-		(req.path == "/v1/chat/completions" || req.path == "/v1/responses") {
+	if p.modelManager != nil {
 		if tier := p.modelManager.GetServiceTier(modelID, cred.Name); tier != "" {
+			if cred.EffectiveProviderType() != config.ProviderTypeOpenAI ||
+				(req.path != "/v1/chat/completions" && req.path != "/v1/responses") {
+				return req, fmt.Errorf("%w: requires an OpenAI-compatible Chat or Responses route", errServiceTierConfiguration)
+			}
+			// Recheck the resolved model: DB mappings can change after startup.
+			if err := anthropicconv.ValidateServiceTier(tier, req.realModelID); err != nil {
+				return req, fmt.Errorf("%w: %s", errServiceTierConfiguration, err)
+			}
 			req.body = openai.ApplyDefaultParams(req.body, map[string]any{"service_tier": tier})
 		}
 	}
@@ -1388,8 +1401,8 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 		// Opt-in only (kafka.raw_bodies.store_raw_body, default false) --
 		// this is the client's own request body, e.g. the prompt, a
 		// materially bigger privacy commitment than the provider's own
-		// error text. Captured once here (post-sanitization, the body that
-		// actually goes on to the provider) and carried on logCtx for
+		// error text. Captured once here after ingress sanitization, before
+		// per-credential conversion and defaults (including service_tier), for
 		// whatever the eventual outcome turns out to be, same pattern as
 		// ErrorBodyRaw/ClientResponseBody on the response side.
 		if p.rawBodyRedactSensitiveFields {
