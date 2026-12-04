@@ -270,6 +270,11 @@ func (f *Fail2Ban) RecordResponse(credentialName, modelID string, statusCode int
 		}
 		// Record ban event
 		monitoring.CredentialBanEvents.WithLabelValues(credentialName, modelID, strconv.Itoa(statusCode), OriginFail2Ban).Inc()
+		// A permanent ban (rule.BanDuration 0) has no finite duration; the
+		// histogram is left alone for it rather than fed a made-up value.
+		if rule.BanDuration > 0 {
+			monitoring.BanDurationSeconds.WithLabelValues(credentialName, modelID, OriginFail2Ban).Observe(rule.BanDuration.Seconds())
+		}
 		// Losing a credential directly affects routing capacity and is the first
 		// thing to check when debugging "No credentials available" — log at ERROR.
 		f.logger.Error("Credential banned by fail2ban",
@@ -343,6 +348,7 @@ func (f *Fail2Ban) banUntil(credentialName, modelID string, statusCode int, unti
 	}
 
 	monitoring.CredentialBanEvents.WithLabelValues(credentialName, modelID, strconv.Itoa(statusCode), origin).Inc()
+	monitoring.BanDurationSeconds.WithLabelValues(credentialName, modelID, origin).Observe(duration.Seconds())
 	f.logger.Error("Credential and model banned until provider quota retry",
 		"error_code", statusCode,
 		"credential", credentialName,
@@ -499,6 +505,10 @@ func (f *Fail2Ban) AdminBan(credentialName, modelID string, ttl time.Duration, r
 	f.banned[key] = ban
 
 	monitoring.CredentialBanEvents.WithLabelValues(credentialName, modelID, strconv.Itoa(adminErrorCode), OriginAdmin).Inc()
+	// An admin's permanent ban (ttl 0) has no finite duration to observe.
+	if ttl > 0 {
+		monitoring.BanDurationSeconds.WithLabelValues(credentialName, modelID, OriginAdmin).Observe(ttl.Seconds())
+	}
 	f.logger.Warn("Credential banned by admin",
 		"credential", credentialName,
 		"model", modelID,

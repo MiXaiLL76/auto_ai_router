@@ -341,3 +341,65 @@ func banEventCount(credential, model, code, origin string) float64 {
 	}
 	return 0
 }
+
+// A ban whose mutable labels change while it stays active is a DIFFERENT
+// series. The old one must be deleted: a key-only check would leave it frozen
+// in Prometheus forever, since the ban key itself never disappeared.
+func TestReaderDeletesStaleSeriesWhenLabelsChange(t *testing.T) {
+	client, cfg, ok := readerClient(t, "brc:")
+	if !ok {
+		t.Skip("VALKEY_ADDR not set, skipping Redis integration test")
+		return
+	}
+	const cred, model = "cred-mutable", "gpt-6.1-sol"
+	now := time.Now().UTC().Unix()
+	seedBan(t, client, cfg, cred+"|"+model, now+300)
+	setDetails := func(origin, reason string) {
+		err := client.Do(context.Background(),
+			client.B().Hset().Key(cfg.HealthKeyPrefix+"openai:ban:"+cred+"|"+model).FieldValue().
+				FieldValue("until", "0").
+				FieldValue("code", "403").
+				FieldValue("reason", reason).
+				FieldValue("origin", origin).
+				Build()).Error()
+		require.NoError(t, err)
+	}
+
+	setDetails("fail2ban", "status 403")
+	f2b := fail2ban.New(3, 0, []int{})
+	r := New(client, cfg, f2b, []string{"openai"}, 200*time.Millisecond, slog.Default())
+	r.sync(context.Background())
+	assert.Equal(t, "fail2ban", labelOf(cred, model, "origin"), "precondition: first origin published")
+
+	// The worker re-decides the same ban under a different origin, keeping it
+	// active (same until).
+	setDetails("multi_model", "status 403")
+	r.sync(context.Background())
+
+	assert.Equal(t, "multi_model", labelOf(cred, model, "origin"), "new labels published")
+	assert.False(t, seriesExists(cred, model, "fail2ban"),
+		"the series under the old origin must be deleted, not left frozen")
+}
+
+// seriesExists reports whether a BanActive series still carries this origin.
+func seriesExists(credential, model, origin string) bool {
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		return false
+	}
+	for _, family := range families {
+		if family.GetName() != "auto_ai_router_ban_active" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			m := map[string]string{}
+			for _, pair := range metric.GetLabel() {
+				m[pair.GetName()] = pair.GetValue()
+			}
+			if m["credential"] == credential && m["model"] == model && m["origin"] == origin {
+				return true
+			}
+		}
+	}
+	return false
+}

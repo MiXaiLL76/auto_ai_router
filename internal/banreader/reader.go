@@ -265,10 +265,16 @@ func banMetricValues(e banEntry) []string {
 // key, and the same for the remaining-seconds series); a ban that stayed keeps
 // its series, so it is set again rather than deleted and re-created.
 func publishBanMetrics(previously, previouslyRemaining map[string][]string, want map[string]banEntry, now int64) {
+	// Delete by the label VALUES last published, not by whether the ban key
+	// still exists: a ban whose mutable labels changed (origin from
+	// "fail2ban" to "multi_model", a different status_code or reason) is a
+	// different series, and the old one would otherwise linger forever --
+	// the key still exists, so a key-only check never deletes it.
 	for key, values := range previously {
-		if _, keep := want[key]; !keep {
-			monitoring.BanActive.DeleteLabelValues(values...)
+		if e, still := want[key]; still && sameLabels(values, banMetricValues(e)) {
+			continue
 		}
+		monitoring.BanActive.DeleteLabelValues(values...)
 	}
 	remaining := make(map[string][]string, len(want))
 	for key, e := range want {
@@ -277,13 +283,26 @@ func publishBanMetrics(previously, previouslyRemaining map[string][]string, want
 		monitoring.BanRemainingSeconds.WithLabelValues(values...).Set(remainingSeconds(e, now))
 		remaining[key] = values
 	}
-	// Delete the remaining-seconds series of bans that are gone, so a stale
-	// countdown does not outlive the ban it described.
+	// Same for the countdown: delete the series whose labels no longer match.
 	for key, values := range previouslyRemaining {
-		if _, keep := remaining[key]; !keep {
-			monitoring.BanRemainingSeconds.DeleteLabelValues(values...)
+		if e, still := want[key]; still && sameLabels(values, remainingValues(e)) {
+			continue
+		}
+		monitoring.BanRemainingSeconds.DeleteLabelValues(values...)
+	}
+}
+
+// sameLabels reports whether two published label sets are the same series.
+func sameLabels(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
 		}
 	}
+	return true
 }
 
 // remainingValues is one ban as its remaining-seconds labels.
