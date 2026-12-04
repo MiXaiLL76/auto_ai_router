@@ -452,10 +452,10 @@ func (p *Proxy) prepareRequestForCredential(
 		return req, err
 	}
 	req.body = p.sanitizeClientParams(r, modelID, cred, req)
-	// Ingress strips client-supplied tiers. Add the configured tier only to
-	// this attempt after conversion, leaving baseBody and proxyBody untouched.
+	// Ingress strips client-supplied tiers. Use the outgoing path: a Messages
+	// request can become Chat Completions. Leave retry and proxy bodies untouched.
 	if p.modelManager != nil && cred.EffectiveProviderType() == config.ProviderTypeOpenAI &&
-		(isResponsesAPI || strings.HasSuffix(basePath, "/chat/completions")) {
+		(req.path == "/v1/chat/completions" || req.path == "/v1/responses") {
 		if tier := p.modelManager.GetServiceTier(modelID, cred.Name); tier != "" {
 			req.body = openai.ApplyDefaultParams(req.body, map[string]any{"service_tier": tier})
 		}

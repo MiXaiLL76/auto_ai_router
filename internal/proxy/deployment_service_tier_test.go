@@ -18,8 +18,10 @@ func TestProxyRequestDeploymentServiceTier(t *testing.T) {
 	const (
 		chatPath           = "/v1/chat/completions"
 		responsesPath      = "/v1/responses"
+		messagesPath       = "/v1/messages"
 		chatPayload        = `"messages":[{"role":"user","content":"test"}],"service_tier":"flex","extra_body":{"service_tier":"default"}`
 		responsesPayload   = `"input":"test","service_tier":"flex","extra_body":{"service_tier":"default"}`
+		messagesPayload    = chatPayload + `,"max_tokens":32`
 		chatStreamResponse = "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"fallback-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n" +
 			"data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"fallback-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
 			"data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"fallback-model\",\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n" +
@@ -37,6 +39,9 @@ func TestProxyRequestDeploymentServiceTier(t *testing.T) {
 		{"forced streaming chat", "priority-model", chatPath, chatPayload, chatPath, true, true},
 		{"responses converted to chat", "priority-model", responsesPath, responsesPayload, chatPath, false, false},
 		{"native responses", "priority-model", responsesPath, responsesPayload, responsesPath, false, false},
+		{"messages converted to chat", "priority-model", messagesPath, messagesPayload, chatPath, false, false},
+		{"messages forced streaming", "priority-model", messagesPath, messagesPayload, chatPath, true, true},
+		{"messages on standard model", "standard-model", messagesPath, messagesPayload, chatPath, false, false},
 		{"another model on same credential", "standard-model", chatPath, chatPayload, chatPath, false, false},
 	}
 	for _, tt := range tests {
@@ -106,6 +111,9 @@ func TestProxyRequestDeploymentServiceTier(t *testing.T) {
 			prx.ProxyRequest(w, req)
 
 			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			if tt.clientPath == messagesPath {
+				assert.Contains(t, w.Body.String(), `"type":"message"`)
+			}
 			require.Len(t, requests, 2)
 			first, second := <-requests, <-requests
 			assert.Equal(t, tt.upstreamPath, first.path)
@@ -113,7 +121,7 @@ func TestProxyRequestDeploymentServiceTier(t *testing.T) {
 			assert.JSONEq(t, `"accounts/fireworks/models/deepseek-v4p1-flash-1017"`, string(first.body["model"]))
 			assert.JSONEq(t, `"fallback-model"`, string(second.body["model"]))
 			if tt.model == "priority-model" {
-				assert.JSONEq(t, `"priority"`, string(first.body["service_tier"]))
+				assert.Equal(t, `"priority"`, string(first.body["service_tier"]))
 			} else {
 				assert.NotContains(t, first.body, "service_tier")
 			}

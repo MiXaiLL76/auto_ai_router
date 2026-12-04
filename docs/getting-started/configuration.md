@@ -653,7 +653,7 @@ models:
 
 By default, all models are available through all credentials. Use the `models` section to restrict which credentials serve which models.
 
-A model entry bound to a credential can set `service_tier` (for example, `priority`) for an OpenAI-compatible Chat Completions or Responses upstream. The tier applies only to that model and credential. The router removes service tiers supplied by clients.
+A model entry bound to a credential can set `service_tier` (for example, `priority`) for an OpenAI-compatible Chat Completions or Responses upstream. The tier applies only to that model and credential. Messages requests converted to Chat Completions use the configured tier as well. The router removes service tiers supplied by clients.
 
 A model entry can also set `reasoning_effort_map`, which rewrites the client's reasoning effort into a value the model accepts (e.g. `{minimal: low, high: medium, default: low}`). See [Reasoning effort mapping](../advanced/retry.md#reasoning-effort-mapping).
 
