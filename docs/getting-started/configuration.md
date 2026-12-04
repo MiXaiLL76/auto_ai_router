@@ -653,6 +653,14 @@ models:
 
 By default, all models are available through all credentials. Use the `models` section to restrict which credentials serve which models.
 
+A model entry bound to a credential can set `service_tier` (for example, `priority`) for an OpenAI-compatible Chat Completions or Responses upstream. The tier applies only to that model and credential. Messages requests converted to Chat Completions use the configured tier as well. The router removes service tiers supplied by clients.
+
+The config rejects tiers on unsupported credential types, with `passthrough_messages: true`, or on models known not to support that tier. Unknown credential names are rejected unless DB credential discovery is enabled; discovered routes are checked again when preparing each attempt. A route without a configured tier does not inherit one from another credential. On vLLM, the configured tier overrides the deployment's DB default; without it, existing DB defaults still apply. The upstream must support the configured value.
+
+`service_tier` does not select a billing price. Give separately priced tiers distinct aliases and explicit price rows in the applicable tariff. Before enabling a paid tier, verify both the client charge and the provider's actual tier/charge.
+
+For configured tiers, the outgoing HTTP attempt's trace records `aar.request.service_tier` from the final payload, separately for retries. This is the requested tier, not confirmation that the provider served or billed it. `raw_bodies.request_body` is the sanitized ingress snapshot, before per-credential conversion and defaults; it is not the final upstream body.
+
 A model entry can also set `reasoning_effort_map`, which rewrites the client's reasoning effort into a value the model accepts (e.g. `{minimal: low, high: medium, default: low}`). See [Reasoning effort mapping](../advanced/retry.md#reasoning-effort-mapping).
 
 A model entry can set `response_header_timeout` to override the value inherited from its credential (and from the server default) for this one model, and `attempt_timeout_ban` to control how long the credential is banned for this model after a miss. `0` inherits the next level; `-1s` is the only accepted opt-out (any other negative value is rejected at startup), and a fractional ban is rounded up to whole seconds. Fractional timeouts such as `2.5s` (or `2.5`) are accepted; see [Response header timeout](#response-header-timeout). The same three-level override applies to `first_token_timeout`, which caps time-to-first-token rather than time-to-headers; see [First-token timeout](#first-token-timeout).

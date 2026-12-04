@@ -161,6 +161,10 @@ type ModelRPMConfig struct {
 	Weight     int    `yaml:"weight"`               // Weighted round-robin weight (0 = use credential default / 1)
 	Credential string `yaml:"credential,omitempty"` // If set, model is only available for this credential
 
+	// ServiceTier is a top-level service_tier sent to an OpenAI-compatible Chat
+	// Completions or Responses upstream for this model and credential only.
+	ServiceTier string `yaml:"service_tier,omitempty"`
+
 	// ResponseHeaderTimeout overrides, for this model only, both the serving
 	// credential's response_header_timeout and the server-level default. The
 	// resolution order is model -> credential -> server. Unset (0) inherits
@@ -305,6 +309,7 @@ func (m *ModelRPMConfig) UnmarshalYAML(value *yaml.Node) error {
 		TPM                   string              `yaml:"tpm"`
 		Weight                string              `yaml:"weight"`
 		Credential            string              `yaml:"credential,omitempty"`
+		ServiceTier           string              `yaml:"service_tier,omitempty"`
 		ResponseHeaderTimeout string              `yaml:"response_header_timeout,omitempty"`
 		AttemptTimeoutBan     string              `yaml:"attempt_timeout_ban,omitempty"`
 		FirstTokenTimeout     string              `yaml:"first_token_timeout,omitempty"`
@@ -327,6 +332,7 @@ func (m *ModelRPMConfig) UnmarshalYAML(value *yaml.Node) error {
 	m.Name = resolveEnvString(temp.Name)
 	m.Model = resolveEnvString(temp.Model)
 	m.Credential = resolveEnvString(temp.Credential)
+	m.ServiceTier = resolveEnvString(temp.ServiceTier)
 	m.LoopGate = temp.LoopGate
 	m.ReasoningEffortMap = nil
 	if !temp.ReasoningEffortMap.IsEmpty() {

@@ -75,7 +75,7 @@ const (
 // model's own default effort when none is sent. It always thinks, has no budget_tokens
 // form, and answers "disabled", effort "none" and a service tier with a 400.
 func IsNativeAdaptiveModel(model string) bool {
-	return strings.Contains(strings.ToLower(model), "minimax-m3.1-flash")
+	return converterutil.IsNativeAdaptiveModel(model)
 }
 
 // nativeAdaptiveEfforts are the output_config.effort values a native adaptive model takes.
@@ -150,19 +150,12 @@ func ValidateThinkingControls(body []byte, model string, api RequestAPI) error {
 	return nil
 }
 
-// standardServiceTiers are the service_tier values that ask for the standard tier.
-var standardServiceTiers = map[string]bool{"auto": true, "default": true, "standard": true, "standard_only": true}
-
 // ValidateServiceTier rejects a client service_tier that asks a native adaptive model
 // (see IsNativeAdaptiveModel) for another tier than the standard one: it has none, and
 // the router strips client service tiers, so the request would run at the standard
 // tier without a word.
 func ValidateServiceTier(tier, model string) error {
-	if tier == "" || !IsNativeAdaptiveModel(model) || standardServiceTiers[strings.ToLower(tier)] {
-		return nil
-	}
-	return converterutil.NewRequestValidationError("service_tier",
-		`this model has no service tiers: omit service_tier or use "auto"`)
+	return converterutil.ValidateServiceTier(tier, model)
 }
 
 func thinkingOffModeFor(model string) thinkingOffMode {

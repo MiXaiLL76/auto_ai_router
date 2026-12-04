@@ -440,6 +440,9 @@ func (cred *CredentialConfig) validateLimits() error {
 }
 
 func (c *Config) validateModels() error {
+	if err := c.validateServiceTiers(); err != nil {
+		return err
+	}
 	for _, model := range c.Models {
 		if model.Weight < 0 {
 			return fmt.Errorf("model %s: invalid weight: %d (must be 0 for default or positive number)", model.Name, model.Weight)
