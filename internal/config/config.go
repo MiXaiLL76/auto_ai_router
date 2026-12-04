@@ -215,6 +215,19 @@ type ModelRPMConfig struct {
 	// bare number of seconds ("5").
 	FirstTokenTimeout time.Duration `yaml:"first_token_timeout,omitempty"`
 
+	// DrainUpstreamOnAbort keeps reading the upstream response after the client
+	// disconnects, instead of dropping the connection with the client's context,
+	// so the provider's real usage chunk still lands and the spend log records
+	// what the provider billed. A provider does not stop generating when AIR's
+	// client goes away: a 499 that AIR logs as zero tokens (or as a prompt-side
+	// estimate) is money the provider charges and AIR never bills.
+	//
+	// The resolution order is model -> credential -> server, like
+	// ResponseHeaderTimeout. Unset inherits the credential's value, which in
+	// turn inherits the server default; an explicit false needs DrainUpstreamOnAbortSet.
+	DrainUpstreamOnAbort    bool `yaml:"drain_upstream_on_abort,omitempty"`
+	DrainUpstreamOnAbortSet bool `yaml:"-"`
+
 	// CommitDeadline bounds the wall-clock time from request arrival to the
 	// first generated token, summed across every retry attempt -- unlike
 	// FirstTokenTimeout, which is a per-attempt budget and therefore does not
@@ -313,6 +326,7 @@ func (m *ModelRPMConfig) UnmarshalYAML(value *yaml.Node) error {
 		ResponseHeaderTimeout string              `yaml:"response_header_timeout,omitempty"`
 		AttemptTimeoutBan     string              `yaml:"attempt_timeout_ban,omitempty"`
 		FirstTokenTimeout     string              `yaml:"first_token_timeout,omitempty"`
+		DrainUpstreamOnAbort  string              `yaml:"drain_upstream_on_abort,omitempty"`
 		CommitDeadline        string              `yaml:"commit_deadline,omitempty"`
 		AttemptReserve        string              `yaml:"attempt_reserve,omitempty"`
 		PassthroughResponses  string              `yaml:"passthrough_responses,omitempty"`
@@ -364,6 +378,13 @@ func (m *ModelRPMConfig) UnmarshalYAML(value *yaml.Node) error {
 	if m.FirstTokenTimeout, err = parseField(temp.FirstTokenTimeout, 0, parseDurationOrSeconds, "first_token_timeout for model '"+m.Name+"'"); err != nil {
 		return err
 	}
+	// A bool cannot express "unset" on its own, so the Set flag records whether
+	// the model spelled the field out at all; the resolution order needs that to
+	// tell "inherit" from an explicit false.
+	if m.DrainUpstreamOnAbort, err = parseField(temp.DrainUpstreamOnAbort, false, strconv.ParseBool, "drain_upstream_on_abort for model '"+m.Name+"'"); err != nil {
+		return err
+	}
+	m.DrainUpstreamOnAbortSet = resolveEnvString(temp.DrainUpstreamOnAbort) != ""
 	if m.CommitDeadline, err = parseField(temp.CommitDeadline, 0, parseDurationOrSeconds, "commit_deadline for model '"+m.Name+"'"); err != nil {
 		return err
 	}
@@ -1397,6 +1418,18 @@ type CredentialConfig struct {
 	// a Go duration ("5s") or a bare number of seconds ("5").
 	FirstTokenTimeout time.Duration `yaml:"first_token_timeout,omitempty"`
 
+	// DrainUpstreamOnAbort overrides server.drain_upstream_on_abort for this one
+	// credential: keep reading the upstream response after the client
+	// disconnects, so the provider's real usage chunk lands and the spend log
+	// records what the provider billed (see ModelRPMConfig.DrainUpstreamOnAbort).
+	// Unset inherits the server default; a model entry can override it per
+	// model. Enabling it fleet-wide would hold every aborted request's upstream
+	// open for up to streamDrainTimeout, which is why the per-credential and
+	// per-model levels exist -- a provider that keeps generating after the
+	// client leaves needs this, most providers do not.
+	DrainUpstreamOnAbort    bool `yaml:"drain_upstream_on_abort,omitempty"`
+	DrainUpstreamOnAbortSet bool `yaml:"-"`
+
 	// CommitDeadline overrides server.commit_deadline for this one credential:
 	// the wall-clock budget from request arrival to the first generated token,
 	// summed across every retry attempt (see ModelRPMConfig.CommitDeadline for
@@ -1580,6 +1613,7 @@ func (c *CredentialConfig) UnmarshalYAML(value *yaml.Node) error {
 		ResponseHeaderTimeout string           `yaml:"response_header_timeout,omitempty"`
 		AttemptTimeoutBan     string           `yaml:"attempt_timeout_ban,omitempty"`
 		FirstTokenTimeout     string           `yaml:"first_token_timeout,omitempty"`
+		DrainUpstreamOnAbort  string           `yaml:"drain_upstream_on_abort,omitempty"`
 		CommitDeadline        string           `yaml:"commit_deadline,omitempty"`
 		AttemptReserve        string           `yaml:"attempt_reserve,omitempty"`
 		Scopes                []string         `yaml:"scopes,omitempty"`
@@ -1661,6 +1695,10 @@ func (c *CredentialConfig) UnmarshalYAML(value *yaml.Node) error {
 	if c.FirstTokenTimeout, err = parseField(temp.FirstTokenTimeout, 0, parseDurationOrSeconds, "first_token_timeout for credential '"+c.Name+"'"); err != nil {
 		return err
 	}
+	if c.DrainUpstreamOnAbort, err = parseField(temp.DrainUpstreamOnAbort, false, strconv.ParseBool, "drain_upstream_on_abort for credential '"+c.Name+"'"); err != nil {
+		return err
+	}
+	c.DrainUpstreamOnAbortSet = resolveEnvString(temp.DrainUpstreamOnAbort) != ""
 	if c.CommitDeadline, err = parseField(temp.CommitDeadline, 0, parseDurationOrSeconds, "commit_deadline for credential '"+c.Name+"'"); err != nil {
 		return err
 	}

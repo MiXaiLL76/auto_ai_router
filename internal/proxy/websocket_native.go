@@ -37,6 +37,21 @@ type nativeWSMessage struct {
 	body []byte
 	err  error
 }
+
+// drainOnAbort resolves drain_upstream_on_abort for the turn currently in
+// flight: a WebSocket session serves one credential and one model per turn, so
+// the per-model/per-credential override applies exactly as on the HTTP paths.
+func (s *nativeWSSession) drainOnAbort() bool {
+	turn := s.active
+	if turn == nil {
+		turn = s.pending
+	}
+	if turn == nil || turn.log == nil {
+		return false
+	}
+	return s.proxy.effectiveDrainUpstreamOnAbort(turn.log.Credential, turn.log.ModelID)
+}
+
 type nativeWSTurn struct {
 	log         *RequestLogContext
 	id          string
@@ -127,7 +142,7 @@ func (p *Proxy) handleNativeResponsesWebSocket(client *websocket.Conn, r *http.R
 		case msg := <-clientMessages:
 			if msg.err != nil {
 				s.clientAborted = true
-				if p.drainUpstreamOnAbort && (s.active != nil || s.pending != nil || len(s.retiring) != 0) {
+				if s.drainOnAbort() && (s.active != nil || s.pending != nil || len(s.retiring) != 0) {
 					startDrain()
 					continue
 				}
@@ -145,7 +160,7 @@ func (p *Proxy) handleNativeResponsesWebSocket(client *websocket.Conn, r *http.R
 				return
 			}
 			if s.clientAborted {
-				if !p.drainUpstreamOnAbort || (s.active == nil && s.pending == nil && len(s.retiring) == 0) {
+				if !s.drainOnAbort() || (s.active == nil && s.pending == nil && len(s.retiring) == 0) {
 					return
 				}
 				startDrain()

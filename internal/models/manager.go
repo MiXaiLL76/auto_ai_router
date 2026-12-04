@@ -513,6 +513,7 @@ type Manager struct {
 	modelResponseHeaderTimeouts     credScoped[time.Duration]              // alias -> credential ("" = every credential) -> response_header_timeout from config.yaml
 	modelAttemptTimeoutBans         credScoped[time.Duration]              // alias -> credential ("" = every credential) -> attempt_timeout_ban from config.yaml
 	modelFirstTokenTimeouts         credScoped[time.Duration]              // alias -> credential ("" = every credential) -> first_token_timeout from config.yaml
+	modelDrainUpstreamOnAbort       credScoped[bool]                       // alias -> credential ("" = every credential) -> drain_upstream_on_abort from config.yaml
 	modelCommitDeadlines            credScoped[time.Duration]              // alias -> credential ("" = every credential) -> commit_deadline from config.yaml
 	modelAttemptReserves            credScoped[time.Duration]              // alias -> credential ("" = every credential) -> attempt_reserve from config.yaml
 	staticVisionSupport             map[string]bool                        // model name -> supports_vision from config.yaml
@@ -555,6 +556,7 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 		modelResponseHeaderTimeouts:     make(credScoped[time.Duration]),
 		modelAttemptTimeoutBans:         make(credScoped[time.Duration]),
 		modelFirstTokenTimeouts:         make(credScoped[time.Duration]),
+		modelDrainUpstreamOnAbort:       make(credScoped[bool]),
 		modelCommitDeadlines:            make(credScoped[time.Duration]),
 		modelAttemptReserves:            make(credScoped[time.Duration]),
 		staticVisionSupport:             collectVisionSupport(staticModels),
@@ -626,6 +628,9 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 			}
 			if staticModel.FirstTokenTimeout != 0 {
 				m.modelFirstTokenTimeouts.set(staticModel.Name, staticModel.Credential, staticModel.FirstTokenTimeout)
+			}
+			if staticModel.DrainUpstreamOnAbortSet {
+				m.modelDrainUpstreamOnAbort.set(staticModel.Name, staticModel.Credential, staticModel.DrainUpstreamOnAbort)
 			}
 			if staticModel.CommitDeadline != 0 {
 				m.modelCommitDeadlines.set(staticModel.Name, staticModel.Credential, staticModel.CommitDeadline)
@@ -827,6 +832,22 @@ func (m *Manager) GetFirstTokenTimeout(alias, credential string) time.Duration {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.modelFirstTokenTimeouts.get(alias, credential)
+}
+
+// GetDrainUpstreamOnAbort returns the per-model drain_upstream_on_abort override
+// for a model alias served by a credential, and whether the model set it at all
+// (a bool alone cannot tell "unset" from "false"). The entry bound to that
+// credential wins over the entry without a credential; when neither is set the
+// caller falls through to the credential's value and then the server default.
+func (m *Manager) GetDrainUpstreamOnAbort(alias, credential string) (bool, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	byCred := m.modelDrainUpstreamOnAbort[alias]
+	if v, ok := byCred[credential]; ok {
+		return v, true
+	}
+	v, ok := byCred[""]
+	return v, ok
 }
 
 // GetCommitDeadline returns the per-model commit_deadline configured for a model

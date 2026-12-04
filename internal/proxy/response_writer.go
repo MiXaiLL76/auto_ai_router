@@ -721,7 +721,7 @@ func (p *Proxy) writeProxyStreamingResponseWithTokens(
 			nil,
 			logCtx,
 		)
-		if err != nil && p.drainUpstreamOnAbort {
+		if err != nil && p.effectiveDrainUpstreamOnAbort(cred, modelID) {
 			// Drain upstream so the usage chunk arrives even though the client left.
 			drainCtx, cancel := context.WithTimeout(context.Background(), StreamDrainTimeout)
 			defer cancel()
