@@ -39,6 +39,28 @@ func RedactURLForLog(raw string) string {
 	return u.String()
 }
 
+// RedactURLQueryForLog removes the user info, the whole query and the
+// fragment from a URL before logging it. It is for a file link a client sent:
+// a presigned link may carry its signature under any query key
+// (X-Amz-Signature, an Azure SAS "sig"), so no key is kept. The opaque part of
+// a URL without a host (a data: URL sent where a link was expected) is the
+// file itself, so it is dropped too.
+func RedactURLQueryForLog(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "[unparseable URL]"
+	}
+	u.User = nil
+	if u.Opaque != "" {
+		u.Opaque = "[REDACTED]"
+	}
+	if u.RawQuery != "" {
+		u.RawQuery = "[REDACTED]"
+	}
+	u.Fragment = ""
+	return u.String()
+}
+
 // MaskSecret masks sensitive strings for logging.
 // Shows first N characters followed by "..." to minimize secret exposure.
 // Returns "***" for very short secrets (≤ prefixLen).

@@ -126,9 +126,9 @@ func chatMessageToInputItem(role string, content interface{}) (map[string]interf
 }
 
 // chatContentPartsToInput converts Chat Completions message content parts
-// (text / image_url / input_audio / file) to Responses API input content parts
-// (input_text / input_image / input_audio / input_file). Mirrors convertContentParts
-// (request.go) in reverse.
+// (text / image_url / input_audio / file, and the router's document part) to
+// Responses API input content parts (input_text / input_image / input_audio /
+// input_file). Mirrors convertContentParts (request.go) in reverse.
 func chatContentPartsToInput(parts []interface{}) ([]interface{}, error) {
 	result := make([]interface{}, 0, len(parts))
 	for _, part := range parts {
@@ -176,13 +176,9 @@ func chatContentPartsToInput(parts []interface{}) ([]interface{}, error) {
 			)
 		case "file":
 			// Chat Completions' {"type":"file","file":{file_data|file_id,filename}} has a
-			// direct Responses API equivalent, input_file (see convertContentParts in
-			// request.go handling the reverse direction: it already treats "input_file"
-			// as a known, real Responses type, not an unrecognized one -- it just can't
-			// represent it back in Chat, hence the validation error there instead of a
-			// silent drop). Previously fell into default below and vanished silently: a
-			// PDF/document attachment disappeared with no client-visible error, and the
-			// model answered as if the file had never been sent.
+			// direct Responses API equivalent, input_file (convertContentParts in
+			// request.go handles the reverse direction). Falling into default below
+			// would drop the attachment silently.
 			if fileMap, ok := partMap["file"].(map[string]interface{}); ok {
 				entry := map[string]interface{}{"type": "input_file"}
 				if fileData, ok := fileMap["file_data"].(string); ok && fileData != "" {
@@ -196,6 +192,20 @@ func chatContentPartsToInput(parts []interface{}) ([]interface{}, error) {
 				}
 				result = append(result, entry)
 			}
+		case "document":
+			// The router's PDF part (docs/getting-started/api.md, "PDF documents"):
+			// base64 goes as file_data, a URL as file_url.
+			entry := map[string]interface{}{"type": "input_file"}
+			source, _ := partMap["source"].(map[string]interface{})
+			if file, ok := openai.DocumentFile(partMap); ok {
+				entry["file_data"] = file["file_data"]
+				entry["filename"] = file["filename"]
+			} else if url, _ := source["url"].(string); source["type"] == "url" && url != "" {
+				entry["file_url"] = url
+			} else {
+				return nil, converterutil.NewRequestValidationError("content[].document.source", "unsupported document source")
+			}
+			result = append(result, entry)
 		default:
 			// Unknown content part type -- skip rather than forward something
 			// the Responses API would reject outright (mirrors

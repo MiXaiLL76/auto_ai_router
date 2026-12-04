@@ -60,6 +60,33 @@ func TestSanitizeRequestBodyForLogRedactsDocumentPayloads(t *testing.T) {
 	assert.Contains(t, got, `"media_type":"application/pdf"`)
 }
 
+func TestSanitizeRequestBodyForLogRedactsGeminiInlineData(t *testing.T) {
+	body := []byte(`{"contents":[{"parts":[{"inlineData":{"mimeType":"application/pdf","data":"JVBERi0="}},{"inline_data":{"file_data":"JVBERi0="}}]}]}`)
+
+	got := SanitizeRequestBodyForLog(body, 500)
+
+	assert.NotContains(t, got, "JVBERi0=")
+	assert.Contains(t, got, `"data":"<redacted bytes=8>"`)
+	assert.Contains(t, got, `"file_data":"<redacted bytes=8>"`)
+	assert.Contains(t, got, `"mimeType":"application/pdf"`)
+}
+
+func TestSanitizeRequestBodyForLogRedactsGeminiFileURIQuery(t *testing.T) {
+	body := []byte(`{"contents":[{"parts":[` +
+		`{"fileData":{"mimeType":"application/pdf","fileUri":"https://bucket.example.com/a.pdf?X-Goog-Signature=abc123"}},` +
+		`{"fileData":{"mimeType":"application/pdf","fileUri":"https://acct.blob.core.windows.net/c/a.pdf?sv=2024&sig=def456"}}]}],` +
+		`"input":[{"content":[{"type":"input_file","file_url":"https://bucket.example.com/b.pdf?token=ghi789"}]}]}`)
+
+	got := SanitizeRequestBodyForLog(body, 500)
+
+	assert.NotContains(t, got, "abc123")
+	assert.NotContains(t, got, "def456")
+	assert.NotContains(t, got, "ghi789")
+	assert.Contains(t, got, `"file_url":"https://bucket.example.com/b.pdf?[REDACTED]"`)
+	assert.Contains(t, got, `"fileUri":"https://bucket.example.com/a.pdf?[REDACTED]"`)
+	assert.Contains(t, got, `"fileUri":"https://acct.blob.core.windows.net/c/a.pdf?[REDACTED]"`)
+}
+
 func TestTruncateLongFields_EmbeddingField(t *testing.T) {
 	longEmbedding := strings.Repeat("x", 200)
 	input := `{"embedding":"` + longEmbedding + `"}`

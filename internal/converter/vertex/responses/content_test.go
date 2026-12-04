@@ -3,6 +3,7 @@ package vertexresponses
 import (
 	"testing"
 
+	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -65,6 +66,43 @@ func TestConvertInputFilePart_KnownExtensionStillWorks(t *testing.T) {
 	require.Len(t, parts, 1)
 	require.NotNil(t, parts[0].FileData)
 	assert.Equal(t, "application/pdf", parts[0].FileData.MIMEType)
+}
+
+func TestConvertInputFilePart_FileData(t *testing.T) {
+	parts, err := convertInputFilePart(map[string]interface{}{
+		"file_data": "data:application/pdf;base64,JVBERi0=",
+		"filename":  "report.pdf",
+	})
+	require.NoError(t, err)
+	require.Len(t, parts, 1)
+	require.NotNil(t, parts[0].InlineData)
+	assert.Equal(t, "application/pdf", parts[0].InlineData.MIMEType)
+	assert.Equal(t, []byte("%PDF-"), parts[0].InlineData.Data)
+}
+
+func TestConvertInputFilePart_FileDataMustBeDataURL(t *testing.T) {
+	for _, fileData := range []string{"JVBERi0=", "data:application/pdf,JVBERi0="} {
+		parts, err := convertInputFilePart(map[string]interface{}{
+			"file_data": fileData,
+			"filename":  "report.pdf",
+		})
+
+		require.Nil(t, parts, fileData)
+		var validationErr *converterutil.RequestValidationError
+		require.ErrorAs(t, err, &validationErr, fileData)
+		assert.Equal(t, "input_file.file_data", validationErr.Param)
+	}
+}
+
+func TestConvertInputFilePart_FileURLComesFirst(t *testing.T) {
+	parts, err := convertInputFilePart(map[string]interface{}{
+		"file_url":  "https://93.184.216.34/report.pdf",
+		"file_data": "data:application/pdf;base64,JVBERi0=",
+	})
+	require.NoError(t, err)
+	require.Len(t, parts, 1)
+	require.NotNil(t, parts[0].FileData)
+	assert.Equal(t, "https://93.184.216.34/report.pdf", parts[0].FileData.FileURI)
 }
 
 func TestParseDataURLToPart_EmptyPayloadIsNotUsable(t *testing.T) {

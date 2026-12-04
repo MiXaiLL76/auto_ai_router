@@ -1124,10 +1124,23 @@ func convertContentParts(parts []interface{}) ([]interface{}, error) {
 			result = append(result, entry)
 
 		case "input_file":
+			// Chat Completions has no file URL, and the type behind a URL is not
+			// known without fetching it.
+			if fileURL, _ := partMap["file_url"].(string); fileURL != "" {
+				return nil, converterutil.NewRequestValidationError("input_file.file_url", "file_url is not supported for this route")
+			}
 			if fileID, _ := partMap["file_id"].(string); fileID != "" {
 				return nil, converterutil.NewRequestValidationError("input_file.file_id", "file_id is not supported for this route")
 			}
-			return nil, converterutil.NewRequestValidationError("input_file", "input_file is not supported in chat completions")
+			fileData, _ := partMap["file_data"].(string)
+			if fileData == "" {
+				return nil, converterutil.NewRequestValidationError("input_file", "missing supported file source")
+			}
+			file := map[string]interface{}{"file_data": fileData}
+			if filename, _ := partMap["filename"].(string); filename != "" {
+				file["filename"] = filename
+			}
+			result = append(result, map[string]interface{}{"type": "file", "file": file})
 
 		case "input_audio":
 			entry := map[string]interface{}{

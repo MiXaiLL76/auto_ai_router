@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+
+	"github.com/mixaill76/auto_ai_router/internal/security"
 )
 
 type callIDContextKey struct{}
@@ -338,6 +340,20 @@ func sanitizePayloadForLog(value interface{}) interface{} {
 			lowerKey := strings.ToLower(key)
 			if lowerKey == "file_data" || lowerKey == "data" && isBase64Source {
 				out[key] = redactPayloadString(item)
+				continue
+			}
+			// File links (Gemini fileUri, Responses file_url) may be signed.
+			if link, ok := item.(string); ok && (lowerKey == "fileuri" || lowerKey == "file_uri" || lowerKey == "file_url") {
+				out[key] = security.RedactURLQueryForLog(link)
+				continue
+			}
+			// Gemini's inline media: {"inlineData": {"mimeType": ..., "data": ...}}.
+			if blob, ok := item.(map[string]interface{}); ok && (lowerKey == "inlinedata" || lowerKey == "inline_data") {
+				redacted := sanitizePayloadForLog(blob).(map[string]interface{})
+				if data, ok := redacted["data"]; ok {
+					redacted["data"] = redactPayloadString(data)
+				}
+				out[key] = redacted
 				continue
 			}
 			out[key] = sanitizePayloadForLog(item)
