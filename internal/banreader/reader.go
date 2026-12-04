@@ -16,12 +16,14 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/fail2ban"
+	"github.com/mixaill76/auto_ai_router/internal/monitoring"
 	"github.com/valkey-io/valkey-go"
 )
 
@@ -40,6 +42,9 @@ type Reader struct {
 	mu      sync.RWMutex
 	dead    map[string]int64 // credential -> wildcard ban until (0 = none)
 	applied map[string]int64 // ban key -> the worker's ban until (Unix seconds)
+	// published is the label set BanActive holds from the previous sync, so
+	// the bans that disappeared can be deleted instead of lingering.
+	published map[string][]string
 }
 
 // New creates the reader over the shared valkey client. localTypes are the
@@ -105,6 +110,12 @@ type banEntry struct {
 	until  int64
 	code   int64
 	reason string
+	// origin is who decided the ban: the health worker's own rules
+	// ("fail2ban") or its whole-account trigger ("multi_model"). The worker
+	// writes it into the ban's hash beside code and reason; empty when the
+	// hash does not carry it (an older worker, or a ban this router made
+	// locally before the external decisions were wired).
+	origin string
 }
 
 // providers returns the set of provider namespaces to scan: the router's
@@ -181,6 +192,14 @@ func (r *Reader) sync(ctx context.Context) {
 
 	r.applied = reconcileBans(r.f2b, r.applied, want)
 
+	// Publish the worker's snapshot as gauges, so that a ban can be explained
+	// from the metrics without asking the worker's API. Done under r.mu, after
+	// the cache is consistent, and from `want` rather than from fail2ban: this
+	// is the worker's view, including the code and origin it decided on, which
+	// fail2ban does not carry.
+	publishBanMetrics(r.published, want)
+	r.published = banMetricLabels(want)
+
 	// Wildcard liveness map for the balancer's account-level check.
 	dead := map[string]int64{}
 	for _, e := range want {
@@ -223,6 +242,36 @@ func reconcileBans(f2b *fail2ban.Fail2Ban, applied map[string]int64, want map[st
 	return next
 }
 
+// banMetricLabels is the set of label combinations BanActive currently holds,
+// so a later sync can delete the ones whose ban is gone.
+func banMetricLabels(want map[string]banEntry) map[string][]string {
+	out := make(map[string][]string, len(want))
+	for key, e := range want {
+		out[key] = banMetricValues(e)
+	}
+	return out
+}
+
+// banMetricValues is one ban as its gauge labels.
+func banMetricValues(e banEntry) []string {
+	return []string{e.cred, e.model, strconv.FormatInt(e.code, 10), e.origin, e.reason}
+}
+
+// publishBanMetrics sets one gauge per live ban and removes the ones that are
+// no longer there. previously is the last published set (label values by ban
+// key); a ban that stayed keeps its series, so it is set again rather than
+// deleted and re-created.
+func publishBanMetrics(previously map[string][]string, want map[string]banEntry) {
+	for key, values := range previously {
+		if _, keep := want[key]; !keep {
+			monitoring.BanActive.DeleteLabelValues(values...)
+		}
+	}
+	for _, e := range want {
+		monitoring.BanActive.WithLabelValues(banMetricValues(e)...).Set(1)
+	}
+}
+
 // fillDetails reads the ban detail hashes in one pipelined round trip,
 // using the provider namespace each key was scanned from.
 func (r *Reader) fillDetails(ctx context.Context, keys []string, provOf map[string]string, want map[string]banEntry) {
@@ -250,6 +299,9 @@ func (r *Reader) fillDetails(ctx context.Context, keys []string, provOf map[stri
 		}
 		if v, ok := fields["reason"]; ok {
 			e.reason = stringFromMsg(v)
+		}
+		if v, ok := fields["origin"]; ok {
+			e.origin = stringFromMsg(v)
 		}
 		want[key] = e
 	}
