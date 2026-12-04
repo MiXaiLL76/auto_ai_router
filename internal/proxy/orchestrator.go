@@ -186,7 +186,7 @@ func (p *Proxy) orchestrateRequest(
 	effectiveDenylist := mergeCredentialDenylists(inboundDenylist, policyDenylist)
 	r = withEffectiveCredentialDenylist(r, effectiveDenylist)
 	routingExclusions := p.reasoningOnlyExclusions(logCtx.ReasoningRequested)
-	reasoningExcluded := maps.Clone(routingExclusions)
+	requestExclusions := maps.Clone(routingExclusions)
 	for _, credentialName := range effectiveDenylist {
 		if p.balancer.IsProxyCredential(credentialName) {
 			continue
@@ -236,6 +236,27 @@ func (p *Proxy) orchestrateRequest(
 	// Detect Responses API requests and select credential before conversion.
 	isResponsesAPI := responses.IsResponsesAPI(body) && strings.Contains(r.URL.Path, "/responses")
 	isMessagesAPI := r.URL.Path == "/v1/messages"
+
+	incompatible, profileFault := p.incompatibleReasoningProfiles(
+		logCtx, baseBody, modelID, reasoningRequestAPI(basePath, isResponsesAPI), routingExclusions,
+	)
+	if profileFault != nil {
+		writeClientRequestFault(w, logCtx, profileFault)
+		return nil, false
+	}
+	if len(incompatible) != 0 {
+		if routingExclusions == nil {
+			routingExclusions = make(map[string]bool)
+		}
+		if requestExclusions == nil {
+			requestExclusions = make(map[string]bool)
+		}
+		for _, name := range incompatible {
+			routingExclusions[name] = true
+			requestExclusions[name] = true
+			triedCreds[name] = true
+		}
+	}
 
 	var responsesMetadata *responses.ResponsesMetadata
 	var prevEntry *responsestore.StoredEntry
@@ -321,7 +342,7 @@ func (p *Proxy) orchestrateRequest(
 	}
 
 	logCtx.stickyExclude = routingExclusions
-	logCtx.stickyRequestExcluded = reasoningExcluded
+	logCtx.stickyRequestExcluded = requestExclusions
 	cred, ok := p.selectCredentialForModel(w, modelID, p.stickySessionKey(logCtx), preferredCredentialName, routingExclusions, logCtx)
 	if !ok {
 		return nil, false
@@ -805,24 +826,14 @@ func (p *Proxy) buildCredentialRequestInner(
 			path:        basePath,
 		}, nil
 	}
-	requestAPI := anthropicconv.ChatAPI
-	if basePath == "/v1/messages" {
-		requestAPI = anthropicconv.MessagesAPI
-	} else if isResponsesAPI {
-		requestAPI = anthropicconv.ResponsesAPI
-	}
+	requestAPI := reasoningRequestAPI(basePath, isResponsesAPI)
 	if err := anthropicconv.ValidateToolChoice(body, realModelID, requestAPI); err != nil {
 		return credentialPreparedRequest{}, err
 	}
 	nativeAdaptive := p.modelManager != nil &&
 		p.modelManager.GetReasoningProfile(modelID, cred.Name) == config.ReasoningProfileNativeAdaptive
-	if err := anthropicconv.ValidateThinkingControls(body, realModelID, requestAPI, nativeAdaptive); err != nil {
+	if err := validateReasoningProfile(body, realModelID, requestAPI, clientServiceTiers(r.Context()), nativeAdaptive); err != nil {
 		return credentialPreparedRequest{}, err
-	}
-	for _, tier := range clientServiceTiers(r.Context()) {
-		if err := anthropicconv.ValidateServiceTier(tier, realModelID, nativeAdaptive); err != nil {
-			return credentialPreparedRequest{}, err
-		}
 	}
 
 	effectiveType := cred.EffectiveProviderType()

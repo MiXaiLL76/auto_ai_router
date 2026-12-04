@@ -675,7 +675,7 @@ models:
     reasoning_profile: native_adaptive
 ```
 
-The profile keeps the provider's default effort when the client omits it. Chat Completions and Responses map `minimal` to `low`. The router accepts `low`, `medium`, `high`, `xhigh`, and `max` and rejects attempts to turn thinking off before contacting the backend. Set the profile on each route that requires it, including reserves. Omitting the field keeps the existing model detection, including support for MiniMax M3.1 Flash.
+The profile keeps the provider's default effort when the client omits it. Chat Completions and Responses map `minimal` to `low`. The profile accepts `low`, `medium`, `high`, `xhigh`, and `max`. When a request is incompatible with the profile, AIR skips routes with that explicit configuration before consuming their quota. If this check excludes all eligible routes, AIR returns a validation error. Set the profile on each route that requires it, including reserves. Omitting the field keeps the existing model detection, including support for MiniMax M3.1 Flash. When a `reasoning_effort_map` also applies to the route, its targets (including `default`) must be one of those five effort levels.
 
 By default, models can also be declared directly inside a credential via the `models:` field — they are automatically extracted and added to the global models list with the credential name pre-filled.
 

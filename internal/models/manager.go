@@ -797,6 +797,13 @@ func (m *Manager) GetReasoningProfile(alias, credential string) config.Reasoning
 	return m.modelReasoningProfiles.get(alias, credential)
 }
 
+// HasReasoningProfile reports whether the model has an explicit profile on any route.
+func (m *Manager) HasReasoningProfile(alias string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.modelReasoningProfiles[alias]) != 0
+}
+
 // GetReasoningEffortMap returns the reasoning_effort_map configured for a model
 // alias served by a credential: the entry bound to that credential, else the
 // entry without a credential. nil when the model has none.

@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	anthropicconv "github.com/mixaill76/auto_ai_router/internal/converter/anthropic"
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
 )
 
@@ -30,6 +32,69 @@ func (p *Proxy) reasoningOnlyExclusions(reasoningRequested bool) map[string]bool
 		}
 	}
 	return excluded
+}
+
+// Exclude incompatible explicit profiles before the balancer can charge their
+// quota. Other validators and implicit profiles still run on the selected
+// credential.
+func (p *Proxy) incompatibleReasoningProfiles(
+	logCtx *RequestLogContext,
+	body []byte,
+	modelID string,
+	api anthropicconv.RequestAPI,
+	exclude map[string]bool,
+) ([]string, error) {
+	if p.modelManager == nil || !p.modelManager.HasReasoningProfile(modelID) || logCtx.IsSystemOne {
+		return nil, nil
+	}
+	var pinnedCredential string
+	if routing := nativeWSRoutingFromContext(logCtx.Context()); routing != nil {
+		pinnedCredential = routing.credential
+	}
+	fault := validateReasoningProfile(body, "", api, logCtx.clientServiceTiers, true)
+	if !isClientRequestFault(fault) {
+		return nil, nil
+	}
+
+	hasCompatible := false
+	incompatible := p.balancer.CredentialNamesMatching(func(cred *config.CredentialConfig) bool {
+		if (pinnedCredential != "" && cred.Name != pinnedCredential) ||
+			exclude[cred.Name] || !cred.VisibleTo(logCtx.Scope) ||
+			!p.modelManager.HasModelScoped(cred.Name, modelID, logCtx.Scope) {
+			return false
+		}
+		if p.modelManager.GetReasoningProfile(modelID, cred.Name) != config.ReasoningProfileNativeAdaptive {
+			hasCompatible = true
+			return false
+		}
+		return true
+	})
+	if len(incompatible) != 0 && !hasCompatible {
+		return nil, fault
+	}
+	return incompatible, nil
+}
+
+func reasoningRequestAPI(path string, isResponsesAPI bool) anthropicconv.RequestAPI {
+	if path == "/v1/messages" {
+		return anthropicconv.MessagesAPI
+	}
+	if isResponsesAPI {
+		return anthropicconv.ResponsesAPI
+	}
+	return anthropicconv.ChatAPI
+}
+
+func validateReasoningProfile(body []byte, model string, api anthropicconv.RequestAPI, clientTiers []string, nativeAdaptive bool) error {
+	if err := anthropicconv.ValidateThinkingControls(body, model, api, nativeAdaptive); err != nil {
+		return err
+	}
+	for _, tier := range clientTiers {
+		if err := anthropicconv.ValidateServiceTier(tier, model, nativeAdaptive); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func requestUsesReasoning(body []byte) bool {

@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/models"
@@ -46,6 +48,8 @@ func TestConfiguredNativeAdaptiveProfile(t *testing.T) {
 	defer upstream.Close()
 	unavailable := httptest.NewServer(serveUpstream(http.StatusBadGateway))
 	defer unavailable.Close()
+	reserve := httptest.NewServer(serveUpstream(http.StatusOK))
+	defer reserve.Close()
 
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
 	configYAML := `
@@ -63,6 +67,12 @@ credentials:
     api_key: test-upstream
     base_url: "` + unavailable.URL + `"
     priority: 1
+    rpm: 100
+  - name: reserve
+    type: anthropic
+    api_key: test-upstream
+    base_url: "` + reserve.URL + `"
+    priority: 3
     rpm: 100
 models:
   - name: configured-model
@@ -93,6 +103,19 @@ models:
     model: provider-model
     credential: provider
     rpm: 100
+  - name: mixed-retry-model
+    model: provider-model
+    credential: unavailable
+    rpm: 100
+  - name: mixed-retry-model
+    model: provider-model
+    credential: provider
+    rpm: 100
+    reasoning_profile: native_adaptive
+  - name: mixed-retry-model
+    model: provider-model
+    credential: reserve
+    rpm: 100
 `
 	require.NoError(t, os.WriteFile(configPath, []byte(configYAML), 0600))
 	cfg, err := config.Load(configPath)
@@ -100,7 +123,8 @@ models:
 
 	manager := models.New(testhelpers.NewTestLogger(), 50, cfg.Models)
 	manager.LoadModelsFromConfig(cfg.Credentials)
-	builder := NewTestProxyBuilder().WithCredentials(cfg.Credentials...).WithMasterKey(cfg.Server.MasterKey).WithMaxProviderRetries(2)
+	builder := NewTestProxyBuilder().WithCredentials(cfg.Credentials...).WithMasterKey(cfg.Server.MasterKey).WithMaxProviderRetries(2).
+		WithSessionSticky(time.Minute)
 	builder.config.ModelManager = manager
 	prx := builder.Build()
 	send := func(path, body string) *httptest.ResponseRecorder {
@@ -258,6 +282,52 @@ models:
 		assert.Equal(t, "enabled", thinking["type"])
 		assert.NotEmpty(t, thinking["budget_tokens"])
 		assert.NotContains(t, reserve.body, "output_config")
+	})
+
+	t.Run("overlapping routes validate against the chosen profile", func(t *testing.T) {
+		for _, input := range []struct{ field, value string }{
+			{"reasoning_effort", "none"},
+			{"service_tier", "priority"},
+		} {
+			for _, route := range []struct {
+				name, model string
+				wantHosts   []string
+			}{
+				{"skip primary", "mixed-model", []string{upstream.URL}},
+				{"skip reserve after upstream 502", "mixed-retry-model", []string{unavailable.URL, reserve.URL}},
+				{"reject when every route needs adaptive thinking", "minimax-m4", nil},
+			} {
+				t.Run(input.field+"/"+route.name, func(t *testing.T) {
+					body := fmt.Sprintf(`{"model":%q,"max_tokens":4096,%q:%q,"messages":[{"role":"user","content":"hi"}]}`,
+						route.model, input.field, input.value)
+					result := send("/v1/chat/completions", body)
+
+					var hosts []string
+					for len(requests) > 0 {
+						hosts = append(hosts, "http://"+(<-requests).host)
+					}
+					assert.Equal(t, route.wantHosts, hosts, "upstream attempts")
+					if len(route.wantHosts) == 0 {
+						require.Equal(t, http.StatusBadRequest, result.Code, result.Body.String())
+						assert.Contains(t, result.Body.String(), `"param":"`+input.field+`"`)
+						return
+					}
+					assert.Equal(t, http.StatusOK, result.Code, result.Body.String())
+				})
+			}
+		}
+	})
+
+	t.Run("keeps the sticky binding while its route is incompatible", func(t *testing.T) {
+		const session = "profile-session"
+		prx.sessionStore.Set(session, "mixed-model", "unavailable")
+		result := send("/v1/chat/completions", `{"model":"mixed-model","session_id":"profile-session","max_tokens":4096,"reasoning_effort":"none","messages":[{"role":"user","content":"hi"}]}`)
+		require.Equal(t, http.StatusOK, result.Code, result.Body.String())
+		require.Len(t, requests, 1)
+		assert.Equal(t, strings.TrimPrefix(upstream.URL, "http://"), (<-requests).host)
+		bound, exists := prx.sessionStore.Get(session, "mixed-model")
+		require.True(t, exists)
+		assert.Equal(t, "unavailable", bound)
 	})
 
 	t.Run("unknown profile fails config loading", func(t *testing.T) {

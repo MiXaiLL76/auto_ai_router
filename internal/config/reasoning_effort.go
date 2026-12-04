@@ -98,3 +98,62 @@ func NewReasoningEffortMap(raw map[string]string) (ReasoningEffortMap, error) {
 func (m *ReasoningEffortMap) IsEmpty() bool {
 	return m == nil || (len(m.Mapping) == 0 && m.Default == "")
 }
+
+func (c *Config) validateReasoningProfiles() error {
+	type modelRoute struct{ model, credential string }
+	profiles := make(map[modelRoute]bool)
+	effortMaps := make(map[modelRoute]*ReasoningEffortMap)
+	for _, model := range c.Models {
+		route := modelRoute{model.Name, model.Credential}
+		switch model.ReasoningProfile {
+		case "":
+		case ReasoningProfileNativeAdaptive:
+			profiles[route] = true
+		default:
+			return fmt.Errorf("model %q: invalid reasoning_profile %q (want %q)", model.Name, model.ReasoningProfile, ReasoningProfileNativeAdaptive)
+		}
+		if model.ReasoningEffortMap != nil {
+			effortMaps[route] = model.ReasoningEffortMap
+		}
+	}
+	for _, model := range c.Models {
+		route := modelRoute{model.Name, model.Credential}
+		global := modelRoute{model: model.Name}
+		if !profiles[route] && !profiles[global] {
+			continue
+		}
+		effortMap := effortMaps[route]
+		if effortMap == nil {
+			effortMap = effortMaps[global]
+		}
+		if err := effortMap.validateNativeAdaptive(); err != nil {
+			return fmt.Errorf("model %q on credential %q: %w", model.Name, model.Credential, err)
+		}
+	}
+	return nil
+}
+
+func (m *ReasoningEffortMap) validateNativeAdaptive() error {
+	if m == nil {
+		return nil
+	}
+	validateTarget := func(key, target string) error {
+		switch target {
+		case "low", "medium", "high", "xhigh", "max":
+			return nil
+		default:
+			return fmt.Errorf("reasoning_effort_map: %q maps to %q, native_adaptive targets must be low, medium, high, xhigh or max", key, target)
+		}
+	}
+	if m.Default != "" {
+		if err := validateTarget(ReasoningEffortDefaultKey, m.Default); err != nil {
+			return err
+		}
+	}
+	for key, target := range m.Mapping {
+		if err := validateTarget(key, target); err != nil {
+			return err
+		}
+	}
+	return nil
+}
