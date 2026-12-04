@@ -441,6 +441,9 @@ func (cred *CredentialConfig) validateLimits() error {
 
 func (c *Config) validateModels() error {
 	for _, model := range c.Models {
+		if model.ServiceTier != "" && model.Credential == "" {
+			return fmt.Errorf("model %s: service_tier requires a credential", model.Name)
+		}
 		if model.Weight < 0 {
 			return fmt.Errorf("model %s: invalid weight: %d (must be 0 for default or positive number)", model.Name, model.Weight)
 		}

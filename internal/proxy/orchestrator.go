@@ -452,6 +452,14 @@ func (p *Proxy) prepareRequestForCredential(
 		return req, err
 	}
 	req.body = p.sanitizeClientParams(r, modelID, cred, req)
+	// Ingress strips client-supplied tiers. Add the configured tier only to
+	// this attempt after conversion, leaving baseBody and proxyBody untouched.
+	if p.modelManager != nil && cred.EffectiveProviderType() == config.ProviderTypeOpenAI &&
+		(isResponsesAPI || strings.HasSuffix(basePath, "/chat/completions")) {
+		if tier := p.modelManager.GetServiceTier(modelID, cred.Name); tier != "" {
+			req.body = openai.ApplyDefaultParams(req.body, map[string]any{"service_tier": tier})
+		}
+	}
 	// The suffix check also accepts "/responses" (not just "/chat/completions")
 	// so a vLLM deployment's litellm_params defaults (chat_template_kwargs,
 	// temperature, ...) still apply for a model_info.mode:"responses" entry --

@@ -653,6 +653,8 @@ models:
 
 By default, all models are available through all credentials. Use the `models` section to restrict which credentials serve which models.
 
+A model entry bound to a credential can set `service_tier` (for example, `priority`) for an OpenAI-compatible Chat Completions or Responses upstream. The tier applies only to that model and credential. The router removes service tiers supplied by clients.
+
 A model entry can also set `reasoning_effort_map`, which rewrites the client's reasoning effort into a value the model accepts (e.g. `{minimal: low, high: medium, default: low}`). See [Reasoning effort mapping](../advanced/retry.md#reasoning-effort-mapping).
 
 A model entry can set `response_header_timeout` to override the value inherited from its credential (and from the server default) for this one model, and `attempt_timeout_ban` to control how long the credential is banned for this model after a miss. `0` inherits the next level; `-1s` is the only accepted opt-out (any other negative value is rejected at startup), and a fractional ban is rounded up to whole seconds. Fractional timeouts such as `2.5s` (or `2.5`) are accepted; see [Response header timeout](#response-header-timeout). The same three-level override applies to `first_token_timeout`, which caps time-to-first-token rather than time-to-headers; see [First-token timeout](#first-token-timeout).

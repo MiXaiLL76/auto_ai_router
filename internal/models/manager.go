@@ -507,6 +507,7 @@ type Manager struct {
 	modelRealNames                  map[string]string                      // alias name -> real model name (global, no specific credential)
 	modelRealNamesPerCred           map[string]map[string]string           // credential -> alias -> real model name (for credential-specific entries)
 	modelDefaultParams              map[string]map[string]map[string]any   // credential -> alias -> request-body defaults (DB-sourced vLLM deployments only)
+	modelServiceTiers               credScoped[string]                     // alias -> credential -> service_tier from config.yaml
 	modelReasoningEffortMaps        credScoped[*config.ReasoningEffortMap] // alias -> credential ("" = every credential) -> reasoning_effort_map from config.yaml
 	modelLoopGates                  credScoped[*config.LoopGateOverride]   // alias -> credential ("" = every credential) -> loop_gate from config.yaml
 	modelResponseHeaderTimeouts     credScoped[time.Duration]              // alias -> credential ("" = every credential) -> response_header_timeout from config.yaml
@@ -548,6 +549,7 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 		modelRealNames:                  make(map[string]string),
 		modelRealNamesPerCred:           make(map[string]map[string]string),
 		modelDefaultParams:              make(map[string]map[string]map[string]any),
+		modelServiceTiers:               make(credScoped[string]),
 		modelReasoningEffortMaps:        make(credScoped[*config.ReasoningEffortMap]),
 		modelLoopGates:                  make(credScoped[*config.LoopGateOverride]),
 		modelResponseHeaderTimeouts:     make(credScoped[time.Duration]),
@@ -606,6 +608,9 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 					"alias", staticModel.Name,
 					"real", staticModel.Model,
 					"credential", staticModel.Credential)
+			}
+			if staticModel.ServiceTier != "" {
+				m.modelServiceTiers.set(staticModel.Name, staticModel.Credential, staticModel.ServiceTier)
 			}
 			if staticModel.ReasoningEffortMap != nil {
 				m.modelReasoningEffortMaps.set(staticModel.Name, staticModel.Credential, staticModel.ReasoningEffortMap)
@@ -761,6 +766,13 @@ func (m *Manager) SupportsVision(modelID string) (supported, known bool) {
 	defer m.mu.RUnlock()
 	supported, known = m.modelVisionSupport[modelID]
 	return supported, known
+}
+
+// GetServiceTier returns the tier configured for this exact model and credential.
+func (m *Manager) GetServiceTier(alias, credential string) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.modelServiceTiers[alias][credential]
 }
 
 // GetReasoningEffortMap returns the reasoning_effort_map configured for a model
