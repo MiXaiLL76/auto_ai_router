@@ -508,6 +508,7 @@ type Manager struct {
 	modelRealNamesPerCred           map[string]map[string]string           // credential -> alias -> real model name (for credential-specific entries)
 	modelDefaultParams              map[string]map[string]map[string]any   // credential -> alias -> request-body defaults (DB-sourced vLLM deployments only)
 	modelServiceTiers               credScoped[string]                     // alias -> credential -> service_tier from config.yaml
+	modelReasoningProfiles          credScoped[config.ReasoningProfile]    // alias -> credential ("" = every credential)
 	modelReasoningEffortMaps        credScoped[*config.ReasoningEffortMap] // alias -> credential ("" = every credential) -> reasoning_effort_map from config.yaml
 	modelLoopGates                  credScoped[*config.LoopGateOverride]   // alias -> credential ("" = every credential) -> loop_gate from config.yaml
 	modelResponseHeaderTimeouts     credScoped[time.Duration]              // alias -> credential ("" = every credential) -> response_header_timeout from config.yaml
@@ -552,6 +553,7 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 		modelRealNamesPerCred:           make(map[string]map[string]string),
 		modelDefaultParams:              make(map[string]map[string]map[string]any),
 		modelServiceTiers:               make(credScoped[string]),
+		modelReasoningProfiles:          make(credScoped[config.ReasoningProfile]),
 		modelReasoningEffortMaps:        make(credScoped[*config.ReasoningEffortMap]),
 		modelLoopGates:                  make(credScoped[*config.LoopGateOverride]),
 		modelResponseHeaderTimeouts:     make(credScoped[time.Duration]),
@@ -615,6 +617,9 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 			}
 			if staticModel.ServiceTier != "" {
 				m.modelServiceTiers.set(staticModel.Name, staticModel.Credential, staticModel.ServiceTier)
+			}
+			if staticModel.ReasoningProfile != "" {
+				m.modelReasoningProfiles.set(staticModel.Name, staticModel.Credential, staticModel.ReasoningProfile)
 			}
 			if staticModel.ReasoningEffortMap != nil {
 				m.modelReasoningEffortMaps.set(staticModel.Name, staticModel.Credential, staticModel.ReasoningEffortMap)
@@ -783,6 +788,20 @@ func (m *Manager) GetServiceTier(alias, credential string) string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.modelServiceTiers[alias][credential]
+}
+
+// GetReasoningProfile returns the configured profile for a model and its selected credential.
+func (m *Manager) GetReasoningProfile(alias, credential string) config.ReasoningProfile {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.modelReasoningProfiles.get(alias, credential)
+}
+
+// HasReasoningProfile reports whether the model has an explicit profile on any route.
+func (m *Manager) HasReasoningProfile(alias string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.modelReasoningProfiles[alias]) != 0
 }
 
 // GetReasoningEffortMap returns the reasoning_effort_map configured for a model

@@ -310,6 +310,7 @@ func (prepared *orchestratedRequest) useCredential(cred *config.CredentialConfig
 	prepared.passthroughResponses = nextReq.passthroughResponses
 	prepared.passthroughMessages = nextReq.passthroughMessages
 	prepared.nativeResponses = nextReq.nativeResponses
+	prepared.nativeAdaptive = nextReq.nativeAdaptive
 	prepared.forcedNativeNonStream = nextReq.forcedNativeNonStream
 	prepared.forcedPassthroughNonStream = nextReq.forcedPassthroughNonStream
 	prepared.forcedChatNonStream = nextReq.forcedChatNonStream
@@ -550,7 +551,7 @@ type RequestLogContext struct {
 	CacheControlOutcome   string
 	StickyHeldCredential  string               // Credential the session stays bound to although it could not take this request (busy or excluded for it)
 	stickyExclude         map[string]bool      // Credentials excluded for this request (denylist, reasoning, tried); used to find the model's best tier
-	stickyRequestExcluded map[string]bool      // Subset excluded only because of this request's shape (reasoning-only credentials)
+	stickyRequestExcluded map[string]bool      // Subset excluded only because of this request's shape
 	clientServiceTiers    []string             // service_tier values the client sent, stripped from the body at ingress; checked per credential (see withClientServiceTiers)
 	TargetURL             string               // Target URL (for APIBase extraction)
 	TokenInfo             *litellmdb.TokenInfo // User/team/org info
@@ -2078,6 +2079,7 @@ func (p *Proxy) sendToCredential(
 			ModelID:        realModelID,
 			DisplayModelID: modelID,
 			IsStreaming:    nativeStreaming,
+			NativeAdaptive: prepared.nativeAdaptive,
 			ImageBudget:    prepared.imageBudget,
 		}
 		provResponses = responses.NewProviderResponses(cred.EffectiveProviderType(), mode)
@@ -2154,6 +2156,7 @@ func (p *Proxy) sendToCredential(
 			IsSystemOne:         logCtx.IsSystemOne,
 			MessagesPassthrough: prepared.passthroughMessages,
 			ModelID:             realModelID,
+			NativeAdaptive:      prepared.nativeAdaptive,
 			DisplayModelID:      modelID,
 			ContentType:         r.Header.Get("Content-Type"),
 			BaseURL:             cred.BaseURL,

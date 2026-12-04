@@ -472,6 +472,36 @@ func TestNativeWebSocketRechecksModelAndBudget(t *testing.T) {
 	}
 }
 
+func TestNativeWebSocketRejectsIncompatiblePinnedProfileBeforeQuota(t *testing.T) {
+	f := newNativeWSFixture(t, config.ProviderTypeOpenAI, "", func(p *Proxy) {
+		primary := p.balancer.GetCredentialsSnapshot()[0]
+		reserve := primary
+		reserve.Name = "reserve"
+		reserve.Priority = 100
+		p.balancer.UpdateDBCredentials([]config.CredentialConfig{reserve})
+		p.modelManager = models.New(p.logger, 1000, []config.ModelRPMConfig{
+			{Name: "astra", Model: "gpt-6-astra", Credential: primary.Name, WebSocketResponses: true, ReasoningProfile: config.ReasoningProfileNativeAdaptive},
+			{Name: "astra", Model: "gpt-6-astra", Credential: reserve.Name, WebSocketResponses: true},
+		})
+		p.modelManager.LoadModelsFromConfig([]config.CredentialConfig{primary, reserve})
+		p.balancer.SetModelChecker(p.modelManager)
+	})
+	wsWrite(t, f.client, `{"type":"response.create","model":"astra","input":"hi"}`)
+	upstream := f.upstream(t)
+	wsEvent(t, upstream, "response.create")
+	wsWrite(t, upstream, wsCreated("resp_1"))
+	wsEvent(t, f.client, "response.created")
+	wsWrite(t, upstream, wsCompleted("resp_1"))
+	wsEvent(t, f.client, "response.completed")
+	assert.Equal(t, 1, f.proxy.rateLimiter.GetCurrentRPM("upstream"))
+
+	wsWrite(t, f.client, `{"type":"response.create","model":"astra","previous_response_id":"resp_1","input":"next","reasoning":{"effort":"none"}}`)
+	event := wsEvent(t, f.client, "error")
+	assert.Contains(t, string(event["error"]), `"param":"reasoning.effort"`)
+	assert.Equal(t, 1, f.proxy.rateLimiter.GetCurrentRPM("upstream"))
+	assert.Zero(t, f.proxy.rateLimiter.GetCurrentRPM("reserve"))
+}
+
 func TestNativeWebSocketCannotResumeAnotherConnection(t *testing.T) {
 	f := newNativeWSFixture(t, config.ProviderTypeOpenAI, "")
 	wsWrite(t, f.client, `{"type":"response.create","model":"astra","previous_response_id":"resp_other_connection","input":"hi"}`)

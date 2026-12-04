@@ -4,13 +4,14 @@ import "strings"
 
 // IsNativeAdaptiveModel identifies models whose thinking and tier constraints
 // apply regardless of the provider's wire protocol.
-func IsNativeAdaptiveModel(model string) bool {
-	return strings.Contains(strings.ToLower(model), "minimax-m3.1-flash")
+func IsNativeAdaptiveModel(model string, nativeAdaptive ...bool) bool {
+	// Keep the legacy default for deployments that predate reasoning_profile.
+	return (len(nativeAdaptive) > 0 && nativeAdaptive[0]) || strings.Contains(strings.ToLower(model), "minimax-m3.1-flash")
 }
 
 // ValidateServiceTier is shared by operator config and client request validation.
-func ValidateServiceTier(tier, model string) error {
-	if tier == "" || !IsNativeAdaptiveModel(model) {
+func ValidateServiceTier(tier, model string, nativeAdaptive ...bool) error {
+	if tier == "" || !IsNativeAdaptiveModel(model, nativeAdaptive...) {
 		return nil
 	}
 	switch strings.ToLower(tier) {

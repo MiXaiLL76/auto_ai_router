@@ -32,6 +32,7 @@ type RequestMode struct {
 	IsEmbeddings      bool // true for /embeddings requests
 	IsStreaming       bool // true for streaming (stream: true) requests
 	IsResponsesAPI    bool // true when the outbound request uses /v1/responses
+	NativeAdaptive    bool // selected model requires native adaptive reasoning
 	// IsSystemOne is true for /v1/systemone requests (the native System One
 	// API). The body goes upstream as is (the orchestrator has already put the
 	// provider's model id in it) and the reply comes back unconverted: no
@@ -326,13 +327,13 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 			// method's doc comment).
 			return openaiconv.StripStreamOptions(body), nil
 		}
-		return anthropic.OpenAIToAnthropic(body, c.mode.ModelID, c.providerType == config.ProviderTypeAnthropic, c.mode.ImageBudget)
+		return anthropic.OpenAIToAnthropic(body, c.mode.ModelID, c.providerType == config.ProviderTypeAnthropic, c.mode.ImageBudget, c.mode.NativeAdaptive)
 	case config.ProviderTypeBedrock:
 		if c.mode.IsImageGeneration {
 			return nil, converterutil.NewRequestValidationError("model", "model does not support image generation")
 		}
 		if isAnthropicBedrockModel(c.mode.ModelID) {
-			return anthropic.OpenAIToBedrock(body, c.mode.ModelID, c.mode.ImageBudget)
+			return anthropic.OpenAIToBedrock(body, c.mode.ModelID, c.mode.ImageBudget, c.mode.NativeAdaptive)
 		}
 		if c.shouldStripCacheSalt() {
 			body = openaiconv.StripCacheSalt(body)

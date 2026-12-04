@@ -26,7 +26,7 @@ type MessagesAdapterMetadata struct {
 	AnthropicBetas []string
 }
 
-func MessagesToChat(body []byte) ([]byte, MessagesAdapterMetadata, error) {
+func MessagesToChat(body []byte, nativeAdaptive ...bool) ([]byte, MessagesAdapterMetadata, error) {
 	var request map[string]interface{}
 	if err := json.Unmarshal(body, &request); err != nil {
 		// The body isn't even valid JSON at this point (request is a generic map, so a
@@ -112,15 +112,15 @@ func MessagesToChat(body []byte) ([]byte, MessagesAdapterMetadata, error) {
 	}
 	outputConfig, _ := request["output_config"].(map[string]interface{})
 	configuredEffort, _ := outputConfig["effort"].(string)
-	tc, _ := mapThinkingConfig(request["thinking"], "", model)
+	tc, _ := mapThinkingConfig(request["thinking"], "", model, nativeAdaptive...)
 	if err := validateBetweenTools(tc, configuredEffort); err != nil {
 		return nil, MessagesAdapterMetadata{}, err
 	}
-	if err := validateThinkingOffEffort(tc, configuredEffort, model); err != nil {
+	if err := validateThinkingOffEffort(tc, configuredEffort, model, nativeAdaptive...); err != nil {
 		return nil, MessagesAdapterMetadata{}, err
 	}
 	thinking, hasThinking := request["thinking"].(map[string]interface{})
-	if IsNativeAdaptiveModel(model) {
+	if IsNativeAdaptiveModel(model, nativeAdaptive...) {
 		// Thinking is always adaptive here (ValidateThinkingControls rejects the rest), so
 		// the Chat form carries just the effort: OpenAIToAnthropic turns it back into
 		// adaptive thinking, an OpenAI-compatible endpoint reads it as is. Without one the
@@ -184,7 +184,7 @@ func MessagesToChat(body []byte) ([]byte, MessagesAdapterMetadata, error) {
 // CometAPI/ProMan) keep working without paying for the full round trip. The client's
 // output_config is kept as sent; an effort derived from budget_tokens fills it only when
 // it has none.
-func NormalizeMessagesForPassthrough(body []byte, model string, isRealAnthropicBackend bool) ([]byte, error) {
+func NormalizeMessagesForPassthrough(body []byte, model string, isRealAnthropicBackend bool, nativeAdaptive ...bool) ([]byte, error) {
 	var request map[string]interface{}
 	if err := json.Unmarshal(body, &request); err != nil {
 		return nil, converterutil.RequestJSONValidationError(err)
@@ -193,26 +193,26 @@ func NormalizeMessagesForPassthrough(body []byte, model string, isRealAnthropicB
 	// Models that no longer accept sampling params (Claude Opus 4.7+ — see
 	// SamplingRemoved) reject temperature/top_p/top_k. Drop any client-supplied
 	// values so the native /v1/messages passthrough body does not 400.
-	dropSampling := SamplingRemoved(model)
+	dropSampling := !IsNativeAdaptiveModel(model, nativeAdaptive...) && SamplingRemoved(model)
 	if dropSampling {
 		delete(request, "temperature")
 		delete(request, "top_p")
 		delete(request, "top_k")
 	}
 
-	tc, oc := mapThinkingConfig(request["thinking"], "", model)
+	tc, oc := mapThinkingConfig(request["thinking"], "", model, nativeAdaptive...)
 	outputConfig, _ := request["output_config"].(map[string]interface{})
 	effort, _ := outputConfig["effort"].(string)
 	if err := validateBetweenTools(tc, effort); err != nil {
 		return nil, err
 	}
-	if err := validateThinkingOffEffort(tc, effort, model); err != nil {
+	if err := validateThinkingOffEffort(tc, effort, model, nativeAdaptive...); err != nil {
 		return nil, err
 	}
 	if tc != nil {
 		request["thinking"] = tc
 		existingMaxTokens, hasMaxTokens := request["max_tokens"].(float64)
-		maxTokens, betas, temp := applyThinkingSideEffects(tc, oc, model, int(existingMaxTokens), extractBetaStrings(request["anthropic_beta"]))
+		maxTokens, betas, temp := applyThinkingSideEffects(tc, oc, model, int(existingMaxTokens), extractBetaStrings(request["anthropic_beta"]), nativeAdaptive...)
 		if hasMaxTokens {
 			request["max_tokens"] = maxTokens
 		}
@@ -234,7 +234,7 @@ func NormalizeMessagesForPassthrough(body []byte, model string, isRealAnthropicB
 		// between_tools exists on Sonnet 5.5 only (mapped above); elsewhere it means off.
 		// A model that can't turn thinking off (at this effort) gets no thinking field and
 		// runs adaptive, rather than a 400.
-		if off := thinkingOff(model, effort); off != nil {
+		if off := thinkingOff(model, effort, nativeAdaptive...); off != nil {
 			request["thinking"] = off
 		} else {
 			delete(request, "thinking")

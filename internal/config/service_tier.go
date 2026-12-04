@@ -13,7 +13,12 @@ func (c *Config) validateServiceTiers() error {
 	}
 	// This override is model-wide; match the manager's last non-nil entry.
 	passthrough := make(map[string]bool)
+	type modelRoute struct{ model, credential string }
+	nativeAdaptive := make(map[modelRoute]bool)
 	for _, model := range c.Models {
+		if model.ReasoningProfile == ReasoningProfileNativeAdaptive {
+			nativeAdaptive[modelRoute{model.Name, model.Credential}] = true
+		}
 		if model.PassthroughMessages != nil {
 			passthrough[model.Name] = *model.PassthroughMessages
 		}
@@ -39,7 +44,8 @@ func (c *Config) validateServiceTiers() error {
 		if realModel == "" {
 			realModel = model.Name
 		}
-		if err := converterutil.ValidateServiceTier(model.ServiceTier, realModel); err != nil {
+		if err := converterutil.ValidateServiceTier(model.ServiceTier, realModel,
+			nativeAdaptive[modelRoute{model.Name, model.Credential}] || nativeAdaptive[modelRoute{model: model.Name}]); err != nil {
 			return fmt.Errorf("model %s on credential %s: %w", model.Name, model.Credential, err)
 		}
 	}

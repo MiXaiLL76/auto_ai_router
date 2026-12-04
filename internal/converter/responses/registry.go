@@ -10,6 +10,7 @@ type ResponsesRequestMode struct {
 	ModelID        string // real provider model name
 	DisplayModelID string // alias to echo in responses; falls back to ModelID when empty
 	IsStreaming    bool
+	NativeAdaptive bool // selected model requires native adaptive reasoning
 	// ImageBudget bounds the image downloads performed while converting this
 	// request. A nil budget means every download runs with its own timeout.
 	ImageBudget *converterutil.ImageFetchBudget

@@ -56,6 +56,7 @@ type orchestratedRequest struct {
 	passthroughResponses bool // true for codex/OpenAI models: Responses API forwarded as-is (no conversion)
 	passthroughMessages  bool // true when /v1/messages is forwarded natively (no Messages->Chat->Messages round trip)
 	nativeResponses      bool // true when using Phase 4 ProviderResponses converter (Vertex/Anthropic)
+	nativeAdaptive       bool
 	// forcedNativeNonStream is true when force_stream_for_ttft forced the
 	// native-Responses upstream request to stream:true for a client that asked
 	// for a non-streaming response. The response path then consumes the
@@ -118,6 +119,7 @@ type credentialPreparedRequest struct {
 	passthroughResponses       bool
 	passthroughMessages        bool
 	nativeResponses            bool
+	nativeAdaptive             bool
 	forcedNativeNonStream      bool // see orchestratedRequest.forcedNativeNonStream
 	forcedPassthroughNonStream bool // see orchestratedRequest.forcedPassthroughNonStream
 	forcedChatNonStream        bool // see orchestratedRequest.forcedChatNonStream
@@ -184,7 +186,7 @@ func (p *Proxy) orchestrateRequest(
 	effectiveDenylist := mergeCredentialDenylists(inboundDenylist, policyDenylist)
 	r = withEffectiveCredentialDenylist(r, effectiveDenylist)
 	routingExclusions := p.reasoningOnlyExclusions(logCtx.ReasoningRequested)
-	reasoningExcluded := maps.Clone(routingExclusions)
+	requestExclusions := maps.Clone(routingExclusions)
 	for _, credentialName := range effectiveDenylist {
 		if p.balancer.IsProxyCredential(credentialName) {
 			continue
@@ -234,6 +236,27 @@ func (p *Proxy) orchestrateRequest(
 	// Detect Responses API requests and select credential before conversion.
 	isResponsesAPI := responses.IsResponsesAPI(body) && strings.Contains(r.URL.Path, "/responses")
 	isMessagesAPI := r.URL.Path == "/v1/messages"
+
+	incompatible, profileFault := p.incompatibleReasoningProfiles(
+		logCtx, baseBody, modelID, reasoningRequestAPI(basePath, isResponsesAPI), routingExclusions,
+	)
+	if profileFault != nil {
+		writeClientRequestFault(w, logCtx, profileFault)
+		return nil, false
+	}
+	if len(incompatible) != 0 {
+		if routingExclusions == nil {
+			routingExclusions = make(map[string]bool)
+		}
+		if requestExclusions == nil {
+			requestExclusions = make(map[string]bool)
+		}
+		for _, name := range incompatible {
+			routingExclusions[name] = true
+			requestExclusions[name] = true
+			triedCreds[name] = true
+		}
+	}
 
 	var responsesMetadata *responses.ResponsesMetadata
 	var prevEntry *responsestore.StoredEntry
@@ -319,7 +342,7 @@ func (p *Proxy) orchestrateRequest(
 	}
 
 	logCtx.stickyExclude = routingExclusions
-	logCtx.stickyRequestExcluded = reasoningExcluded
+	logCtx.stickyRequestExcluded = requestExclusions
 	cred, ok := p.selectCredentialForModel(w, modelID, p.stickySessionKey(logCtx), preferredCredentialName, routingExclusions, logCtx)
 	if !ok {
 		return nil, false
@@ -417,6 +440,7 @@ func (p *Proxy) orchestrateRequest(
 		passthroughResponses:       credentialReq.passthroughResponses,
 		passthroughMessages:        credentialReq.passthroughMessages,
 		nativeResponses:            credentialReq.nativeResponses,
+		nativeAdaptive:             credentialReq.nativeAdaptive,
 		forcedNativeNonStream:      credentialReq.forcedNativeNonStream,
 		forcedPassthroughNonStream: credentialReq.forcedPassthroughNonStream,
 		forcedChatNonStream:        credentialReq.forcedChatNonStream,
@@ -467,7 +491,7 @@ func (p *Proxy) prepareRequestForCredential(
 				return req, fmt.Errorf("%w: requires an OpenAI-compatible Chat or Responses route", errServiceTierConfiguration)
 			}
 			// Recheck the resolved model: DB mappings can change after startup.
-			if err := anthropicconv.ValidateServiceTier(tier, req.realModelID); err != nil {
+			if err := anthropicconv.ValidateServiceTier(tier, req.realModelID, req.nativeAdaptive); err != nil {
 				return req, fmt.Errorf("%w: %s", errServiceTierConfiguration, err)
 			}
 			req.body = openai.ApplyDefaultParams(req.body, map[string]any{"service_tier": tier})
@@ -802,22 +826,14 @@ func (p *Proxy) buildCredentialRequestInner(
 			path:        basePath,
 		}, nil
 	}
-	requestAPI := anthropicconv.ChatAPI
-	if basePath == "/v1/messages" {
-		requestAPI = anthropicconv.MessagesAPI
-	} else if isResponsesAPI {
-		requestAPI = anthropicconv.ResponsesAPI
-	}
+	requestAPI := reasoningRequestAPI(basePath, isResponsesAPI)
 	if err := anthropicconv.ValidateToolChoice(body, realModelID, requestAPI); err != nil {
 		return credentialPreparedRequest{}, err
 	}
-	if err := anthropicconv.ValidateThinkingControls(body, realModelID, requestAPI); err != nil {
+	nativeAdaptive := p.modelManager != nil &&
+		p.modelManager.GetReasoningProfile(modelID, cred.Name) == config.ReasoningProfileNativeAdaptive
+	if err := validateReasoningProfile(body, realModelID, requestAPI, clientServiceTiers(r.Context()), nativeAdaptive); err != nil {
 		return credentialPreparedRequest{}, err
-	}
-	for _, tier := range clientServiceTiers(r.Context()) {
-		if err := anthropicconv.ValidateServiceTier(tier, realModelID); err != nil {
-			return credentialPreparedRequest{}, err
-		}
 	}
 
 	effectiveType := cred.EffectiveProviderType()
@@ -854,6 +870,7 @@ func (p *Proxy) buildCredentialRequestInner(
 		// (proxy.go) re-checks after the Responses->Anthropic/Bedrock
 		// conversion and fills this in for that case; see its own comment.
 		cacheControlOutcome: string(cacheControlOutcome),
+		nativeAdaptive:      nativeAdaptive,
 	}
 	if basePath == "/v1/messages" {
 		if cred.IsProxyLike() {
@@ -873,7 +890,7 @@ func (p *Proxy) buildCredentialRequestInner(
 			// renamed): proxy.go and handleMessagesAPIStreaming skip ChatToMessages
 			// when passthroughMessages is set; non-stream billing still reads the
 			// Chat form ResponseTo builds.
-			passthroughBody, err := anthropicconv.NormalizeMessagesForPassthrough(body, realModelID, cred.Type == config.ProviderTypeAnthropic)
+			passthroughBody, err := anthropicconv.NormalizeMessagesForPassthrough(body, realModelID, cred.Type == config.ProviderTypeAnthropic, nativeAdaptive)
 			if err != nil {
 				return req, err
 			}
@@ -889,7 +906,7 @@ func (p *Proxy) buildCredentialRequestInner(
 			// building the Chat-shaped body, so that's the only place it survives.)
 			return req, nil
 		}
-		chatBody, metadata, err := anthropicconv.MessagesToChat(body)
+		chatBody, metadata, err := anthropicconv.MessagesToChat(body, nativeAdaptive)
 		if err != nil {
 			return req, err
 		}

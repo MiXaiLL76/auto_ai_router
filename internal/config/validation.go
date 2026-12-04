@@ -440,6 +440,9 @@ func (cred *CredentialConfig) validateLimits() error {
 }
 
 func (c *Config) validateModels() error {
+	if err := c.validateReasoningProfiles(); err != nil {
+		return err
+	}
 	if err := c.validateServiceTiers(); err != nil {
 		return err
 	}

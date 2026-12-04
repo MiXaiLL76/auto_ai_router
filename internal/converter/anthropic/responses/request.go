@@ -11,13 +11,13 @@ import (
 
 // ResponsesRequestToAnthropic converts a Responses API request body to the
 // Anthropic Messages API format (as JSON).
-func ResponsesRequestToAnthropic(body []byte, model string, budget *converterutil.ImageFetchBudget) ([]byte, error) {
+func ResponsesRequestToAnthropic(body []byte, model string, budget *converterutil.ImageFetchBudget, nativeAdaptive ...bool) ([]byte, error) {
 	var req responses.Request
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil, converterutil.RequestJSONValidationError(err)
 	}
 
-	anthropicReq, err := buildAnthropicRequest(&req, model, budget)
+	anthropicReq, err := buildAnthropicRequest(&req, model, budget, nativeAdaptive...)
 	if err != nil {
 		return nil, fmt.Errorf("ResponsesRequestToAnthropic: build: %w", err)
 	}
@@ -29,7 +29,7 @@ func ResponsesRequestToAnthropic(body []byte, model string, budget *converteruti
 	return result, nil
 }
 
-func buildAnthropicRequest(req *responses.Request, model string, budget *converterutil.ImageFetchBudget) (*anthropic.AnthropicRequest, error) {
+func buildAnthropicRequest(req *responses.Request, model string, budget *converterutil.ImageFetchBudget, nativeAdaptive ...bool) (*anthropic.AnthropicRequest, error) {
 	if model == "" {
 		model = req.Model
 	}
@@ -48,7 +48,7 @@ func buildAnthropicRequest(req *responses.Request, model string, budget *convert
 
 	// Scalar params. Drop temperature/top_p for models that no longer accept
 	// sampling params (Claude Opus 4.7+ — see anthropic.SamplingRemoved).
-	dropSampling := anthropic.SamplingRemoved(model)
+	dropSampling := !anthropic.IsNativeAdaptiveModel(model, nativeAdaptive...) && anthropic.SamplingRemoved(model)
 	if req.Temperature != nil && !dropSampling {
 		ar.Temperature = req.Temperature
 	}
@@ -77,13 +77,13 @@ func buildAnthropicRequest(req *responses.Request, model string, budget *convert
 
 	// Reasoning → extended thinking ("none" maps to between_tools on Sonnet 5.5, to nothing elsewhere)
 	if req.Reasoning != nil && req.Reasoning.Effort != "" {
-		tc, oc := anthropic.MapThinkingConfigFromEffort(req.Reasoning.Effort, ar.Model)
+		tc, oc := anthropic.MapThinkingConfigFromEffort(req.Reasoning.Effort, ar.Model, nativeAdaptive...)
 		if tc != nil {
 			ar.Thinking = tc
 			ar.OutputConfig = oc
 			ar.MaxTokens = anthropic.EnsureMaxTokensForThinking(ar.MaxTokens, tc)
 			// A native adaptive model takes the effort as its own control, without the beta.
-			if oc != nil && !anthropic.IsNativeAdaptiveModel(ar.Model) {
+			if oc != nil && !anthropic.IsNativeAdaptiveModel(ar.Model, nativeAdaptive...) {
 				ar.AnthropicBeta = appendUnique(ar.AnthropicBeta, "effort-2025-11-24")
 			} else if tc.Type == "enabled" {
 				ar.AnthropicBeta = appendUnique(ar.AnthropicBeta, "interleaved-thinking-2025-05-14")
