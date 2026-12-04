@@ -906,6 +906,7 @@ type Proxy struct {
 	stickyAutoCacheCtrl              bool                // Auto-inject Anthropic cache_control when session is active
 	stickyPromptHash                 bool                // Bind cache_control requests without a session marker by prompt prefix hash
 	drainUpstreamOnAbort             bool                // Keep reading upstream after client disconnect to get real usage chunk
+	drainTimeout                     time.Duration       // How long a drain may keep reading upstream after a client disconnect; resolved per model/credential, StreamDrainTimeout when unset
 	forceStreamForTTFT               bool                // Force stream:true upstream for non-streaming chat requests and reassemble the response back to non-stream JSON (TTFT on every request)
 	tiktokenEnabled                  bool                // Local tiktoken-based prompt/completion token fallback estimation
 	strictAllTeamModelsACL           bool
@@ -1206,6 +1207,32 @@ func (p *Proxy) effectiveDrainUpstreamOnAbort(cred *config.CredentialConfig, mod
 		return credentialValue
 	}
 	return p.drainUpstreamOnAbort
+}
+
+// effectiveDrainTimeout resolves how long a drain may keep reading the upstream
+// after the client disconnects, for a model served by cred. The chain is
+// model -> credential -> server default, the same shape as the other overrides;
+// a non-positive result at every level falls back to StreamDrainTimeout.
+//
+// The budget has to outlast the provider's generation tail, not the client's
+// patience: a client that aborts at 300s while the model needs 430s to finish
+// leaves 130s of generation to wait out, and the 60s default would give up
+// long before the usage chunk lands.
+func (p *Proxy) effectiveDrainTimeout(cred *config.CredentialConfig, modelID string) time.Duration {
+	var credentialValue time.Duration
+	credentialName := ""
+	if cred != nil {
+		credentialName = cred.Name
+		credentialValue = cred.DrainTimeout
+	}
+	var modelValue time.Duration
+	if p.modelManager != nil && modelID != "" {
+		modelValue = p.modelManager.GetDrainTimeout(modelID, credentialName)
+	}
+	if resolved := resolveDurationOverride(modelValue, credentialValue, p.drainTimeout); resolved > 0 {
+		return resolved
+	}
+	return StreamDrainTimeout
 }
 
 // effectiveCommitDeadline resolves the commit_deadline budget that applies to
@@ -1597,7 +1624,7 @@ func (p *Proxy) upstreamRequestContext(r *http.Request, cred *config.CredentialC
 	go func() {
 		select {
 		case <-r.Context().Done():
-			timer := time.NewTimer(StreamDrainTimeout)
+			timer := time.NewTimer(p.effectiveDrainTimeout(cred, modelID))
 			defer timer.Stop()
 			select {
 			case <-timer.C:

@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -92,4 +93,56 @@ func TestDrainUpstreamOnAbort_ConfigParsesPerModelAndCredential(t *testing.T) {
 
 	assert.False(t, parsed[2].DrainUpstreamOnAbort)
 	assert.False(t, parsed[2].DrainUpstreamOnAbortSet, "an absent field must stay unset")
+}
+
+// TestEffectiveDrainTimeout_ResolutionOrder pins the drain budget chain:
+// model -> credential -> server, with StreamDrainTimeout as the floor when
+// nothing is configured. The budget must outlast the provider's generation
+// tail, so a configured value has to win over the 60s built-in.
+func TestEffectiveDrainTimeout_ResolutionOrder(t *testing.T) {
+	logger := testhelpers.NewTestLogger()
+	manager := models.New(logger, 50, []config.ModelRPMConfig{
+		{Name: "slow-model", Credential: "ms", DrainTimeout: 450 * time.Second},
+		{Name: "unset-model", Credential: "ms"},
+	})
+
+	prx := NewTestProxyBuilder().WithModelManager(manager).Build()
+	credInherit := &config.CredentialConfig{Name: "ms"}
+	credSet := &config.CredentialConfig{Name: "ms", DrainTimeout: 320 * time.Second}
+
+	t.Run("model budget wins over the credential and the default", func(t *testing.T) {
+		assert.Equal(t, 450*time.Second, prx.effectiveDrainTimeout(credSet, "slow-model"))
+	})
+
+	t.Run("model without a budget inherits the credential", func(t *testing.T) {
+		assert.Equal(t, 320*time.Second, prx.effectiveDrainTimeout(credSet, "unset-model"))
+	})
+
+	t.Run("nothing configured falls back to StreamDrainTimeout", func(t *testing.T) {
+		assert.Equal(t, StreamDrainTimeout, prx.effectiveDrainTimeout(credInherit, "unset-model"))
+	})
+
+	t.Run("server default is used when the narrower levels are unset", func(t *testing.T) {
+		srv := NewTestProxyBuilder().WithModelManager(manager).Build()
+		srv.drainTimeout = 200 * time.Second
+		assert.Equal(t, 200*time.Second, srv.effectiveDrainTimeout(credInherit, "unset-model"))
+	})
+
+	t.Run("nil credential and empty model do not panic", func(t *testing.T) {
+		bare := NewTestProxyBuilder().Build()
+		assert.Equal(t, StreamDrainTimeout, bare.effectiveDrainTimeout(nil, ""))
+	})
+}
+
+// TestDrainTimeout_ConfigParses pins the YAML side for both levels.
+func TestDrainTimeout_ConfigParses(t *testing.T) {
+	var parsed []config.ModelRPMConfig
+	require.NoError(t, yaml.Unmarshal([]byte(`
+- name: with-budget
+  drain_timeout: 450s
+- name: unset
+`), &parsed))
+	require.Len(t, parsed, 2)
+	assert.Equal(t, 450*time.Second, parsed[0].DrainTimeout)
+	assert.Zero(t, parsed[1].DrainTimeout)
 }
