@@ -3292,12 +3292,19 @@ dispatch:
 				}
 			}
 
-			p.setCredentialResponseHeader(w, logCtx, logCtx.ActualCredentialName)
-			p.writeProxyResponse(w, proxyResp, r, cred, modelID, logCtx, tokenUsageOptions)
+			// Read before the write, which prices the client's usage.cost from
+			// this usage and the image facts below.
 			tokens, usage := extractOpenAITokensAndUsage(proxyResp.Body, tokenUsageOptions)
 			if usage != nil && providerCost > 0 {
 				usage.ProviderCostUSD = providerCost
 			}
+			// Image responses are billed per image, not by token usage: record what
+			// the response delivered for finalizeImageUsage.
+			if logCtx.IsImageGeneration && proxyResp.StatusCode < 400 {
+				logCtx.observeImageResponseBody(proxyResp.Body)
+			}
+			p.setCredentialResponseHeader(w, logCtx, logCtx.ActualCredentialName)
+			p.writeProxyResponse(w, proxyResp, r, cred, modelID, logCtx, usage, tokenUsageOptions)
 			tokens, usage = p.systemOneUsage(r.Context(), logCtx, cred.Name, proxyResp.StatusCode, proxyBody, realModelID, tokens, usage)
 			nonStreamingTokenUsage = usage
 			if tokens > 0 {
@@ -3359,11 +3366,6 @@ dispatch:
 				p.metrics.RecordTokenUsage(cred.Name, modelID,
 					logCtx.TokenUsage.PromptTokens, logCtx.TokenUsage.CompletionTokens,
 					logCtx.TokenUsage.ReasoningTokens, logCtx.TokenUsage.CachedInputTokens)
-			}
-			// Image responses are billed per image, not by token usage: record what
-			// the response delivered for finalizeImageUsage.
-			if logCtx.IsImageGeneration && proxyResp.StatusCode < 400 {
-				logCtx.observeImageResponseBody(proxyResp.Body)
 			}
 			if proxyResp.StatusCode >= 400 {
 				logCtx.ErrorMsg = extractErrorMessage(proxyResp.Body)
@@ -3964,7 +3966,7 @@ dispatch:
 			visibility := logCtx.Scope
 			p.ensureRetryAfterOn429(w, priorRetryResp.StatusCode, priorRetryResp.Headers, modelID, visibility)
 			p.setCredentialResponseHeader(w, logCtx, logCtx.ActualCredentialName)
-			p.writeProxyResponse(w, priorRetryResp, r, cred, modelID, logCtx)
+			p.writeProxyResponse(w, priorRetryResp, r, cred, modelID, logCtx, nil)
 			logCtx.Status = "failure"
 			logCtx.HTTPStatus = priorRetryResp.StatusCode
 			logCtx.ErrorMsg = extractErrorMessage(priorRetryResp.Body)

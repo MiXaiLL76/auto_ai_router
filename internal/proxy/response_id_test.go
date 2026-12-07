@@ -77,7 +77,7 @@ func TestWriteProxyResponseCapturesResponseID(t *testing.T) {
 	}
 
 	NewTestProxyBuilder().Build().writeProxyResponse(
-		recorder, response, request, &config.CredentialConfig{Name: "cred"}, "model", logCtx,
+		recorder, response, request, &config.CredentialConfig{Name: "cred"}, "model", logCtx, nil,
 	)
 
 	assert.Equal(t, "chatcmpl-response-123", logCtx.ClientResponseID)

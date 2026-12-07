@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -35,10 +36,10 @@ func TestShouldExposeCostToClient(t *testing.T) {
 }
 
 func TestIsCostInBodyPath(t *testing.T) {
-	for _, path := range []string{"/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages", "/v1/embeddings", "/v1/chat/completions/"} {
+	for _, path := range []string{"/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages", "/v1/embeddings", "/v1/images/generations", "/v1/images/edits", "/v1/chat/completions/"} {
 		assert.True(t, isCostInBodyPath(path), path)
 	}
-	for _, path := range []string{"/v1/responses/resp_1", "/v1/images/generations", "/v1/systemone", "/v1/videos", "/v1/models"} {
+	for _, path := range []string{"/v1/responses/resp_1", "/v1/systemone", "/v1/videos", "/v1/models"} {
 		assert.False(t, isCostInBodyPath(path), path)
 	}
 }
@@ -441,11 +442,11 @@ func TestTwoStepConvertedStreamCost(t *testing.T) {
 	assert.Contains(t, w.Body.String(), `"cost":0.003`)
 }
 
-// Through another router, only the text endpoints get a JSON cost: for
-// image and System One requests the caller finishes the billed usage after
-// the response is written.
-func TestWriteProxyResponseCostOnTextEndpoints(t *testing.T) {
-	for path, want := range map[string]bool{"/v1/chat/completions": true, "/v1/images/generations": false} {
+// Through another router a JSON response gets the cost of the usage its
+// caller bills; System One paths get none.
+func TestWriteProxyResponseCostOnCostPaths(t *testing.T) {
+	usage := &converter.TokenUsage{PromptTokens: 1000, CompletionTokens: 1000}
+	for path, want := range map[string]bool{"/v1/chat/completions": true, "/v1/images/generations": true, "/v1/systemone": false} {
 		logCtx := testLogCtxWithFlatPrice()
 		logCtx.OrganizationPolicy = &models.OrganizationPolicy{ReturnResponseCostInBody: true}
 		recorder := httptest.NewRecorder()
@@ -453,7 +454,7 @@ func TestWriteProxyResponseCostOnTextEndpoints(t *testing.T) {
 			StatusCode: http.StatusOK,
 			Headers:    http.Header{"Content-Type": []string{"application/json"}},
 			Body:       []byte(`{"data":[],"usage":{"prompt_tokens":1000,"completion_tokens":1000,"total_tokens":2000}}`),
-		}, httptest.NewRequest(http.MethodPost, path, nil), &config.CredentialConfig{Name: "cred"}, "model", logCtx)
+		}, httptest.NewRequest(http.MethodPost, path, nil), &config.CredentialConfig{Name: "cred"}, "model", logCtx, usage)
 		assert.Equal(t, want, strings.Contains(recorder.Body.String(), `"cost":0.003`), path)
 	}
 }
@@ -788,5 +789,137 @@ func TestProxyRequest_ResponseCostInBody(t *testing.T) {
 		prx.ProxyRequest(w, req)
 		require.Equal(t, http.StatusOK, w.Code)
 		assert.Contains(t, w.Body.String(), `"cost":9.99`)
+	})
+}
+
+// Image endpoints get the cost priced like their spend, which the switch does
+// not change: per image as the spend log counts them, directly and through
+// another router, from a JSON body or the stream event with usage, natively
+// and in LiteLLM compatibility.
+func TestProxyRequest_ImageResponseCostInBody(t *testing.T) {
+	const generate = `{"model":"test-model","prompt":"a cat","n":3}`
+	const generateStream = `{"model":"test-model","prompt":"a cat","n":3,"stream":true}`
+	const imagesJSON = `{"created":1,"data":[{"b64_json":"aGk="},{"b64_json":"aGk="}],"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15,"cost":9.99}}`
+	const countOnlyJSON = `{"created":1,"usage":{"generated_images":2,"input_tokens":10,"total_tokens":10,"cost":9.99}}`
+	const partial = "event: image_generation.partial_image\ndata: {\"type\":\"image_generation.partial_image\",\"b64_json\":\"aGk=\"}\n\n"
+	const completed = "event: image_generation.completed\ndata: {\"type\":\"image_generation.completed\",\"b64_json\":\"aGk=\",\"usage\":{\"generated_images\":2,\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15,\"cost\":9.99}}\n\n"
+	const countOnly = "event: image_generation.completed\ndata: {\"type\":\"image_generation.completed\",\"usage\":{\"generated_images\":2}}\n\n"
+	const inputOnly = "data: {\"type\":\"image_generation.input\",\"usage\":{\"input_images\":1}}\n\n"
+	// 0.25 per image, 0.001 per input token; without a count the request's
+	// n of 3 is billed. LiteLLM compatibility prices each event's own usage
+	// after its transform (litellmCost where that differs from spend).
+	for _, tc := range []struct {
+		name, path, request, contentType, upstream string
+		credType                                   config.ProviderType
+		spend, litellmCost                         float64
+	}{
+		{"json", "/v1/images/generations", generate, "application/json", imagesJSON, config.ProviderTypeOpenAI, 0.51, 0},
+		{"json through a router", "/v1/images/generations", generate, "application/json", imagesJSON, config.ProviderTypeAIR, 0.51, 0},
+		{"json with a count and no data", "/v1/images/generations", generate, "application/json", countOnlyJSON, config.ProviderTypeOpenAI, 0.51, 0},
+		{"edit json", "/v1/images/edits", `{"model":"test-model","prompt":"a hat","image":"https://img.example/cat.png","n":3}`, "application/json", imagesJSON, config.ProviderTypeOpenAI, 0.51, 0},
+		{"stream", "/v1/images/generations", generateStream, "text/event-stream", partial + completed + "data: [DONE]\n\n", config.ProviderTypeOpenAI, 0.51, 0},
+		{"stream through a router", "/v1/images/generations", generateStream, "text/event-stream", partial + completed + "data: [DONE]\n\n", config.ProviderTypeAIR, 0.51, 0},
+		{"stream with only a count", "/v1/images/generations", generateStream, "text/event-stream", countOnly + "data: [DONE]\n\n", config.ProviderTypeOpenAI, 0.5, 0},
+		{"stream with only counts, input images last", "/v1/images/generations", generateStream, "text/event-stream", countOnly + inputOnly + "data: [DONE]\n\n", config.ProviderTypeOpenAI, 0.75, 0},
+		{"stream with tokens and count in two events", "/v1/images/generations", generateStream, "text/event-stream",
+			"data: {\"type\":\"image_generation.partial_image\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}\n\n" + countOnly + "data: [DONE]\n\n", config.ProviderTypeOpenAI, 0.51, 0.5},
+		{"stream with input images after the count", "/v1/images/generations", generateStream, "text/event-stream", completed + inputOnly + "data: [DONE]\n\n", config.ProviderTypeOpenAI, 0.76, 0.75},
+		{"gemini stream with fewer images than asked", "/v1/images/generations", `{"model":"gemini-image","prompt":"a cat","n":3,"stream":true}`, "text/event-stream",
+			"data: {\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"aW1n\"}}],\"role\":\"model\"},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"totalTokenCount\":15}}\n\n", config.ProviderTypeGemini, 0.76, 0},
+		{"stream without usage", "/v1/images/generations", generateStream, "text/event-stream",
+			"event: image_generation.completed\ndata: {\"type\":\"image_generation.completed\",\"b64_json\":\"aGk=\"}\n\ndata: [DONE]\n\n", config.ProviderTypeOpenAI, 0.75, 0},
+	} {
+		for _, litellm := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s litellm=%v", tc.name, litellm), func(t *testing.T) {
+				for _, enabled := range []bool{false, true} {
+					upstream := costInBodyUpstream(t, tc.contentType, tc.upstream)
+					prx, db := costInBodyProxy(tc.credType, upstream.URL, enabled)
+					price := &models.ModelPrice{InputCostPerToken: 0.001, OutputCostPerImage: 0.25}
+					prx.priceRegistry.Update(map[string]*models.ModelPrice{"test-model": price, "gemini-image": price})
+					if litellm {
+						prx.responseCompat = compatlitellm.New()
+					}
+					w := httptest.NewRecorder()
+					prx.ProxyRequest(w, costInBodyRequest(tc.path, tc.request))
+					require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+					require.Len(t, db.loggedEntries, 1)
+					assert.InDelta(t, tc.spend, db.loggedEntries[0].Spend, 1e-9, "enabled=%v", enabled)
+					costs := regexp.MustCompile(`"cost":([0-9.]+)`).FindAllStringSubmatch(w.Body.String(), -1)
+					if !enabled || strings.Contains(tc.name, "without usage") {
+						for _, cost := range costs {
+							assert.Equal(t, "9.99", cost[1], "only a provider's own figure without the switch")
+						}
+						if enabled {
+							assert.Empty(t, costs, w.Body.String())
+						}
+						continue
+					}
+					require.NotEmpty(t, costs, w.Body.String())
+					last, err := strconv.ParseFloat(costs[len(costs)-1][1], 64)
+					require.NoError(t, err)
+					want := db.loggedEntries[0].Spend
+					if litellm && tc.litellmCost != 0 {
+						want = tc.litellmCost
+					}
+					assert.InDelta(t, want, last, 1e-9, "the cost the client reads last")
+					assert.NotContains(t, w.Body.String(), `"cost":9.99`)
+				}
+			})
+		}
+	}
+
+	t.Run("a large image event across many reads", func(t *testing.T) {
+		image := strings.Repeat("aGk=", 64*1024)
+		stream := "event: image_generation.partial_image\ndata: {\"type\":\"image_generation.partial_image\",\"b64_json\":\"" + image + "\"}\n\n" +
+			"event: image_generation.completed\ndata: {\"type\":\"image_generation.completed\",\"b64_json\":\"" + image + "\",\"usage\":{\"generated_images\":2,\"input_tokens\":10,\"cost\":9.99}}\n\ndata: [DONE]\n\n"
+		for _, credType := range []config.ProviderType{config.ProviderTypeOpenAI, config.ProviderTypeAIR} {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				for rest := stream; rest != ""; {
+					n := min(4096, len(rest))
+					_, _ = w.Write([]byte(rest[:n]))
+					w.(http.Flusher).Flush()
+					rest = rest[n:]
+				}
+			}))
+			prx, db := costInBodyProxy(credType, upstream.URL, true)
+			prx.priceRegistry.Update(map[string]*models.ModelPrice{"test-model": {InputCostPerToken: 0.001, OutputCostPerImage: 0.25}})
+			w := httptest.NewRecorder()
+			prx.ProxyRequest(w, costInBodyRequest("/v1/images/generations", generateStream))
+			upstream.Close()
+			require.Equal(t, http.StatusOK, w.Code)
+			require.Len(t, db.loggedEntries, 1)
+			assert.InDelta(t, 0.51, db.loggedEntries[0].Spend, 1e-9, credType)
+			assert.Equal(t, 2, strings.Count(w.Body.String(), image), "both images arrive whole")
+			assert.Contains(t, w.Body.String(), `,"cost":0.51}`, credType)
+			assert.NotContains(t, w.Body.String(), "9.99")
+		}
+	})
+
+	t.Run("json from the fallback", func(t *testing.T) {
+		primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, `{"error":{"message":"down"}}`, http.StatusServiceUnavailable)
+		}))
+		t.Cleanup(primary.Close)
+		fallback := costInBodyUpstream(t, "application/json", imagesJSON)
+		prx := NewTestProxyBuilder().
+			WithCredentials(
+				config.CredentialConfig{Name: "upstream", Type: config.ProviderTypeOpenAI, BaseURL: primary.URL, APIKey: "k", RPM: 100, TPM: 100000},
+				config.CredentialConfig{Name: "relay", Type: config.ProviderTypeProxy, BaseURL: fallback.URL, RPM: 100, TPM: 100000, IsFallback: true},
+			).
+			WithMasterKey("master-key").
+			WithResponseCostInBody(true).
+			Build()
+		db := &stubLiteLLMManager{}
+		prx.LiteLLMDB = db
+		prx.priceRegistry = models.NewModelPriceRegistry()
+		prx.priceRegistry.Update(map[string]*models.ModelPrice{"test-model": {InputCostPerToken: 0.001, OutputCostPerImage: 0.25}})
+		w := httptest.NewRecorder()
+		prx.ProxyRequest(w, costInBodyRequest("/v1/images/generations", generate))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.NotEmpty(t, db.loggedEntries)
+		spend := db.loggedEntries[len(db.loggedEntries)-1].Spend
+		assert.InDelta(t, 0.51, spend, 1e-9)
+		assert.Contains(t, w.Body.String(), fmt.Sprintf(`"cost":%v`, spend))
 	})
 }

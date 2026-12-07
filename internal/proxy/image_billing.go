@@ -398,6 +398,16 @@ func (l *RequestLogContext) observeImageStreamPayloads(payloads [][]byte) {
 	}
 }
 
+// imageUsageReported reports whether an image request's response has
+// reported image counts, which finalizeImageUsage bills.
+func (l *RequestLogContext) imageUsageReported() bool {
+	if !l.IsImageGeneration {
+		return false
+	}
+	observed := l.imageResponse.Load()
+	return observed != nil && (observed.CountKnown || observed.InputImagesKnown)
+}
+
 // finalizeImageUsage sets the image count and per-image pricing inputs of a
 // successful image request on usage from the request and whatever its
 // response reported; the request's "n" is billed when the response gave no

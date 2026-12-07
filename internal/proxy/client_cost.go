@@ -51,10 +51,11 @@ func shouldExposeCostToClient(logCtx *RequestLogContext) bool {
 }
 
 // isCostInBodyPath reports whether the node's response_cost_in_body applies
-// to a request path: the text endpoints whose responses carry usage.
+// to a request path: the endpoints whose responses carry usage.
 func isCostInBodyPath(path string) bool {
 	switch strings.TrimSuffix(path, "/") {
-	case "/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages", "/v1/embeddings":
+	case "/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages", "/v1/embeddings",
+		"/v1/images/generations", "/v1/images/edits":
 		return true
 	}
 	return false
@@ -374,13 +375,13 @@ type sseCostRewriter struct {
 // usage.cost, nil otherwise. usage returns the usage to price for an event
 // carrying payload: on a stream the handler reads as it goes, what the spend
 // log has accumulated so far. An event gets a cost only once that holds
-// some usage: a stream cannot tell a report of all zeros from usage the
-// spend log has not read (a Responses terminal event cut before its line
-// ends, a usage object split over data lines), so it gives no figure rather
-// than a wrong one. A nil usage means the stream has no usage to price, and
-// only a provider's figure is removed. header (the response's, not yet
-// written) loses its representation-integrity headers: the rewrite changes
-// the bytes they cover.
+// some usage, or an image request's image counts: a stream cannot tell a
+// report of all zeros from usage the spend log has not read (a Responses
+// terminal event cut before its line ends, a usage object split over data
+// lines), so it gives no figure rather than a wrong one. A nil usage means
+// the stream has no usage to price, and only a provider's figure is removed.
+// header (the response's, not yet written) loses its representation-integrity
+// headers: the rewrite changes the bytes they cover.
 func (p *Proxy) newSSECostRewriter(logCtx *RequestLogContext, header http.Header, usage func(payload []byte) *converter.TokenUsage, beforeTail func()) *sseCostRewriter {
 	if !shouldExposeCostToClient(logCtx) {
 		return nil
@@ -393,12 +394,12 @@ func (p *Proxy) newSSECostRewriter(logCtx *RequestLogContext, header http.Header
 			return 0, false
 		}
 		u := usage(payload)
-		if u == nil {
-			return 0, false
+		var consumed converter.TokenUsage
+		if u != nil {
+			consumed = *u
 		}
-		consumed := *u
 		consumed.ProviderCostUSD = 0 // the provider's figure is not usage
-		if consumed.IsZero() {
+		if consumed.IsZero() && !logCtx.imageUsageReported() {
 			return 0, false
 		}
 		return p.clientCost(logCtx, u)

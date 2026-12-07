@@ -27,7 +27,7 @@ server:
   tiktoken_enabled: true  # Local fallback token estimation when a provider omits usage (default: true)
   # anthropic_default_max_tokens: 32000  # max_tokens sent to a Claude model when the client sends none (default: 32000, 0 = default)
   # force_stream_for_ttft: false  # Force "stream": true upstream for chat-shaped non-streaming requests (/v1/chat/completions, /v1/messages, converted /v1/responses) and reassemble the response back into non-stream JSON, so every request gets a measurable TTFT. Native/passthrough Responses API and responses_only requests are exempt. (default: false)
-  # response_cost_in_body: false  # Add the request cost, priced like its spend, to every client response as usage.cost on /v1/chat/completions, /v1/completions, /v1/responses, /v1/messages and /v1/embeddings, streams included (default: false)
+  # response_cost_in_body: false  # Add the request cost, priced like its spend, to every client response as usage.cost on /v1/chat/completions, /v1/completions, /v1/responses, /v1/messages, /v1/embeddings, /v1/images/generations and /v1/images/edits, streams included (default: false)
   # The router-run Search/Fetch adapter: for a model whose provider runs its own
   # search and fetch tools (DeepSeek's /v1/tools/search and /v1/tools/fetch),
   # the router calls them with the credential's key and bills the calls apart

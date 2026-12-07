@@ -422,7 +422,9 @@ func resolveCapturedProviderStreamError(
 // writeProxyResponse writes raw upstream proxy response to client.
 // Respects the client's Accept-Encoding header to compress the response appropriately.
 // Used by both primary proxy path and fallback retry path to avoid duplication.
-func (p *Proxy) writeProxyResponse(w http.ResponseWriter, resp *ProxyResponse, clientReq *http.Request, cred *config.CredentialConfig, modelID string, logCtx *RequestLogContext, usageOptions ...converter.TokenUsageExtractionOptions) {
+// usage is the usage the caller bills for resp, which the client's usage.cost
+// is priced from.
+func (p *Proxy) writeProxyResponse(w http.ResponseWriter, resp *ProxyResponse, clientReq *http.Request, cred *config.CredentialConfig, modelID string, logCtx *RequestLogContext, usage *converter.TokenUsage, usageOptions ...converter.TokenUsageExtractionOptions) {
 	if resp == nil {
 		return
 	}
@@ -488,12 +490,9 @@ func (p *Proxy) writeProxyResponse(w http.ResponseWriter, resp *ProxyResponse, c
 				responseBodyChanged = true
 			}
 		}
-		// The client's usage.cost (see client_cost.go), priced from the usage
-		// of resp.Body, which is what callers bill. Only the text endpoints:
-		// for image and System One requests callers finish the billed usage
-		// after this write.
+		// The client's usage.cost (see client_cost.go). Not on System One
+		// paths: their callers finish the billed usage after this write.
 		if shouldExposeCostToClient(logCtx) && isCostInBodyPath(endpoint) {
-			_, usage := extractOpenAITokensAndUsage(resp.Body, tokenUsageOptions)
 			if withCost := p.withClientCost(logCtx, responseBody, usage); !bytes.Equal(withCost, responseBody) {
 				responseBody = withCost
 				responseBodyChanged = true

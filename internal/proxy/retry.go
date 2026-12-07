@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/converter"
 	"github.com/mixaill76/auto_ai_router/internal/httputil"
 	"github.com/mixaill76/auto_ai_router/internal/scope"
 	"github.com/mixaill76/auto_ai_router/internal/upstreamerror"
@@ -533,6 +534,7 @@ func (p *Proxy) writeFallbackResponse(
 		p.setRetryAfterFromBan(w, modelID, nil, visibility)
 	}
 
+	var billedUsage *converter.TokenUsage
 	if proxyResp.IsStreaming {
 		p.setCredentialResponseHeader(w, logCtx, "")
 		streamUsage, err := p.writeProxyStreamingResponseWithTokens(
@@ -595,6 +597,7 @@ func (p *Proxy) writeFallbackResponse(
 		// converter.ExtractTotalTokensAndUsageWithOptions's doc comment.
 		tokens, usage := extractOpenAITokensAndUsage(proxyResp.Body, usageOptions)
 		tokens, usage = p.systemOneUsage(r.Context(), logCtx, fallbackCred.Name, proxyResp.StatusCode, nil, modelID, tokens, usage)
+		billedUsage = usage
 		if logCtx != nil {
 			logCtx.TokenUsage = usage
 			if logCtx.IsImageGeneration && proxyResp.StatusCode < http.StatusBadRequest {
@@ -636,7 +639,7 @@ func (p *Proxy) writeFallbackResponse(
 		}
 	}
 	if !proxyResp.IsStreaming {
-		p.writeProxyResponse(w, proxyResp, r, fallbackCred, modelID, logCtx, usageOptions)
+		p.writeProxyResponse(w, proxyResp, r, fallbackCred, modelID, logCtx, billedUsage, usageOptions)
 	}
 	if logCtx != nil && logCtx.Status == "success" {
 		logCtx.RequestCompleted = true
