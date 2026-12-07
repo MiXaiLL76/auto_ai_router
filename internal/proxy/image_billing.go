@@ -399,24 +399,21 @@ func (l *RequestLogContext) observeImageStreamPayloads(payloads [][]byte) {
 }
 
 // finalizeImageUsage sets the image count and per-image pricing inputs of a
-// successful image request from the request and whatever its response
-// reported; the request's "n" is billed when the response gave no count.
-// Failed requests bill no images.
-func (l *RequestLogContext) finalizeImageUsage(status string) {
+// successful image request on usage from the request and whatever its
+// response reported; the request's "n" is billed when the response gave no
+// count. Failed requests bill no images.
+func (l *RequestLogContext) finalizeImageUsage(usage *converter.TokenUsage, status string) {
 	if !l.IsImageGeneration || status != "success" {
 		return
-	}
-	if l.TokenUsage == nil {
-		l.TokenUsage = &converter.TokenUsage{}
 	}
 	var facts imageResponseFacts
 	if l.imageResponse != nil {
 		facts = *l.imageResponse
 	}
 
-	l.TokenUsage.ImageCount = max(l.ImageCount, 1)
+	usage.ImageCount = max(l.ImageCount, 1)
 	if facts.CountKnown {
-		l.TokenUsage.ImageCount = facts.Count
+		usage.ImageCount = facts.Count
 	}
 
 	if l.imageBillingRequest == nil {
@@ -427,5 +424,5 @@ func (l *RequestLogContext) finalizeImageUsage(status string) {
 	if facts.InputImagesKnown {
 		details.InputImages = facts.InputImages
 	}
-	l.TokenUsage.ImageBilling = &details
+	usage.ImageBilling = &details
 }
