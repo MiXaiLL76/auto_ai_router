@@ -495,20 +495,20 @@ type Manager struct {
 	dynamicModelPriorityTiers       map[string]map[string][]httputil.ModelPriorityTier // model ID -> proxy/AIR credential -> per-priority-tier breakdown learned from upstream /health
 	dynamicModelSourceCreds         map[string]map[string]string                       // model ID -> local (proxy/AIR) credential -> real upstream credential name learned from /health
 	dynamicModelScopes              map[string]map[string]ScopeMetadata
-	dbModelNames                    map[string]bool                        // model names that were loaded from LiteLLM DB (for hot-reload diffing)
-	modelAliases                    map[string]string                      // alias -> real model name (from model_alias config)
-	clientModelIDs                  map[string]struct{}                    // exact advertised canonical client IDs
-	clientModelSurfaceConfigured    bool                                   // distinguishes an omitted boundary from an explicit empty boundary
-	publicModelAliases              map[string]string                      // effective client alias -> canonical LiteLLM public deployment identity
-	staticPublicModelAliases        map[string]string                      // public_model_alias from config; wins over the DB ones
-	dbPublicModelAliases            map[string]string                      // LiteLLM router_settings.model_group_alias
-	acceptedModelAliases            map[string]string                      // accepted client alias -> canonical model, hidden from discovery
-	externalModelIDs                map[string]struct{}                    // client-visible models handled outside the inference balancer
-	modelRealNames                  map[string]string                      // alias name -> real model name (global, no specific credential)
-	modelRealNamesPerCred           map[string]map[string]string           // credential -> alias -> real model name (for credential-specific entries)
-	modelDefaultParams              map[string]map[string]map[string]any   // credential -> alias -> request-body defaults (DB-sourced vLLM deployments only)
-	modelServiceTiers               credScoped[string]                     // alias -> credential -> service_tier from config.yaml
-	modelReasoningProfiles          credScoped[config.ReasoningProfile]    // alias -> credential ("" = every credential)
+	dbModelNames                    map[string]bool                      // model names that were loaded from LiteLLM DB (for hot-reload diffing)
+	modelAliases                    map[string]string                    // alias -> real model name (from model_alias config)
+	clientModelIDs                  map[string]struct{}                  // exact advertised canonical client IDs
+	clientModelSurfaceConfigured    bool                                 // distinguishes an omitted boundary from an explicit empty boundary
+	publicModelAliases              map[string]string                    // effective client alias -> canonical LiteLLM public deployment identity
+	staticPublicModelAliases        map[string]string                    // public_model_alias from config; wins over the DB ones
+	dbPublicModelAliases            map[string]string                    // LiteLLM router_settings.model_group_alias
+	acceptedModelAliases            map[string]string                    // accepted client alias -> canonical model, hidden from discovery
+	externalModelIDs                map[string]struct{}                  // client-visible models handled outside the inference balancer
+	modelRealNames                  map[string]string                    // alias name -> real model name (global, no specific credential)
+	modelRealNamesPerCred           map[string]map[string]string         // credential -> alias -> real model name (for credential-specific entries)
+	modelDefaultParams              map[string]map[string]map[string]any // credential -> alias -> request-body defaults (DB-sourced vLLM deployments only)
+	modelServiceTiers               credScoped[string]                   // alias -> credential -> service_tier from config.yaml
+	modelReasoningProfiles          config.ModelReasoningProfiles
 	modelReasoningEffortMaps        credScoped[*config.ReasoningEffortMap] // alias -> credential ("" = every credential) -> reasoning_effort_map from config.yaml
 	modelLoopGates                  credScoped[*config.LoopGateOverride]   // alias -> credential ("" = every credential) -> loop_gate from config.yaml
 	modelResponseHeaderTimeouts     credScoped[time.Duration]              // alias -> credential ("" = every credential) -> response_header_timeout from config.yaml
@@ -553,7 +553,7 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 		modelRealNamesPerCred:           make(map[string]map[string]string),
 		modelDefaultParams:              make(map[string]map[string]map[string]any),
 		modelServiceTiers:               make(credScoped[string]),
-		modelReasoningProfiles:          make(credScoped[config.ReasoningProfile]),
+		modelReasoningProfiles:          config.NewModelReasoningProfiles(staticModels),
 		modelReasoningEffortMaps:        make(credScoped[*config.ReasoningEffortMap]),
 		modelLoopGates:                  make(credScoped[*config.LoopGateOverride]),
 		modelResponseHeaderTimeouts:     make(credScoped[time.Duration]),
@@ -617,9 +617,6 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 			}
 			if staticModel.ServiceTier != "" {
 				m.modelServiceTiers.set(staticModel.Name, staticModel.Credential, staticModel.ServiceTier)
-			}
-			if staticModel.ReasoningProfile != "" {
-				m.modelReasoningProfiles.set(staticModel.Name, staticModel.Credential, staticModel.ReasoningProfile)
 			}
 			if staticModel.ReasoningEffortMap != nil {
 				m.modelReasoningEffortMaps.set(staticModel.Name, staticModel.Credential, staticModel.ReasoningEffortMap)
@@ -794,7 +791,7 @@ func (m *Manager) GetServiceTier(alias, credential string) string {
 func (m *Manager) GetReasoningProfile(alias, credential string) config.ReasoningProfile {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.modelReasoningProfiles.get(alias, credential)
+	return m.modelReasoningProfiles.Resolve(alias, credential)
 }
 
 // HasReasoningProfile reports whether the model has an explicit profile on any route.

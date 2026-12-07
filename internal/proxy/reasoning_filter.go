@@ -8,6 +8,7 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	anthropicconv "github.com/mixaill76/auto_ai_router/internal/converter/anthropic"
+	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
 )
 
@@ -67,12 +68,39 @@ func (p *Proxy) incompatibleReasoningProfiles(
 			hasCompatible = true
 			return false
 		}
+		mapped := p.mapNativeAdaptiveEffort(body, modelID, cred, api)
+		if !bytes.Equal(mapped, body) && validateReasoningProfile(mapped, "", api, logCtx.clientServiceTiers, true) == nil {
+			hasCompatible = true
+			return false
+		}
 		return true
 	})
 	if len(incompatible) != 0 && !hasCompatible {
 		return nil, fault
 	}
 	return incompatible, nil
+}
+
+// mapNativeAdaptiveEffort works on the client's API shape so route validation
+// and conversion see the same effort, including when Messages is passed through.
+func (p *Proxy) mapNativeAdaptiveEffort(body []byte, model string, cred *config.CredentialConfig, api anthropicconv.RequestAPI) []byte {
+	if cred.IsProxyLike() {
+		return body
+	}
+	effortMap := p.modelManager.GetReasoningEffortMap(model, cred.Name)
+	if effortMap.IsEmpty() {
+		return body
+	}
+	switch api {
+	case anthropicconv.MessagesAPI:
+		return openai.MapReasoningEffortFields(body, effortMap.Resolve, "output_config.effort", "thinking.effort")
+	case anthropicconv.ResponsesAPI:
+		return openai.MapReasoningEffortFields(body, effortMap.Resolve, "reasoning.effort", "chat_template_kwargs.reasoning_effort")
+	default:
+		return openai.MapReasoningEffortFields(body, effortMap.Resolve, "reasoning_effort",
+			"reasoning.effort", "extra_body.reasoning.effort", "thinking.effort", "extra_body.thinking.effort",
+			"chat_template_kwargs.reasoning_effort")
+	}
 }
 
 func reasoningRequestAPI(path string, isResponsesAPI bool) anthropicconv.RequestAPI {

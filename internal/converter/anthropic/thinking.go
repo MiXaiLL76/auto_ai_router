@@ -78,9 +78,6 @@ func IsNativeAdaptiveModel(model string, nativeAdaptive ...bool) bool {
 	return converterutil.IsNativeAdaptiveModel(model, nativeAdaptive...)
 }
 
-// nativeAdaptiveEfforts are the output_config.effort values a native adaptive model takes.
-var nativeAdaptiveEfforts = map[string]bool{"low": true, "medium": true, "high": true, "xhigh": true, "max": true}
-
 // ValidateThinkingControls rejects the thinking settings a native adaptive model (see
 // IsNativeAdaptiveModel) answers with a 400: thinking off (thinking.type "disabled", or
 // an effort of "none"), any other thinking type than "adaptive", and an effort outside
@@ -138,7 +135,7 @@ func ValidateThinkingControls(body []byte, model string, api RequestAPI, nativeA
 	}
 	for _, effort := range efforts {
 		switch {
-		case effort == "", nativeAdaptiveEfforts[effort], effort == "minimal" && api != MessagesAPI:
+		case effort == "", converterutil.IsNativeAdaptiveEffort(effort), effort == "minimal" && api != MessagesAPI:
 		case reasoningEffortOff(effort):
 			return converterutil.NewRequestValidationError(effortParam,
 				`this model always thinks and does not support effort "`+effort+`": use "low" for the least thinking`)
@@ -529,22 +526,13 @@ func mapReasoningEffortToBudget(effort string) int {
 // mapReasoningEffortToEffort maps an OpenAI reasoning_effort string to an Anthropic
 // output_config.effort value for Claude 4+ models. Returns "" for disabled values.
 func mapReasoningEffortToEffort(effort string) string {
-	switch effort {
-	case "minimal", "low":
+	if effort == "minimal" {
 		return "low"
-	case "medium":
-		return "medium"
-	case "high":
-		return "high"
-	case "xhigh":
-		return "xhigh"
-	case "max":
-		return "max"
-	case "disable", "none":
-		return ""
-	default:
-		return ""
 	}
+	if converterutil.IsNativeAdaptiveEffort(effort) {
+		return effort
+	}
+	return ""
 }
 
 // budgetTokensToEffort converts a legacy budget_tokens value to the nearest

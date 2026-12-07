@@ -3,6 +3,7 @@ package openai
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 )
 
 // DropEmptyTools removes "tools": [] together with the fields that only make sense
@@ -67,6 +68,11 @@ func DropNullParams(body []byte, keys ...string) []byte {
 // chat_template_kwargs.reasoning_effort and the Responses reasoning.effort. resolve
 // returns the new value and whether it changed. Non-string values are left alone.
 func MapReasoningEffort(body []byte, resolve func(string) (string, bool)) []byte {
+	return MapReasoningEffortFields(body, resolve, "reasoning_effort", "chat_template_kwargs.reasoning_effort", "reasoning.effort")
+}
+
+// MapReasoningEffortFields rewrites existing string values at the given JSON paths.
+func MapReasoningEffortFields(body []byte, resolve func(string) (string, bool), paths ...string) []byte {
 	if resolve == nil || !bytes.Contains(body, []byte("effort")) {
 		return body
 	}
@@ -74,9 +80,10 @@ func MapReasoningEffort(body []byte, resolve func(string) (string, bool)) []byte
 	if err := json.Unmarshal(body, &top); err != nil || top == nil {
 		return body
 	}
-	changed := mapEffortField(top, "reasoning_effort", resolve)
-	changed = mapNestedEffortField(top, "chat_template_kwargs", "reasoning_effort", resolve) || changed
-	changed = mapNestedEffortField(top, "reasoning", "effort", resolve) || changed
+	changed := false
+	for _, path := range paths {
+		changed = mapEffortPath(top, path, resolve) || changed
+	}
 	if !changed {
 		return body
 	}
@@ -108,7 +115,11 @@ func mapEffortField(obj map[string]json.RawMessage, key string, resolve func(str
 	return true
 }
 
-func mapNestedEffortField(top map[string]json.RawMessage, parent, key string, resolve func(string) (string, bool)) bool {
+func mapEffortPath(top map[string]json.RawMessage, path string, resolve func(string) (string, bool)) bool {
+	parent, rest, nestedPath := strings.Cut(path, ".")
+	if !nestedPath {
+		return mapEffortField(top, parent, resolve)
+	}
 	raw, ok := top[parent]
 	if !ok {
 		return false
@@ -117,7 +128,7 @@ func mapNestedEffortField(top map[string]json.RawMessage, parent, key string, re
 	if json.Unmarshal(raw, &nested) != nil || nested == nil {
 		return false
 	}
-	if !mapEffortField(nested, key, resolve) {
+	if !mapEffortPath(nested, rest, resolve) {
 		return false
 	}
 	encoded, err := json.Marshal(nested)

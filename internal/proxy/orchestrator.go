@@ -527,8 +527,8 @@ func (p *Proxy) prepareRequestForCredential(
 // reasoning_effort_map, and then applies the reasoning model param rules
 // (openai.ReplaceBodyParam / ReplaceResponsesBodyParam). Those rules run last
 // because whether sampling params may stay depends on the effort the upstream
-// actually receives. Proxy-like credentials are skipped: the peer router owns
-// that model's config and does the same on its side.
+// actually receives. Explicit native adaptive profiles map effort on the input
+// shape before validation. Proxy-like credentials leave sanitization to the peer.
 func (p *Proxy) sanitizeClientParams(r *http.Request, modelID string, cred *config.CredentialConfig, req credentialPreparedRequest) []byte {
 	chatShaped := strings.HasSuffix(req.path, "/chat/completions")
 	if cred.IsProxyLike() ||
@@ -536,7 +536,7 @@ func (p *Proxy) sanitizeClientParams(r *http.Request, modelID string, cred *conf
 		return req.body
 	}
 	body := openai.DropEmptyTools(req.body)
-	if p.modelManager != nil {
+	if p.modelManager != nil && !req.nativeAdaptive {
 		if effortMap := p.modelManager.GetReasoningEffortMap(modelID, cred.Name); effortMap != nil {
 			body = openai.MapReasoningEffort(body, func(v string) (string, bool) {
 				mapped, changed := effortMap.Resolve(v)
@@ -832,6 +832,9 @@ func (p *Proxy) buildCredentialRequestInner(
 	}
 	nativeAdaptive := p.modelManager != nil &&
 		p.modelManager.GetReasoningProfile(modelID, cred.Name) == config.ReasoningProfileNativeAdaptive
+	if nativeAdaptive {
+		body = p.mapNativeAdaptiveEffort(body, modelID, cred, requestAPI)
+	}
 	if err := validateReasoningProfile(body, realModelID, requestAPI, clientServiceTiers(r.Context()), nativeAdaptive); err != nil {
 		return credentialPreparedRequest{}, err
 	}

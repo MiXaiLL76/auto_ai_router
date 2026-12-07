@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
+
 	"gopkg.in/yaml.v3"
 )
 
@@ -99,19 +101,40 @@ func (m *ReasoningEffortMap) IsEmpty() bool {
 	return m == nil || (len(m.Mapping) == 0 && m.Default == "")
 }
 
+// ModelReasoningProfiles indexes the explicit profiles for each model and credential.
+type ModelReasoningProfiles map[string]map[string]ReasoningProfile
+
+func NewModelReasoningProfiles(models []ModelRPMConfig) ModelReasoningProfiles {
+	profiles := make(ModelReasoningProfiles)
+	for _, model := range models {
+		if model.ReasoningProfile == "" {
+			continue
+		}
+		if profiles[model.Name] == nil {
+			profiles[model.Name] = make(map[string]ReasoningProfile)
+		}
+		profiles[model.Name][model.Credential] = model.ReasoningProfile
+	}
+	return profiles
+}
+
+// Resolve returns the credential-specific profile or the model-wide profile.
+func (p ModelReasoningProfiles) Resolve(model, credential string) ReasoningProfile {
+	if profile, exists := p[model][credential]; exists {
+		return profile
+	}
+	return p[model][""]
+}
+
 func (c *Config) validateReasoningProfiles() error {
 	type modelRoute struct{ model, credential string }
-	profiles := make(map[modelRoute]bool)
+	profiles := NewModelReasoningProfiles(c.Models)
 	effortMaps := make(map[modelRoute]*ReasoningEffortMap)
 	for _, model := range c.Models {
-		route := modelRoute{model.Name, model.Credential}
-		switch model.ReasoningProfile {
-		case "":
-		case ReasoningProfileNativeAdaptive:
-			profiles[route] = true
-		default:
+		if model.ReasoningProfile != "" && model.ReasoningProfile != ReasoningProfileNativeAdaptive {
 			return fmt.Errorf("model %q: invalid reasoning_profile %q (want %q)", model.Name, model.ReasoningProfile, ReasoningProfileNativeAdaptive)
 		}
+		route := modelRoute{model.Name, model.Credential}
 		if model.ReasoningEffortMap != nil {
 			effortMaps[route] = model.ReasoningEffortMap
 		}
@@ -119,7 +142,7 @@ func (c *Config) validateReasoningProfiles() error {
 	for _, model := range c.Models {
 		route := modelRoute{model.Name, model.Credential}
 		global := modelRoute{model: model.Name}
-		if !profiles[route] && !profiles[global] {
+		if profiles.Resolve(model.Name, model.Credential) != ReasoningProfileNativeAdaptive {
 			continue
 		}
 		effortMap := effortMaps[route]
@@ -138,12 +161,10 @@ func (m *ReasoningEffortMap) validateNativeAdaptive() error {
 		return nil
 	}
 	validateTarget := func(key, target string) error {
-		switch target {
-		case "low", "medium", "high", "xhigh", "max":
+		if converterutil.IsNativeAdaptiveEffort(target) {
 			return nil
-		default:
-			return fmt.Errorf("reasoning_effort_map: %q maps to %q, native_adaptive targets must be low, medium, high, xhigh or max", key, target)
 		}
+		return fmt.Errorf("reasoning_effort_map: %q maps to %q, native_adaptive targets must be low, medium, high, xhigh or max", key, target)
 	}
 	if m.Default != "" {
 		if err := validateTarget(ReasoningEffortDefaultKey, m.Default); err != nil {

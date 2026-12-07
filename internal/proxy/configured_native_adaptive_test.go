@@ -80,6 +80,25 @@ models:
     credential: provider
     rpm: 100
     reasoning_profile: native_adaptive
+  - name: mapped-model
+    model: provider-model
+    credential: unavailable
+    rpm: 100
+    reasoning_profile: native_adaptive
+  - name: mapped-model
+    model: provider-model
+    credential: provider
+    rpm: 100
+    reasoning_profile: native_adaptive
+    reasoning_effort_map: {custom: high, high: low}
+    passthrough_messages: false
+  - name: mapped-passthrough
+    model: provider-model
+    credential: provider
+    rpm: 100
+    reasoning_profile: native_adaptive
+    reasoning_effort_map: {high: low}
+    passthrough_messages: true
   - name: ordinary-model
     model: provider-model
     credential: provider
@@ -144,6 +163,26 @@ models:
 		wantError  string
 	}{
 		{
+			name: "Chat uses the compatible route's map once", path: "/v1/chat/completions", wantEffort: "high",
+			body: `{"model":"mapped-model","max_tokens":4096,"reasoning_effort":"custom","messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "Responses use the route's map", path: "/v1/responses", wantEffort: "high",
+			body: `{"model":"mapped-model","max_output_tokens":4096,"reasoning":{"effort":"custom"},"input":"hi"}`,
+		},
+		{
+			name: "Messages use the route's map", path: "/v1/messages", wantEffort: "high",
+			body: `{"model":"mapped-model","max_tokens":4096,"output_config":{"effort":"custom"},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "Messages passthrough uses the route's map", path: "/v1/messages", wantEffort: "low",
+			body: `{"model":"mapped-passthrough","max_tokens":4096,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "unmapped effort is still rejected", path: "/v1/chat/completions", wantError: "reasoning_effort",
+			body: `{"model":"mapped-model","max_tokens":4096,"reasoning_effort":"unknown","messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
 			name: "Messages xhigh", path: "/v1/messages", wantEffort: "xhigh",
 			body: `{"model":"configured-model","max_tokens":4096,"thinking":{"type":"adaptive"},"output_config":{"effort":"xhigh"},"service_tier":"auto","messages":[{"role":"user","content":"hi"}]}`,
 		},
@@ -194,7 +233,9 @@ models:
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			unavailableRPM := prx.rateLimiter.GetCurrentRPM("unavailable")
 			result := send(tt.path, tt.body)
+			assert.Equal(t, unavailableRPM, prx.rateLimiter.GetCurrentRPM("unavailable"))
 			if tt.wantError != "" {
 				require.Equal(t, http.StatusBadRequest, result.Code, result.Body.String())
 				assert.Contains(t, result.Body.String(), `"param":"`+tt.wantError+`"`)

@@ -9,6 +9,16 @@ func IsNativeAdaptiveModel(model string, nativeAdaptive ...bool) bool {
 	return (len(nativeAdaptive) > 0 && nativeAdaptive[0]) || strings.Contains(strings.ToLower(model), "minimax-m3.1-flash")
 }
 
+// IsNativeAdaptiveEffort reports whether an effort is accepted on the native wire.
+func IsNativeAdaptiveEffort(effort string) bool {
+	switch effort {
+	case "low", "medium", "high", "xhigh", "max":
+		return true
+	default:
+		return false
+	}
+}
+
 // ValidateServiceTier is shared by operator config and client request validation.
 func ValidateServiceTier(tier, model string, nativeAdaptive ...bool) error {
 	if tier == "" || !IsNativeAdaptiveModel(model, nativeAdaptive...) {
