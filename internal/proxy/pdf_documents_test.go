@@ -142,3 +142,40 @@ func TestProxyRequest_ResponsesConvertedToChatPDF(t *testing.T) {
 		"file": map[string]any{"file_data": "data:application/pdf;base64,JVBERi0=", "filename": "report.pdf"},
 	}, firstContent(t, upstream.body, "messages")[0])
 }
+
+func TestProxyRequest_ChatEscapedPDFToOpenAIChat(t *testing.T) {
+	captured, url := newPDFUpstream(t, chatCompletionReply)
+	prx := NewTestProxyBuilder().WithSingleCredential("openai", config.ProviderTypeOpenAI, url, "key").Build()
+
+	sendPDFRequest(t, prx, "/v1/chat/completions", strings.ReplaceAll(`{"model":"gpt-4.1-mini","max_tokens":64,"messages":[{"role":"user","content":[
+		{"type":"documen%u0074","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="},"cache_control":{"type":"ephemeral"}},
+		{"type":"text","text":"What is in it?"}]}]}`, "%u", `\`+"u"))
+	upstream := <-captured
+
+	assert.Equal(t, "/v1/chat/completions", upstream.path)
+	assert.Equal(t, map[string]any{
+		"type": "file",
+		"file": map[string]any{"file_data": "data:application/pdf;base64,JVBERi0=", "filename": "document.pdf"},
+	}, firstContent(t, upstream.body, "messages")[0])
+}
+
+func TestProxyRequest_ResponsesConvertedToChatPDFWithoutFilename(t *testing.T) {
+	captured, url := newPDFUpstream(t, chatCompletionReply)
+	credential := config.CredentialConfig{Name: "openai_main", Type: config.ProviderTypeOpenAI, BaseURL: url, APIKey: "key", RPM: -1, TPM: -1}
+	prx := NewTestProxyBuilder().WithCredentials(credential).Build()
+	passthrough := false
+	prx.modelManager = models.New(prx.logger, 50, []config.ModelRPMConfig{
+		{Name: "gpt-4.1-mini", PassthroughResponses: &passthrough, Credential: "openai_main", RPM: -1, TPM: -1},
+	})
+	prx.modelManager.LoadModelsFromConfig([]config.CredentialConfig{credential})
+
+	sendPDFRequest(t, prx, "/v1/responses", `{"model":"gpt-4.1-mini","input":[{"role":"user","content":[
+		{"type":"input_file","file_data":"data:application/pdf;base64,JVBERi0="}]}]}`)
+	upstream := <-captured
+
+	assert.Equal(t, "/v1/chat/completions", upstream.path)
+	assert.Equal(t, map[string]any{
+		"type": "file",
+		"file": map[string]any{"file_data": "data:application/pdf;base64,JVBERi0=", "filename": "document.pdf"},
+	}, firstContent(t, upstream.body, "messages")[0])
+}

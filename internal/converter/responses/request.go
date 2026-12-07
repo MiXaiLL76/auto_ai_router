@@ -1136,10 +1136,11 @@ func convertContentParts(parts []interface{}) ([]interface{}, error) {
 			if fileData == "" {
 				return nil, converterutil.NewRequestValidationError("input_file", "missing supported file source")
 			}
-			file := map[string]interface{}{"file_data": fileData}
-			if filename, _ := partMap["filename"].(string); filename != "" {
-				file["filename"] = filename
+			filename, _ := partMap["filename"].(string)
+			if filename == "" {
+				filename = openai.DocumentFilename
 			}
+			file := map[string]interface{}{"file_data": fileData, "filename": filename}
 			result = append(result, map[string]interface{}{"type": "file", "file": file})
 
 		case "input_audio":

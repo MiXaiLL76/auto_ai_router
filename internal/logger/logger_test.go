@@ -409,3 +409,12 @@ func TestTruncateLongFields_ComplexStructure(t *testing.T) {
 	assert.NotNil(t, data["response"])
 	assert.True(t, strings.Contains(result, "truncated"))
 }
+
+func TestSanitizeRequestBodyForLogRedactsDocumentSourceURL(t *testing.T) {
+	body := []byte(`{"messages":[{"content":[{"type":"document","source":{"type":"url","url":"https://user:pass@example.com/a.pdf?sig=secret#page=2"}}]}]}`)
+	got := SanitizeRequestBodyForLog(body, 500)
+	assert.Contains(t, got, `"url":"https://example.com/a.pdf?[REDACTED]"`)
+	assert.NotContains(t, got, "secret")
+	assert.NotContains(t, got, "user:pass")
+	assert.NotContains(t, got, "#page")
+}

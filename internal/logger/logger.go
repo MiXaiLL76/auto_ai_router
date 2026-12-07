@@ -331,10 +331,8 @@ func SanitizeRequestBodyForLog(body []byte, maxFieldLength int) string {
 func sanitizePayloadForLog(value interface{}) interface{} {
 	switch v := value.(type) {
 	case map[string]interface{}:
-		isBase64Source := false
-		if typ, _ := v["type"].(string); typ == "base64" {
-			isBase64Source = true
-		}
+		typ, _ := v["type"].(string)
+		isBase64Source := typ == "base64"
 		out := make(map[string]interface{}, len(v))
 		for key, item := range v {
 			lowerKey := strings.ToLower(key)
@@ -342,8 +340,8 @@ func sanitizePayloadForLog(value interface{}) interface{} {
 				out[key] = redactPayloadString(item)
 				continue
 			}
-			// File links (Gemini fileUri, Responses file_url) may be signed.
-			if link, ok := item.(string); ok && (lowerKey == "fileuri" || lowerKey == "file_uri" || lowerKey == "file_url") {
+			// Native URL sources and provider file links may be signed.
+			if link, ok := item.(string); ok && (lowerKey == "fileuri" || lowerKey == "file_uri" || lowerKey == "file_url" || lowerKey == "url" && typ == "url") {
 				out[key] = security.RedactURLQueryForLog(link)
 				continue
 			}

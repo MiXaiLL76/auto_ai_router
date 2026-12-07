@@ -26,10 +26,6 @@ func TestConvertDocumentParts(t *testing.T) {
 			},
 		},
 		{
-			name: "type spelled with escapes is not looked for",
-			body: `{"messages":[{"role":"user","content":[{"type":"documen\u0074","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}}]}]}`,
-		},
-		{
 			name: "only the exact type key counts",
 			body: `{"messages":[{"role":"user","content":[{"type":"text","TYPE":"document","text":"keep me","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}}]}]}`,
 		},
@@ -94,4 +90,12 @@ func TestConvertDocumentParts_UnsupportedSourceIsRejected(t *testing.T) {
 		require.ErrorAs(t, err, &validationErr, source)
 		assert.Equal(t, "document.source", validationErr.Param)
 	}
+}
+
+func TestConvertDocumentParts_InvalidBase64(t *testing.T) {
+	body := []byte(`{"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"invalid!"}}]}]}`)
+	_, err := ConvertDocumentParts(body)
+	var validationErr *converterutil.RequestValidationError
+	require.ErrorAs(t, err, &validationErr)
+	assert.Equal(t, "document.source.data", validationErr.Param)
 }

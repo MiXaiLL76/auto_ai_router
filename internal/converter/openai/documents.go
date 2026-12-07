@@ -2,6 +2,7 @@ package openai
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
@@ -19,25 +20,42 @@ import (
 // A document given by URL has no Chat Completions form at all and is left as it
 // is, for the provider to refuse.
 
-// documentFilename names the file made from a document part, which has no file
-// name of its own: OpenAI rejects file_data without one.
-const documentFilename = "document.pdf"
+// DocumentFilename is the default name for an inline PDF without a filename.
+const DocumentFilename = "document.pdf"
 
-var documentNeedle = []byte(`"document"`)
+var (
+	documentNeedle = []byte(`"document"`)
+	unicodeEscape  = []byte(`\u`)
+)
 
-// DocumentFile returns the OpenAI file object for a base64 PDF document part.
-// ok is false for any other source: a base64 document is a PDF in the
-// Anthropic format, and OpenAI file inputs take only PDFs.
-func DocumentFile(part map[string]interface{}) (file map[string]interface{}, ok bool) {
+// A JSON string can spell any letter in "document" as a Unicode escape.
+func mayContainDocument(raw []byte) bool {
+	return bytes.Contains(raw, documentNeedle) || bytes.Contains(raw, unicodeEscape)
+}
+
+// DocumentFileSource converts a document into the file fields shared by
+// OpenAI Chat and Responses, or returns its URL for routes that support links.
+func DocumentFileSource(part map[string]interface{}, param string) (file map[string]interface{}, url string, err error) {
 	source, _ := part["source"].(map[string]interface{})
-	data, _ := source["data"].(string)
-	if source["type"] != "base64" || source["media_type"] != "application/pdf" || data == "" {
-		return nil, false
+	switch source["type"] {
+	case "base64":
+		data, _ := source["data"].(string)
+		if source["media_type"] == "application/pdf" && data != "" {
+			decoded, decodeErr := base64.StdEncoding.DecodeString(data)
+			if decodeErr != nil || len(decoded) == 0 {
+				return nil, "", converterutil.NewRequestValidationError(param+".data", "invalid or empty document base64 data")
+			}
+			return map[string]interface{}{
+				"file_data": "data:application/pdf;base64," + data,
+				"filename":  DocumentFilename,
+			}, "", nil
+		}
+	case "url":
+		if url, _ := source["url"].(string); url != "" {
+			return nil, url, nil
+		}
 	}
-	return map[string]interface{}{
-		"file_data": "data:application/pdf;base64," + data,
-		"filename":  documentFilename,
-	}, true
+	return nil, "", converterutil.NewRequestValidationError(param, "unsupported document source")
 }
 
 // ConvertDocumentParts rewrites the base64 document parts of a Chat
@@ -46,7 +64,7 @@ func DocumentFile(part map[string]interface{}) (file map[string]interface{}, ok 
 // a validation error. Tool messages are left alone. Bodies without
 // such a part are returned unchanged.
 func ConvertDocumentParts(body []byte) ([]byte, error) {
-	if !bytes.Contains(body, documentNeedle) {
+	if !mayContainDocument(body) {
 		return body, nil
 	}
 	var data map[string]json.RawMessage
@@ -61,7 +79,7 @@ func ConvertDocumentParts(body []byte) ([]byte, error) {
 	changed := false
 	for i, rawMessage := range messages {
 		// Skip the other messages undecoded: they may carry megabytes of base64.
-		if !bytes.Contains(rawMessage, documentNeedle) {
+		if !mayContainDocument(rawMessage) {
 			continue
 		}
 		var message map[string]json.RawMessage
@@ -78,21 +96,19 @@ func ConvertDocumentParts(body []byte) ([]byte, error) {
 		}
 		contentChanged := false
 		for j, rawPart := range content {
-			if !bytes.Contains(rawPart, documentNeedle) {
+			if !mayContainDocument(rawPart) {
 				continue
 			}
 			var part map[string]interface{}
 			if err := json.Unmarshal(rawPart, &part); err != nil || part["type"] != "document" {
 				continue
 			}
-			file, ok := DocumentFile(part)
-			if !ok {
-				// A URL has no Chat Completions form: the provider refuses it.
-				source, _ := part["source"].(map[string]interface{})
-				if url, _ := source["url"].(string); source["type"] == "url" && url != "" {
-					continue
-				}
-				return nil, converterutil.NewRequestValidationError("document.source", "unsupported document source")
+			file, url, err := DocumentFileSource(part, "document.source")
+			if err != nil {
+				return nil, err
+			}
+			if url != "" {
+				continue
 			}
 			converted, err := marshalWithoutHTMLEscape(map[string]interface{}{"type": "file", "file": file})
 			if err != nil {
