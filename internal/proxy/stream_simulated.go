@@ -1318,13 +1318,11 @@ func (p *Proxy) finishSimulatedPassthroughNonStream(
 // writeSimulatedBody writes a buffered non-stream body to the client, mirroring
 // the plain non-stream write path (compression negotiation, Content-Length,
 // deadlines, aborted-request accounting). All three simulated non-stream
-// callers (chat-shaped, native Responses, passthrough Responses) already
-// called setResponseCostHeader just before this, meaning logCtx.
-// responseCostUSD/responseCostKnown are already set by the same
-// logSpendToLiteLLMDB/finalizeStreamingLog* call that computed the header --
-// so, same as the plain non-streaming path in proxy.go, this is also the
-// right (and only) place to add usage.cost to the body for organizations
-// that opted into response_cost_in_body, independent of response_cost_mode.
+// callers (chat-shaped, native Responses, passthrough Responses) have
+// finalized the request's usage by now, so -- same as the plain
+// non-streaming path in proxy.go -- this is the place to add the client's
+// usage.cost to the body (see client_cost.go), independent of
+// response_cost_mode.
 func (p *Proxy) writeSimulatedBody(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -1334,10 +1332,8 @@ func (p *Proxy) writeSimulatedBody(
 	logCtx *RequestLogContext,
 	body []byte,
 ) {
-	if logCtx.responseCostKnown && shouldExposeCostToClient(logCtx) {
-		if withCost, ok := injectCostIntoJSONUsage(body, logCtx.responseCostUSD); ok {
-			body = withCost
-		}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		body = p.withClientCost(logCtx, body, logCtx.TokenUsage)
 	}
 
 	acceptEncoding := r.Header.Get("Accept-Encoding")

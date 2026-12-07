@@ -386,7 +386,7 @@ func collectMultipartImageRequest(body []byte, contentType string, edit bool, de
 // response delivered.
 func (l *RequestLogContext) observeImageResponseBody(body []byte) {
 	facts := imageFactsFromResponseBody(body, l.ImageCount)
-	l.imageResponse = &facts
+	l.imageResponse.Store(&facts)
 }
 
 // observeImageStreamPayloads records the latest image usage event seen while
@@ -394,7 +394,7 @@ func (l *RequestLogContext) observeImageResponseBody(body []byte) {
 // necessarily their last data frame.
 func (l *RequestLogContext) observeImageStreamPayloads(payloads [][]byte) {
 	if facts := imageFactsFromStreamPayloads(payloads); facts.CountKnown || facts.InputImagesKnown {
-		l.imageResponse = &facts
+		l.imageResponse.Store(&facts)
 	}
 }
 
@@ -407,8 +407,8 @@ func (l *RequestLogContext) finalizeImageUsage(usage *converter.TokenUsage, stat
 		return
 	}
 	var facts imageResponseFacts
-	if l.imageResponse != nil {
-		facts = *l.imageResponse
+	if observed := l.imageResponse.Load(); observed != nil {
+		facts = *observed
 	}
 
 	usage.ImageCount = max(l.ImageCount, 1)

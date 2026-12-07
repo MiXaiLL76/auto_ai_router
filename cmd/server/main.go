@@ -399,6 +399,7 @@ func main() {
 		SessionStoreKeyPrefix:        cfg.Redis.KeyPrefix,
 		DrainUpstreamOnAbort:         cfg.Server.DrainUpstreamOnAbort,
 		ForceStreamForTTFT:           cfg.Server.ForceStreamForTTFT,
+		ResponseCostInBody:           cfg.Server.ResponseCostInBody,
 		ResponseCompatibility:        cfg.Server.ResponseCompatibility,
 		TiktokenEnabled:              cfg.Server.TiktokenEnabled,
 		StrictAllTeamModelsACL:       cfg.Server.StrictAllTeamModelsACL,

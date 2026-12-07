@@ -18,6 +18,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/accountevents"
@@ -628,8 +629,10 @@ type RequestLogContext struct {
 	// need (operation, parameters, edit source images); imageResponse is what
 	// the provider response reported, nil until one is observed. Both are
 	// combined into TokenUsage by finalizeImageUsage (see image_billing.go).
+	// imageResponse is atomic: a stream's handler records it while the
+	// response's writer may price the events already read (client_cost.go).
 	imageBillingRequest *converter.ImageBillingDetails
-	imageResponse       *imageResponseFacts
+	imageResponse       atomic.Pointer[imageResponseFacts]
 
 	// billingPriceResolved/billingPriceModelID/billingPrice cache the result of
 	// resolveBillingPrice so budget reservation (estimateRequestCost, at request
@@ -666,6 +669,13 @@ type RequestLogContext struct {
 	// one that was never priced.
 	responseCostUSD   float64
 	responseCostKnown bool
+	// costInBody records that the node's response_cost_in_body covers this
+	// request: a client (not another router) on one of the cost routes. Set
+	// once after authentication; read through shouldExposeCostToClient.
+	costInBody bool
+	// streamCostStopped is set once a provider error shows in the stream:
+	// no event of the response gets a cost from then on, in any rewriter.
+	streamCostStopped atomic.Bool
 	// responseCostBreakdown is the per-component cost breakdown (JSON), recorded
 	// alongside the total and emitted as X-Cost-Breakdown for organizations whose
 	// response_cost_mode is breakdown. Nil until the cost is computed.
@@ -764,6 +774,7 @@ type Config struct {
 	RouterID                   string        // Human-readable name for this router (shown in /trace); defaults to hostname
 	DrainUpstreamOnAbort       bool          // When true, keep reading upstream after client disconnect to get real usage (default: false)
 	ForceStreamForTTFT         bool          // When true, force stream:true upstream for non-streaming chat requests and reassemble the response back to non-stream JSON (default: false)
+	ResponseCostInBody         bool          // When true, add usage.cost to every client response of the text endpoints (default: false)
 	ResponseCompatibility      string
 	TiktokenEnabled            bool // Local tiktoken-based prompt/completion token fallback estimation (default: true)
 	StrictAllTeamModelsACL     bool
@@ -908,6 +919,7 @@ type Proxy struct {
 	drainUpstreamOnAbort             bool                // Keep reading upstream after client disconnect to get real usage chunk
 	drainTimeout                     time.Duration       // How long a drain may keep reading upstream after a client disconnect; resolved per model/credential, StreamDrainTimeout when unset
 	forceStreamForTTFT               bool                // Force stream:true upstream for non-streaming chat requests and reassemble the response back to non-stream JSON (TTFT on every request)
+	responseCostInBody               bool                // Add usage.cost to every client response of the text endpoints
 	tiktokenEnabled                  bool                // Local tiktoken-based prompt/completion token fallback estimation
 	strictAllTeamModelsACL           bool
 	responseHeaderMode               config.ResponseHeaderMode
@@ -1047,6 +1059,7 @@ func New(cfg *Config) *Proxy {
 		stickyPromptHash:                 cfg.SessionStickyPromptHash,
 		drainUpstreamOnAbort:             cfg.DrainUpstreamOnAbort,
 		forceStreamForTTFT:               cfg.ForceStreamForTTFT,
+		responseCostInBody:               cfg.ResponseCostInBody,
 		tiktokenEnabled:                  cfg.TiktokenEnabled,
 		strictAllTeamModelsACL:           cfg.StrictAllTeamModelsACL,
 		responseHeaderMode:               cfg.ResponseHeaderMode,
@@ -3231,6 +3244,7 @@ dispatch:
 				p.bindSessionAfterSuccess(logCtx, modelID, cred.Name)
 			}
 		} else {
+			var providerCost float64
 			// Save passthrough Responses API response or convert Chat Completions response if needed
 			if prepared.convertedMessages && proxyResp.StatusCode >= 200 && proxyResp.StatusCode < 300 {
 				messagesBody, convErr := anthropicconv.ChatToMessages(proxyResp.Body, prepared.messagesMetadata,
@@ -3244,6 +3258,13 @@ dispatch:
 				}
 			} else if prepared.passthroughResponses && proxyResp.StatusCode >= 200 && proxyResp.StatusCode < 300 {
 				// Codex passthrough: body is already in Responses API format — just enrich and save.
+				// The enrichment re-encodes the body without the provider's own
+				// cost, so it is read first, for provider_reported_cost.
+				if bytes.Contains(proxyResp.Body, []byte("cost")) {
+					if raw := converter.ExtractTokenUsageWithOptions(proxyResp.Body, tokenUsageOptions); raw != nil {
+						providerCost = raw.ProviderCostUSD
+					}
+				}
 				proxyResp.Body = enrichBufferedResponsesBody(proxyResp.Body, prepared.responsesMetadata, applyResponsesMetadata, saveResponseFn)
 			} else if prepared.convertedResp && proxyResp.StatusCode >= 200 && proxyResp.StatusCode < 300 {
 				responsesBody, convErr := responses.ChatToResponse(
@@ -3274,6 +3295,9 @@ dispatch:
 			p.setCredentialResponseHeader(w, logCtx, logCtx.ActualCredentialName)
 			p.writeProxyResponse(w, proxyResp, r, cred, modelID, logCtx, tokenUsageOptions)
 			tokens, usage := extractOpenAITokensAndUsage(proxyResp.Body, tokenUsageOptions)
+			if usage != nil && providerCost > 0 {
+				usage.ProviderCostUSD = providerCost
+			}
 			tokens, usage = p.systemOneUsage(r.Context(), logCtx, cred.Name, proxyResp.StatusCode, proxyBody, realModelID, tokens, usage)
 			nonStreamingTokenUsage = usage
 			if tokens > 0 {
@@ -4932,14 +4956,13 @@ func (p *Proxy) prepareDirectBufferedResponse(
 		}
 	}
 	logCtx.Logged = true
-	// logSpendToLiteLLMDB above just computed logCtx.responseCostUSD --
-	// add it to the client's own usage object before it goes out, for
-	// organizations that opted into response_cost_in_body (see
-	// client_cost.go). Independent of setResponseCostHeader below, which
-	// gates the header form on response_cost_mode instead.
-	if logCtx.responseCostKnown && shouldExposeCostToClient(logCtx) {
-		if withCost, ok := injectCostIntoJSONUsage(finalResponseBody, logCtx.responseCostUSD); ok {
+	// The client's usage.cost (see client_cost.go), independent of
+	// setResponseCostHeader below, which gates the header form on
+	// response_cost_mode instead.
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if withCost := p.withClientCost(logCtx, finalResponseBody, logCtx.TokenUsage); !bytes.Equal(withCost, finalResponseBody) {
 			finalResponseBody = withCost
+			dropRepresentationIntegrityHeaders(resp.Header)
 		}
 	}
 	return finalResponseBody, outgoingAudioUsageContract, true

@@ -1,18 +1,23 @@
 package proxy
 
 import (
-	"bufio"
 	"bytes"
-	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 
+	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter"
+	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
 	litellmmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	"github.com/mixaill76/auto_ai_router/internal/models"
+	compatlitellm "github.com/mixaill76/auto_ai_router/internal/responsecompat/litellm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -26,257 +31,439 @@ func TestShouldExposeCostToClient(t *testing.T) {
 	assert.True(t, shouldExposeCostToClient(&RequestLogContext{
 		OrganizationPolicy: &models.OrganizationPolicy{ReturnResponseCostInBody: true},
 	}))
+	assert.True(t, shouldExposeCostToClient(&RequestLogContext{costInBody: true}))
 }
 
-func TestClientFacingCost(t *testing.T) {
+func TestIsCostInBodyPath(t *testing.T) {
+	for _, path := range []string{"/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages", "/v1/embeddings", "/v1/chat/completions/"} {
+		assert.True(t, isCostInBodyPath(path), path)
+	}
+	for _, path := range []string{"/v1/responses/resp_1", "/v1/images/generations", "/v1/systemone", "/v1/videos", "/v1/models"} {
+		assert.False(t, isCostInBodyPath(path), path)
+	}
+}
+
+func testLogCtxWithFlatPrice() *RequestLogContext {
+	return &RequestLogContext{
+		ModelPrice: &models.ModelPrice{
+			InputCostPerToken:  0.000001,
+			OutputCostPerToken: 0.000002,
+		},
+	}
+}
+
+func TestClientCost(t *testing.T) {
 	p := &Proxy{}
 
-	t.Run("nil usage", func(t *testing.T) {
-		cost, ok := p.clientFacingCost(&RequestLogContext{}, nil)
-		assert.False(t, ok)
+	t.Run("no usage is priced as none, as the spend log prices it", func(t *testing.T) {
+		cost, ok := p.clientCost(testLogCtxWithFlatPrice(), nil)
+		require.True(t, ok)
 		assert.Zero(t, cost)
-	})
 
-	t.Run("zero usage", func(t *testing.T) {
-		cost, ok := p.clientFacingCost(&RequestLogContext{}, &converter.TokenUsage{})
-		assert.False(t, ok)
-		assert.Zero(t, cost)
-	})
-
-	t.Run("no price available", func(t *testing.T) {
-		logCtx := &RequestLogContext{}
-		usage := &converter.TokenUsage{PromptTokens: 100, CompletionTokens: 50}
-		cost, ok := p.clientFacingCost(logCtx, usage)
-		assert.False(t, ok)
-		assert.Zero(t, cost)
-	})
-
-	t.Run("computes margin-adjusted total from the already-resolved price", func(t *testing.T) {
-		logCtx := &RequestLogContext{
-			ModelPrice: &models.ModelPrice{
-				InputCostPerToken:  0.000001,
-				OutputCostPerToken: 0.000002,
-			},
-			TokenInfo: &litellmmodels.TokenInfo{
-				CostMarginLayers: []litellmmodels.CostMarginLayer{
-					{Providers: litellmmodels.CostMarginConfig{"global": {Percentage: 0.1}}},
-				},
+		logCtx := testLogCtxWithFlatPrice()
+		logCtx.TokenInfo = &litellmmodels.TokenInfo{
+			CostMarginLayers: []litellmmodels.CostMarginLayer{
+				{Providers: litellmmodels.CostMarginConfig{"global": {FixedAmount: 0.001}}},
 			},
 		}
-		usage := &converter.TokenUsage{PromptTokens: 1000, CompletionTokens: 1000}
+		cost, ok = p.clientCost(logCtx, nil)
+		require.True(t, ok)
+		assert.InDelta(t, 0.001, cost, 1e-12, "a successful request pays the fixed margin")
+	})
+
+	t.Run("no price", func(t *testing.T) {
+		_, ok := p.clientCost(&RequestLogContext{}, &converter.TokenUsage{PromptTokens: 100, CompletionTokens: 50})
+		assert.False(t, ok)
+		_, ok = p.clientCost(&RequestLogContext{}, &converter.TokenUsage{})
+		assert.False(t, ok, "a model without a price has no cost even when it used nothing")
+	})
+
+	t.Run("margin-adjusted total", func(t *testing.T) {
+		logCtx := testLogCtxWithFlatPrice()
+		logCtx.TokenInfo = &litellmmodels.TokenInfo{
+			CostMarginLayers: []litellmmodels.CostMarginLayer{
+				{Providers: litellmmodels.CostMarginConfig{"global": {Percentage: 0.1}}},
+			},
+		}
 		// base = 1000*0.000001 + 1000*0.000002 = 0.003; +10% margin = 0.0033
-		cost, ok := p.clientFacingCost(logCtx, usage)
+		cost, ok := p.clientCost(logCtx, &converter.TokenUsage{PromptTokens: 1000, CompletionTokens: 1000})
 		require.True(t, ok)
 		assert.InDelta(t, 0.0033, cost, 1e-9)
 	})
 
-	// Mirrors logSpendToLiteLLMDB's own rule ("LiteLLM bills a fixed margin
-	// only on priced responses"): a fixed-amount margin must not turn a
-	// genuinely free ($0 base cost) request into a non-zero one here, or
-	// the client-visible cost would disagree with what's actually billed.
-	t.Run("a fixed margin never applies to a zero base cost", func(t *testing.T) {
+	// The spend log bills a successful request its fixed margin even when the
+	// tokens cost nothing, so the client's figure carries it too.
+	t.Run("a fixed margin applies as it does in the spend log", func(t *testing.T) {
 		logCtx := &RequestLogContext{
-			ModelPrice: &models.ModelPrice{
-				InputCostPerToken:  0,
-				OutputCostPerToken: 0,
-			},
+			ModelPrice: &models.ModelPrice{},
 			TokenInfo: &litellmmodels.TokenInfo{
 				CostMarginLayers: []litellmmodels.CostMarginLayer{
 					{Providers: litellmmodels.CostMarginConfig{"global": {FixedAmount: 0.01}}},
 				},
 			},
 		}
-		usage := &converter.TokenUsage{PromptTokens: 1000, CompletionTokens: 1000}
-		cost, ok := p.clientFacingCost(logCtx, usage)
+		cost, ok := p.clientCost(logCtx, &converter.TokenUsage{PromptTokens: 1000, CompletionTokens: 1000})
 		require.True(t, ok)
-		assert.Zero(t, cost)
+		assert.InDelta(t, 0.01, cost, 1e-12)
+	})
+
+	t.Run("prices a copy, leaving the usage the spend log will bill untouched", func(t *testing.T) {
+		logCtx := testLogCtxWithFlatPrice()
+		logCtx.WebSearchContextSize = "high"
+		usage := &converter.TokenUsage{PromptTokens: 1000, CompletionTokens: -5}
+		_, ok := p.clientCost(logCtx, usage)
+		require.True(t, ok)
+		assert.Equal(t, -5, usage.CompletionTokens)
+		assert.Empty(t, usage.WebSearchContextSize)
 	})
 }
 
-func TestInjectCostIntoJSONUsage(t *testing.T) {
-	t.Run("adds cost to an existing usage object", func(t *testing.T) {
-		body := []byte(`{"id":"resp1","usage":{"prompt_tokens":10,"completion_tokens":5}}`)
-		out, ok := injectCostIntoJSONUsage(body, 0.00123)
-		require.True(t, ok)
-
-		var decoded struct {
-			ID    string `json:"id"`
-			Usage struct {
-				PromptTokens     int     `json:"prompt_tokens"`
-				CompletionTokens int     `json:"completion_tokens"`
-				Cost             float64 `json:"cost"`
-			} `json:"usage"`
-		}
-		require.NoError(t, json.Unmarshal(out, &decoded))
-		assert.Equal(t, "resp1", decoded.ID)
-		assert.Equal(t, 10, decoded.Usage.PromptTokens)
-		assert.Equal(t, 5, decoded.Usage.CompletionTokens)
-		assert.InDelta(t, 0.00123, decoded.Usage.Cost, 1e-12)
+func TestSetCostField(t *testing.T) {
+	t.Run("replaces a provider's cost", func(t *testing.T) {
+		out, changed := setCostField([]byte(`{"prompt_tokens":1,"cost":9.99}`), 0.5, true)
+		require.True(t, changed)
+		assert.JSONEq(t, `{"prompt_tokens":1,"cost":0.5}`, string(out))
 	})
 
-	// Regression (Bug 1): a sibling object with byte-identical content to
-	// the real top-level "usage" used to confuse a content-based search --
-	// the cost would land in metadata.usage (the earlier, coincidental
-	// match) instead of the real usage object the client actually reads.
-	t.Run("targets the real top-level usage, not an identical-looking nested one", func(t *testing.T) {
+	t.Run("removes every repeated cost key", func(t *testing.T) {
+		out, changed := setCostField([]byte(`{"cost":1, "prompt_tokens":1,"cost":2}`), 0.5, true)
+		require.True(t, changed)
+		assert.Equal(t, 1, strings.Count(string(out), `"cost"`))
+		assert.Contains(t, string(out), `"cost":0.5`)
+		assert.NotContains(t, string(out), `"cost":1`)
+	})
+
+	t.Run("removes a provider's cost when there is none to put", func(t *testing.T) {
+		out, changed := setCostField([]byte(`{"cost":1,"prompt_tokens":1,"cost_details":{"a":1}}`), 0, false)
+		require.True(t, changed)
+		assert.JSONEq(t, `{"prompt_tokens":1,"cost_details":{"a":1}}`, string(out))
+	})
+
+	t.Run("no cost and none to put leaves the bytes", func(t *testing.T) {
+		in := []byte(`{"prompt_tokens":1}`)
+		out, changed := setCostField(in, 0, false)
+		assert.False(t, changed)
+		assert.Equal(t, in, out)
+	})
+}
+
+func TestSetUsageCost(t *testing.T) {
+	t.Run("targets the top-level usage, not a nested one", func(t *testing.T) {
 		body := []byte(`{"metadata":{"usage":{"prompt_tokens":10}},"usage":{"prompt_tokens":10}}`)
-		out, ok := injectCostIntoJSONUsage(body, 0.0042)
-		require.True(t, ok)
-
-		var decoded struct {
-			Metadata struct {
-				Usage struct {
-					Cost *float64 `json:"cost"`
-				} `json:"usage"`
-			} `json:"metadata"`
-			Usage struct {
-				Cost *float64 `json:"cost"`
-			} `json:"usage"`
-		}
-		require.NoError(t, json.Unmarshal(out, &decoded))
-		assert.Nil(t, decoded.Metadata.Usage.Cost, "metadata.usage must stay untouched")
-		require.NotNil(t, decoded.Usage.Cost, "the real top-level usage must get the cost")
-		assert.InDelta(t, 0.0042, *decoded.Usage.Cost, 1e-12)
+		out, changed := setUsageCost(body, 0.25, true)
+		require.True(t, changed)
+		assert.Equal(t, `{"metadata":{"usage":{"prompt_tokens":10}},"usage":{"prompt_tokens":10,"cost":0.25}}`, string(out))
 	})
 
-	// Regression (Bug 2): a provider-reported usage.cost (non-compat mode,
-	// where only the LiteLLM transform strips it) used to end up duplicated
-	// as a second "cost" key -- invalid JSON, and ambiguous for any parser
-	// that doesn't happen to take "last key wins".
-	t.Run("replaces an existing provider-reported cost in place, no duplicate key", func(t *testing.T) {
-		body := []byte(`{"id":"resp1","usage":{"prompt_tokens":10,"cost":9.99}}`)
-		out, ok := injectCostIntoJSONUsage(body, 0.0042)
-		require.True(t, ok)
-		assert.Equal(t, 1, strings.Count(string(out), `"cost"`), "must not write a second cost key")
-
-		var decoded struct {
-			Usage struct {
-				PromptTokens int     `json:"prompt_tokens"`
-				Cost         float64 `json:"cost"`
-			} `json:"usage"`
-		}
-		require.NoError(t, json.Unmarshal(out, &decoded))
-		assert.Equal(t, 10, decoded.Usage.PromptTokens)
-		assert.InDelta(t, 0.0042, decoded.Usage.Cost, 1e-12)
+	t.Run("keeps the bytes around usage", func(t *testing.T) {
+		body := []byte(`{"id":"resp1","choices":[{"message":{"content":"if (a < b && b > c) { ok(); }"}}],"usage":{"prompt_tokens":10}}`)
+		out, changed := setUsageCost(body, 0.0001, true)
+		require.True(t, changed)
+		assert.True(t, strings.HasPrefix(string(out), `{"id":"resp1","choices":[{"message":{"content":"if (a < b && b > c) { ok(); }"}}],`))
 	})
 
-	t.Run("leaves body untouched when there is no usage key", func(t *testing.T) {
-		body := []byte(`{"id":"resp1"}`)
-		out, ok := injectCostIntoJSONUsage(body, 1.0)
-		assert.False(t, ok)
-		assert.Equal(t, body, out)
-	})
+	for name, body := range map[string]string{
+		"no usage":     `{"error":{"message":"x"}}`,
+		"null usage":   `{"usage":null}`,
+		"malformed":    `{"usage":`,
+		"not a object": `[1]`,
+	} {
+		t.Run(name+" is left alone", func(t *testing.T) {
+			out, changed := setUsageCost([]byte(body), 1, true)
+			assert.False(t, changed)
+			assert.Equal(t, body, string(out))
+		})
+	}
+}
 
-	t.Run("leaves body untouched when usage is null", func(t *testing.T) {
-		body := []byte(`{"id":"resp1","usage":null}`)
-		out, ok := injectCostIntoJSONUsage(body, 1.0)
-		assert.False(t, ok)
-		assert.Equal(t, body, out)
-	})
+func TestRewriteUsageCost(t *testing.T) {
+	priced := func() (float64, bool) { return 0.5, true }
+	unpriced := func() (float64, bool) {
+		t.Fatal("message_start must not be priced")
+		return 0, false
+	}
 
-	t.Run("leaves body untouched on malformed JSON", func(t *testing.T) {
-		body := []byte(`not json`)
-		out, ok := injectCostIntoJSONUsage(body, 1.0)
-		assert.False(t, ok)
-		assert.Equal(t, body, out)
+	for name, tc := range map[string]struct {
+		in, want string
+		price    func() (float64, bool)
+	}{
+		"chat chunk": {
+			`{"choices":[],"usage":{"prompt_tokens":1,"cost":9}}`,
+			`{"choices":[],"usage":{"prompt_tokens":1,"cost":0.5}}`, priced,
+		},
+		"responses terminal event": {
+			`{"type":"response.completed","response":{"id":"r","usage":{"input_tokens":1}}}`,
+			`{"type":"response.completed","response":{"id":"r","usage":{"input_tokens":1,"cost":0.5}}}`, priced,
+		},
+		"messages message_delta": {
+			`{"type":"message_delta","usage":{"output_tokens":5}}`,
+			`{"type":"message_delta","usage":{"output_tokens":5,"cost":0.5}}`, priced,
+		},
+		"messages message_start loses the provider's cost": {
+			`{"type":"message_start","message":{"usage":{"input_tokens":1,"cost":9}}}`,
+			`{"type":"message_start","message":{"usage":{"input_tokens":1}}}`, unpriced,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, changed := rewriteUsageCost([]byte(tc.in), tc.price)
+			require.True(t, changed)
+			assert.Equal(t, tc.want, string(out))
+		})
+	}
+
+	t.Run("an event without usage is not priced", func(t *testing.T) {
+		in := `{"type":"response.created","response":{"id":"r","usage":null}}`
+		out, changed := rewriteUsageCost([]byte(in), unpriced)
+		assert.False(t, changed)
+		assert.Equal(t, in, string(out))
 	})
 }
 
-func TestInjectCostIntoSSEUsageChunk(t *testing.T) {
-	t.Run("rebuilds a single-payload usage chunk with cost added", func(t *testing.T) {
-		payload := []byte(`{"id":"chatcmpl-1","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`)
-		chunk := []byte("data: " + string(payload) + "\n\n")
-		out, ok := injectCostIntoSSEUsageChunk(chunk, [][]byte{payload}, 0.0042)
-		require.True(t, ok)
+func TestSSECostRewriter(t *testing.T) {
+	newRewriter := func(costs ...float64) (*sseCostRewriter, *int) {
+		calls := 0
+		return &sseCostRewriter{stopped: new(atomic.Bool), price: func([]byte) (float64, bool) {
+			cost := costs[min(calls, len(costs)-1)]
+			calls++
+			return cost, true
+		}}, &calls
+	}
+	stream := "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n" +
+		"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"cost\":9}}\n\n" +
+		"data: [DONE]\n\n"
+	want := strings.Replace(stream, `"cost":9`, `"cost":0.5`, 1)
 
-		s := string(out)
-		require.Contains(t, s, "data: ")
-		require.Contains(t, s, "\n\n")
+	t.Run("whole events", func(t *testing.T) {
+		rw, calls := newRewriter(0.5)
+		assert.Equal(t, want, string(rw.rewrite([]byte(stream), true)))
+		assert.Equal(t, 1, *calls)
+	})
 
-		jsonPart := s[len("data: ") : len(s)-2]
-		var decoded struct {
-			Usage struct {
-				TotalTokens int     `json:"total_tokens"`
-				Cost        float64 `json:"cost"`
-			} `json:"usage"`
+	t.Run("an event split across writes waits for its end", func(t *testing.T) {
+		rw, _ := newRewriter(0.5)
+		var out []byte
+		for i := range len(stream) {
+			out = append(out, rw.rewrite([]byte{stream[i]}, false)...)
 		}
-		require.NoError(t, json.Unmarshal([]byte(jsonPart), &decoded))
-		assert.Equal(t, 15, decoded.Usage.TotalTokens)
-		assert.InDelta(t, 0.0042, decoded.Usage.Cost, 1e-12)
+		out = append(out, rw.rewrite(nil, true)...)
+		assert.Equal(t, want, string(out))
 	})
 
-	t.Run("bails out on zero or multiple payloads", func(t *testing.T) {
-		_, ok := injectCostIntoSSEUsageChunk([]byte("data: {}\n\n"), nil, 1.0)
-		assert.False(t, ok)
-
-		payload := []byte(`{"usage":{"total_tokens":1}}`)
-		chunk := []byte("data: " + string(payload) + "\ndata: " + string(payload) + "\n\n")
-		_, ok = injectCostIntoSSEUsageChunk(chunk, [][]byte{payload, payload}, 1.0)
-		assert.False(t, ok)
+	t.Run("bytes without usage pass as they are", func(t *testing.T) {
+		rw, calls := newRewriter(0.5)
+		chunk := []byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+		assert.Equal(t, chunk, rw.rewrite(chunk, false))
+		assert.Zero(t, *calls)
 	})
 
-	t.Run("bails out when the single payload has no usage key, either shape", func(t *testing.T) {
-		payload := []byte(`{"id":"chatcmpl-1","choices":[]}`)
-		chunk := []byte("data: " + string(payload) + "\n\n")
-		_, ok := injectCostIntoSSEUsageChunk(chunk, [][]byte{payload}, 1.0)
-		assert.False(t, ok)
+	t.Run("every event with usage gets the cost so far", func(t *testing.T) {
+		rw, _ := newRewriter(1, 2)
+		in := "data: {\"usage\":{\"prompt_tokens\":1,\"cost\":9}}\n\ndata: {\"usage\":{\"prompt_tokens\":2,\"cost\":9}}\n\n"
+		out := string(rw.rewrite([]byte(in), true))
+		assert.Equal(t, "data: {\"usage\":{\"prompt_tokens\":1,\"cost\":1}}\n\ndata: {\"usage\":{\"prompt_tokens\":2,\"cost\":2}}\n\n", out)
 	})
 
-	// Regression: an Anthropic Messages API chunk is written as a single
-	// fmt.Fprintf("event: %s\ndata: %s\n\n", ...) call -- the whole thing
-	// reaches tokenCapturingWriter.Write as one []byte. The old
-	// implementation rebuilt the chunk from only the "data:" payload,
-	// silently dropping the preceding "event:" line a Messages API client
-	// needs to know what kind of event this is.
-	t.Run("preserves a bundled event: line (Anthropic Messages API shape)", func(t *testing.T) {
-		payload := []byte(`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}`)
-		chunk := []byte("event: message_delta\ndata: " + string(payload) + "\n\n")
-		out, ok := injectCostIntoSSEUsageChunk(chunk, [][]byte{payload}, 0.0007)
-		require.True(t, ok)
+	t.Run("no cost from a provider error event on", func(t *testing.T) {
+		rw, calls := newRewriter(0.5)
+		in := "data: {\"error\":{\"message\":\"boom\"},\"usage\":{\"prompt_tokens\":1,\"cost\":9}}\n\ndata: {\"usage\":{\"prompt_tokens\":1,\"cost\":9}}\n\n"
+		out := string(rw.rewrite([]byte(in), true))
+		assert.Equal(t, "data: {\"error\":{\"message\":\"boom\"},\"usage\":{\"prompt_tokens\":1}}\n\ndata: {\"usage\":{\"prompt_tokens\":1}}\n\n", out)
+		assert.Zero(t, *calls)
+	})
 
-		s := string(out)
-		assert.True(t, strings.HasPrefix(s, "event: message_delta\ndata: "), "event: line must survive: %q", s)
-		assert.True(t, strings.HasSuffix(s, "\n\n"))
-		var decoded struct {
-			Type  string `json:"type"`
-			Delta struct {
-				StopReason string `json:"stop_reason"`
-			} `json:"delta"`
-			Usage struct {
-				OutputTokens int     `json:"output_tokens"`
-				Cost         float64 `json:"cost"`
-			} `json:"usage"`
+	t.Run("the end of the stream runs beforeTail before pricing its last bytes", func(t *testing.T) {
+		for name, last := range map[string]string{"unterminated": "", "terminated by the last write": "\n\n"} {
+			usage := 1.0
+			rw := &sseCostRewriter{
+				price:      func([]byte) (float64, bool) { return usage, true },
+				beforeTail: func() { usage = 2 },
+				stopped:    new(atomic.Bool),
+			}
+			out := string(rw.rewrite([]byte("data: {\"usage\":{\"prompt_tokens\":2}}"), false))
+			assert.Empty(t, out, name)
+			out = string(rw.rewrite([]byte(last), true))
+			assert.Equal(t, "data: {\"usage\":{\"prompt_tokens\":2,\"cost\":2}}"+last, out, name)
 		}
-		jsonPart := strings.TrimSuffix(strings.TrimPrefix(s, "event: message_delta\ndata: "), "\n\n")
-		require.NoError(t, json.Unmarshal([]byte(jsonPart), &decoded))
-		assert.Equal(t, "message_delta", decoded.Type)
-		assert.Equal(t, "end_turn", decoded.Delta.StopReason)
-		assert.Equal(t, 5, decoded.Usage.OutputTokens)
-		assert.InDelta(t, 0.0007, decoded.Usage.Cost, 1e-12)
 	})
 
-	// Regression: handleNativeResponsesStreaming/handleResponsesAPIStreaming
-	// go through handleTransformedStreaming/tokenCapturingWriter too, but
-	// their wire shape nests usage at response.usage, not top-level "usage".
-	// The old implementation only ever tried the top-level key, so native
-	// Responses API streaming never got a cost at all.
-	t.Run("falls back to nested response.usage for Responses-API-shaped chunks", func(t *testing.T) {
-		payload := []byte(`{"type":"response.completed","response":{"id":"r1","usage":{"input_tokens":10,"output_tokens":5}}}`)
-		chunk := []byte("data: " + string(payload) + "\n\n")
-		out, ok := injectCostIntoSSEUsageChunk(chunk, [][]byte{payload}, 0.0042)
-		require.True(t, ok)
+	t.Run("an event with several data lines is rewritten as one document", func(t *testing.T) {
+		rw, _ := newRewriter(0.5)
+		in := "event: usage\r\ndata: {\"usage\":\r\ndata: {\"prompt_tokens\":1,\"cost\":9}}\r\n\r\n"
+		out := string(rw.rewrite([]byte(in), true))
+		assert.Equal(t, "event: usage\r\ndata: {\"usage\":\r\ndata: {\"prompt_tokens\":1,\"cost\":0.5}}\r\n\r\n", out)
+	})
 
-		var decoded struct {
-			Response struct {
-				Usage struct {
-					Cost float64 `json:"cost"`
-				} `json:"usage"`
-			} `json:"response"`
+	t.Run("nil rewriter passes everything", func(t *testing.T) {
+		var rw *sseCostRewriter
+		assert.Equal(t, stream, string(rw.rewrite([]byte(stream), true)))
+	})
+}
+
+func TestSSECostReader(t *testing.T) {
+	stream := "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":1000,\"cost\":9}}\n\ndata: [DONE]\n\n"
+	p := &Proxy{}
+	logCtx := testLogCtxWithFlatPrice()
+	logCtx.costInBody = true
+	usage := &converter.TokenUsage{PromptTokens: 1000, CompletionTokens: 1000}
+	rewriter := p.newSSECostRewriter(logCtx, nil, func([]byte) *converter.TokenUsage { return usage }, nil)
+	require.NotNil(t, rewriter)
+
+	out := mustReadAll(t, iotest.OneByteReader(newSSECostReader(strings.NewReader(stream), rewriter)))
+	assert.Equal(t, strings.Replace(stream, `"cost":9`, `"cost":0.003`, 1), string(out))
+
+	assert.Nil(t, p.newSSECostRewriter(&RequestLogContext{}, nil, nil, nil), "no rewriter when the client gets no cost")
+	unpriced := p.newSSECostRewriter(logCtx, nil, nil, nil)
+	out = mustReadAll(t, newSSECostReader(strings.NewReader(stream), unpriced))
+	assert.NotContains(t, string(out), `"cost"`, "without usage to price only the provider's figure goes")
+}
+
+// A LiteLLM-compatible stream keeps the usage frame of a client that asked
+// for usage even when every count is zero. A stream cannot tell that from
+// usage it has not read, so the frame gets no cost, and the provider's
+// figure is still removed.
+func TestLiteLLMStreamZeroUsageGetsNoCost(t *testing.T) {
+	request, info := withResponseCompatRequest(httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
+	info.Streaming = true
+	info.IncludeUsage = true
+	recorder := httptest.NewRecorder()
+	writer := newResponseCompatibilityWriter(recorder, compatlitellm.New(), request)
+	logCtx := testLogCtxWithFlatPrice()
+	logCtx.costInBody = true
+	wireCostInjectionForCompatWriter(writer, &Proxy{}, logCtx)
+	writer.Header().Set("Content-Type", "text/event-stream")
+	writer.WriteHeader(http.StatusOK)
+
+	_, err := writer.Write([]byte("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n" +
+		"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0,\"cost\":9.99}}\n\ndata: [DONE]\n\n"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	assert.Contains(t, recorder.Body.String(), `"total_tokens":0`)
+	assert.NotContains(t, recorder.Body.String(), `"cost"`)
+}
+
+// A converted stream is rewritten per whole event however the converter
+// writes it, and not priced after a provider error the converter hides.
+func TestTransformedStreamCost(t *testing.T) {
+	run := func(t *testing.T, litellm bool, upstream string, transform func(io.Reader, string, io.Writer) error) string {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		logCtx := testLogCtxWithFlatPrice()
+		logCtx.costInBody = true
+		logCtx.Credential = &config.CredentialConfig{Name: "converted", Type: config.ProviderTypeOpenAI}
+		prx := NewTestProxyBuilder().Build()
+		recorder := httptest.NewRecorder()
+		var w http.ResponseWriter = recorder
+		var compat *responseCompatibilityWriter
+		if litellm {
+			var info *responseCompatRequest
+			request, info = withResponseCompatRequest(request)
+			info.Streaming = true
+			info.IncludeUsage = true
+			compat = newResponseCompatibilityWriter(recorder, compatlitellm.New(), request)
+			wireCostInjectionForCompatWriter(compat, prx, logCtx)
+			w = compat
 		}
-		jsonPart := strings.TrimSuffix(strings.TrimPrefix(string(out), "data: "), "\n\n")
-		require.NoError(t, json.Unmarshal([]byte(jsonPart), &decoded))
-		assert.InDelta(t, 0.0042, decoded.Response.Usage.Cost, 1e-12)
+		logCtx.Request = request
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(upstream)),
+			Request:    request,
+		}
+		_ = prx.handleTransformedStreaming(w, resp, "converted", "test-model", "converted", transform, logCtx)
+		if compat != nil {
+			require.NoError(t, compat.Close())
+		}
+		return recorder.Body.String()
+	}
+	responsesToChat := func(r io.Reader, model string, w io.Writer) error {
+		return responses.TransformResponsesStreamToChat(r, model, w)
+	}
+
+	t.Run("an event written in pieces loses the provider's cost", func(t *testing.T) {
+		const usage = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"cost\":9.99}}\n\n"
+		out := run(t, false, "data: [DONE]\n\n", func(r io.Reader, _ string, w io.Writer) error {
+			if _, err := io.Copy(io.Discard, r); err != nil {
+				return err
+			}
+			for i := range len(usage) {
+				if _, err := w.Write([]byte{usage[i]}); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		assert.Equal(t, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000}}\n\n", out)
 	})
+
+	const failedUsage = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"boom\"},\"usage\":{\"input_tokens\":1000,\"output_tokens\":1000,\"total_tokens\":2000}}}"
+	for name, tc := range map[string]struct {
+		litellm  bool
+		upstream string
+	}{
+		"a provider error the converter turns into text": {false, "event: error\ndata: {\"type\":\"error\",\"message\":\"boom\"}\n\n" + failedUsage + "\n\n"},
+		"the same in litellm mode":                       {true, "event: error\ndata: {\"type\":\"error\",\"message\":\"boom\"}\n\n" + failedUsage + "\n\n"},
+		"a failed last event without a newline":          {false, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n" + failedUsage},
+		"a failed last event with one newline":           {false, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n" + failedUsage + "\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out := run(t, tc.litellm, tc.upstream, responsesToChat)
+			assert.Contains(t, out, `"prompt_tokens":1000`)
+			assert.NotContains(t, out, `"cost"`)
+		})
+	}
+}
+
+// Converted twice (provider to chat to Responses), the provider's stream is
+// read, and watched for errors, on the first converter's goroutine.
+func TestTwoStepConvertedStreamCost(t *testing.T) {
+	const upstream = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":1000,\"output_tokens\":0}}}\n\n" +
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n" +
+		"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1000}}\n\n" +
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	request := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	cred := &config.CredentialConfig{Name: "anthropic", Type: config.ProviderTypeAnthropic}
+	logCtx := testLogCtxWithFlatPrice()
+	logCtx.costInBody = true
+	logCtx.Request = request
+	logCtx.Credential = cred
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       &fragmentedStreamReadCloser{chunks: stringChunks(strings.SplitAfter(upstream, "\n\n"))},
+		Request:    request,
+	}
+	w := httptest.NewRecorder()
+
+	require.NoError(t, NewTestProxyBuilder().Build().handleResponsesAPIStreaming(w, resp, cred, "test-model", logCtx, nil))
+	assert.Contains(t, w.Body.String(), `"cost":0.003`)
+}
+
+// Through another router, only the text endpoints get a JSON cost: for
+// image and System One requests the caller finishes the billed usage after
+// the response is written.
+func TestWriteProxyResponseCostOnTextEndpoints(t *testing.T) {
+	for path, want := range map[string]bool{"/v1/chat/completions": true, "/v1/images/generations": false} {
+		logCtx := testLogCtxWithFlatPrice()
+		logCtx.OrganizationPolicy = &models.OrganizationPolicy{ReturnResponseCostInBody: true}
+		recorder := httptest.NewRecorder()
+		NewTestProxyBuilder().Build().writeProxyResponse(recorder, &ProxyResponse{
+			StatusCode: http.StatusOK,
+			Headers:    http.Header{"Content-Type": []string{"application/json"}},
+			Body:       []byte(`{"data":[],"usage":{"prompt_tokens":1000,"completion_tokens":1000,"total_tokens":2000}}`),
+		}, httptest.NewRequest(http.MethodPost, path, nil), &config.CredentialConfig{Name: "cred"}, "model", logCtx)
+		assert.Equal(t, want, strings.Contains(recorder.Body.String(), `"cost":0.003`), path)
+	}
+}
+
+func mustReadAll(t *testing.T, r interface{ Read([]byte) (int, error) }) []byte {
+	t.Helper()
+	var out bytes.Buffer
+	_, err := out.ReadFrom(r)
+	require.NoError(t, err)
+	return out.Bytes()
 }
 
 func TestAppendCostField(t *testing.T) {
@@ -371,524 +558,235 @@ func TestTopLevelEntries(t *testing.T) {
 	})
 }
 
-// Regression: a prior implementation decode+remarshaled the whole body via
-// encoding/json, which re-sorts map keys and HTML-escapes "<"/">"/"&"
-// anywhere in the document (Marshal's default) -- not just inside "usage".
-// A message containing those characters, or a body whose fields weren't
-// already alphabetical, would come back byte-different for reasons that
-// have nothing to do with cost.
-func TestInjectCostIntoJSONUsage_PreservesUnrelatedBytes(t *testing.T) {
-	body := []byte(`{"id":"resp1","choices":[{"message":{"content":"if (a < b && b > c) { ok(); }"}}],"usage":{"prompt_tokens":10}}`)
-	out, ok := injectCostIntoJSONUsage(body, 0.0001)
-	require.True(t, ok)
-	assert.Contains(t, string(out), `"content":"if (a < b && b > c) { ok(); }"`,
-		"content containing <, >, & must survive unescaped")
-	assert.True(t, strings.HasPrefix(string(out), `{"id":"resp1","choices":`),
-		"field order before usage must be untouched: %q", out)
-}
-
-func testLogCtxWithFlatPrice() *RequestLogContext {
-	return &RequestLogContext{
-		ModelPrice: &models.ModelPrice{
-			InputCostPerToken:  0.000001,
-			OutputCostPerToken: 0.000002,
-		},
-	}
-}
-
-// readAllSmallChunks drives Read with a tiny destination buffer, regardless
-// of how the source itself chooses to fragment -- this is what actually
-// exercises the reader's own pending/pendingErr bookkeeping (bufio.Reader.
-// ReadSlice already reassembles physical lines on its own).
-func readAllSmallChunks(t *testing.T, r io.Reader, chunkSize int) string {
+// costInBodyUpstream serves one canned response for every request.
+func costInBodyUpstream(t *testing.T, contentType, body string) *httptest.Server {
 	t.Helper()
-	var out []byte
-	buf := make([]byte, chunkSize)
-	for {
-		n, err := r.Read(buf)
-		out = append(out, buf[:n]...)
-		if err != nil {
-			require.ErrorIs(t, err, io.EOF)
-			break
-		}
-	}
-	return string(out)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(upstream.Close)
+	return upstream
 }
 
-func usageLineCost(t *testing.T, out string) (float64, bool) {
-	t.Helper()
-	for _, line := range strings.Split(out, "\n") {
-		if !strings.Contains(line, `"usage"`) || !strings.Contains(line, "total_tokens") {
-			continue
-		}
-		payload := strings.TrimPrefix(strings.TrimSpace(line), "data: ")
-		var decoded struct {
-			Usage struct {
-				Cost *float64 `json:"cost"`
-			} `json:"usage"`
-		}
-		require.NoError(t, json.Unmarshal([]byte(payload), &decoded))
-		if decoded.Usage.Cost == nil {
-			return 0, false
-		}
-		return *decoded.Usage.Cost, true
-	}
-	t.Fatalf("no usage line found in output:\n%s", out)
-	return 0, false
+// costInBodyProxy is a router with response_cost_in_body set to enabled, one
+// credential of credType in front of upstream and a price of 0.5 per input
+// and 1 per output token.
+func costInBodyProxy(credType config.ProviderType, upstreamURL string, enabled bool) (*Proxy, *stubLiteLLMManager) {
+	prx := NewTestProxyBuilder().
+		WithCredentials(config.CredentialConfig{
+			Name: "upstream", Type: credType, BaseURL: upstreamURL, APIKey: "upstream-key", RPM: 100, TPM: 100000,
+		}).
+		WithMasterKey("master-key").
+		WithResponseCostInBody(enabled).
+		WithTiktokenEnabled(false).
+		Build()
+	db := &stubLiteLLMManager{}
+	prx.LiteLLMDB = db
+	registry := models.NewModelPriceRegistry()
+	registry.Update(map[string]*models.ModelPrice{"test-model": {InputCostPerToken: 0.5, OutputCostPerToken: 1}})
+	prx.priceRegistry = registry
+	return prx, db
 }
 
-func TestCostInjectingSSEReader(t *testing.T) {
-	const stream = "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n" +
-		"data: {\"id\":\"1\",\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50,\"total_tokens\":150}}\n\n" +
+func costInBodyRequest(path, body string) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer master-key")
+	req.Header.Set("Content-Type", "application/json")
+	return req
+}
+
+// The node's response_cost_in_body gives every client the billed cost: the
+// provider's own figure never reaches it, the spend log keeps the provider's
+// figure for reconciliation, and the cost the client reads last equals the
+// spend row -- directly and through another router.
+func TestProxyRequest_ResponseCostInBody(t *testing.T) {
+	const chatStream = "data: {\"id\":\"c1\",\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n" +
+		"data: {\"id\":\"c1\",\"model\":\"test-model\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"cost\":9.99}}\n\n" +
 		"data: [DONE]\n\n"
-	// 100*0.000001 + 50*0.000002 = 0.0001 + 0.0001 = 0.0002
-	const wantCost = 0.0002
+	const chatJSON = `{"id":"c1","object":"chat.completion","model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"cost":9.99}}`
+	const messagesStream = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"test-model\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":1,\"cost\":9.99}}}\n\n" +
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n" +
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n" +
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	// The provider's last word: a finished choice with the final usage, cut
+	// before its line ends.
+	const chatStreamUnterminated = "data: {\"id\":\"c1\",\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11,\"cost\":9.99}}\n\n" +
+		"data: {\"id\":\"c1\",\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"cost\":9.99}}"
+	const responsesJSON = `{"id":"r1","object":"response","model":"test-model","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15,"cost":9.99}}`
+	const responsesStream = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n" +
+		"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"test-model\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15,\"cost\":9.99}}}\n\n"
 
-	t.Run("whole stream read at once", func(t *testing.T) {
-		p := &Proxy{}
-		logCtx := testLogCtxWithFlatPrice()
-		r := newCostInjectingSSEReader(strings.NewReader(stream), p, logCtx, converter.TokenUsageExtractionOptions{})
-		out, err := io.ReadAll(r)
-		require.NoError(t, err)
+	for _, tc := range []struct {
+		name        string
+		credType    config.ProviderType
+		path        string
+		request     string
+		contentType string
+		upstream    string
+	}{
+		{"chat stream", config.ProviderTypeOpenAI, "/v1/chat/completions", `{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}]}`, "text/event-stream", chatStream},
+		{"chat json", config.ProviderTypeOpenAI, "/v1/chat/completions", `{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`, "application/json", chatJSON},
+		{"chat stream through a router", config.ProviderTypeAIR, "/v1/chat/completions", `{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}]}`, "text/event-stream", chatStream},
+		{"chat json through a router", config.ProviderTypeAIR, "/v1/chat/completions", `{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`, "application/json", chatJSON},
+		{"messages stream through a router", config.ProviderTypeAIR, "/v1/messages", `{"model":"test-model","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, "text/event-stream", messagesStream},
+		{"responses stream through a router", config.ProviderTypeAIR, "/v1/responses", `{"model":"test-model","stream":true,"input":"hi"}`, "text/event-stream", responsesStream},
+		{"responses json through a router", config.ProviderTypeAIR, "/v1/responses", `{"model":"test-model","input":"hi"}`, "application/json", responsesJSON},
+		{"chat stream ending without a newline", config.ProviderTypeOpenAI, "/v1/chat/completions", `{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}]}`, "text/event-stream", chatStreamUnterminated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := costInBodyUpstream(t, tc.contentType, tc.upstream)
+			prx, db := costInBodyProxy(tc.credType, upstream.URL, true)
+			w := httptest.NewRecorder()
 
-		assert.Contains(t, string(out), `"content":"hi"`)
-		assert.Contains(t, string(out), "data: [DONE]")
-		cost, ok := usageLineCost(t, string(out))
-		require.True(t, ok)
-		assert.InDelta(t, wantCost, cost, 1e-12)
-	})
+			prx.ProxyRequest(w, costInBodyRequest(tc.path, tc.request))
 
-	t.Run("fragmented one byte at a time, driven through a tiny destination buffer", func(t *testing.T) {
-		p := &Proxy{}
-		logCtx := testLogCtxWithFlatPrice()
-		r := newCostInjectingSSEReader(iotest.OneByteReader(strings.NewReader(stream)), p, logCtx, converter.TokenUsageExtractionOptions{})
-		out := readAllSmallChunks(t, r, 3)
-
-		assert.Contains(t, out, `"content":"hi"`)
-		assert.Contains(t, out, "data: [DONE]")
-		cost, ok := usageLineCost(t, out)
-		require.True(t, ok)
-		assert.InDelta(t, wantCost, cost, 1e-12)
-	})
-
-	t.Run("no price available: usage line passes through without a cost field", func(t *testing.T) {
-		p := &Proxy{}
-		logCtx := &RequestLogContext{} // no ModelPrice resolvable
-		r := newCostInjectingSSEReader(strings.NewReader(stream), p, logCtx, converter.TokenUsageExtractionOptions{})
-		out, err := io.ReadAll(r)
-		require.NoError(t, err)
-
-		_, ok := usageLineCost(t, string(out))
-		assert.False(t, ok)
-	})
-
-	t.Run("merges with usage already accumulated from earlier chunks", func(t *testing.T) {
-		p := &Proxy{}
-		logCtx := testLogCtxWithFlatPrice()
-		// Simulates a completion-tokens-bearing chunk that already arrived
-		// and was merged into logCtx.TokenUsage before this line is read.
-		logCtx.TokenUsage = &converter.TokenUsage{CompletionTokens: 50}
-		// This line alone only carries the prompt side of the final total.
-		promptOnly := "data: {\"id\":\"1\",\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":0,\"total_tokens\":100}}\n\n"
-		r := newCostInjectingSSEReader(strings.NewReader(promptOnly), p, logCtx, converter.TokenUsageExtractionOptions{})
-		out, err := io.ReadAll(r)
-		require.NoError(t, err)
-		cost, ok := usageLineCost(t, string(out))
-		require.True(t, ok)
-		// Cost reflects the merge of logCtx.TokenUsage's 50 completion tokens
-		// with this line's own 100 prompt tokens, not this line's usage alone
-		// (which would price at 100*0.000001 = 0.0001, not wantCost).
-		assert.InDelta(t, wantCost, cost, 1e-12)
-	})
-
-	t.Run("oversized line falls back to plain passthrough", func(t *testing.T) {
-		p := &Proxy{}
-		logCtx := testLogCtxWithFlatPrice()
-		big := "data: {\"id\":\"1\",\"choices\":[],\"usage\":{\"total_tokens\":1},\"padding\":\"" + strings.Repeat("x", 2048) + "\"}\n\n"
-		r := &costInjectingSSEReader{
-			source:       bufio.NewReader(strings.NewReader(big)),
-			proxy:        p,
-			logCtx:       logCtx,
-			maxLineBytes: 1024,
-		}
-		out, err := io.ReadAll(r)
-		require.NoError(t, err)
-		assert.Equal(t, big, string(out))
-	})
-
-	t.Run("injects cost only once even if usage appears again", func(t *testing.T) {
-		p := &Proxy{}
-		logCtx := testLogCtxWithFlatPrice()
-		twice := "data: {\"id\":\"1\",\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50,\"total_tokens\":150}}\n\n" +
-			"data: {\"id\":\"1\",\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50,\"total_tokens\":150}}\n\n"
-		r := newCostInjectingSSEReader(strings.NewReader(twice), p, logCtx, converter.TokenUsageExtractionOptions{})
-		out, err := io.ReadAll(r)
-		require.NoError(t, err)
-		assert.Equal(t, 1, strings.Count(string(out), `"cost"`))
-	})
-
-	// Regression: extractTokenUsageFromPayloads reads a usage object's own
-	// "cost" key as the provider's reported price (ProviderCostUSD). This
-	// reader's Read() returns the already-cost-injected line, and
-	// streamToClient's onChunk/onLine observer (simulated below, faithfully
-	// mirroring handleStreamingWithTokens's own closure) extracts from
-	// exactly what Read() returned -- so without the
-	// snapshot-before/restore-on-next-Read correction, AIR's own injected
-	// usage.cost would end up misreported as what the *provider* charged,
-	// in spend metadata and the Kafka event.
-	t.Run("never pollutes ProviderCostUSD even though the observer reads the injected bytes", func(t *testing.T) {
-		p := &Proxy{}
-		logCtx := testLogCtxWithFlatPrice()
-		r := newCostInjectingSSEReader(strings.NewReader(stream), p, logCtx, converter.TokenUsageExtractionOptions{})
-
-		var usageLines streamUsageLines
-		var payloadBuf [][]byte
-		onLine := func(line []byte) {
-			payloadBuf = splitSSEPayloads(line, payloadBuf)
-			if usage := extractTokenUsageFromPayloads(payloadBuf, converter.TokenUsageExtractionOptions{}); usage != nil {
-				if logCtx.TokenUsage == nil {
-					logCtx.TokenUsage = &converter.TokenUsage{}
-				}
-				logCtx.TokenUsage.MergeNonZero(usage)
-			}
-		}
-
-		buf := make([]byte, 7) // deliberately small and line-misaligned
-		for {
-			n, err := r.Read(buf)
-			if n > 0 {
-				usageLines.Observe(buf[:n], onLine)
-			}
-			if err != nil {
-				require.ErrorIs(t, err, io.EOF)
-				usageLines.Finalize(onLine)
-				break
-			}
-		}
-
-		require.NotNil(t, logCtx.TokenUsage)
-		assert.Zero(t, logCtx.TokenUsage.ProviderCostUSD,
-			"AIR's own injected usage.cost must never be mistaken for a provider-reported cost")
-		// The cost itself must still have reached the client.
-		assert.Equal(t, 1, strings.Count(string(mustReadAll(t, newCostInjectingSSEReader(strings.NewReader(stream), p, testLogCtxWithFlatPrice(), converter.TokenUsageExtractionOptions{}))), `"cost"`))
-	})
-
-	// A genuine provider-reported cost (an aggregator-style upstream, in
-	// non-compat mode where only the LiteLLM transform would otherwise
-	// strip it) must not be lost just because the guard also has to
-	// prevent AIR's own injected figure from being mistaken for it. The
-	// wire still shows AIR's own billed cost (the client is billed by the
-	// router, not by whatever the upstream charged AIR) but
-	// ProviderCostUSD -- internal-only, used for provider_reported_cost in
-	// spend metadata and the Kafka event -- must end up holding the real
-	// 9.99, not 0 and not AIR's own figure.
-	t.Run("preserves a genuine provider-reported cost in ProviderCostUSD", func(t *testing.T) {
-		p := &Proxy{}
-		logCtx := testLogCtxWithFlatPrice()
-		withProviderCost := "data: {\"id\":\"1\",\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50,\"total_tokens\":150,\"cost\":9.99}}\n\n"
-		r := newCostInjectingSSEReader(strings.NewReader(withProviderCost), p, logCtx, converter.TokenUsageExtractionOptions{})
-
-		var usageLines streamUsageLines
-		var payloadBuf [][]byte
-		onLine := func(line []byte) {
-			payloadBuf = splitSSEPayloads(line, payloadBuf)
-			if usage := extractTokenUsageFromPayloads(payloadBuf, converter.TokenUsageExtractionOptions{}); usage != nil {
-				if logCtx.TokenUsage == nil {
-					logCtx.TokenUsage = &converter.TokenUsage{}
-				}
-				logCtx.TokenUsage.MergeNonZero(usage)
-			}
-		}
-
-		buf := make([]byte, 7)
-		var forwarded []byte
-		for {
-			n, err := r.Read(buf)
-			if n > 0 {
-				forwarded = append(forwarded, buf[:n]...)
-				usageLines.Observe(buf[:n], onLine)
-			}
-			if err != nil {
-				require.ErrorIs(t, err, io.EOF)
-				usageLines.Finalize(onLine)
-				break
-			}
-		}
-
-		require.NotNil(t, logCtx.TokenUsage)
-		assert.InDelta(t, 9.99, logCtx.TokenUsage.ProviderCostUSD, 1e-12,
-			"the genuine provider-reported cost must survive for internal reconciliation")
-		assert.NotContains(t, string(forwarded), "9.99",
-			"the wire value is still AIR's own billed cost, not the provider's")
-	})
-}
-
-func mustReadAll(t *testing.T, r io.Reader) []byte {
-	t.Helper()
-	out, err := io.ReadAll(r)
-	require.NoError(t, err)
-	return out
-}
-
-// responsesAPICompletedEventLine builds a minimal "response.completed" SSE
-// line with the given input/output token counts, matching the wire shape
-// handlePassthroughResponsesStreaming's own onChunk closure decodes.
-func responsesAPICompletedEventLine(inputTokens, outputTokens int) string {
-	return "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{" +
-		"\"input_tokens\":" + strconv.Itoa(inputTokens) + "," +
-		"\"output_tokens\":" + strconv.Itoa(outputTokens) + "," +
-		"\"total_tokens\":" + strconv.Itoa(inputTokens+outputTokens) + "," +
-		"\"input_tokens_details\":{\"cached_tokens\":0}," +
-		"\"output_tokens_details\":{\"reasoning_tokens\":0}" +
-		"}}}\n\n"
-}
-
-func nestedUsageCost(t *testing.T, out string) (float64, bool) {
-	t.Helper()
-	for _, line := range strings.Split(out, "\n") {
-		if !strings.Contains(line, `"response.completed"`) && !strings.Contains(line, `"response.incomplete"`) {
-			continue
-		}
-		payload := strings.TrimPrefix(strings.TrimSpace(line), "data: ")
-		var decoded struct {
-			Response struct {
-				Usage struct {
-					Cost *float64 `json:"cost"`
-				} `json:"usage"`
-			} `json:"response"`
-		}
-		require.NoError(t, json.Unmarshal([]byte(payload), &decoded))
-		if decoded.Response.Usage.Cost == nil {
-			return 0, false
-		}
-		return *decoded.Response.Usage.Cost, true
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			require.Len(t, db.loggedEntries, 1)
+			entry := db.loggedEntries[0]
+			require.Positive(t, entry.Spend)
+			out := w.Body.String()
+			assert.NotContains(t, out, "9.99", "the provider's own figure must not reach the client")
+			costs := regexp.MustCompile(`"cost":([0-9.]+)`).FindAllStringSubmatch(out, -1)
+			require.NotEmpty(t, costs, out)
+			last, err := strconv.ParseFloat(costs[len(costs)-1][1], 64)
+			require.NoError(t, err)
+			assert.Equal(t, entry.Spend, last, "the cost the client reads last is the spend row")
+			assert.Contains(t, entry.Metadata, `"provider_reported_cost":9.99`)
+		})
 	}
-	t.Fatalf("no response.completed/incomplete line found in output:\n%s", out)
-	return 0, false
-}
 
-func TestResponsesAPICostInjectingReader(t *testing.T) {
-	// 100*0.000001 + 50*0.000002 = 0.0001 + 0.0001 = 0.0002
-	const wantCost = 0.0002
-	stream := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n" +
-		responsesAPICompletedEventLine(100, 50) +
-		"data: [DONE]\n\n"
-	opts := converter.TokenUsageExtractionOptions{}
+	t.Run("message_start carries no cost", func(t *testing.T) {
+		upstream := costInBodyUpstream(t, "text/event-stream", messagesStream)
+		prx, _ := costInBodyProxy(config.ProviderTypeAIR, upstream.URL, true)
+		w := httptest.NewRecorder()
+		prx.ProxyRequest(w, costInBodyRequest("/v1/messages", `{"model":"test-model","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+		start := w.Body.String()[:strings.Index(w.Body.String(), "event: content_block_delta")]
+		assert.NotContains(t, start, `"cost"`)
+	})
 
-	t.Run("adds cost to response.usage on the completed event", func(t *testing.T) {
-		p := &Proxy{}
-		logCtx := testLogCtxWithFlatPrice()
-		r := newResponsesAPICostInjectingReader(strings.NewReader(stream), p, logCtx, opts, true)
-		out, err := io.ReadAll(r)
+	t.Run("a Responses terminal event cut before its line ends gets no cost", func(t *testing.T) {
+		// The spend log reads it only after the stream (and not its paid
+		// tool counters, an issue of its own), so the cost has nothing to
+		// price yet; billing stays the same with the switch on and off.
+		stream := "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"test-model\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15," +
+			"\"server_side_tool_usage_details\":{\"x_search_calls\":1,\"x_posts_fetched\":4},\"cost\":9.99}}}"
+		spend := map[bool]float64{}
+		for _, enabled := range []bool{true, false} {
+			upstream := costInBodyUpstream(t, "text/event-stream", stream)
+			prx, db := costInBodyProxy(config.ProviderTypeOpenAI, upstream.URL, enabled)
+			prx.priceRegistry.Update(map[string]*models.ModelPrice{"test-model": {InputCostPerToken: 0.5, OutputCostPerToken: 1, XSearchCostPerPost: 100}})
+			w := httptest.NewRecorder()
+			prx.ProxyRequest(w, costInBodyRequest("/v1/responses", `{"model":"test-model","stream":true,"input":"hi"}`))
+			require.Len(t, db.loggedEntries, 1)
+			spend[enabled] = db.loggedEntries[0].Spend
+			if enabled {
+				assert.NotContains(t, w.Body.String(), `"cost"`)
+			}
+		}
+		assert.Equal(t, spend[false], spend[true])
+	})
+
+	t.Run("buffered Responses through a router: the cost is the spend", func(t *testing.T) {
+		// A paid counter the enrichment of a passthrough Responses body
+		// does not keep, next to the provider's own cost.
+		upstream := costInBodyUpstream(t, "application/json", `{"id":"r1","object":"response","model":"test-model","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15,"web_fetch_requests":2,"cost":9.99}}`)
+		prx, db := costInBodyProxy(config.ProviderTypeAIR, upstream.URL, true)
+		prx.priceRegistry.Update(map[string]*models.ModelPrice{"test-model": {InputCostPerToken: 0.5, OutputCostPerToken: 1, ToolCostPerCall: map[string]float64{"web_fetch": 100}}})
+		w := httptest.NewRecorder()
+		prx.ProxyRequest(w, costInBodyRequest("/v1/responses", `{"model":"test-model","input":"hi"}`))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Len(t, db.loggedEntries, 1)
+		costs := regexp.MustCompile(`"cost":([0-9.]+)`).FindAllStringSubmatch(w.Body.String(), -1)
+		require.Len(t, costs, 1, w.Body.String())
+		cost, err := strconv.ParseFloat(costs[0][1], 64)
 		require.NoError(t, err)
-
-		assert.Contains(t, string(out), `"delta":"hi"`)
-		assert.Contains(t, string(out), "data: [DONE]")
-		cost, ok := nestedUsageCost(t, string(out))
-		require.True(t, ok)
-		assert.InDelta(t, wantCost, cost, 1e-12)
+		assert.Equal(t, db.loggedEntries[0].Spend, cost)
+		assert.Contains(t, db.loggedEntries[0].Metadata, `"provider_reported_cost":9.99`)
 	})
 
-	t.Run("fragmented one byte at a time", func(t *testing.T) {
-		p := &Proxy{}
-		logCtx := testLogCtxWithFlatPrice()
-		r := newResponsesAPICostInjectingReader(iotest.OneByteReader(strings.NewReader(stream)), p, logCtx, opts, true)
-		out := readAllSmallChunks(t, r, 5)
-
-		assert.Contains(t, out, `"delta":"hi"`)
-		cost, ok := nestedUsageCost(t, out)
-		require.True(t, ok)
-		assert.InDelta(t, wantCost, cost, 1e-12)
-	})
-
-	t.Run("response.incomplete also gets cost added", func(t *testing.T) {
-		p := &Proxy{}
-		logCtx := testLogCtxWithFlatPrice()
-		incomplete := strings.Replace(responsesAPICompletedEventLine(100, 50), "response.completed", "response.incomplete", 1)
-		r := newResponsesAPICostInjectingReader(strings.NewReader(incomplete), p, logCtx, opts, true)
-		out, err := io.ReadAll(r)
-		require.NoError(t, err)
-		cost, ok := nestedUsageCost(t, string(out))
-		require.True(t, ok)
-		assert.InDelta(t, wantCost, cost, 1e-12)
-	})
-
-	t.Run("no price available: completed event passes through without a cost field", func(t *testing.T) {
-		p := &Proxy{}
-		logCtx := &RequestLogContext{}
-		r := newResponsesAPICostInjectingReader(strings.NewReader(stream), p, logCtx, opts, true)
-		out, err := io.ReadAll(r)
-		require.NoError(t, err)
-		_, ok := nestedUsageCost(t, string(out))
-		assert.False(t, ok)
-	})
-
-	t.Run("a plain content-delta event is never touched", func(t *testing.T) {
-		p := &Proxy{}
-		logCtx := testLogCtxWithFlatPrice()
-		onlyDelta := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n"
-		r := newResponsesAPICostInjectingReader(strings.NewReader(onlyDelta), p, logCtx, opts, true)
-		out, err := io.ReadAll(r)
-		require.NoError(t, err)
-		assert.Equal(t, onlyDelta, string(out))
-	})
-
-	t.Run("oversized completed-event line falls back to plain passthrough", func(t *testing.T) {
-		p := &Proxy{}
-		logCtx := testLogCtxWithFlatPrice()
-		big := "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}," +
-			"\"padding\":\"" + strings.Repeat("x", 2048) + "\"}}\n\n"
-		r := &responsesAPICostInjectingReader{
-			source:       bufio.NewReader(strings.NewReader(big)),
-			proxy:        p,
-			logCtx:       logCtx,
-			maxLineBytes: 1024,
+	t.Run("usage the spend log could not read gets no cost", func(t *testing.T) {
+		content := "data: {\"id\":\"c1\",\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n"
+		// One usage object over two data lines: the usage observers read
+		// data lines one by one and cannot parse it.
+		split := content + "data: {\"id\":\"c1\",\"model\":\"test-model\",\"choices\":[],\"usage\":\ndata: {\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"cost\":9.99}}\n\ndata: [DONE]\n\n"
+		// Only a total: the extractors read no usage from it, with or
+		// without a tool report of zeros next to the provider's figure.
+		totalOnly := content + "data: {\"id\":\"c1\",\"model\":\"test-model\",\"choices\":[],\"usage\":{\"total_tokens\":15,\"cost\":9.99}}\n\ndata: [DONE]\n\n"
+		totalWithTools := content + "data: {\"id\":\"c1\",\"model\":\"test-model\",\"choices\":[],\"usage\":{\"total_tokens\":15,\"server_side_tool_usage_details\":{\"web_search_calls\":0},\"cost\":9.99}}\n\ndata: [DONE]\n\n"
+		for name, tc := range map[string]struct {
+			credType config.ProviderType
+			stream   string
+		}{
+			"split, direct":                {config.ProviderTypeOpenAI, split},
+			"split, through a router":      {config.ProviderTypeAIR, split},
+			"total only, direct":           {config.ProviderTypeOpenAI, totalOnly},
+			"total only, through a router": {config.ProviderTypeAIR, totalOnly},
+			"total and zero tools, direct": {config.ProviderTypeOpenAI, totalWithTools},
+		} {
+			upstream := costInBodyUpstream(t, "text/event-stream", tc.stream)
+			prx, _ := costInBodyProxy(tc.credType, upstream.URL, true)
+			w := httptest.NewRecorder()
+			prx.ProxyRequest(w, costInBodyRequest("/v1/chat/completions", `{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+			require.Equal(t, http.StatusOK, w.Code, name)
+			assert.Contains(t, w.Body.String(), `"total_tokens":15`, name)
+			assert.NotContains(t, w.Body.String(), `"cost"`, name)
 		}
-		out, err := io.ReadAll(r)
-		require.NoError(t, err)
-		assert.Equal(t, big, string(out))
 	})
 
-	// Same regression as costInjectingSSEReader's own ProviderCostUSD test,
-	// for the nested response.usage shape: handlePassthroughResponsesStreaming's
-	// own onChunk closure calls MergeUsageExtensions(ExtractTokenUsageWithOptions(
-	// payload, ...)) on exactly the bytes Read() returned, which is where
-	// ProviderCostUSD gets read from response.usage.cost when present.
-	t.Run("never pollutes ProviderCostUSD even though the observer reads the injected bytes", func(t *testing.T) {
-		p := &Proxy{}
-		logCtx := testLogCtxWithFlatPrice()
-		r := newResponsesAPICostInjectingReader(strings.NewReader(stream), p, logCtx, opts, true)
+	t.Run("zero usage through a router costs zero", func(t *testing.T) {
+		upstream := costInBodyUpstream(t, "application/json", `{"id":"c1","object":"chat.completion","model":"test-model","choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}`)
+		prx, db := costInBodyProxy(config.ProviderTypeAIR, upstream.URL, true)
+		w := httptest.NewRecorder()
+		prx.ProxyRequest(w, costInBodyRequest("/v1/chat/completions", `{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Len(t, db.loggedEntries, 1)
+		assert.Zero(t, db.loggedEntries[0].Spend)
+		assert.Contains(t, w.Body.String(), `"cost":0}`)
+	})
 
-		lines := newResponsesStreamLines()
-		onLine := func(line []byte) {
-			jsonData := responsesStreamDataPayload(line)
-			if jsonData == nil {
-				return
-			}
-			event, ok := parseResponsesTerminalEvent(jsonData)
-			if !ok {
-				return
-			}
-			usage := event.typedUsage()
-			if usage == nil {
-				return
-			}
-			payload := bytes.Clone(jsonData)
-			if logCtx.TokenUsage == nil {
-				logCtx.TokenUsage = &converter.TokenUsage{}
-			}
-			logCtx.TokenUsage.PromptTokens = usage.InputTokens
-			logCtx.TokenUsage.CompletionTokens = usage.OutputTokens
-			logCtx.TokenUsage.MergeUsageExtensions(converter.ExtractTokenUsageWithOptions(payload, converter.TokenUsageExtractionOptions{}))
-		}
-
-		buf := make([]byte, 7)
-		for {
-			n, err := r.Read(buf)
-			if n > 0 {
-				lines.Observe(buf[:n], onLine)
-			}
-			if err != nil {
-				require.ErrorIs(t, err, io.EOF)
-				lines.Finalize(onLine)
-				break
+	t.Run("a body with the cost loses the provider's digest", func(t *testing.T) {
+		for _, tc := range []struct {
+			credType                         config.ProviderType
+			path, request, contentType, body string
+		}{
+			{config.ProviderTypeOpenAI, "/v1/chat/completions", `{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`, "application/json", chatJSON},
+			{config.ProviderTypeOpenAI, "/v1/responses", `{"model":"test-model","stream":true,"input":"hi"}`, "text/event-stream", responsesStream},
+			{config.ProviderTypeAnthropic, "/v1/messages", `{"model":"test-model","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, "text/event-stream", messagesStream},
+		} {
+			for _, enabled := range []bool{true, false} {
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", tc.contentType)
+					w.Header().Set("Content-Digest", "sha-256=:provider:")
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				prx, _ := costInBodyProxy(tc.credType, upstream.URL, enabled)
+				w := httptest.NewRecorder()
+				prx.ProxyRequest(w, costInBodyRequest(tc.path, tc.request))
+				upstream.Close()
+				require.Equal(t, http.StatusOK, w.Code)
+				assert.Equal(t, !enabled, w.Header().Get("Content-Digest") != "", "%s enabled=%v", tc.path, enabled)
 			}
 		}
-
-		require.NotNil(t, logCtx.TokenUsage)
-		assert.Zero(t, logCtx.TokenUsage.ProviderCostUSD,
-			"AIR's own injected response.usage.cost must never be mistaken for a provider-reported cost")
 	})
 
-	// Same genuine-provider-cost-preservation regression as
-	// costInjectingSSEReader's own test, for the nested response.usage shape.
-	t.Run("preserves a genuine provider-reported cost in ProviderCostUSD", func(t *testing.T) {
-		p := &Proxy{}
-		logCtx := testLogCtxWithFlatPrice()
-		withProviderCost := "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{" +
-			"\"input_tokens\":100,\"output_tokens\":50,\"total_tokens\":150," +
-			"\"input_tokens_details\":{\"cached_tokens\":0}," +
-			"\"output_tokens_details\":{\"reasoning_tokens\":0}," +
-			"\"cost\":9.99" +
-			"}}}\n\n"
-		r := newResponsesAPICostInjectingReader(strings.NewReader(withProviderCost), p, logCtx, opts, true)
-
-		lines := newResponsesStreamLines()
-		onLine := func(line []byte) {
-			jsonData := responsesStreamDataPayload(line)
-			if jsonData == nil {
-				return
-			}
-			event, ok := parseResponsesTerminalEvent(jsonData)
-			if !ok {
-				return
-			}
-			usage := event.typedUsage()
-			if usage == nil {
-				return
-			}
-			payload := bytes.Clone(jsonData)
-			if logCtx.TokenUsage == nil {
-				logCtx.TokenUsage = &converter.TokenUsage{}
-			}
-			logCtx.TokenUsage.PromptTokens = usage.InputTokens
-			logCtx.TokenUsage.CompletionTokens = usage.OutputTokens
-			logCtx.TokenUsage.MergeUsageExtensions(converter.ExtractTokenUsageWithOptions(payload, converter.TokenUsageExtractionOptions{}))
-		}
-
-		buf := make([]byte, 7)
-		var forwarded []byte
-		for {
-			n, err := r.Read(buf)
-			if n > 0 {
-				forwarded = append(forwarded, buf[:n]...)
-				lines.Observe(buf[:n], onLine)
-			}
-			if err != nil {
-				require.ErrorIs(t, err, io.EOF)
-				lines.Finalize(onLine)
-				break
-			}
-		}
-
-		require.NotNil(t, logCtx.TokenUsage)
-		assert.InDelta(t, 9.99, logCtx.TokenUsage.ProviderCostUSD, 1e-12,
-			"the genuine provider-reported cost must survive for internal reconciliation")
-		assert.NotContains(t, string(forwarded), "9.99",
-			"the wire value is still AIR's own billed cost, not the provider's")
-	})
-}
-
-func TestInjectCostIntoNestedResponseUsage(t *testing.T) {
-	t.Run("adds cost under response.usage", func(t *testing.T) {
-		payload := []byte(`{"type":"response.completed","response":{"id":"r1","usage":{"input_tokens":10,"output_tokens":5}}}`)
-		out, ok := injectCostIntoNestedResponseUsage(payload, 0.0042)
-		require.True(t, ok)
-
-		var decoded struct {
-			Response struct {
-				ID    string `json:"id"`
-				Usage struct {
-					InputTokens int     `json:"input_tokens"`
-					Cost        float64 `json:"cost"`
-				} `json:"usage"`
-			} `json:"response"`
-		}
-		require.NoError(t, json.Unmarshal(out, &decoded))
-		assert.Equal(t, "r1", decoded.Response.ID)
-		assert.Equal(t, 10, decoded.Response.Usage.InputTokens)
-		assert.InDelta(t, 0.0042, decoded.Response.Usage.Cost, 1e-12)
+	t.Run("off leaves the response as it is", func(t *testing.T) {
+		upstream := costInBodyUpstream(t, "application/json", chatJSON)
+		prx, _ := costInBodyProxy(config.ProviderTypeOpenAI, upstream.URL, false)
+		w := httptest.NewRecorder()
+		prx.ProxyRequest(w, costInBodyRequest("/v1/chat/completions", `{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`))
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.Contains(t, w.Body.String(), `"cost":9.99`)
 	})
 
-	t.Run("bails out when there is no response key", func(t *testing.T) {
-		payload := []byte(`{"type":"response.completed"}`)
-		_, ok := injectCostIntoNestedResponseUsage(payload, 1.0)
-		assert.False(t, ok)
-	})
-
-	t.Run("bails out when response.usage is absent", func(t *testing.T) {
-		payload := []byte(`{"type":"response.completed","response":{"id":"r1"}}`)
-		_, ok := injectCostIntoNestedResponseUsage(payload, 1.0)
-		assert.False(t, ok)
+	t.Run("a response to another router is left as it is", func(t *testing.T) {
+		upstream := costInBodyUpstream(t, "application/json", chatJSON)
+		prx, _ := costInBodyProxy(config.ProviderTypeOpenAI, upstream.URL, true)
+		req := costInBodyRequest("/v1/chat/completions", `{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`)
+		req.Header.Set(HeaderAIRProxyClient, "1")
+		w := httptest.NewRecorder()
+		prx.ProxyRequest(w, req)
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.Contains(t, w.Body.String(), `"cost":9.99`)
 	})
 }

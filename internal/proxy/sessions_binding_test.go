@@ -279,7 +279,8 @@ func TestShouldClearSessionBindingOnFailure(t *testing.T) {
 		{"deadline is not a client cancel", expired, RequestLogContext{HTTPStatus: http.StatusGatewayTimeout}, true},
 		{"binding held while busy", context.Background(), RequestLogContext{StickyHeldCredential: "busy"}, false},
 	}
-	for _, tc := range cases {
+	for i := range cases {
+		tc := &cases[i]
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.clear, shouldClearSessionBindingOnFailure(tc.ctx, &tc.logCtx))
 		})

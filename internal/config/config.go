@@ -1052,6 +1052,7 @@ type ServerConfig struct {
 	ShutdownTimeout            time.Duration         `yaml:"shutdown_timeout"`                  // How long server.Shutdown waits for in-flight requests before the rest are cancelled (default: 30s)
 	DrainUpstreamOnAbort       bool                  `yaml:"drain_upstream_on_abort"`           // When true, keep reading upstream after client disconnect to capture real usage chunk (default: false — estimate from delta text)
 	ForceStreamForTTFT         bool                  `yaml:"force_stream_for_ttft"`             // Force `"stream": true` upstream for non-streaming chat-shaped requests and reassemble the response back into non-stream JSON so every request gets a measurable TTFT (default: false)
+	ResponseCostInBody         bool                  `yaml:"response_cost_in_body"`             // Add the request's billed cost as usage.cost to every client response of the text endpoints, for every key (default: false)
 	TiktokenEnabled            bool                  `yaml:"tiktoken_enabled"`                  // Enable local tiktoken-based prompt/completion token estimation as a fallback when a provider omits usage (default: true; disable if all configured providers always report usage)
 	StrictAllTeamModelsACL     bool                  `yaml:"strict_all_team_models_acl"`        // Enforce key/team/user model ACLs (default: false)
 	CredentialNameAsTeamID     bool                  `yaml:"credential_name_as_team_id"`        // Use provider credential name as team_id when auth has no team_id (default: false)
@@ -1176,6 +1177,7 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 		ShutdownTimeout            string                `yaml:"shutdown_timeout"`
 		DrainUpstreamOnAbort       string                `yaml:"drain_upstream_on_abort"`
 		ForceStreamForTTFT         string                `yaml:"force_stream_for_ttft"`
+		ResponseCostInBody         string                `yaml:"response_cost_in_body"`
 		TiktokenEnabled            string                `yaml:"tiktoken_enabled"`
 		StrictAllTeamModelsACL     string                `yaml:"strict_all_team_models_acl"`
 		CredentialNameAsTeamID     string                `yaml:"credential_name_as_team_id"`
@@ -1311,6 +1313,9 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if s.ForceStreamForTTFT, err = parseField(temp.ForceStreamForTTFT, false, strconv.ParseBool, "force_stream_for_ttft"); err != nil {
+		return err
+	}
+	if s.ResponseCostInBody, err = parseField(temp.ResponseCostInBody, false, strconv.ParseBool, "response_cost_in_body"); err != nil {
 		return err
 	}
 	if s.TiktokenEnabled, err = parseField(temp.TiktokenEnabled, true, strconv.ParseBool, "tiktoken_enabled"); err != nil {

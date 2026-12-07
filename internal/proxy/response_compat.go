@@ -196,7 +196,7 @@ func (w *responseCompatibilityWriter) Close() error {
 		// stripped any provider-reported one from "usage", and cannot tell
 		// AIR's own injected figure apart from that (see
 		// wireCostInjectionForCompatWriter).
-		if w.costInjector != nil {
+		if w.costInjector != nil && result.StatusCode >= http.StatusOK && result.StatusCode < http.StatusMultipleChoices {
 			result.Body = w.costInjector(result.Body)
 		}
 		mergeHeaders(result.Headers, preservedHeaders)

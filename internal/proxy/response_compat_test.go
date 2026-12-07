@@ -124,7 +124,7 @@ func TestResponseCompatibilityWriterDoesNotCompleteFailedStream(t *testing.T) {
 		"credential",
 		"model",
 		"/v1/chat/completions",
-		http.StatusOK, nil, nil, nil,
+		http.StatusOK, nil, nil, nil, nil,
 	)
 	require.ErrorIs(t, err, streamErr)
 	require.ErrorIs(t, writer.Close(), streamErr)
@@ -305,10 +305,8 @@ func TestResponseCompatibilityWriterInjectsBodyCostAfterTransform(t *testing.T) 
 	recorder := httptest.NewRecorder()
 	writer := newResponseCompatibilityWriter(recorder, compatlitellm.New(), request)
 	writer.costInjector = func(body []byte) []byte {
-		if withCost, ok := injectCostIntoJSONUsage(body, 0.0042); ok {
-			return withCost
-		}
-		return body
+		withCost, _ := setUsageCost(body, 0.0042, true)
+		return withCost
 	}
 	writer.Header().Set("Content-Type", "application/json")
 
@@ -357,7 +355,9 @@ func TestResponseCompatibilityWriterInjectsStreamCostAfterTransform(t *testing.T
 				OutputCostPerToken: 0.000002,
 			},
 		}
-		return newCostInjectingSSEReader(stream, p, logCtx, converter.TokenUsageExtractionOptions{})
+		return newSSECostReader(stream, &sseCostRewriter{stopped: new(atomic.Bool), price: func(payload []byte) (float64, bool) {
+			return p.clientCost(logCtx, converter.ExtractTokenUsageWithOptions(payload, converter.TokenUsageExtractionOptions{}))
+		}})
 	}
 	writer.Header().Set("Content-Type", "text/event-stream")
 	writer.WriteHeader(http.StatusOK)

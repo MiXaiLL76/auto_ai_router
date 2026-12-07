@@ -68,12 +68,12 @@ func (p *Proxy) runDeepSeekStreamToolLoop(
 		// that ends without a finish_reason is what a broken provider's
 		// answer looks like, and the client can use the text it got.
 		if result != nil && result.partial {
-			p.replayToolStream(w, r, modelID, logCtx, result.body)
+			p.replayToolStream(w, r, modelID, logCtx, result.body, nil)
 		}
 		return result, err
 	}
 	// The final step's stream is what the client gets.
-	p.replayToolStream(w, r, modelID, logCtx, result.body)
+	p.replayToolStream(w, r, modelID, logCtx, result.body, result.usage)
 	return result, nil
 }
 
@@ -260,8 +260,11 @@ func (p *Proxy) runDeepSeekStreamToolStep(
 	return raw, toolloop.UsageFromStreamUsage(usage), nil
 }
 
-// replayToolStream writes the buffered final step of the tool loop.
-func (p *Proxy) replayToolStream(w http.ResponseWriter, r *http.Request, modelID string, logCtx *RequestLogContext, raw []byte) {
+// replayToolStream writes the buffered final step of the tool loop. loopUsage
+// is the loop's summed usage, which the client's usage.cost is priced with
+// (see client_cost.go); nil for a stream that broke part-way, which gets no
+// cost.
+func (p *Proxy) replayToolStream(w http.ResponseWriter, r *http.Request, modelID string, logCtx *RequestLogContext, raw []byte, loopUsage *converter.TokenUsage) {
 	header := w.Header()
 	header.Set("Content-Type", "text/event-stream")
 	header.Set("Cache-Control", "no-cache")
@@ -271,8 +274,22 @@ func (p *Proxy) replayToolStream(w http.ResponseWriter, r *http.Request, modelID
 		applyCredentialResponseHeaders(w, logCtx.Credential)
 	}
 	finishFilter := p.newChatPostFinishFilter(r.Context(), header, endpointFromRequest(r), http.StatusOK, modelID, logCtx)
+	var usage func([]byte) *converter.TokenUsage
+	if loopUsage != nil {
+		// The spend log prices the buffered stream's last usage with the
+		// loop's usage folded in; each event is priced the same way.
+		usage = func(payload []byte) *converter.TokenUsage {
+			stepUsage := converter.ExtractTokenUsageWithOptions(payload, converter.TokenUsageExtractionOptions{})
+			if stepUsage == nil {
+				stepUsage = &converter.TokenUsage{}
+			}
+			applyDeepSeekToolUsageTo(stepUsage, loopUsage)
+			return stepUsage
+		}
+	}
+	cost := p.newSSECostRewriter(logCtx, header, usage, nil)
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(finishFilter.filter(raw, true)) //nolint:gosec // G705: proxied SSE
+	_, _ = w.Write(cost.rewrite(finishFilter.filter(raw, true), true)) //nolint:gosec // G705: proxied SSE
 }
 
 // deepSeekUsageOf converts the loop's usage into the router's own usage
