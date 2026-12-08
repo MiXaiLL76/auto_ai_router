@@ -81,7 +81,12 @@ func initializeVideoOrExit(cfg *config.Config, prx *proxy.Proxy, db litellmdb.Ma
 		os.Exit(1)
 	}
 
-	billing := proxy.NewVideoBilling(committer)
+	tokens, ok := db.(proxy.VideoTokenLoader)
+	if !ok {
+		logger.Error("Video requires transactional token reads")
+		os.Exit(1)
+	}
+	billing := proxy.NewVideoBilling(committer, db.GetPool(), tokens)
 	service, err := video.NewService(video.ServiceConfig{
 		Store:     store,
 		Objects:   objects,

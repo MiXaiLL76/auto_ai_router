@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -37,12 +38,16 @@ func (r testResolver) ResolvePrincipal(w http.ResponseWriter, req *http.Request,
 type testBilling struct {
 	mu                          sync.Mutex
 	reserved, settled, released int
+	reserveErr                  error
 }
 
 func (b *testBilling) Reserve(_ context.Context, j *Job, _ string) (Reservation, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.reserved++
+	if b.reserveErr != nil {
+		return Reservation{}, b.reserveErr
+	}
 	return Reservation{ID: "res_" + j.ID, Handle: "opaque", Amount: j.QuotedAmount, Currency: "USD"}, nil
 }
 func (b *testBilling) Settle(_ context.Context, _ *Job, _ string) error {
@@ -466,4 +471,37 @@ func TestRecoveredSubmittingJobIsNotSubmittedAgain(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, StateSubmissionUnknown, job.State)
 	require.Zero(t, provider.calls)
+}
+
+// Only a quota refusal rejects a new job. Any other reservation failure keeps
+// it in reserving for the worker, which rejects it once retries run out.
+func TestReserveFailureKeepsJobUnlessQuotaRefused(t *testing.T) {
+	repo := NewMemoryStore()
+	billing := &testBilling{reserveErr: errors.New("database unavailable")}
+	service, err := NewService(ServiceConfig{Store: repo, Objects: NewMemoryObjectStore(), Billing: billing})
+	require.NoError(t, err)
+	principal := Principal{OrganizationID: "org-a", PriceProfileID: "r8", PriceProfileSHA256: "sha", RatePerSecond: "0.07", Currency: "USD"}
+	request := CreateRequest{Model: "runway/gen4.5", Prompt: "test", DurationSeconds: 5, AspectRatio: "16:9"}
+
+	job, _, err := service.Create(t.Context(), principal, "transient", request)
+	require.NoError(t, err)
+	require.Equal(t, StateReserving, job.State)
+	require.Equal(t, StatusQueued, job.Status)
+
+	worker, err := NewWorker(WorkerConfig{
+		Store: repo, Provider: &neverProvider{}, Objects: NewMemoryObjectStore(), Billing: billing,
+		MaxAttempts: 1, Now: func() time.Time { return time.Now().Add(time.Hour) },
+	})
+	require.NoError(t, err)
+	require.NoError(t, worker.RunOnce(t.Context()))
+	job, err = repo.GetJob(t.Context(), "org-a", job.ID)
+	require.NoError(t, err)
+	require.Equal(t, StateFailed, job.State)
+	require.Equal(t, "internal_error", job.ErrorCode)
+
+	billing.reserveErr = fmt.Errorf("%w: Key budget exceeded", ErrQuota)
+	_, _, err = service.Create(t.Context(), principal, "quota", request)
+	require.ErrorIs(t, err, ErrQuota)
+	require.Equal(t, "Key budget exceeded", QuotaMessage(err))
+	require.Equal(t, "usage reservation failed", QuotaMessage(ErrQuota))
 }

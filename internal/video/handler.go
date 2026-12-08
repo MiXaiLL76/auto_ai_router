@@ -286,7 +286,7 @@ func writeDomainError(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, ErrQuota):
 		status = http.StatusPaymentRequired
 		code = "insufficient_quota"
-		message = "usage reservation failed"
+		message = QuotaMessage(err)
 	}
 	writeJSON(w, status, map[string]any{"error": map[string]string{"code": code, "message": message, "request_id": r.Header.Get("x-request-id")}})
 }

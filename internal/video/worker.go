@@ -91,6 +91,10 @@ func (w *Worker) process(ctx context.Context, j *Job) error {
 	switch j.State {
 	case StateReserving:
 		reservation, err := w.cfg.Billing.Reserve(ctx, j, j.ID+":reserve")
+		if errors.Is(err, ErrQuota) {
+			_, err = w.cfg.Store.RejectJob(ctx, j, "insufficient_quota", QuotaMessage(err))
+			return err
+		}
 		if err != nil {
 			return w.retryOrFail(ctx, j, err)
 		}
@@ -244,7 +248,13 @@ func (w *Worker) retryOrFail(ctx context.Context, j *Job, cause error) error {
 	}
 	code := "internal_error"
 	message := "video processing failed"
-	_, err := w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code, ErrorMessage: &message})
+	var err error
+	if j.State == StateReserving {
+		// Nothing is held yet, and reserving cannot move to releasing.
+		_, err = w.cfg.Store.RejectJob(ctx, j, code, message)
+	} else {
+		_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code, ErrorMessage: &message})
+	}
 	if err != nil {
 		return fmt.Errorf("%v: %w", cause, err)
 	}
