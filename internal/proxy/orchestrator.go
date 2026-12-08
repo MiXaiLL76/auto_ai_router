@@ -181,7 +181,16 @@ func (p *Proxy) orchestrateRequest(
 	if logCtx.OrganizationPolicy != nil {
 		policyDenylist = logCtx.OrganizationPolicy.CredentialDenylist()
 	}
-	effectiveDenylist := mergeCredentialDenylists(inboundDenylist, policyDenylist)
+	// The identity's own metadata may also name credentials to stay off (key,
+	// team and organization levels, unioned — see TokenInfo.CredentialDenylist).
+	// This is the counterpart of allowed_cred for the "everything but these"
+	// case: excluding an account for one key no longer means taking it off
+	// every model of the whole organization.
+	var metadataDenylist []string
+	if logCtx.TokenInfo != nil {
+		metadataDenylist, _ = logCtx.TokenInfo.CredentialDenylist()
+	}
+	effectiveDenylist := mergeCredentialDenylists(inboundDenylist, policyDenylist, metadataDenylist)
 	r = withEffectiveCredentialDenylist(r, effectiveDenylist)
 	routingExclusions := p.reasoningOnlyExclusions(logCtx.ReasoningRequested)
 	reasoningExcluded := maps.Clone(routingExclusions)

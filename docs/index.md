@@ -63,6 +63,8 @@ graph LR
 - [Model Aliases](advanced/model_alias.md) — routing by alias
 - [Vision Fallback](advanced/vision_fallback.md) — images sent to text-only models: reject, strip or describe with a vision model
 - [Loop Gate](advanced/loop_gate.md) — detect, restart or cut self-hosted generations stuck repeating themselves until `max_tokens`
+- [Credential Allowlists](advanced/credential_allowlists.md) — restrict a key, team or organization to named routing IDs
+- [Credential Denylists](advanced/credential_denylists.md) — keep a key, team or organization off named provider credentials
 - [Troubleshooting](advanced/troubleshooting.md)
 
 ## LiteLLM Integration
