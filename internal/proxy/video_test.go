@@ -14,6 +14,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/ratelimit"
 	"github.com/mixaill76/auto_ai_router/internal/testhelpers"
 	"github.com/mixaill76/auto_ai_router/internal/video"
 	"github.com/stretchr/testify/require"
@@ -104,63 +105,32 @@ func TestVideoPrincipalResolverUsesOrganizationPolicyPrice(t *testing.T) {
 		}
 	})
 
-	limit := int64(10)
+	prx.keyRateLimitsEnabled = true
+	prx.keyRateLimiter = ratelimit.New()
+	limit := int64(1)
 	db.tokens["video-key"].RPMLimit = &limit
-	limitedRequest := httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
-	limitedRequest.Header.Set("Authorization", "Bearer video-key")
-	limitedResponse := httptest.NewRecorder()
-	_, err = NewVideoPrincipalResolver(prx).ResolvePrincipal(limitedResponse, limitedRequest, "runway/gen4_turbo")
-	require.Error(t, err)
-	require.Equal(t, http.StatusServiceUnavailable, limitedResponse.Code)
+	for _, want := range []int{http.StatusOK, http.StatusTooManyRequests} {
+		request := httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+		request.Header.Set("Authorization", "Bearer video-key")
+		response := httptest.NewRecorder()
+		_, err = NewVideoPrincipalResolver(prx).ResolvePrincipal(response, request, "runway/gen4_turbo")
+		require.Equal(t, want, response.Code)
+		require.Equal(t, want == http.StatusOK, err == nil)
+	}
 }
 
-func TestVideoAdmissionApplicableLimits(t *testing.T) {
-	budget := 10.0
-	rate := int64(10)
-	for _, test := range []struct {
-		name string
-		set  func(*dbmodels.TokenInfo)
-	}{
-		{"key rpm", func(info *dbmodels.TokenInfo) { info.RPMLimit = &rate }},
-		{"key tpm", func(info *dbmodels.TokenInfo) { info.TPMLimit = &rate }},
-		{"team rpm", func(info *dbmodels.TokenInfo) { info.TeamRPMLimit = &rate }},
-		{"team tpm", func(info *dbmodels.TokenInfo) { info.TeamTPMLimit = &rate }},
-		{"organization rpm", func(info *dbmodels.TokenInfo) { info.OrgRPMLimit = &rate }},
-		{"organization tpm", func(info *dbmodels.TokenInfo) { info.OrgTPMLimit = &rate }},
-		{"team member rpm", func(info *dbmodels.TokenInfo) { info.TeamMemberRPMLimit = &rate }},
-		{"team member tpm", func(info *dbmodels.TokenInfo) { info.TeamMemberTPMLimit = &rate }},
-		{"organization member rpm", func(info *dbmodels.TokenInfo) { info.OrgMemberRPMLimit = &rate }},
-		{"organization member tpm", func(info *dbmodels.TokenInfo) { info.OrgMemberTPMLimit = &rate }},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			info := &dbmodels.TokenInfo{Token: "key", TeamID: "team", UserID: "user", OrganizationID: "org"}
-			test.set(info)
-			require.True(t, videoAdmissionHasUnsupportedLimits(info))
-		})
-	}
-	for _, test := range []struct {
-		name string
-		set  func(*dbmodels.TokenInfo)
-	}{
-		{"rpm", func(info *dbmodels.TokenInfo) { info.UserRPMLimit = &rate }},
-		{"tpm", func(info *dbmodels.TokenInfo) { info.UserTPMLimit = &rate }},
-	} {
-		t.Run("personal user "+test.name, func(t *testing.T) {
-			info := &dbmodels.TokenInfo{Token: "key", UserID: "user"}
-			test.set(info)
-			require.True(t, videoAdmissionHasUnsupportedLimits(info))
-			info.TeamID = "team"
-			require.False(t, videoAdmissionHasUnsupportedLimits(info))
-		})
-	}
-	// Budgets are held by VideoBilling.Reserve, not refused at admission.
-	require.False(t, videoAdmissionHasUnsupportedLimits(&dbmodels.TokenInfo{
-		Token: "key", TeamID: "team", UserID: "user", OrganizationID: "org",
-		MaxBudget: &budget, TeamMaxBudget: &budget, OrgMaxBudget: &budget,
-		TeamMemberMaxBudget: &budget, OrgMemberMaxBudget: &budget,
-	}))
-	require.False(t, videoAdmissionHasUnsupportedLimits(nil))
-	require.False(t, videoAdmissionHasUnsupportedLimits(&dbmodels.TokenInfo{}))
+func TestVideoRateLimitedAppliesRPMOnly(t *testing.T) {
+	prx := NewTestProxyBuilder().Build()
+	prx.keyRateLimitsEnabled = true
+	prx.keyRateLimiter = ratelimit.New()
+	one, tokens := int64(1), int64(1)
+	info := &dbmodels.TokenInfo{Token: "key", TeamID: "team", TeamRPMLimit: &one, TPMLimit: &tokens}
+	require.False(t, prx.videoRateLimited(t.Context(), info), "the first request fits, TPM is ignored")
+	require.True(t, prx.videoRateLimited(t.Context(), info), "the team RPM is spent")
+	require.False(t, prx.videoRateLimited(t.Context(), &dbmodels.TokenInfo{Token: "other", TPMLimit: &tokens}))
+
+	prx.keyRateLimitsEnabled = false
+	require.False(t, prx.videoRateLimited(t.Context(), info), "disabled key rate limits admit")
 }
 
 func TestVideoBudgetExceededCountsHoldsPerLevel(t *testing.T) {

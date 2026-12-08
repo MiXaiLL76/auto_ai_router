@@ -62,10 +62,6 @@ func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *ht
 		WriteErrorServiceUnavailable(w, errNoPermittedCredential.Error())
 		return video.Principal{}, errNoPermittedCredential
 	}
-	if videoAdmissionHasUnsupportedLimits(tokenInfo) {
-		WriteErrorServiceUnavailable(w, "Video generation is unavailable for rate-limited keys")
-		return video.Principal{}, errors.New("video admission does not support rate limits")
-	}
 
 	resolution, err := r.proxy.modelManager.ResolveOrganizationModelScoped(policy, model, visibility)
 	if err != nil {
@@ -83,14 +79,32 @@ func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *ht
 	prices := r.proxy.requestBillingPrices(&RequestLogContext{TokenInfo: tokenInfo})
 	price := prices.Apply(resolution.PriceModelID, resolution.ModelPrice)
 	principal.RatePerSecond = strconv.FormatFloat(price.OutputCostPerVideoPerSecond, 'f', -1, 64)
+	limited := tokenInfo
+	if limited.OrganizationID != policy.OrganizationID {
+		limited = tokenInfo.Clone()
+		limited.OrganizationID = policy.OrganizationID
+	}
+	if r.proxy.videoRateLimited(req.Context(), limited) {
+		WriteErrorRateLimit(w, "Rate limit exceeded")
+		return video.Principal{}, errors.New("video rate limit exceeded")
+	}
 	return principal, nil
 }
 
-// videoAdmissionHasUnsupportedLimits reports rate limits. Budgets are held by
-// VideoBilling.Reserve instead.
-func videoAdmissionHasUnsupportedLimits(info *dbmodels.TokenInfo) bool {
+// videoRateLimited records one request against every RPM limit of the key and
+// reports whether one is exceeded. A video job uses no tokens, so TPM limits
+// do not apply to it.
+func (p *Proxy) videoRateLimited(ctx context.Context, info *dbmodels.TokenInfo) bool {
+	if !p.keyRateLimitsEnabled || p.keyRateLimiter == nil {
+		return false
+	}
 	for _, level := range budgetLevels(info) {
-		if level.rpm != nil || level.tpm != nil {
+		if level.rpm == nil {
+			continue
+		}
+		// Register as the request path does: the limiter config is shared.
+		p.keyRateLimiter.AddCredentialWithTPM(level.entity, int(*level.rpm), limitOrUnlimited(level.tpm))
+		if !p.keyRateLimiter.AllowCtx(ctx, level.entity) {
 			return true
 		}
 	}
