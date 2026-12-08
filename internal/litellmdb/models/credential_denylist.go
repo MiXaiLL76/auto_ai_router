@@ -17,7 +17,7 @@ import (
 // appear in the metadata column: that field carries neutral IDs and fails
 // closed. This one exists for the case where the operator is willing to keep
 // names in metadata and wants an allowlist without the routing_id bookkeeping.
-const CredentialAllowlistMetadataField = "credential_allowlist"
+const CredentialAllowlistMetadataField = "credential_allowlist" //nolint:gosec // G101: a metadata field name, not a credential
 
 // CredentialDenylistMetadataField is the LiteLLM metadata key that names
 // provider credentials an identity must not be routed to. Unlike
@@ -31,7 +31,7 @@ const CredentialAllowlistMetadataField = "credential_allowlist"
 // account at organization level must keep every key of that organization off
 // it regardless of what an individual key sets. A denylist entry narrows an
 // allowlist — allowed_cred still applies on top.
-const CredentialDenylistMetadataField = "credential_denylist"
+const CredentialDenylistMetadataField = "credential_denylist" //nolint:gosec // G101: a metadata field name, not a credential
 
 // CredentialNameList is one identity's credential restriction read from
 // metadata, with the two answers an operator needs to tell a working

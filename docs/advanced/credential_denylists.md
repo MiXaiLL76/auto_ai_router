@@ -34,9 +34,9 @@ metadata: it carries neutral IDs and fails closed.
 The key's metadata, its team's metadata and its organization's metadata are all read. The two
 fields combine across levels in opposite directions:
 
-| Field | Across levels | Because |
-|---|---|---|
-| `credential_denylist` | **union** | an exclusion set at organization level must apply to every key of that organization and cannot be lifted by a key that omits it |
+| Field                  | Across levels    | Because                                                                                                                            |
+| ---------------------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `credential_denylist`  | **union**        | an exclusion set at organization level must apply to every key of that organization and cannot be lifted by a key that omits it    |
 | `credential_allowlist` | **intersection** | a permission granted at one level must not be widened by another; a key cannot grant itself a credential its organization withheld |
 
 For example, a key allowing `[a, b]` inside an organization allowing `[b, c]` ends up with
@@ -62,13 +62,13 @@ meant to withhold. This is why `allowed_cred` — the neutral-ID allowlist — f
 
 ## How the fields combine with the other restrictions
 
-| Restriction | Source | Effect |
-|---|---|---|
-| `credential_denylist` | key / team / org metadata | unions across levels, removes credentials |
-| `credential_allowlist` | key / team / org metadata | intersects across levels, keeps only listed credentials |
-| `credential_denylist` | `organization_policies` in AIR's config | unions with the metadata entries |
-| `allowed_cred` | key / team / org metadata | intersects across levels, keeps only listed routing IDs |
-| `Air-Credential-Denylist` header | a chained AIR peer (master key only) | unions with the above |
+| Restriction                      | Source                                  | Effect                                                  |
+| -------------------------------- | --------------------------------------- | ------------------------------------------------------- |
+| `credential_denylist`            | key / team / org metadata               | unions across levels, removes credentials               |
+| `credential_allowlist`           | key / team / org metadata               | intersects across levels, keeps only listed credentials |
+| `credential_denylist`            | `organization_policies` in AIR's config | unions with the metadata entries                        |
+| `allowed_cred`                   | key / team / org metadata               | intersects across levels, keeps only listed routing IDs |
+| `Air-Credential-Denylist` header | a chained AIR peer (master key only)    | unions with the above                                   |
 
 A credential must survive all of them. A denylist entry narrows an allowlist rather than
 widening it: an identity allowing `[a, b]` and denying `b` ends up with `a`.
