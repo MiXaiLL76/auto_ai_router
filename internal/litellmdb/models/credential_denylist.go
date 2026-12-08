@@ -6,6 +6,18 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/scope"
 )
 
+// CredentialAllowlistMetadataField is the LiteLLM metadata key that names the
+// only provider credentials an identity may be routed to. It is the positive
+// counterpart of CredentialDenylistMetadataField and, like it, names
+// credentials by their configured names rather than by routing_id, so an
+// operator does not have to pre-assign routing_id to take part.
+//
+// Prefer allowed_cred (see credential_routing.go) when account names must not
+// appear in the metadata column: that field carries neutral IDs and fails
+// closed. This one exists for the case where the operator is willing to keep
+// names in metadata and wants an allowlist without the routing_id bookkeeping.
+const CredentialAllowlistMetadataField = "credential_allowlist"
+
 // CredentialDenylistMetadataField is the LiteLLM metadata key that names
 // provider credentials an identity must not be routed to. Unlike
 // allowed_cred (see credential_routing.go), the values here are the
@@ -38,21 +50,82 @@ func (t *TokenInfo) CredentialDenylist() ([]string, bool) {
 		return nil, false
 	}
 
+	return credentialNameList(t, CredentialDenylistMetadataField, false)
+}
+
+// CredentialAllowlist returns the credentials an identity may be routed to,
+// or "no restriction" when none of the levels carries the field. The second
+// result reports whether any level configured it.
+//
+// The levels intersect, not union: an allowlist is a permission, and a
+// permission granted at one level must not be widened by another. A key that
+// lists two credentials under an organization that lists one ends up with the
+// one credential both agree on. An empty list at a level therefore restricts
+// the identity to nothing, which is what "allow only these, and there are
+// none" means.
+//
+// The field fails open per entry for the same reason the denylist does — a
+// typo must not hand out a credential the operator meant to withhold, but it
+// also must not lock an identity out of everything. An operator who needs
+// fail-closed semantics with neutral IDs uses allowed_cred instead.
+func (t *TokenInfo) CredentialAllowlist() ([]string, bool) {
+	if t == nil {
+		return nil, false
+	}
+
+	return credentialNameList(t, CredentialAllowlistMetadataField, true)
+}
+
+// credentialNameList reads one credential-name field from the key's, team's
+// and organization's metadata. With intersect false the levels are unioned,
+// with intersect true they are intersected; either way the result is sorted
+// and deduplicated, and the second result reports whether any level
+// configured the field.
+func credentialNameList(t *TokenInfo, field string, intersect bool) ([]string, bool) {
 	var names []string
 	configured := false
+	first := true
 	for _, metadata := range []map[string]interface{}{t.Metadata, t.TeamMetadata, t.OrganizationMetadata} {
-		value, ok := metadata[CredentialDenylistMetadataField]
+		value, ok := metadata[field]
 		if !ok || value == nil {
 			continue
 		}
 		configured = true
-		names = append(names, credentialDenylistNames(value)...)
+		level := credentialDenylistNames(value)
+		if !intersect {
+			names = append(names, level...)
+			continue
+		}
+		if first {
+			names = level
+			first = false
+			continue
+		}
+		names = intersectCredentialNames(names, level)
 	}
 	if len(names) == 0 {
 		return nil, configured
 	}
 	slices.Sort(names)
 	return slices.Compact(names), configured
+}
+
+// intersectCredentialNames keeps the names present in both lists.
+func intersectCredentialNames(left, right []string) []string {
+	if len(left) == 0 || len(right) == 0 {
+		return nil
+	}
+	present := make(map[string]struct{}, len(right))
+	for _, name := range right {
+		present[name] = struct{}{}
+	}
+	kept := make([]string, 0, len(left))
+	for _, name := range left {
+		if _, ok := present[name]; ok {
+			kept = append(kept, name)
+		}
+	}
+	return kept
 }
 
 // credentialDenylistNames accepts the shapes a LiteLLM metadata column can

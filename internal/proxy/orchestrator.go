@@ -190,6 +190,19 @@ func (p *Proxy) orchestrateRequest(
 	if logCtx.TokenInfo != nil {
 		metadataDenylist, _ = logCtx.TokenInfo.CredentialDenylist()
 	}
+	// And the positive form: metadata.credential_allowlist names the only
+	// credentials an identity may use. It is applied as the complement of the
+	// configured set, so the single exclusion list below stays the one place
+	// that decides what a request may reach. Direct credentials only, for the
+	// same reason VisibleTo excludes proxy-like ones from a routing-ID
+	// restriction: a chained AIR peer applies its own policy to the request it
+	// receives, and this router cannot speak for it.
+	if logCtx.TokenInfo != nil {
+		if allowedNames, configured := logCtx.TokenInfo.CredentialAllowlist(); configured {
+			metadataDenylist = mergeCredentialDenylists(metadataDenylist,
+				p.credentialsOutsideAllowlist(allowedNames))
+		}
+	}
 	effectiveDenylist := mergeCredentialDenylists(inboundDenylist, policyDenylist, metadataDenylist)
 	r = withEffectiveCredentialDenylist(r, effectiveDenylist)
 	routingExclusions := p.reasoningOnlyExclusions(logCtx.ReasoningRequested)

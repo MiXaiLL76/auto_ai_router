@@ -113,3 +113,105 @@ func TestCredentialDenylistAndAllowlistAreIndependent(t *testing.T) {
 	require.True(t, configured)
 	require.Equal(t, []string{"account-b"}, denied)
 }
+
+func TestCredentialAllowlist(t *testing.T) {
+	metadata := func(value interface{}) map[string]interface{} {
+		return map[string]interface{}{"credential_allowlist": value}
+	}
+
+	for _, tc := range []struct {
+		name       string
+		info       *TokenInfo
+		wantNames  []string
+		configured bool
+	}{
+		{name: "nil token"},
+		{
+			name: "missing field leaves routing unrestricted",
+			info: &TokenInfo{Metadata: map[string]interface{}{"air_scopes": []string{"existing"}}},
+		},
+		{
+			name:       "key level list is returned sorted",
+			info:       &TokenInfo{Metadata: metadata([]interface{}{"zeta", "alpha", "zeta"})},
+			wantNames:  []string{"alpha", "zeta"},
+			configured: true,
+		},
+		{
+			name:       "single string entry without brackets",
+			info:       &TokenInfo{Metadata: metadata("only-cred")},
+			wantNames:  []string{"only-cred"},
+			configured: true,
+		},
+		{
+			name: "levels intersect rather than union",
+			info: &TokenInfo{
+				Metadata:             metadata([]string{"a", "b"}),
+				OrganizationMetadata: metadata([]string{"b", "c"}),
+			},
+			wantNames:  []string{"b"},
+			configured: true,
+		},
+		{
+			name: "three levels intersect",
+			info: &TokenInfo{
+				Metadata:             metadata([]string{"a", "b", "c"}),
+				TeamMetadata:         metadata([]string{"b", "c", "d"}),
+				OrganizationMetadata: metadata([]string{"c", "e"}),
+			},
+			wantNames:  []string{"c"},
+			configured: true,
+		},
+		{
+			name: "disjoint levels leave nothing permitted",
+			info: &TokenInfo{
+				Metadata:             metadata([]string{"a"}),
+				OrganizationMetadata: metadata([]string{"b"}),
+			},
+			configured: true,
+		},
+		{
+			name:       "empty list is configured and permits nothing",
+			info:       &TokenInfo{Metadata: metadata([]interface{}{})},
+			configured: true,
+		},
+		{
+			name:       "null list is not configured",
+			info:       &TokenInfo{Metadata: metadata(nil)},
+			configured: false,
+		},
+		{
+			name:       "invalid entries are dropped, valid ones kept",
+			info:       &TokenInfo{Metadata: metadata([]interface{}{"good", "", " padded", 7, "also-good"})},
+			wantNames:  []string{"also-good", "good"},
+			configured: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			names, configured := tc.info.CredentialAllowlist()
+			require.Equal(t, tc.configured, configured, "configured")
+			require.Equal(t, tc.wantNames, names, "names")
+		})
+	}
+}
+
+// The two name-based fields answer different questions and do not interfere:
+// an allowlist narrows, a denylist removes, and reading one must not consume
+// or alter the other.
+func TestCredentialAllowlistAndDenylistAreSeparate(t *testing.T) {
+	info := &TokenInfo{Metadata: map[string]interface{}{
+		"credential_allowlist": []interface{}{"a", "b"},
+		"credential_denylist":  []interface{}{"b"},
+	}}
+
+	allowed, allowConfigured := info.CredentialAllowlist()
+	require.True(t, allowConfigured)
+	require.Equal(t, []string{"a", "b"}, allowed)
+
+	denied, denyConfigured := info.CredentialDenylist()
+	require.True(t, denyConfigured)
+	require.Equal(t, []string{"b"}, denied)
+
+	// The two fields are read independently here; the router combines them,
+	// and TestCredentialAllowlistNarrowsUnderDenylist covers that combination.
+	require.NotEqual(t, allowed, denied)
+}

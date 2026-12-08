@@ -167,3 +167,123 @@ func TestKeyMetadataDenylistIgnoresUnknownNames(t *testing.T) {
 	require.Equal(t, http.StatusOK, keyDenylistRequest(t, proxy, "typo-token").Code)
 	assert.Equal(t, int32(1), calls.Load(), "an unknown name changes nothing")
 }
+
+// metadata.credential_allowlist permits only the named credentials: everything
+// else the model has is skipped, and the named one is used even when another
+// has a higher weight.
+func TestKeyMetadataCredentialAllowlistPermitsOnlyNamed(t *testing.T) {
+	var preferredCalls, permittedCalls atomic.Int32
+	var preferredHeader, permittedHeader atomic.Bool
+	preferredProvider := denylistProvider(t, &preferredCalls, &preferredHeader)
+	defer preferredProvider.Close()
+	permittedProvider := denylistProvider(t, &permittedCalls, &permittedHeader)
+	defer permittedProvider.Close()
+
+	preferredCredential := directDenylistCredential("preferred-provider", preferredProvider.URL)
+	preferredCredential.Weight = 100
+	credentials := []config.CredentialConfig{
+		preferredCredential,
+		directDenylistCredential("permitted-provider", permittedProvider.URL),
+	}
+	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{
+		"limited-token": {
+			Token: "limited-hash", UserID: "limited-user",
+			Metadata: map[string]interface{}{
+				"credential_allowlist": []interface{}{"permitted-provider"},
+			},
+		},
+	}}
+	proxy := newKeyDenylistProxy(t, credentials, db)
+
+	require.Equal(t, http.StatusOK, keyDenylistRequest(t, proxy, "limited-token").Code)
+	assert.Zero(t, preferredCalls.Load(), "the heavier credential is not on the allowlist")
+	assert.Equal(t, int32(1), permittedCalls.Load())
+}
+
+// A denylist entry wins over an allowlist entry for the same credential: the
+// allowlist says "these only", the denylist then removes one of them.
+func TestKeyMetadataAllowlistNarrowedByDenylist(t *testing.T) {
+	var deniedCalls, allowedCalls atomic.Int32
+	var deniedHeader, allowedHeader atomic.Bool
+	deniedProvider := denylistProvider(t, &deniedCalls, &deniedHeader)
+	defer deniedProvider.Close()
+	allowedProvider := denylistProvider(t, &allowedCalls, &allowedHeader)
+	defer allowedProvider.Close()
+
+	credentials := []config.CredentialConfig{
+		directDenylistCredential("allowed-provider", allowedProvider.URL),
+		directDenylistCredential("denied-provider", deniedProvider.URL),
+	}
+	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{
+		"narrowed-token": {
+			Token: "narrowed-hash", UserID: "narrowed-user",
+			Metadata: map[string]interface{}{
+				"credential_allowlist": []interface{}{"allowed-provider", "denied-provider"},
+				"credential_denylist":  []interface{}{"denied-provider"},
+			},
+		},
+	}}
+	proxy := newKeyDenylistProxy(t, credentials, db)
+
+	require.Equal(t, http.StatusOK, keyDenylistRequest(t, proxy, "narrowed-token").Code)
+	assert.Zero(t, deniedCalls.Load())
+	assert.Equal(t, int32(1), allowedCalls.Load())
+}
+
+// An allowlist naming nothing that exists leaves the identity with no usable
+// credential, so the request fails instead of falling back to one anyway.
+func TestKeyMetadataAllowlistNamingNothingFails(t *testing.T) {
+	var calls atomic.Int32
+	var header atomic.Bool
+	provider := denylistProvider(t, &calls, &header)
+	defer provider.Close()
+
+	credentials := []config.CredentialConfig{
+		directDenylistCredential("real-provider", provider.URL),
+	}
+	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{
+		"typo-token": {
+			Token: "typo-hash", UserID: "typo-user",
+			Metadata: map[string]interface{}{
+				"credential_allowlist": []interface{}{"no-such-credential"},
+			},
+		},
+	}}
+	proxy := newKeyDenylistProxy(t, credentials, db)
+
+	assert.NotEqual(t, http.StatusOK, keyDenylistRequest(t, proxy, "typo-token").Code)
+	assert.Zero(t, calls.Load(), "an allowlist that matches nothing must not widen")
+}
+
+// A proxy-like credential cannot be re-enabled by naming it in an allowlist:
+// the peer router applies its own policy, so this router does not speak for it.
+func TestKeyMetadataAllowlistDoesNotReenableProxyCredentials(t *testing.T) {
+	var directCalls atomic.Int32
+	var directHeader atomic.Bool
+	directProvider := denylistProvider(t, &directCalls, &directHeader)
+	defer directProvider.Close()
+
+	var leafCalls atomic.Int32
+	var leafHeader atomic.Bool
+	leafProvider := denylistProvider(t, &leafCalls, &leafHeader)
+	defer leafProvider.Close()
+
+	proxyCredential := proxyCred("leaf-router", leafProvider.URL, 1)
+	credentials := []config.CredentialConfig{
+		directDenylistCredential("direct-provider", directProvider.URL),
+		proxyCredential,
+	}
+	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{
+		"limited-token": {
+			Token: "limited-hash", UserID: "limited-user",
+			Metadata: map[string]interface{}{
+				"credential_allowlist": []interface{}{"direct-provider"},
+			},
+		},
+	}}
+	proxy := newKeyDenylistProxy(t, credentials, db)
+
+	require.Equal(t, http.StatusOK, keyDenylistRequest(t, proxy, "limited-token").Code)
+	assert.Equal(t, int32(1), directCalls.Load())
+	assert.Zero(t, leafCalls.Load(), "a proxy credential outside the allowlist stays out")
+}

@@ -1,80 +1,103 @@
-# Credential denylists in LiteLLM metadata
+# Credential allowlists and denylists in LiteLLM metadata
 
-An operator can keep a LiteLLM key, team or organization off specific provider credentials
-without taking those credentials out of service for everyone else. The names go in the
-identity's own metadata; the router reads them at authentication and excludes the matching
-credentials from routing.
+An operator can restrict which provider credentials a LiteLLM key, team or organization is
+routed to, without taking those credentials out of service for everyone else. The names go in
+the identity's own metadata; the router reads them at authentication and narrows credential
+selection accordingly.
 
 ```json
 {
+  "credential_allowlist": ["premium-openai-account"],
   "credential_denylist": ["cheapgpt-openai-key-1", "cometapi01"]
 }
 ```
 
+`credential_allowlist` names the only credentials the identity may use. `credential_denylist`
+names credentials it must not use. Both are optional and independent; when both are set, the
+denylist removes from what the allowlist permits.
+
 Unlike [`allowed_cred`](credential_allowlists.md), the values are the credentials' own
 configured names rather than neutral routing IDs, so no `routing_id` has to be assigned to a
-credential before it can be excluded. In exchange, account names are visible to anyone who can
-read the metadata column — see [Protecting the field](#protecting-the-field).
+credential before it can be named. In exchange, account names are visible to anyone who can
+read the metadata column — see [Protecting the fields](#protecting-the-fields).
 
-## Where the field is read
+Use `allowed_cred` instead of `credential_allowlist` when account names must not appear in
+metadata: it carries neutral IDs and fails closed.
 
-The key's metadata, its team's metadata and its organization's metadata are all read, and the
-three lists are unioned. An entry set at organization level therefore applies to every key of
-that organization and cannot be lifted by a key that does not repeat it.
+## Where the fields are read
 
-- An absent, empty or null list at a level contributes nothing.
-- A malformed value (a number, an object) is treated as "configured but empty": the identity
-  stays unrestricted. A denylist that failed closed would lock an identity out of every
-  credential over one typo.
+The key's metadata, its team's metadata and its organization's metadata are all read. The two
+fields combine across levels in opposite directions:
+
+| Field | Across levels | Because |
+|---|---|---|
+| `credential_denylist` | **union** | an exclusion set at organization level must apply to every key of that organization and cannot be lifted by a key that omits it |
+| `credential_allowlist` | **intersection** | a permission granted at one level must not be widened by another; a key cannot grant itself a credential its organization withheld |
+
+For example, a key allowing `[a, b]` inside an organization allowing `[b, c]` ends up with
+`b` only. Disjoint levels leave the identity permitted nothing, which fails the request rather
+than silently widening it.
+
+- An absent or null list at a level contributes nothing.
+- An empty list is configured and names nothing: for the denylist that changes nothing, for the
+  allowlist it permits no credential.
+- A malformed value (a number, an object) is treated as "configured but names nothing", so the
+  identity stays unrestricted for the denylist and permitted nothing for the allowlist.
 - Invalid individual entries are dropped and the well-formed rest are kept. A name must be
-  nonempty, at most 256 bytes, valid UTF-8, free of control characters and without
-  surrounding whitespace.
+  nonempty, at most 256 bytes, valid UTF-8, free of control characters and without surrounding
+  whitespace.
 
-This is the opposite of `allowed_cred`, which fails closed on malformed input: an allowlist
-that silently widened would hand out credentials the operator meant to withhold.
+A denylist fails open per entry on purpose: a denylist that failed closed would lock an
+identity out of every credential over one typo. An allowlist that names nothing fails closed
+for the same reason an allowlist that silently widened would hand out credentials the operator
+meant to withhold. This is why `allowed_cred` — the neutral-ID allowlist — fails closed too.
 
-## How it combines with the other restrictions
+## How the fields combine with the other restrictions
 
 | Restriction | Source | Effect |
 |---|---|---|
 | `credential_denylist` | key / team / org metadata | unions across levels, removes credentials |
+| `credential_allowlist` | key / team / org metadata | intersects across levels, keeps only listed credentials |
 | `credential_denylist` | `organization_policies` in AIR's config | unions with the metadata entries |
-| `allowed_cred` | key / team / org metadata | intersects across levels, keeps only listed credentials |
+| `allowed_cred` | key / team / org metadata | intersects across levels, keeps only listed routing IDs |
 | `Air-Credential-Denylist` header | a chained AIR peer (master key only) | unions with the above |
 
 A credential must survive all of them. A denylist entry narrows an allowlist rather than
-widening it: an identity listing `route-01` in `allowed_cred` and `account-b` in
-`credential_denylist` ends up with neither if `route-01` resolves to `account-b`.
+widening it: an identity allowing `[a, b]` and denying `b` ends up with `a`.
 
 Priorities, weights, quotas, bans and sticky session bindings apply to whatever survives.
 Retries and fallback selection use the same effective list, so an excluded credential is not
 reached on a second attempt either.
 
-A request whose every eligible credential for the model is excluded fails without contacting
-a provider, rather than silently using one of them. An entry that names no configured
-credential changes nothing.
+A request whose every eligible credential for the model is excluded fails without contacting a
+provider, rather than silently using one of them. An entry that names no configured credential
+changes nothing for the denylist; for the allowlist it leaves nothing permitted, which fails
+the request.
 
-## Protecting the field
+Only direct credentials are affected. A proxy-like credential is never re-enabled by an
+allowlist, for the same reason a routing-ID restriction refuses it: a chained AIR peer applies
+its own policy to the request it receives, and this router cannot speak for it.
 
-The names are account identifiers, so the field must not be readable or writable by the
+## Protecting the fields
+
+The names are account identifiers, so neither field may be readable or writable by the
 identity it restricts — otherwise a customer can drop their own restriction. This is enforced
 outside AIR, in the LiteLLM management surface:
 
 - Remove `metadata` from the responses of the key/user/team/organization read endpoints a
-  customer can reach, or filter `credential_denylist` out of it.
-- Reject writes that add, replace or remove `credential_denylist` from any endpoint a
-  customer can reach, including key rotation flows that carry metadata forward. Only
-  operators may set it.
-- Preserve the field when a customer replaces their ordinary metadata: a metadata update that
-  omits it must not erase it.
+  customer can reach, or filter `credential_allowlist` and `credential_denylist` out of it.
+- Reject writes that add, replace or remove either field from any endpoint a customer can
+  reach, including key rotation flows that carry metadata forward. Only operators may set them.
+- Preserve both fields when a customer replaces their ordinary metadata: a metadata update that
+  omits them must not erase them.
 
 Without those guards the restriction is advisory. The `routing_id` scheme in
 [credential_allowlists.md](credential_allowlists.md) exists precisely to avoid putting account
 names in a customer-readable column; use it instead when that matters more than the setup
 cost.
 
-Authentication results are cached, so an edit takes effect after the normal cache expiry or
-an explicit invalidation.
+Authentication results are cached, so an edit takes effect after the normal cache expiry or an
+explicit invalidation.
 
 ## Scope
 
@@ -86,4 +109,5 @@ WebSocket selections. It does not cover:
 - standalone non-model features, which use their own authorization.
 
 When a request is served by a chained AIR peer, the effective denylist is forwarded to that
-peer over the internal header, so the exclusion follows the request through the chain.
+peer over the internal header, so the exclusion follows the request through the chain. The
+allowlist is applied locally as the complement of the permitted set and is not forwarded.
