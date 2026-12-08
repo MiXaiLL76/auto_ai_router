@@ -92,7 +92,7 @@ func (w *Worker) process(ctx context.Context, j *Job) error {
 	case StateReserving:
 		reservation, err := w.cfg.Billing.Reserve(ctx, j, j.ID+":reserve")
 		if errors.Is(err, ErrQuota) {
-			_, err = w.cfg.Store.RejectJob(ctx, j, "insufficient_quota", QuotaMessage(err))
+			_, err = w.cfg.Store.RejectJob(ctx, j, "insufficient_quota", "usage reservation failed")
 			return err
 		}
 		if err != nil {

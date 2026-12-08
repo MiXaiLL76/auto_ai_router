@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -499,9 +498,7 @@ func TestReserveFailureKeepsJobUnlessQuotaRefused(t *testing.T) {
 	require.Equal(t, StateFailed, job.State)
 	require.Equal(t, "internal_error", job.ErrorCode)
 
-	billing.reserveErr = fmt.Errorf("%w: Key budget exceeded", ErrQuota)
+	billing.reserveErr = ErrQuota
 	_, _, err = service.Create(t.Context(), principal, "quota", request)
 	require.ErrorIs(t, err, ErrQuota)
-	require.Equal(t, "Key budget exceeded", QuotaMessage(err))
-	require.Equal(t, "usage reservation failed", QuotaMessage(ErrQuota))
 }

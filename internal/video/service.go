@@ -77,8 +77,8 @@ func (s *Service) Create(ctx context.Context, p Principal, idem string, request 
 	}
 	reservation, err = s.billing.Reserve(ctx, job, job.ID+":reserve")
 	if errors.Is(err, ErrQuota) {
-		_, _ = s.store.RejectJob(ctx, job, "insufficient_quota", QuotaMessage(err))
-		return nil, false, err
+		_, _ = s.store.RejectJob(ctx, job, "insufficient_quota", "usage reservation failed")
+		return nil, false, ErrQuota
 	}
 	if err != nil {
 		// The job stays in reserving and the worker retries the hold before

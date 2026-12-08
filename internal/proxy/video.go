@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
@@ -63,6 +62,10 @@ func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *ht
 		WriteErrorServiceUnavailable(w, errNoPermittedCredential.Error())
 		return video.Principal{}, errNoPermittedCredential
 	}
+	if videoAdmissionHasUnsupportedLimits(tokenInfo) {
+		WriteErrorServiceUnavailable(w, "Video generation is unavailable for rate-limited keys")
+		return video.Principal{}, errors.New("video admission does not support rate limits")
+	}
 
 	resolution, err := r.proxy.modelManager.ResolveOrganizationModelScoped(policy, model, visibility)
 	if err != nil {
@@ -80,36 +83,18 @@ func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *ht
 	prices := r.proxy.requestBillingPrices(&RequestLogContext{TokenInfo: tokenInfo})
 	price := prices.Apply(resolution.PriceModelID, resolution.ModelPrice)
 	principal.RatePerSecond = strconv.FormatFloat(price.OutputCostPerVideoPerSecond, 'f', -1, 64)
-	limited := tokenInfo
-	if limited.OrganizationID != policy.OrganizationID {
-		limited = tokenInfo.Clone()
-		limited.OrganizationID = policy.OrganizationID
-	}
-	if entity := r.proxy.videoRateLimitedEntity(req.Context(), limited); entity != "" {
-		WriteErrorRateLimit(w, "Rate limit exceeded for "+entityKind(entity))
-		return video.Principal{}, errors.New("video rate limit exceeded")
-	}
 	return principal, nil
 }
 
-// videoRateLimitedEntity records one request against every RPM limit of the
-// key and returns the first entity over its limit. A video job uses no tokens,
-// so TPM limits do not apply to it.
-func (p *Proxy) videoRateLimitedEntity(ctx context.Context, info *dbmodels.TokenInfo) string {
-	if !p.keyRateLimitsEnabled || p.keyRateLimiter == nil {
-		return ""
-	}
+// videoAdmissionHasUnsupportedLimits reports rate limits. Budgets are held by
+// VideoBilling.Reserve instead.
+func videoAdmissionHasUnsupportedLimits(info *dbmodels.TokenInfo) bool {
 	for _, level := range budgetLevels(info) {
-		if level.rpm == nil {
-			continue
-		}
-		// Register as the request path does: the limiter config is shared.
-		p.keyRateLimiter.AddCredentialWithTPM(level.entity, int(*level.rpm), limitOrUnlimited(level.tpm))
-		if !p.keyRateLimiter.AllowCtx(ctx, level.entity) {
-			return level.entity
+		if level.rpm != nil || level.tpm != nil {
+			return true
 		}
 	}
-	return ""
+	return false
 }
 
 // VideoTokenLoader reads a token's limits and committed spend inside a
@@ -201,18 +186,15 @@ func (b *VideoBilling) Reserve(ctx context.Context, job *video.Job, _ string) (v
 	}
 	info, err := b.tokens.LoadTokenInfo(ctx, tx, p.APIKeyHash)
 	if errors.Is(err, dbmodels.ErrTokenNotFound) {
-		return video.Reservation{}, fmt.Errorf("%w: api key not found", video.ErrQuota)
+		return video.Reservation{}, video.ErrQuota
 	}
 	if err != nil {
 		return video.Reservation{}, err
 	}
 	// The hold sums use the policy organization, as the request path does.
 	info.OrganizationID = p.OrganizationID
-	if err = info.Validate(""); err != nil {
-		return video.Reservation{}, fmt.Errorf("%w: %s", video.ErrQuota, videoRefusalReason(err))
-	}
-	if level, exceeded := videoBudgetExceeded(budgetLevels(info), holds, amount); exceeded {
-		return video.Reservation{}, fmt.Errorf("%w: %s", video.ErrQuota, budgetExceededMessage(level.level, level.window))
+	if info.Validate("") != nil || videoBudgetExceeded(budgetLevels(info), holds, amount) {
+		return video.Reservation{}, video.ErrQuota
 	}
 
 	if _, err = tx.Exec(ctx, `UPDATE air_video_jobs SET reservation_id=$1,updated_at=now() WHERE id=$1`, job.ID); err != nil {
@@ -270,29 +252,13 @@ func (h videoHolds) of(level dbmodels.BudgetLevel) float64 {
 // videoBudgetExceeded applies the reservation rule of the request path: the
 // spend, the other holds and this job may reach the budget but not pass it.
 // Key budget windows count every hold of the key, which only overcounts.
-func videoBudgetExceeded(levels []budgetLevel, holds videoHolds, amount float64) (budgetLevel, bool) {
+func videoBudgetExceeded(levels []budgetLevel, holds videoHolds, amount float64) bool {
 	for _, level := range levels {
 		if level.maxBudget != nil && level.dbSpend+holds.of(level.level)+amount > *level.maxBudget {
-			return level, true
+			return true
 		}
 	}
-	return budgetLevel{}, false
-}
-
-// videoRefusalReason names why TokenInfo.Validate refused the key.
-func videoRefusalReason(err error) string {
-	switch {
-	case errors.Is(err, dbmodels.ErrTokenBlocked):
-		return "api key is blocked"
-	case errors.Is(err, dbmodels.ErrTokenExpired):
-		return "api key has expired"
-	case errors.Is(err, dbmodels.ErrTeamBlocked):
-		return "team is blocked"
-	}
-	if exceeded, ok := dbmodels.AsBudgetExceeded(err); ok {
-		return budgetExceededMessage(exceeded.Level, "")
-	}
-	return "usage reservation failed"
+	return false
 }
 
 func (b *VideoBilling) Settle(ctx context.Context, job *video.Job, _ string) error {

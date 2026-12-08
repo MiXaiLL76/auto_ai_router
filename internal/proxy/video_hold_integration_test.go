@@ -111,5 +111,4 @@ func TestVideoBillingHoldsBudgetAcrossParallelJobs(t *testing.T) {
 	}
 	require.NoError(t, teamResults[0])
 	require.ErrorIs(t, teamResults[1], video.ErrQuota)
-	require.Equal(t, "Budget exceeded", video.QuotaMessage(teamResults[1]))
 }

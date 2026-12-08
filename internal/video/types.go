@@ -298,15 +298,6 @@ type Provider interface {
 
 type Reservation struct{ ID, Handle, Amount, Currency string }
 
-// QuotaMessage is the client-facing reason of a refused reservation. Billing
-// wraps ErrQuota as "insufficient_quota: <reason>" to give one.
-func QuotaMessage(err error) string {
-	if reason, ok := strings.CutPrefix(err.Error(), ErrQuota.Error()+": "); ok && reason != "" {
-		return reason
-	}
-	return "usage reservation failed"
-}
-
 type Billing interface {
 	// Every method must be idempotent for operationKey across process crashes.
 	Reserve(context.Context, *Job, string) (Reservation, error)
