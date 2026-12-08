@@ -21,6 +21,9 @@ configured names rather than neutral routing IDs, so no `routing_id` has to be a
 credential before it can be named. In exchange, account names are visible to anyone who can
 read the metadata column — see [Protecting the fields](#protecting-the-fields).
 
+Names are matched case-insensitively, so `"CometAPI01"` excludes a credential configured as
+`cometapi01`. Every name is lowercased before it is stored or compared.
+
 Use `allowed_cred` instead of `credential_allowlist` when account names must not appear in
 metadata: it carries neutral IDs and fails closed.
 
@@ -42,7 +45,10 @@ than silently widening it.
 - An empty list is configured and names nothing: for the denylist that changes nothing, for the
   allowlist it permits no credential.
 - A malformed value (a number, an object) is treated as "configured but names nothing", so the
-  identity stays unrestricted for the denylist and permitted nothing for the allowlist.
+  identity stays unrestricted for the denylist and permitted nothing for the allowlist. The
+  router logs a warning naming the level, because a restriction that is silently absent is
+  otherwise indistinguishable from one that is working. One bad entry inside a well-formed
+  list is not malformed: it is dropped and the rest apply, with no warning.
 - Invalid individual entries are dropped and the well-formed rest are kept. A name must be
   nonempty, at most 256 bytes, valid UTF-8, free of control characters and without surrounding
   whitespace.
@@ -74,9 +80,13 @@ provider, rather than silently using one of them. An entry that names no configu
 changes nothing for the denylist; for the allowlist it leaves nothing permitted, which fails
 the request.
 
-Only direct credentials are affected. A proxy-like credential is never re-enabled by an
-allowlist, for the same reason a routing-ID restriction refuses it: a chained AIR peer applies
-its own policy to the request it receives, and this router cannot speak for it.
+A proxy-like credential is excluded locally **unless** it forwards the denylist to the peer it
+calls — an `air` credential, or a `proxy` credential pointed at an in-cluster AIR service over
+plain HTTP on an `air-*` host. Those apply the same list to the request they receive, so
+excluding them here would only narrow routing without adding safety. A proxy credential that
+forwards nothing — an external gateway over HTTPS, a third-party aggregator — enforces nothing
+of the sort, so excluding it locally is the only thing keeping the request off it. An
+allowlist never re-enables a proxy credential.
 
 ## Protecting the fields
 

@@ -88,7 +88,8 @@ func TestCredentialDenylist(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			names, configured := tc.info.CredentialDenylist()
+			list := tc.info.CredentialDenylist()
+			names, configured := list.Names, list.Configured
 			require.Equal(t, tc.configured, configured, "configured")
 			require.Equal(t, tc.wantNames, names, "names")
 		})
@@ -109,9 +110,9 @@ func TestCredentialDenylistAndAllowlistAreIndependent(t *testing.T) {
 	require.True(t, restricted)
 	require.Equal(t, []string{"route-01", "route-02"}, allowed)
 
-	denied, configured := info.CredentialDenylist()
-	require.True(t, configured)
-	require.Equal(t, []string{"account-b"}, denied)
+	denied := info.CredentialDenylist()
+	require.True(t, denied.Configured)
+	require.Equal(t, []string{"account-b"}, denied.Names)
 }
 
 func TestCredentialAllowlist(t *testing.T) {
@@ -187,7 +188,8 @@ func TestCredentialAllowlist(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			names, configured := tc.info.CredentialAllowlist()
+			list := tc.info.CredentialAllowlist()
+			names, configured := list.Names, list.Configured
 			require.Equal(t, tc.configured, configured, "configured")
 			require.Equal(t, tc.wantNames, names, "names")
 		})
@@ -203,15 +205,97 @@ func TestCredentialAllowlistAndDenylistAreSeparate(t *testing.T) {
 		"credential_denylist":  []interface{}{"b"},
 	}}
 
-	allowed, allowConfigured := info.CredentialAllowlist()
-	require.True(t, allowConfigured)
-	require.Equal(t, []string{"a", "b"}, allowed)
+	allowed := info.CredentialAllowlist()
+	require.True(t, allowed.Configured)
+	require.Equal(t, []string{"a", "b"}, allowed.Names)
 
-	denied, denyConfigured := info.CredentialDenylist()
-	require.True(t, denyConfigured)
-	require.Equal(t, []string{"b"}, denied)
+	denied := info.CredentialDenylist()
+	require.True(t, denied.Configured)
+	require.Equal(t, []string{"b"}, denied.Names)
 
 	// The two fields are read independently here; the router combines them,
 	// and TestCredentialAllowlistNarrowsUnderDenylist covers that combination.
-	require.NotEqual(t, allowed, denied)
+	require.NotEqual(t, allowed.Names, denied.Names)
+}
+
+// Names are matched case-insensitively: an operator who writes "CometAPI01"
+// while the credential is configured as "cometapi01" must not get a
+// restriction that validates, looks right, and silently never matches.
+func TestCredentialDenylistNormalizesCase(t *testing.T) {
+	info := &TokenInfo{Metadata: map[string]interface{}{
+		"credential_denylist": []interface{}{"CometAPI01", "CHEAPGPT-openai-KEY-1"},
+	}}
+
+	list := info.CredentialDenylist()
+	require.True(t, list.Configured)
+	require.Equal(t, []string{"cheapgpt-openai-key-1", "cometapi01"}, list.Names)
+}
+
+func TestCredentialAllowlistNormalizesCase(t *testing.T) {
+	info := &TokenInfo{Metadata: map[string]interface{}{
+		"credential_allowlist": []interface{}{"Premium-OpenAI"},
+	}}
+
+	list := info.CredentialAllowlist()
+	require.True(t, list.Configured)
+	require.Equal(t, []string{"premium-openai"}, list.Names)
+}
+
+// A value that is not a list at all is reported, so a caller can warn. Without
+// the signal the restriction is silently absent and indistinguishable from one
+// that works.
+func TestCredentialDenylistReportsMalformedLevels(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		info      *TokenInfo
+		malformed []string
+	}{
+		{
+			name:      "scalar at key level",
+			info:      &TokenInfo{Metadata: map[string]interface{}{"credential_denylist": 42}},
+			malformed: []string{"key"},
+		},
+		{
+			name: "object at organization level",
+			info: &TokenInfo{OrganizationMetadata: map[string]interface{}{
+				"credential_denylist": map[string]interface{}{"a": 1},
+			}},
+			malformed: []string{"organization"},
+		},
+		{
+			name: "two malformed levels",
+			info: &TokenInfo{
+				Metadata:     map[string]interface{}{"credential_denylist": 42},
+				TeamMetadata: map[string]interface{}{"credential_denylist": true},
+			},
+			malformed: []string{"key", "team"},
+		},
+		{
+			name: "one bad entry in a good list is not malformed",
+			info: &TokenInfo{Metadata: map[string]interface{}{
+				"credential_denylist": []interface{}{"good", 7},
+			}},
+		},
+		{
+			name: "absent field is not malformed",
+			info: &TokenInfo{Metadata: map[string]interface{}{}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			list := tc.info.CredentialDenylist()
+			require.Equal(t, tc.malformed, list.Malformed)
+		})
+	}
+}
+
+// A malformed allowlist permits nothing, which is the fail-closed half of the
+// asymmetry: the level contributes no names, so the identity has no usable
+// credential.
+func TestCredentialAllowlistMalformedPermitsNothing(t *testing.T) {
+	info := &TokenInfo{Metadata: map[string]interface{}{"credential_allowlist": 42}}
+
+	list := info.CredentialAllowlist()
+	require.True(t, list.Configured)
+	require.Empty(t, list.Names)
+	require.Equal(t, []string{"key"}, list.Malformed)
 }

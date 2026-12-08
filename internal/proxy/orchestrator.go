@@ -188,19 +188,20 @@ func (p *Proxy) orchestrateRequest(
 	// every model of the whole organization.
 	var metadataDenylist []string
 	if logCtx.TokenInfo != nil {
-		metadataDenylist, _ = logCtx.TokenInfo.CredentialDenylist()
+		denylist := logCtx.TokenInfo.CredentialDenylist()
+		metadataDenylist = denylist.Names
+		p.warnMalformedCredentialRestriction(r.Context(), logCtx, "credential_denylist", denylist.Malformed)
 	}
 	// And the positive form: metadata.credential_allowlist names the only
 	// credentials an identity may use. It is applied as the complement of the
 	// configured set, so the single exclusion list below stays the one place
-	// that decides what a request may reach. Direct credentials only, for the
-	// same reason VisibleTo excludes proxy-like ones from a routing-ID
-	// restriction: a chained AIR peer applies its own policy to the request it
-	// receives, and this router cannot speak for it.
+	// that decides what a request may reach.
 	if logCtx.TokenInfo != nil {
-		if allowedNames, configured := logCtx.TokenInfo.CredentialAllowlist(); configured {
+		allowlist := logCtx.TokenInfo.CredentialAllowlist()
+		p.warnMalformedCredentialRestriction(r.Context(), logCtx, "credential_allowlist", allowlist.Malformed)
+		if allowlist.Configured {
 			metadataDenylist = mergeCredentialDenylists(metadataDenylist,
-				p.credentialsOutsideAllowlist(allowedNames))
+				p.credentialsOutsideAllowlist(allowlist.Names))
 		}
 	}
 	effectiveDenylist := mergeCredentialDenylists(inboundDenylist, policyDenylist, metadataDenylist)
@@ -208,7 +209,16 @@ func (p *Proxy) orchestrateRequest(
 	routingExclusions := p.reasoningOnlyExclusions(logCtx.ReasoningRequested)
 	reasoningExcluded := maps.Clone(routingExclusions)
 	for _, credentialName := range effectiveDenylist {
-		if p.balancer.IsProxyCredential(credentialName) {
+		// A proxy-like credential that forwards the denylist is left to the peer
+		// it calls: that peer applies the same list to the request it receives,
+		// so excluding it here would only narrow routing without adding safety.
+		// One that does not forward it — an external gateway over https, a
+		// third-party aggregator — enforces nothing of the sort, so excluding it
+		// locally is the only thing keeping the request off it. Skipping every
+		// proxy credential, as this loop used to, let a denied gateway keep
+		// serving the identity that denied it.
+		if credential := p.balancer.CredentialByName(credentialName); credential != nil &&
+			credential.IsProxyLike() && carriesCredentialDenylist(credential) {
 			continue
 		}
 		if routingExclusions == nil {

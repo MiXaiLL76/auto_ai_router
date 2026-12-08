@@ -194,6 +194,21 @@ func (r *RoundRobin) IsProxyCredential(credentialName string) bool {
 	return cred != nil && cred.IsProxyLike()
 }
 
+// CredentialByName returns a copy of the named credential, or nil when no
+// credential has that name. Callers that need more than the two predicates
+// below use this instead of reaching into the balancer's slice.
+func (r *RoundRobin) CredentialByName(credentialName string) *config.CredentialConfig {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	cred := r.getCredentialByName(credentialName)
+	if cred == nil {
+		return nil
+	}
+	clone := *cred
+	return &clone
+}
+
 // IsBanned checks if a specific credential+model pair is currently banned
 func (r *RoundRobin) IsBanned(credentialName, modelID string) bool {
 	return r.fail2ban.IsBanned(credentialName, modelID)

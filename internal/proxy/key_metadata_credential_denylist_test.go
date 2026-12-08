@@ -287,3 +287,71 @@ func TestKeyMetadataAllowlistDoesNotReenableProxyCredentials(t *testing.T) {
 	assert.Equal(t, int32(1), directCalls.Load())
 	assert.Zero(t, leafCalls.Load(), "a proxy credential outside the allowlist stays out")
 }
+
+// A denylist entry in different casing than the configured credential still
+// excludes it. Before this, the entry validated, looked right, and never
+// matched — an access-control bypass that fails silently.
+func TestKeyMetadataDenylistMatchesCaseInsensitively(t *testing.T) {
+	var deniedCalls, allowedCalls atomic.Int32
+	var deniedHeader, allowedHeader atomic.Bool
+	deniedProvider := denylistProvider(t, &deniedCalls, &deniedHeader)
+	defer deniedProvider.Close()
+	allowedProvider := denylistProvider(t, &allowedCalls, &allowedHeader)
+	defer allowedProvider.Close()
+
+	deniedCredential := directDenylistCredential("denied-provider", deniedProvider.URL)
+	deniedCredential.Weight = 100
+	credentials := []config.CredentialConfig{
+		deniedCredential,
+		directDenylistCredential("allowed-provider", allowedProvider.URL),
+	}
+	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{
+		"denying-token": {
+			Token: "denying-hash", UserID: "denying-user",
+			Metadata: map[string]interface{}{
+				"credential_denylist": []interface{}{"Denied-Provider"},
+			},
+		},
+	}}
+	proxy := newKeyDenylistProxy(t, credentials, db)
+
+	require.Equal(t, http.StatusOK, keyDenylistRequest(t, proxy, "denying-token").Code)
+	assert.Zero(t, deniedCalls.Load(), "different casing must still match")
+	assert.Equal(t, int32(1), allowedCalls.Load())
+}
+
+// A proxy credential that does not forward the denylist to its peer enforces
+// nothing of the sort, so excluding it locally is the only thing keeping the
+// request off it. Before this, every proxy-like credential was skipped and a
+// denied external gateway kept serving the identity that denied it.
+func TestKeyMetadataDenylistExcludesNonForwardingProxyCredential(t *testing.T) {
+	var gatewayCalls, directCalls atomic.Int32
+	var gatewayHeader, directHeader atomic.Bool
+	gatewayProvider := denylistProvider(t, &gatewayCalls, &gatewayHeader)
+	defer gatewayProvider.Close()
+	directProvider := denylistProvider(t, &directCalls, &directHeader)
+	defer directProvider.Close()
+
+	// An external gateway over https is the everyday shape that forwards
+	// nothing: carriesCredentialDenylist requires type air, or an http base URL
+	// on an in-cluster air-* host.
+	gatewayCredential := proxyCred("external-gateway", gatewayProvider.URL, 1)
+	gatewayCredential.Weight = 100
+	credentials := []config.CredentialConfig{
+		gatewayCredential,
+		directDenylistCredential("direct-provider", directProvider.URL),
+	}
+	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{
+		"denying-token": {
+			Token: "denying-hash", UserID: "denying-user",
+			Metadata: map[string]interface{}{
+				"credential_denylist": []interface{}{"external-gateway"},
+			},
+		},
+	}}
+	proxy := newKeyDenylistProxy(t, credentials, db)
+
+	require.Equal(t, http.StatusOK, keyDenylistRequest(t, proxy, "denying-token").Code)
+	assert.Zero(t, gatewayCalls.Load(), "a denied non-forwarding proxy must not be reached")
+	assert.Equal(t, int32(1), directCalls.Load())
+}
