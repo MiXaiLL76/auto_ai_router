@@ -8,7 +8,7 @@ selection accordingly.
 ```json
 {
   "credential_allowlist": ["premium-openai-account"],
-  "credential_denylist": ["cheapgpt-openai-key-1", "cometapi01"]
+  "credential_denylist": ["aggregator-01", "shared-provider-key-2"]
 }
 ```
 
@@ -21,11 +21,10 @@ configured names rather than neutral routing IDs, so no `routing_id` has to be a
 credential before it can be named. In exchange, account names are visible to anyone who can
 read the metadata column — see [Protecting the fields](#protecting-the-fields).
 
-Names are matched case-insensitively, so `"CometAPI01"` excludes a credential configured as
-`cometapi01` and vice versa. Entries are lowercased when read and resolved back to the
+Names are matched case-insensitively, so `"Aggregator-01"` excludes a credential configured as
+`aggregator-01` and vice versa. Entries are lowercased when read and resolved back to the
 credential's own configured spelling before they reach the routing exclusion map, which is
-keyed by the exact name — real credential names carry capitals
-(`OpenAI-fallback-MAIN_…`, `Claude-fallback-RESERVE_…`).
+keyed by the exact name.
 
 Use `allowed_cred` instead of `credential_allowlist` when account names must not appear in
 metadata: it carries neutral IDs and fails closed.

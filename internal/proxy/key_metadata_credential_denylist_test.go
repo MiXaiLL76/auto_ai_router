@@ -357,8 +357,7 @@ func TestKeyMetadataDenylistExcludesNonForwardingProxyCredential(t *testing.T) {
 }
 
 // A credential configured with capitals must be excluded whatever casing the
-// operator writes. Production names carry capitals (OpenAI-fallback-MAIN_…,
-// Claude-fallback-RESERVE_…), and every exclusion map is keyed by the exact
+// operator writes. Every exclusion map is keyed by the credential's exact
 // name, so an entry normalized to lowercase has to be resolved back before it
 // is put in that map. Lowercasing only the stored entry — without this
 // resolution — silently excluded nothing.
@@ -368,11 +367,11 @@ func TestKeyMetadataDenylistMatchesUppercaseCredentialName(t *testing.T) {
 		credName  string
 		entryName string
 	}{
-		{"entry exactly as configured", "OpenAI-fallback-MAIN_aionov", "OpenAI-fallback-MAIN_aionov"},
-		{"entry in lower case", "OpenAI-fallback-MAIN_aionov", "openai-fallback-main_aionov"},
-		{"entry in upper case", "OpenAI-fallback-MAIN_aionov", "OPENAI-FALLBACK-MAIN_AIONOV"},
-		{"credential all lower, entry upper", "cometapi01", "COMETAPI01"},
-		{"mixed case on both sides", "Claude-fallback-RESERVE_x", "claude-FALLBACK-reserve_X"},
+		{"entry exactly as configured", "Acme-fallback-MAIN_primary", "Acme-fallback-MAIN_primary"},
+		{"entry in lower case", "Acme-fallback-MAIN_primary", "acme-fallback-main_primary"},
+		{"entry in upper case", "Acme-fallback-MAIN_primary", "ACME-FALLBACK-MAIN_PRIMARY"},
+		{"credential all lower, entry upper", "aggregator-01", "AGGREGATOR-01"},
+		{"mixed case on both sides", "Reserve-fallback-TWO", "reserve-FALLBACK-two"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var deniedCalls, allowedCalls atomic.Int32
@@ -415,7 +414,7 @@ func TestKeyMetadataAllowlistMatchesUppercaseCredentialName(t *testing.T) {
 	otherProvider := denylistProvider(t, &otherCalls, &otherHeader)
 	defer otherProvider.Close()
 
-	otherCredential := directDenylistCredential("OpenAI-fallback-MAIN_other", otherProvider.URL)
+	otherCredential := directDenylistCredential("Acme-fallback-MAIN_other", otherProvider.URL)
 	otherCredential.Weight = 100
 	credentials := []config.CredentialConfig{
 		otherCredential,

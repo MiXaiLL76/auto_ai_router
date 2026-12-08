@@ -218,17 +218,17 @@ func TestCredentialAllowlistAndDenylistAreSeparate(t *testing.T) {
 	require.NotEqual(t, allowed.Names, denied.Names)
 }
 
-// Names are matched case-insensitively: an operator who writes "CometAPI01"
-// while the credential is configured as "cometapi01" must not get a
+// Names are matched case-insensitively: an operator who writes "Aggregator-01"
+// while the credential is configured as "aggregator-01" must not get a
 // restriction that validates, looks right, and silently never matches.
 func TestCredentialDenylistNormalizesCase(t *testing.T) {
 	info := &TokenInfo{Metadata: map[string]interface{}{
-		"credential_denylist": []interface{}{"CometAPI01", "CHEAPGPT-openai-KEY-1"},
+		"credential_denylist": []interface{}{"Aggregator-01", "SHARED-PROVIDER-KEY-2"},
 	}}
 
 	list := info.CredentialDenylist()
 	require.True(t, list.Configured)
-	require.Equal(t, []string{"cheapgpt-openai-key-1", "cometapi01"}, list.Names)
+	require.Equal(t, []string{"aggregator-01", "shared-provider-key-2"}, list.Names)
 }
 
 func TestCredentialAllowlistNormalizesCase(t *testing.T) {

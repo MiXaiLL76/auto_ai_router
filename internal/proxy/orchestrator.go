@@ -210,10 +210,10 @@ func (p *Proxy) orchestrateRequest(
 	reasoningExcluded := maps.Clone(routingExclusions)
 	for _, credentialName := range effectiveDenylist {
 		// Metadata entries are matched case-insensitively, but every exclusion
-		// map here is keyed by the credential's exact configured name — and real
-		// names carry capitals (OpenAI-fallback-MAIN_…, Claude-fallback-RESERVE_…).
-		// Resolve to the credential's own spelling first, or a lowercased entry
-		// never matches and the exclusion silently does nothing.
+		// map here is keyed by the credential's exact configured name, and
+		// operators do configure names with capitals. Resolve to the
+		// credential's own spelling first, or a lowercased entry never matches
+		// and the exclusion silently does nothing.
 		canonical := p.balancer.CanonicalCredentialName(credentialName)
 		// A proxy-like credential that forwards the denylist is left to the peer
 		// it calls: that peer applies the same list to the request it receives,
