@@ -209,6 +209,12 @@ func (p *Proxy) orchestrateRequest(
 	routingExclusions := p.reasoningOnlyExclusions(logCtx.ReasoningRequested)
 	reasoningExcluded := maps.Clone(routingExclusions)
 	for _, credentialName := range effectiveDenylist {
+		// Metadata entries are matched case-insensitively, but every exclusion
+		// map here is keyed by the credential's exact configured name — and real
+		// names carry capitals (OpenAI-fallback-MAIN_…, Claude-fallback-RESERVE_…).
+		// Resolve to the credential's own spelling first, or a lowercased entry
+		// never matches and the exclusion silently does nothing.
+		canonical := p.balancer.CanonicalCredentialName(credentialName)
 		// A proxy-like credential that forwards the denylist is left to the peer
 		// it calls: that peer applies the same list to the request it receives,
 		// so excluding it here would only narrow routing without adding safety.
@@ -217,14 +223,14 @@ func (p *Proxy) orchestrateRequest(
 		// locally is the only thing keeping the request off it. Skipping every
 		// proxy credential, as this loop used to, let a denied gateway keep
 		// serving the identity that denied it.
-		if credential := p.balancer.CredentialByName(credentialName); credential != nil &&
+		if credential := p.balancer.CredentialByName(canonical); credential != nil &&
 			credential.IsProxyLike() && carriesCredentialDenylist(credential) {
 			continue
 		}
 		if routingExclusions == nil {
 			routingExclusions = make(map[string]bool)
 		}
-		routingExclusions[credentialName] = true
+		routingExclusions[canonical] = true
 	}
 	// The System One API and every other endpoint are served by disjoint
 	// credentials (system_one); a model that has none for this endpoint is

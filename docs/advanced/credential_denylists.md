@@ -22,7 +22,10 @@ credential before it can be named. In exchange, account names are visible to any
 read the metadata column — see [Protecting the fields](#protecting-the-fields).
 
 Names are matched case-insensitively, so `"CometAPI01"` excludes a credential configured as
-`cometapi01`. Every name is lowercased before it is stored or compared.
+`cometapi01` and vice versa. Entries are lowercased when read and resolved back to the
+credential's own configured spelling before they reach the routing exclusion map, which is
+keyed by the exact name — real credential names carry capitals
+(`OpenAI-fallback-MAIN_…`, `Claude-fallback-RESERVE_…`).
 
 Use `allowed_cred` instead of `credential_allowlist` when account names must not appear in
 metadata: it carries neutral IDs and fails closed.

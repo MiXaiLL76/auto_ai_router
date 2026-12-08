@@ -355,3 +355,83 @@ func TestKeyMetadataDenylistExcludesNonForwardingProxyCredential(t *testing.T) {
 	assert.Zero(t, gatewayCalls.Load(), "a denied non-forwarding proxy must not be reached")
 	assert.Equal(t, int32(1), directCalls.Load())
 }
+
+// A credential configured with capitals must be excluded whatever casing the
+// operator writes. Production names carry capitals (OpenAI-fallback-MAIN_…,
+// Claude-fallback-RESERVE_…), and every exclusion map is keyed by the exact
+// name, so an entry normalized to lowercase has to be resolved back before it
+// is put in that map. Lowercasing only the stored entry — without this
+// resolution — silently excluded nothing.
+func TestKeyMetadataDenylistMatchesUppercaseCredentialName(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		credName  string
+		entryName string
+	}{
+		{"entry exactly as configured", "OpenAI-fallback-MAIN_aionov", "OpenAI-fallback-MAIN_aionov"},
+		{"entry in lower case", "OpenAI-fallback-MAIN_aionov", "openai-fallback-main_aionov"},
+		{"entry in upper case", "OpenAI-fallback-MAIN_aionov", "OPENAI-FALLBACK-MAIN_AIONOV"},
+		{"credential all lower, entry upper", "cometapi01", "COMETAPI01"},
+		{"mixed case on both sides", "Claude-fallback-RESERVE_x", "claude-FALLBACK-reserve_X"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var deniedCalls, allowedCalls atomic.Int32
+			var deniedHeader, allowedHeader atomic.Bool
+			deniedProvider := denylistProvider(t, &deniedCalls, &deniedHeader)
+			defer deniedProvider.Close()
+			allowedProvider := denylistProvider(t, &allowedCalls, &allowedHeader)
+			defer allowedProvider.Close()
+
+			deniedCredential := directDenylistCredential(tc.credName, deniedProvider.URL)
+			deniedCredential.Weight = 100
+			credentials := []config.CredentialConfig{
+				deniedCredential,
+				directDenylistCredential("allowed-provider", allowedProvider.URL),
+			}
+			db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{
+				"token": {
+					Token: "hash", UserID: "user",
+					Metadata: map[string]interface{}{
+						"credential_denylist": []interface{}{tc.entryName},
+					},
+				},
+			}}
+			proxy := newKeyDenylistProxy(t, credentials, db)
+
+			require.Equal(t, http.StatusOK, keyDenylistRequest(t, proxy, "token").Code)
+			assert.Zero(t, deniedCalls.Load(), "the entry must exclude %q", tc.credName)
+			assert.Equal(t, int32(1), allowedCalls.Load())
+		})
+	}
+}
+
+// The same for the allowlist, which builds its exclusion set from the
+// complement and so has to resolve names the same way.
+func TestKeyMetadataAllowlistMatchesUppercaseCredentialName(t *testing.T) {
+	var permittedCalls, otherCalls atomic.Int32
+	var permittedHeader, otherHeader atomic.Bool
+	permittedProvider := denylistProvider(t, &permittedCalls, &permittedHeader)
+	defer permittedProvider.Close()
+	otherProvider := denylistProvider(t, &otherCalls, &otherHeader)
+	defer otherProvider.Close()
+
+	otherCredential := directDenylistCredential("OpenAI-fallback-MAIN_other", otherProvider.URL)
+	otherCredential.Weight = 100
+	credentials := []config.CredentialConfig{
+		otherCredential,
+		directDenylistCredential("permitted-provider", permittedProvider.URL),
+	}
+	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{
+		"token": {
+			Token: "hash", UserID: "user",
+			Metadata: map[string]interface{}{
+				"credential_allowlist": []interface{}{"permitted-provider"},
+			},
+		},
+	}}
+	proxy := newKeyDenylistProxy(t, credentials, db)
+
+	require.Equal(t, http.StatusOK, keyDenylistRequest(t, proxy, "token").Code)
+	assert.Zero(t, otherCalls.Load(), "an uppercase credential outside the allowlist stays out")
+	assert.Equal(t, int32(1), permittedCalls.Load())
+}
