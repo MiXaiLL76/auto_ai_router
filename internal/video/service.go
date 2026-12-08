@@ -80,6 +80,12 @@ func (s *Service) Create(ctx context.Context, p Principal, idem string, request 
 		_, _ = s.store.RejectJob(ctx, job, "insufficient_quota", "usage reservation failed")
 		return nil, false, ErrQuota
 	}
+	if errors.Is(err, ErrStateChanged) {
+		// A concurrent cancel moved the job on; report its current state.
+		if current, getErr := s.store.GetJob(ctx, p.OrganizationID, job.ID); getErr == nil {
+			return current, false, nil
+		}
+	}
 	if err != nil {
 		// The job stays in reserving and the worker retries the hold before
 		// submitting, so the client keeps the job it would otherwise lose.
@@ -91,15 +97,19 @@ func (s *Service) Create(ctx context.Context, p Principal, idem string, request 
 	if reservation.Currency == "" {
 		reservation.Currency = p.Currency
 	}
-	id := job.ID
-	job, err = s.store.ActivateJob(ctx, job, reservation)
+	activated, err := s.store.ActivateJob(ctx, job, reservation)
+	if err == nil {
+		return activated, false, nil
+	}
 	if errors.Is(err, ErrStateChanged) {
-		current, getErr := s.store.GetJob(ctx, p.OrganizationID, id)
+		current, getErr := s.store.GetJob(ctx, p.OrganizationID, job.ID)
 		if getErr == nil && current.RequestHash == hash {
 			return current, true, nil
 		}
 	}
-	return job, duplicate, err
+	// The hold is committed and the worker activates the job, so the client
+	// keeps it instead of retrying into a second charged job.
+	return job, false, nil
 }
 
 func (s *Service) Get(ctx context.Context, org, id string) (*Job, error) {

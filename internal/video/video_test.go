@@ -502,3 +502,40 @@ func TestReserveFailureKeepsJobUnlessQuotaRefused(t *testing.T) {
 	_, _, err = service.Create(t.Context(), principal, "quota", request)
 	require.ErrorIs(t, err, ErrQuota)
 }
+
+type failingActivateStore struct{ *MemoryStore }
+
+func (failingActivateStore) ActivateJob(context.Context, *Job, Reservation) (*Job, error) {
+	return nil, errors.New("connection reset")
+}
+
+type cancellingBilling struct {
+	testBilling
+	store *MemoryStore
+}
+
+func (b *cancellingBilling) Reserve(ctx context.Context, j *Job, _ string) (Reservation, error) {
+	_, _ = b.store.RequestCancel(ctx, j.OrganizationID, j.ID)
+	return Reservation{}, ErrStateChanged
+}
+
+// Once the hold may be committed, Create hands the client its job instead of
+// an error, so a retry cannot start a second charged job.
+func TestCreateReturnsJobWhenActivationOrReservationRaces(t *testing.T) {
+	principal := Principal{OrganizationID: "org-a", PriceProfileID: "r8", PriceProfileSHA256: "sha", RatePerSecond: "0.07", Currency: "USD"}
+	request := CreateRequest{Model: "runway/gen4.5", Prompt: "test", DurationSeconds: 5, AspectRatio: "16:9"}
+
+	repo := NewMemoryStore()
+	service, err := NewService(ServiceConfig{Store: failingActivateStore{repo}, Objects: NewMemoryObjectStore(), Billing: new(testBilling)})
+	require.NoError(t, err)
+	job, _, err := service.Create(t.Context(), principal, "activate-fails", request)
+	require.NoError(t, err)
+	require.Equal(t, StateReserving, job.State)
+
+	repo = NewMemoryStore()
+	service, err = NewService(ServiceConfig{Store: repo, Objects: NewMemoryObjectStore(), Billing: &cancellingBilling{store: repo}})
+	require.NoError(t, err)
+	job, _, err = service.Create(t.Context(), principal, "cancelled", request)
+	require.NoError(t, err)
+	require.Equal(t, StateCancelRequested, job.State)
+}
