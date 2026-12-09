@@ -925,17 +925,19 @@ func tokenUsageFromShape(resp *tokenUsageResponseShape, opts TokenUsageExtractio
 	// Each level's server-side tool usage object is decoded once; the
 	// top-level one wins for the per-tool counters, like the other fields.
 	toolUsage, toolUsageReported := resp.Usage.ServerSideToolUsage()
-	usageRequests := resp.Usage.webSearchRequests(toolUsage)
+	// num_requests reports actual calls; legacy count fields can report only
+	// search intent, so they must not override it (including an explicit zero).
 	searchUsage := webSearchRequestsFromToolUsage(resp.ToolUsage)
+	usageRequests := searchUsage
 	if !usageRequests.reported {
-		usageRequests = searchUsage
+		usageRequests = resp.Usage.webSearchRequests(toolUsage)
 	}
 	nestedSearchUsage := webSearchRequestsFromToolUsage(resp.Response.ToolUsage)
 	nestedUsageRequests := nestedSearchUsage
 	if nested != nil {
 		nestedToolUsage, nestedToolUsageReported := nested.ServerSideToolUsage()
-		if requests := nested.webSearchRequests(nestedToolUsage); requests.reported {
-			nestedUsageRequests = requests
+		if !nestedUsageRequests.reported {
+			nestedUsageRequests = nested.webSearchRequests(nestedToolUsage)
 		}
 		if !toolUsageReported {
 			toolUsage, toolUsageReported = nestedToolUsage, nestedToolUsageReported

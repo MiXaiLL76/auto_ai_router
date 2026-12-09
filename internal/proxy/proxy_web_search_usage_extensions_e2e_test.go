@@ -127,19 +127,30 @@ func TestProxyRequest_WebSearchUsageExtensionsBilling(t *testing.T) {
 	// Alibaba's native Responses API reports the count outside usage.
 	// A single output item can represent several searches; zero is explicit.
 	for _, stream := range []bool{false, true} {
-		for _, count := range []int{0, 3} {
-			counter := fmt.Sprintf(`"tool_usage":{"web_search":{"num_requests":%d}}`, count)
-			response := `{"id":"resp_ali","object":"response","status":"completed","model":"search-model","output":` + completedOutput + `,"usage":{"input_tokens":10,"output_tokens":4,"total_tokens":14},` + counter + `}`
+		for _, tc := range []struct {
+			count        string
+			intent, want int
+		}{
+			{"0", 0, 0}, {"3", 0, 3},
+			{"0", 3, 0}, {"1", 3, 1}, // actual requests win over search intent
+			{"null", 3, 3}, {`"bad"`, 3, 3}, // invalid counters keep the existing fallback
+		} {
+			counter := fmt.Sprintf(`"tool_usage":{"web_search":{"num_requests":%s}}`, tc.count)
+			usageExtra := ""
+			if tc.intent > 0 {
+				usageExtra = fmt.Sprintf(`,"x_tools":{"web_search":{"count":%d}}`, tc.intent)
+			}
+			response := `{"id":"resp_ali","object":"response","status":"completed","model":"search-model","output":` + completedOutput + `,"usage":{"input_tokens":10,"output_tokens":4,"total_tokens":14` + usageExtra + `},` + counter + `}`
 			contentType := "application/json"
 			if stream {
 				contentType = "text/event-stream"
 				response = "event: response.completed\ndata: " + `{"type":"response.completed","response":` + response + "}\n\n"
 			}
 			tests = append(tests, testCase{
-				name:        fmt.Sprintf("responses tool_usage stream=%t count=%d", stream, count),
+				name:        fmt.Sprintf("responses tool_usage stream=%t count=%s intent=%d", stream, tc.count, tc.intent),
 				path:        "/v1/responses",
 				request:     fmt.Sprintf(`{"model":"search-model","input":"news?","stream":%t,"tools":[{"type":"web_search"}]}`, stream),
-				contentType: contentType, response: response, wantRequests: count,
+				contentType: contentType, response: response, wantRequests: tc.want,
 				wantInBody: []string{counter}, wantPrompt: 10, wantCompleted: 4,
 			})
 		}
