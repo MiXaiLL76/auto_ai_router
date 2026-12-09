@@ -32,6 +32,16 @@ import (
 // error_code, credential (+provider), model, response_body.
 // extra accepts additional context pairs (request_id, url, error, ...).
 func (p *Proxy) logUpstreamError(ctx context.Context, msg string, errorCode int, cred *config.CredentialConfig, modelID string, responseBody []byte, extra ...any) {
+	p.logUpstreamErrorWithRetryAfter(ctx, msg, errorCode, cred, modelID, responseBody, 0, extra...)
+}
+
+// logUpstreamErrorWithRetryAfter is logUpstreamError for a caller that still
+// has the upstream's Retry-After: the 429's kind is read with it, so the ERROR
+// line names the same kind the worker received. Without the header the log
+// would say "unknown" for a body that only an HTML gateway page explains, while
+// the event carries the kind the header stated -- the two records of one request
+// disagreeing is exactly what makes a 429 storm hard to read.
+func (p *Proxy) logUpstreamErrorWithRetryAfter(ctx context.Context, msg string, errorCode int, cred *config.CredentialConfig, modelID string, responseBody []byte, retryAfterSeconds int, extra ...any) {
 	args := make([]any, 0, 12+len(extra))
 	args = append(args, "error_code", errorCode)
 	if cred != nil {
@@ -45,7 +55,8 @@ func (p *Proxy) logUpstreamError(ctx context.Context, msg string, errorCode int,
 	// "which kind did THIS request end on", with the credential and model
 	// already on the same line.
 	if errorCode == http.StatusTooManyRequests {
-		args = append(args, "throttle_kind", upstreamerror.ClassifyThrottle(errorCode, responseBody).String())
+		kind := upstreamerror.ClassifyThrottleWithRetryAfter(errorCode, responseBody, int64(retryAfterSeconds))
+		args = append(args, "throttle_kind", kind.String())
 	}
 	if len(responseBody) > 0 {
 		args = appendResponseBodyForLogs(args, cred, string(responseBody))
