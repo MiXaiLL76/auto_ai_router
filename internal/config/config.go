@@ -1509,7 +1509,7 @@ type CredentialConfig struct {
 
 func (c CredentialConfig) VisibleTo(visibility scope.Context) bool {
 	if visibility.HasCredentialRestriction() &&
-		(c.IsProxyLike() || c.RoutingID == "" || !visibility.AllowsCredentialID(c.RoutingID)) {
+		(c.IsProxyLike() || !visibility.AllowsCredentialID(c.RoutingID) || !visibility.AllowsCredentialName(c.Name)) {
 		return false
 	}
 	return visibility.AllowsExpression(c.ScopeExpression())
