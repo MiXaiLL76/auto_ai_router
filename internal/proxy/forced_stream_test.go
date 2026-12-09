@@ -206,6 +206,34 @@ func TestProxyRequest_ForceStream_TruncatedStreamIsNotA200(t *testing.T) {
 	assert.NotContains(t, w.Body.String(), "The answer is")
 }
 
+func TestProxyRequest_ForceStream_DrainKeepsUpstreamBodyReadable(t *testing.T) {
+	upstream := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, forcedSSE(
+			`{"id":"c1","object":"chat.completion.chunk","model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":"Hel"},"finish_reason":null}]}`,
+		))
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+		_, _ = io.WriteString(w, openAIChatSSE(
+			`{"id":"c1","object":"chat.completion.chunk","model":"gpt-4o","choices":[{"index":0,"delta":{"content":"lo"},"finish_reason":"stop"}]}`,
+		))
+	}))
+	defer upstream.Close()
+
+	prx := NewTestProxyBuilder().
+		WithSingleCredential("openai", config.ProviderTypeOpenAI, upstream.URL, "k").
+		WithDrainUpstreamOnAbort(true).WithForceStreamForTTFT(true).Build()
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, forcedStreamRequest("/v1/chat/completions", `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":false}`))
+
+	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+	assert.Contains(t, w.Body.String(), `"content":"Hello"`)
+}
+
 // A request with an option the provider refuses with stream:true is sent as
 // the client sent it.
 func TestProxyRequest_ForceStream_SkipsStreamIncompatibleOptions(t *testing.T) {

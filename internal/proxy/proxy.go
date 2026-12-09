@@ -2320,7 +2320,12 @@ func (p *Proxy) sendToCredential(
 	}
 
 	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r, cred, modelID)
-	defer cancelUpstream()
+	cancelOwned := true
+	defer func() {
+		if cancelOwned {
+			cancelUpstream()
+		}
+	}()
 	// Record only the tier, from the final outgoing body, on this attempt's span.
 	// Do not retain prompts or replace the ingress-only RequestBodyRaw snapshot.
 	if p.modelManager != nil && p.modelManager.GetServiceTier(modelID, cred.Name) != "" {
@@ -2599,6 +2604,11 @@ func (p *Proxy) sendToCredential(
 		// armed for the rest of the window.
 		resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: commitCancel}
 	}
+
+	// The caller reads the body after this function returns. Keep the upstream
+	// context alive until that body is closed.
+	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancelUpstream}
+	cancelOwned = false
 
 	return credentialSendOutcome{
 		resp:             resp,
