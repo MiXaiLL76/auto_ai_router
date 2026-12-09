@@ -21,7 +21,14 @@ import (
 // client's effort, and the settings it rejects are answered by the router with a 400
 // that never reaches the upstream.
 func TestNativeAdaptiveModelThinkingControls(t *testing.T) {
-	const model = "MiniMax-M3.1-Flash"
+	for _, model := range []string{"MiniMax-M3.1-Flash", "MiniMax-M4"} {
+		t.Run(model, func(t *testing.T) {
+			testNativeAdaptiveModelThinkingControls(t, model)
+		})
+	}
+}
+
+func testNativeAdaptiveModelThinkingControls(t *testing.T, model string) {
 	tests := []struct {
 		name          string
 		path          string
@@ -47,6 +54,16 @@ func TestNativeAdaptiveModelThinkingControls(t *testing.T) {
 			name: "chat max", path: "/v1/chat/completions", wantStatus: http.StatusOK,
 			body:         `{"model":"` + model + `","max_tokens":1000,"reasoning_effort":"max","messages":[{"role":"user","content":"hi"}]}`,
 			wantThinking: map[string]interface{}{"type": "adaptive"}, wantEffort: "max", wantMaxTokens: 1000,
+		},
+		{
+			name: "chat nested minimal", path: "/v1/chat/completions", wantStatus: http.StatusOK,
+			body:         `{"model":"` + model + `","max_tokens":1000,"thinking":{"type":"adaptive","effort":"minimal"},"messages":[{"role":"user","content":"hi"}]}`,
+			wantThinking: map[string]interface{}{"type": "adaptive"}, wantEffort: "low", wantMaxTokens: 1000,
+		},
+		{
+			name: "chat extra_body nested minimal", path: "/v1/chat/completions", wantStatus: http.StatusOK,
+			body:         `{"model":"` + model + `","max_tokens":1000,"extra_body":{"thinking":{"type":"adaptive","effort":"minimal"}},"messages":[{"role":"user","content":"hi"}]}`,
+			wantThinking: map[string]interface{}{"type": "adaptive"}, wantEffort: "low", wantMaxTokens: 1000,
 		},
 		{
 			name: "chat without effort keeps the model default", path: "/v1/chat/completions", wantStatus: http.StatusOK,
@@ -172,6 +189,14 @@ func TestNativeAdaptiveModelThinkingControls(t *testing.T) {
 // client sent: behind an alias the router would otherwise strip a priority tier the model
 // lacks and run the request at the standard tier without a word.
 func TestNativeAdaptiveModelServiceTierBehindAlias(t *testing.T) {
+	for _, model := range []string{"MiniMax-M3.1-Flash", "MiniMax-M4"} {
+		t.Run(model, func(t *testing.T) {
+			testNativeAdaptiveModelServiceTierBehindAlias(t, model)
+		})
+	}
+}
+
+func testNativeAdaptiveModelServiceTierBehindAlias(t *testing.T, model string) {
 	const alias = "fast-chat"
 	tests := []struct {
 		name       string
@@ -181,19 +206,19 @@ func TestNativeAdaptiveModelServiceTierBehindAlias(t *testing.T) {
 	}{
 		{
 			name:       "models real name",
-			model:      config.ModelRPMConfig{Name: alias, Model: "MiniMax-M3.1-Flash", RPM: 100, TPM: -1},
+			model:      config.ModelRPMConfig{Name: alias, Model: model, RPM: 100, TPM: -1},
 			body:       `{"model":"` + alias + `","service_tier":"priority","messages":[{"role":"user","content":"hi"}]}`,
 			wantStatus: http.StatusBadRequest,
 		},
 		{
 			name:       "per-credential real name, tier in extra_body",
-			model:      config.ModelRPMConfig{Name: alias, Model: "MiniMax-M3.1-Flash", Credential: "minimax", RPM: 100, TPM: -1},
+			model:      config.ModelRPMConfig{Name: alias, Model: model, Credential: "minimax", RPM: 100, TPM: -1},
 			body:       `{"model":"` + alias + `","extra_body":{"service_tier":"flex"},"messages":[{"role":"user","content":"hi"}]}`,
 			wantStatus: http.StatusBadRequest,
 		},
 		{
 			name:       "standard tier passes",
-			model:      config.ModelRPMConfig{Name: alias, Model: "MiniMax-M3.1-Flash", RPM: 100, TPM: -1},
+			model:      config.ModelRPMConfig{Name: alias, Model: model, RPM: 100, TPM: -1},
 			body:       `{"model":"` + alias + `","max_tokens":1000,"service_tier":"auto","messages":[{"role":"user","content":"hi"}]}`,
 			wantStatus: http.StatusOK,
 		},
@@ -242,6 +267,59 @@ func TestNativeAdaptiveModelServiceTierBehindAlias(t *testing.T) {
 			require.EqualValues(t, 1, calls.Load())
 			assert.Equal(t, tt.model.Model, outbound["model"])
 			assert.NotContains(t, outbound, "service_tier")
+		})
+	}
+}
+
+func TestMiniMaxM4CredentialRetry(t *testing.T) {
+	for _, tc := range []struct{ path, payload string }{
+		{"/v1/chat/completions", `"max_tokens":1000,"reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]`},
+		{"/v1/messages", `"max_tokens":1000,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]`},
+		{"/v1/responses", `"max_output_tokens":1000,"reasoning":{"effort":"high"},"input":"hi"`},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			requests := make(chan map[string]interface{}, 2)
+			upstream := func(status int) *httptest.Server {
+				return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var body map[string]interface{}
+					require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+					requests <- body
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(status)
+					if status != http.StatusOK {
+						_, _ = io.WriteString(w, `{"error":{"type":"overloaded_error","message":"overloaded"}}`)
+						return
+					}
+					_, _ = io.WriteString(w, `{"id":"msg_1","type":"message","role":"assistant","model":"MiniMax-M4","content":[{"type":"thinking","thinking":"t","signature":"s"},{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}`)
+				}))
+			}
+			primary, reserve := upstream(http.StatusServiceUnavailable), upstream(http.StatusOK)
+			defer primary.Close()
+			defer reserve.Close()
+			builder := NewTestProxyBuilder().WithCredentials(
+				config.CredentialConfig{Name: "primary", Type: config.ProviderTypeAnthropic, BaseURL: primary.URL, APIKey: "primary-key", RPM: 100, Priority: 1},
+				config.CredentialConfig{Name: "reserve", Type: config.ProviderTypeAnthropic, BaseURL: reserve.URL, APIKey: "reserve-key", RPM: 100, Priority: 2},
+			).WithMaxProviderRetries(1)
+			builder.config.ModelManager = models.New(builder.config.Logger, 50, []config.ModelRPMConfig{
+				{Name: "minimax/minimax-m4", Model: "MiniMax-M4", Credential: "primary", RPM: 100, TPM: -1},
+				{Name: "minimax/minimax-m4", Model: "MiniMax-M4", Credential: "reserve", RPM: 100, TPM: -1},
+			})
+			builder.config.ModelManager.LoadModelsFromConfig(builder.config.Credentials)
+			prx := builder.Build()
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(`{"model":"minimax/minimax-m4",`+tc.payload+`}`))
+			req.Header.Set("Authorization", "Bearer master-key")
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			prx.ProxyRequest(w, req)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			require.Len(t, requests, 2)
+			for range 2 {
+				body := <-requests
+				assert.Equal(t, "MiniMax-M4", body["model"])
+				assert.Equal(t, map[string]interface{}{"type": "adaptive"}, body["thinking"])
+				assert.Equal(t, map[string]interface{}{"effort": "high"}, body["output_config"])
+				assert.EqualValues(t, 1000, body["max_tokens"])
+			}
 		})
 	}
 }

@@ -12,12 +12,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const nativeAdaptiveModel = "MiniMax-M3.1-Flash"
-
 var nativeAdaptiveEffortLevels = []string{"low", "medium", "high", "xhigh", "max"}
 
 func TestIsNativeAdaptiveModel(t *testing.T) {
-	for _, model := range []string{"MiniMax-M3.1-Flash", "minimax-m3.1-flash", "minimax/minimax-m3.1-flash", "MiniMax-M3.1-Flash-Preview"} {
+	for _, model := range []string{"MiniMax-M3.1-Flash", "minimax-m3.1-flash", "minimax/minimax-m3.1-flash", "MiniMax-M3.1-Flash-Preview", "MiniMax-M4", "minimax-m4", "minimax/minimax-m4", "MiniMax-M4-Preview"} {
 		assert.True(t, IsNativeAdaptiveModel(model), model)
 		assert.True(t, isAdaptiveThinkingModel(model), model)
 		assert.Equal(t, thinkingAlwaysOn, thinkingOffModeFor(model), model)
@@ -29,6 +27,14 @@ func TestIsNativeAdaptiveModel(t *testing.T) {
 }
 
 func TestValidateThinkingControls(t *testing.T) {
+	for _, model := range []string{"MiniMax-M3.1-Flash", "MiniMax-M4"} {
+		t.Run(model, func(t *testing.T) {
+			testValidateThinkingControls(t, model)
+		})
+	}
+}
+
+func testValidateThinkingControls(t *testing.T, nativeAdaptiveModel string) {
 	tests := []struct {
 		name      string
 		model     string
@@ -60,7 +66,7 @@ func TestValidateThinkingControls(t *testing.T) {
 		{"responses xhigh", nativeAdaptiveModel, ResponsesAPI, `{"reasoning":{"effort":"xhigh"}}`, ""},
 		{"responses minimal", nativeAdaptiveModel, ResponsesAPI, `{"reasoning":{"effort":"minimal","summary":"auto"}}`, ""},
 		{"responses none", nativeAdaptiveModel, ResponsesAPI, `{"reasoning":{"effort":"none"}}`, "reasoning.effort"},
-		{"public model id", "minimax/minimax-m3.1-flash", MessagesAPI, `{"thinking":{"type":"disabled"}}`, "thinking.type"},
+		{"public model id", "minimax/" + strings.ToLower(nativeAdaptiveModel), MessagesAPI, `{"thinking":{"type":"disabled"}}`, "thinking.type"},
 		{"malformed body", nativeAdaptiveModel, ChatAPI, `{"reasoning_effort":`, ""},
 		// Other models keep their own behaviour.
 		{"other minimax disabled", "MiniMax-M3", MessagesAPI, `{"thinking":{"type":"disabled"}}`, ""},
@@ -92,11 +98,19 @@ func TestValidateThinkingControls(t *testing.T) {
 }
 
 func TestValidateServiceTier(t *testing.T) {
+	for _, model := range []string{"MiniMax-M3.1-Flash", "MiniMax-M4"} {
+		t.Run(model, func(t *testing.T) {
+			testValidateServiceTier(t, model)
+		})
+	}
+}
+
+func testValidateServiceTier(t *testing.T, nativeAdaptiveModel string) {
 	for _, tier := range []string{"", "auto", "default", "standard", "standard_only", "Auto"} {
 		assert.NoError(t, ValidateServiceTier(tier, nativeAdaptiveModel), tier)
 	}
 	for _, tier := range []string{"priority", "flex", "scale"} {
-		err := ValidateServiceTier(tier, "minimax/minimax-m3.1-flash")
+		err := ValidateServiceTier(tier, "minimax/"+strings.ToLower(nativeAdaptiveModel))
 		var validationErr *converterutil.RequestValidationError
 		require.True(t, errors.As(err, &validationErr), tier)
 		assert.Equal(t, "service_tier", validationErr.Param)
@@ -116,9 +130,17 @@ func decodeAnthropicRequest(t *testing.T, body []byte) map[string]interface{} {
 // raised max_tokens; without one the request carries no thinking controls at all, so
 // the model keeps its default effort.
 func TestOpenAIToAnthropic_NativeAdaptiveEffort(t *testing.T) {
+	for _, model := range []string{"MiniMax-M3.1-Flash", "MiniMax-M4"} {
+		t.Run(model, func(t *testing.T) {
+			testOpenAIToAnthropic_NativeAdaptiveEffort(t, model)
+		})
+	}
+}
+
+func testOpenAIToAnthropic_NativeAdaptiveEffort(t *testing.T, nativeAdaptiveModel string) {
 	for _, effort := range nativeAdaptiveEffortLevels {
 		t.Run(effort, func(t *testing.T) {
-			body := `{"model":"minimax-m3.1-flash","max_tokens":1000,"reasoning_effort":"` + effort + `","messages":[{"role":"user","content":"hi"}]}`
+			body := `{"model":"` + strings.ToLower(nativeAdaptiveModel) + `","max_tokens":1000,"reasoning_effort":"` + effort + `","messages":[{"role":"user","content":"hi"}]}`
 			converted, err := OpenAIToAnthropic([]byte(body), nativeAdaptiveModel, true, nil)
 			require.NoError(t, err)
 			request := decodeAnthropicRequest(t, converted)
@@ -202,17 +224,25 @@ func TestOpenAIToAnthropic_NativeAdaptiveEffort(t *testing.T) {
 }
 
 func TestMessagesToChat_NativeAdaptiveEffort(t *testing.T) {
+	for _, model := range []string{"MiniMax-M3.1-Flash", "MiniMax-M4"} {
+		t.Run(model, func(t *testing.T) {
+			testMessagesToChat_NativeAdaptiveEffort(t, model)
+		})
+	}
+}
+
+func testMessagesToChat_NativeAdaptiveEffort(t *testing.T, nativeAdaptiveModel string) {
 	tests := []struct {
 		name       string
 		model      string
 		controls   string
 		wantEffort interface{} // nil = no reasoning_effort in the Chat body
 	}{
-		{"adaptive with output_config effort", "minimax-m3.1-flash", `"thinking":{"type":"adaptive"},"output_config":{"effort":"xhigh"}`, "xhigh"},
-		{"output_config effort without thinking", "minimax-m3.1-flash", `"output_config":{"effort":"low"}`, "low"},
-		{"effort inside thinking", "minimax-m3.1-flash", `"thinking":{"type":"adaptive","effort":"max"}`, "max"},
-		{"adaptive without effort keeps the default", "minimax-m3.1-flash", `"thinking":{"type":"adaptive"}`, nil},
-		{"nothing", "minimax-m3.1-flash", ``, nil},
+		{"adaptive with output_config effort", strings.ToLower(nativeAdaptiveModel), `"thinking":{"type":"adaptive"},"output_config":{"effort":"xhigh"}`, "xhigh"},
+		{"output_config effort without thinking", strings.ToLower(nativeAdaptiveModel), `"output_config":{"effort":"low"}`, "low"},
+		{"effort inside thinking", strings.ToLower(nativeAdaptiveModel), `"thinking":{"type":"adaptive","effort":"max"}`, "max"},
+		{"adaptive without effort keeps the default", strings.ToLower(nativeAdaptiveModel), `"thinking":{"type":"adaptive"}`, nil},
+		{"nothing", strings.ToLower(nativeAdaptiveModel), ``, nil},
 		// Regression guard: other non-Claude models keep the old adaptive -> medium mapping.
 		{"other model adaptive", "minimax-m3", `"thinking":{"type":"adaptive"}`, "medium"},
 	}
@@ -236,7 +266,7 @@ func TestMessagesToChat_NativeAdaptiveEffort(t *testing.T) {
 	}
 
 	t.Run("round trip back to adaptive", func(t *testing.T) {
-		body := `{"model":"minimax-m3.1-flash","max_tokens":1000,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`
+		body := `{"model":"` + strings.ToLower(nativeAdaptiveModel) + `","max_tokens":1000,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`
 		chatBody, _, err := MessagesToChat([]byte(body))
 		require.NoError(t, err)
 		converted, err := OpenAIToAnthropic(chatBody, nativeAdaptiveModel, true, nil)
@@ -249,9 +279,17 @@ func TestMessagesToChat_NativeAdaptiveEffort(t *testing.T) {
 }
 
 func TestNormalizeMessagesForPassthrough_NativeAdaptive(t *testing.T) {
+	for _, model := range []string{"MiniMax-M3.1-Flash", "MiniMax-M4"} {
+		t.Run(model, func(t *testing.T) {
+			testNormalizeMessagesForPassthrough_NativeAdaptive(t, model)
+		})
+	}
+}
+
+func testNormalizeMessagesForPassthrough_NativeAdaptive(t *testing.T, nativeAdaptiveModel string) {
 	t.Run("adaptive stays adaptive", func(t *testing.T) {
 		for _, effort := range nativeAdaptiveEffortLevels {
-			body := `{"model":"MiniMax-M3.1-Flash","max_tokens":1000,"thinking":{"type":"adaptive"},"output_config":{"effort":"` + effort + `"},"messages":[]}`
+			body := `{"model":"` + nativeAdaptiveModel + `","max_tokens":1000,"thinking":{"type":"adaptive"},"output_config":{"effort":"` + effort + `"},"messages":[]}`
 			normalized, err := NormalizeMessagesForPassthrough([]byte(body), nativeAdaptiveModel, true)
 			require.NoError(t, err)
 			request := decodeAnthropicRequest(t, normalized)
@@ -264,7 +302,7 @@ func TestNormalizeMessagesForPassthrough_NativeAdaptive(t *testing.T) {
 	})
 
 	t.Run("effort inside thinking moves to output_config", func(t *testing.T) {
-		body := `{"model":"MiniMax-M3.1-Flash","max_tokens":1000,"thinking":{"type":"adaptive","effort":"high"},"messages":[]}`
+		body := `{"model":"` + nativeAdaptiveModel + `","max_tokens":1000,"thinking":{"type":"adaptive","effort":"high"},"messages":[]}`
 		normalized, err := NormalizeMessagesForPassthrough([]byte(body), nativeAdaptiveModel, true)
 		require.NoError(t, err)
 		request := decodeAnthropicRequest(t, normalized)
@@ -280,7 +318,7 @@ func TestNormalizeMessagesForPassthrough_NativeAdaptive(t *testing.T) {
 			`"thinking":{"type":"adaptive","effort":"high"}`,
 			`"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}`,
 		} {
-			body := `{"model":"MiniMax-M3.1-Flash","max_tokens":1000,"temperature":0.3,` + controls + `,"messages":[]}`
+			body := `{"model":"` + nativeAdaptiveModel + `","max_tokens":1000,"temperature":0.3,` + controls + `,"messages":[]}`
 			normalized, err := NormalizeMessagesForPassthrough([]byte(body), nativeAdaptiveModel, true)
 			require.NoError(t, err)
 			request := decodeAnthropicRequest(t, normalized)
@@ -290,14 +328,14 @@ func TestNormalizeMessagesForPassthrough_NativeAdaptive(t *testing.T) {
 	})
 
 	t.Run("effort without thinking passes as sent", func(t *testing.T) {
-		body := `{"model":"MiniMax-M3.1-Flash","max_tokens":1000,"output_config":{"effort":"low"},"messages":[]}`
+		body := `{"model":"` + nativeAdaptiveModel + `","max_tokens":1000,"output_config":{"effort":"low"},"messages":[]}`
 		normalized, err := NormalizeMessagesForPassthrough([]byte(body), nativeAdaptiveModel, true)
 		require.NoError(t, err)
 		assert.JSONEq(t, body, string(normalized))
 	})
 
 	t.Run("no controls pass as sent", func(t *testing.T) {
-		body := `{"model":"MiniMax-M3.1-Flash","max_tokens":1000,"messages":[]}`
+		body := `{"model":"` + nativeAdaptiveModel + `","max_tokens":1000,"messages":[]}`
 		normalized, err := NormalizeMessagesForPassthrough([]byte(body), nativeAdaptiveModel, false)
 		require.NoError(t, err)
 		assert.JSONEq(t, body, string(normalized))

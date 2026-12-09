@@ -10,8 +10,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const nativeAdaptiveModel = "MiniMax-M3.1-Flash"
-
 func decodeRequest(t *testing.T, body []byte) map[string]interface{} {
 	t.Helper()
 	var request map[string]interface{}
@@ -22,14 +20,26 @@ func decodeRequest(t *testing.T, body []byte) map[string]interface{} {
 // reasoning.effort reaches the model unchanged as adaptive thinking, with no budget and
 // no raised max_tokens; without it the request has no thinking controls at all.
 func TestResponsesRequestToAnthropic_NativeAdaptiveEffort(t *testing.T) {
-	for _, effort := range []string{"low", "medium", "high", "xhigh", "max"} {
+	for _, model := range []string{"MiniMax-M3.1-Flash", "MiniMax-M4"} {
+		t.Run(model, func(t *testing.T) {
+			testResponsesRequestToAnthropic_NativeAdaptiveEffort(t, model)
+		})
+	}
+}
+
+func testResponsesRequestToAnthropic_NativeAdaptiveEffort(t *testing.T, nativeAdaptiveModel string) {
+	for _, effort := range []string{"minimal", "low", "medium", "high", "xhigh", "max"} {
 		t.Run(effort, func(t *testing.T) {
-			body := `{"model":"minimax-m3.1-flash","input":"hi","max_output_tokens":1000,"reasoning":{"effort":"` + effort + `"}}`
+			body := `{"model":"` + strings.ToLower(nativeAdaptiveModel) + `","input":"hi","max_output_tokens":1000,"reasoning":{"effort":"` + effort + `"}}`
 			converted, err := ResponsesRequestToAnthropic([]byte(body), nativeAdaptiveModel, nil)
 			require.NoError(t, err)
 			request := decodeRequest(t, converted)
 			assert.Equal(t, map[string]interface{}{"type": "adaptive"}, request["thinking"])
-			assert.Equal(t, map[string]interface{}{"effort": effort}, request["output_config"])
+			wantEffort := effort
+			if wantEffort == "minimal" {
+				wantEffort = "low"
+			}
+			assert.Equal(t, map[string]interface{}{"effort": wantEffort}, request["output_config"])
 			assert.Equal(t, float64(1000), request["max_tokens"])
 			assert.NotContains(t, request, "anthropic_beta")
 		})

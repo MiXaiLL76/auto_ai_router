@@ -70,7 +70,7 @@ const (
 )
 
 // IsNativeAdaptiveModel reports whether model is a non-Claude model that takes adaptive
-// thinking controls as they are (MiniMax-M3.1-Flash): thinking.type "adaptive", or no
+// thinking controls as they are (MiniMax-M3.1-Flash and MiniMax-M4): thinking.type "adaptive", or no
 // thinking field, which means the same, with output_config.effort "low" to "max" and the
 // model's own default effort when none is sent. It always thinks, has no budget_tokens
 // form, and answers "disabled", effort "none" and a service tier with a 400.
@@ -274,6 +274,9 @@ func mapThinkingConfig(thinking interface{}, reasoningEffort string, modelName s
 				// "enabled" without positive budget — fall through to reasoning_effort
 			case "adaptive":
 				effort, _ := thinkingMap["effort"].(string)
+				if IsNativeAdaptiveModel(modelName) && effort == "minimal" {
+					effort = "low"
+				}
 				if effort == "" {
 					effort = mapReasoningEffortToEffort(reasoningEffort)
 				}

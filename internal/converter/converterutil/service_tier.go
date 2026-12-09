@@ -5,7 +5,8 @@ import "strings"
 // IsNativeAdaptiveModel identifies models whose thinking and tier constraints
 // apply regardless of the provider's wire protocol.
 func IsNativeAdaptiveModel(model string) bool {
-	return strings.Contains(strings.ToLower(model), "minimax-m3.1-flash")
+	lower := strings.ToLower(model)
+	return strings.Contains(lower, "minimax-m3.1-flash") || strings.Contains(lower, "minimax-m4")
 }
 
 // ValidateServiceTier is shared by operator config and client request validation.
