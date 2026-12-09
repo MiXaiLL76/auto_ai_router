@@ -206,10 +206,21 @@ func classifyThrottleInfoWithRetryAfter(info ProviderErrorInfo, body []byte, ret
 	case ThrottleKindUnknown:
 		// falls through to the promotion below
 	case ThrottleKindPerMinute:
-		// A body that states its own window keeps it: the header is weaker
-		// evidence than the provider's wording. Only the generic catch-all
-		// ("rate limit", "too many requests") is refined by the header.
-		if hasStatedNarrowWindow(throttleText(info, body), throttleMessageText(info)) {
+		text := throttleText(info, body)
+		message := throttleMessageText(info)
+		// A body that names a per-minute or per-second window keeps it: the
+		// header is weaker evidence than the provider's own wording.
+		if hasStatedSubHourWindow(text, message) {
+			return kind
+		}
+		// An hourly limit is a quota, and per_minute's 30 seconds only repeats
+		// the loop once an hour. The header decides which long bucket it lands
+		// in -- but only up to the daily split: a gateway that stamps a flat 12h
+		// on every 429 must not turn an hourly limit into a daily quota.
+		if hasStatedHourlyWindow(text, message) {
+			if span, ok := retryAfterSpan(retryAfterSeconds); ok && span < dailyBandSplitSeconds {
+				return resetKindForSpan(span)
+			}
 			return kind
 		}
 		if span, ok := retryAfterSpan(retryAfterSeconds); ok {
@@ -316,7 +327,7 @@ func classifyThrottleInfo(info ProviderErrorInfo, body []byte) ThrottleKind {
 	// the provider naming a day outright and always win.
 	if hasSignal(message, "too many tokens per day", "perday", "daily quota", "daily limit", "daily token") ||
 		hasSignal(text, "perday", "too many tokens per day", "daily token") ||
-		(hasSignal(message, "per day") && !hasStatedNarrowWindow(text, message)) {
+		(hasSignal(message, "per day") && !hasStatedSubHourWindow(text, message) && !hasSpannedReset(text)) {
 		return ThrottleKindDailyQuota
 	}
 
@@ -367,21 +378,23 @@ func classifyThrottleInfo(info ProviderErrorInfo, body []byte) ThrottleKind {
 		return ThrottleKindBillingCap
 	}
 
-	// 6. A retry delay stated in seconds or minutes and under an hour: a window.
-	if hasShortRetryDelay(text) {
-		return ThrottleKindPerMinute
-	}
-
-	// 6a. A burst limiter or a busy model, BEFORE the daily branch: these name
-	// the REASON, and a long "retry after" beside them is how long the reason is
-	// expected to last, not a quota. A busy model that says "Retry after 2
-	// hours" is capacity, not a daily quota -- filing it as one would ban the
-	// account for 12h with no probe, when capacity's own policy is 15 seconds
-	// and a probe. Alibaba states the class by code (Throttling.ModelBusy,
-	// Throttling.BurstRate); its prose is unreliable ("The model is busy" does
-	// not contain the marker "model busy"), which is why the codes are here.
+	// 6. A burst limiter or a busy model, BEFORE any duration: these name the
+	// REASON, and the duration beside them is how long that reason is expected
+	// to last, not a quota window. A busy model that says "Retry after 2 hours"
+	// is capacity, not a daily quota -- filing it as one would ban the account
+	// for 12h with no probe, when capacity's own policy is 15 seconds and a
+	// probe -- and one that says "Retry after 30 seconds" is still capacity, not
+	// a per-minute window. Alibaba states the class by code
+	// (Throttling.ModelBusy, Throttling.BurstRate); its prose is unreliable
+	// ("The model is busy" does not contain the marker "model busy"), which is
+	// why the codes are here.
 	if kind, ok := burstOrCapacity(text); ok {
 		return kind
+	}
+
+	// 7. A retry delay stated in seconds or minutes and under an hour: a window.
+	if hasShortRetryDelay(text) {
+		return ThrottleKindPerMinute
 	}
 
 	// 6b. A stated reset of an hour or more and under two days: "resets in 6
@@ -401,14 +414,6 @@ func classifyThrottleInfo(info ProviderErrorInfo, body []byte) ThrottleKind {
 	// states no delay, as terminal.
 	if hasSignal(text, "exceeded your current quota") {
 		return ThrottleKindBillingCap
-	}
-
-	// 8. Burst and capacity again: the check in 6a is the same marker set, run
-	// early so a stated long duration cannot turn either into a quota. This
-	// call is what gives them their verdict when the body names no duration at
-	// all, which is the common case.
-	if kind, ok := burstOrCapacity(text); ok {
-		return kind
 	}
 
 	if hasSignal(text,
@@ -510,16 +515,19 @@ func hasShortRetryDelay(text string) bool {
 	return false
 }
 
-// hasStatedNarrowWindow reports whether the body states a window narrower than a
-// day: an explicit per-minute/per-second marker, or a retry delay under an hour.
-// It keeps "your plan allows N per day. Please retry in 30 seconds" a
+// hasStatedSubHourWindow reports whether the body states a window narrower than
+// an hour: an explicit per-minute/per-second marker, or a stated span under 60
+// minutes. It keeps "your plan allows N per day. Please retry in 30 seconds" a
 // per-minute window -- the "per day" there describes the tariff's allowance,
-// while the delay says when this failure actually clears. The explicit markers
-// are checked first because they are the provider naming the window outright;
-// the delay is the fallback for bodies that only state a span.
-func hasStatedNarrowWindow(text, message string) bool {
+// while the delay says when this failure actually clears.
+//
+// "per hour" is deliberately NOT here: an hourly limit is a real quota that a
+// one-hour ban with a probe (quota_allocation) fits, where per_minute's 30
+// seconds only repeats the loop once an hour. The caller decides that case from
+// the span it has.
+func hasStatedSubHourWindow(text, message string) bool {
 	for _, haystack := range []string{message, text} {
-		if hasSignal(haystack, "per minute", "perminute", "per second", "per-second", "per hour", "hourly") {
+		if hasSignal(haystack, "per minute", "perminute", "per second", "per-second") {
 			return true
 		}
 	}
@@ -527,6 +535,26 @@ func hasStatedNarrowWindow(text, message string) bool {
 	// matcher reads "retry in 30 seconds" and "resets in 30 minutes", so a
 	// reset worded as a short wait is not mistaken for a daily one.
 	return hasShortRetryDelay(text)
+}
+
+// hasStatedHourlyWindow reports whether the body names an hourly limit, which is
+// a quota rather than a per-minute window: its own ban should last an hour.
+func hasStatedHourlyWindow(text, message string) bool {
+	for _, haystack := range []string{message, text} {
+		if hasSignal(haystack, "per hour", "hourly", "per-hour") {
+			return true
+		}
+	}
+	return false
+}
+
+// hasSpannedReset reports whether the body states a reset span in the long band.
+// Step 3 needs it apart from the value: a "per day" allowance beside a stated
+// 90-minute reset must not decide the kind, and the span that should decide it
+// is only read further down.
+func hasSpannedReset(text string) bool {
+	_, ok := spannedReset(text)
+	return ok
 }
 
 // spannedReset returns the reset span the body states, in the band a long ban

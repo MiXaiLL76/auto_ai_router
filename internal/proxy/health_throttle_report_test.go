@@ -345,6 +345,69 @@ func TestLogUpstreamErrorUsesRetryAfterForTheKind(t *testing.T) {
 	assert.Contains(t, buf.String(), `"throttle_kind":"burst"`)
 }
 
+// The attempt's history and the worker's event are two records of one 429. A
+// promotion applied to only one of them leaves exactly the 429s it exists for
+// reading "unknown" on the other side -- the admin panel would show an
+// unclassified 429 while the worker banned for a day. reportHealth is the one
+// place both are written, so this pins that they agree there.
+func TestReportHealthRecordsTheSameKindOnTheAttempt(t *testing.T) {
+	tests := []struct {
+		name       string
+		body       string
+		retryAfter int
+		want       string
+	}{
+		{
+			// The case the promotion exists for: an HTML gateway page says
+			// nothing, the header says twelve hours.
+			name:       "unreadable body promoted by the header",
+			body:       `<html><body>429 Too Many Requests</body></html>`,
+			retryAfter: 12 * 3600,
+			want:       "daily_quota",
+		},
+		{
+			name:       "short header is the short bucket",
+			body:       `<html><body>429 Too Many Requests</body></html>`,
+			retryAfter: 3600,
+			want:       "quota_allocation",
+		},
+		{
+			// A body that names its own kind keeps it: the header must not
+			// reach either record.
+			name:       "stated kind is not overridden",
+			body:       `{"code":"Throttling.BurstRate","message":"Request rate increased too quickly."}`,
+			retryAfter: 12 * 3600,
+			want:       "burst",
+		},
+		{
+			name:       "no header, unreadable body",
+			body:       `{}`,
+			retryAfter: 0,
+			want:       "unknown",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			events := &fakeAccountEvents{}
+			prx := &Proxy{events: events}
+			ctx := httputil.WithAttempts(context.Background())
+			attempt := httputil.AttemptsFrom(ctx).Begin("cred-1")
+
+			prx.reportHealth(ctx, attempt, "openai", "cred-1", "gpt-4o",
+				http.StatusTooManyRequests, tc.retryAfter, []byte(tc.body))
+
+			require.Len(t, events.reported, 1)
+			eventKind := events.reported[0].throttleKind
+			require.Equal(t, tc.want, eventKind, "the worker's event")
+
+			list := httputil.AttemptsFrom(ctx).List("cred-1", time.Now())
+			require.Len(t, list, 1)
+			assert.Equal(t, eventKind, list[0].ThrottleKind,
+				"the attempt's history must carry the same kind the worker was told")
+		})
+	}
+}
+
 // Proxy/AIR credentials are dynamic relays: their 429 is downstream capacity,
 // not a credential failure, and the router deliberately does not report it to
 // the health worker. executeProxyRequest is only reached for a proxy-like

@@ -517,6 +517,38 @@ func TestClassifyThrottle(t *testing.T) {
 			want: ThrottleKindPerMinute,
 		},
 		{
+			// "per day" beside a stated reset of an hour or more: the reset is
+			// the narrower, more specific fact and must decide the kind. Only
+			// the sub-hour reset was handled before, so 90 minutes and 2 hours
+			// still became a twelve-hour daily bucket on a tariff's allowance.
+			name: "plan allowance per day with a stated ninety-minute reset",
+			body: `{"error":{"message":"Your plan allows 10000 requests per day. Quota resets in 90 minutes."}}`,
+			want: ThrottleKindQuotaAllocation,
+		},
+		{
+			name: "plan allowance per day with a stated two-hour reset",
+			body: `{"error":{"message":"Your plan allows 10000 requests per day. Quota resets in 2 hours."}}`,
+			want: ThrottleKindQuotaAllocation,
+		},
+		{
+			// A busy model's stated wait is its expected recovery, not a quota,
+			// whatever its length: a thirty-second one is still capacity, and
+			// the sub-hour branch before it used to file it as a window.
+			name: "alibaba model busy that states a thirty-second wait",
+			body: `{"code":"Throttling.ModelBusy","message":"The model is busy. Retry after 30 seconds."}`,
+			want: ThrottleKindCapacity,
+		},
+		{
+			name: "alibaba burst rate that states a thirty-second wait",
+			body: `{"code":"Throttling.BurstRate","message":"Request rate increased too quickly. Retry after 30 seconds."}`,
+			want: ThrottleKindBurst,
+		},
+		{
+			name: "alibaba model busy that states a ninety-second wait",
+			body: `{"code":"Throttling.ModelBusy","message":"The model is busy. Retry after 90s."}`,
+			want: ThrottleKindCapacity,
+		},
+		{
 			// The billing branch runs before the long-reset branch: a monthly cap
 			// with a stated 30-day retry is terminal, not a daily quota.
 			name: "monthly cap with retry delay in days stays terminal",
@@ -590,6 +622,38 @@ func TestClassifyThrottleWithRetryAfter(t *testing.T) {
 			want:       ThrottleKindDailyQuota,
 		},
 		{
+			// An hourly limit is a quota, and per_minute's 30 seconds only
+			// repeats the loop once an hour: a stated one-hour header moves it
+			// into the short daily bucket, where the worker bans for an hour
+			// and probes.
+			name:       "hourly limit with a one-hour header",
+			body:       `{"error":{"message":"Rate limit exceeded per hour."}}`,
+			retryAfter: 3600,
+			want:       ThrottleKindQuotaAllocation,
+		},
+		{
+			name:       "hourly limit with a two-hour header",
+			body:       `{"error":{"message":"Rate limit exceeded per hour."}}`,
+			retryAfter: 7200,
+			want:       ThrottleKindQuotaAllocation,
+		},
+		{
+			// A gateway that stamps a flat twelve hours on every 429 must not
+			// turn an hourly limit into a daily quota: past the split the
+			// header is no longer the better evidence than "per hour" itself.
+			name:       "hourly limit with a daily header stays a window",
+			body:       `{"error":{"message":"Rate limit exceeded per hour."}}`,
+			retryAfter: 43200,
+			want:       ThrottleKindPerMinute,
+		},
+		{
+			// A per-minute window stated outright is never overridden.
+			name:       "per-minute limit with a one-hour header stays a window",
+			body:       `{"error":{"message":"Rate limit exceeded per minute."}}`,
+			retryAfter: 3600,
+			want:       ThrottleKindPerMinute,
+		},
+		{
 			// A generic "rate limit" body refined by a one-hour header: the
 			// short half, because an hour is worth re-asking.
 			name:       "generic body with a one-hour header",
@@ -635,25 +699,30 @@ func TestClassifyThrottleWithRetryAfter(t *testing.T) {
 	}
 }
 
-// The kind a caller records on the attempt (the history #464 adds) must be the
-// kind the worker is told. The promotion is the one place where the two could
-// drift: a detail path that called classifyThrottleInfo instead of
-// classifyThrottleInfoWithRetryAfter would record "unknown" on the attempt while
-// the event carried the promoted kind -- exactly the 429s this promotion exists
-// for reading unknown in the admin panel.
-func TestPromotionIsTheSameForKindAndDetail(t *testing.T) {
-	body := []byte(`<html><body>429 Too Many Requests</body></html>`)
-	const retryAfter = 12 * 3600
-
-	if got := ClassifyThrottleWithRetryAfter(http.StatusTooManyRequests, body, retryAfter); got != ThrottleKindDailyQuota {
+// The promotion is only applied through the exported entry point, and the
+// attempt's history (Attempts.Throttle) must be written from that same call --
+// see the proxy-side TestReportHealthRecordsTheSameKindOnTheAttempt, which is
+// the test that pins the invariant across the two records. This one pins the
+// entry point's own verdict on the body it is given.
+func TestClassifyThrottleWithRetryAfterPromotesUnreadableBody(t *testing.T) {
+	// A gateway's HTML page matches only the generic "too many requests"
+	// wording, which says nothing about the window; the header is the evidence.
+	html := []byte(`<html><body>429 Too Many Requests</body></html>`)
+	if got := ClassifyThrottleWithRetryAfter(http.StatusTooManyRequests, html, 12*3600); got != ThrottleKindDailyQuota {
 		t.Fatalf("the event's kind must be the promoted one, got %q", got)
 	}
-	// The detail path is #464's; when it lands, its kind must come from the same
-	// function. This pins the function the detail variant is meant to call, so a
-	// later change to one side fails here rather than in production.
-	info := providerErrorInfoFromBody(body)
-	if got := classifyThrottleInfoWithRetryAfter(info, body, retryAfter); got != ThrottleKindDailyQuota {
-		t.Fatalf("the attempt's kind must be the promoted one, got %q", got)
+	if got := ClassifyThrottle(http.StatusTooManyRequests, html); got != ThrottleKindPerMinute {
+		t.Fatalf("the body-only verdict is the generic window, got %q", got)
+	}
+	// A body that names nothing at all stays unknown without the header: the
+	// promotion is the caller's decision, not something the body classifier
+	// guesses.
+	empty := []byte(`{}`)
+	if got := ClassifyThrottle(http.StatusTooManyRequests, empty); got != ThrottleKindUnknown {
+		t.Fatalf("the body-only verdict must not guess, got %q", got)
+	}
+	if got := ClassifyThrottleWithRetryAfter(http.StatusTooManyRequests, empty, 12*3600); got != ThrottleKindDailyQuota {
+		t.Fatalf("an unreadable body with a stated reset is promoted, got %q", got)
 	}
 }
 
