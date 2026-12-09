@@ -81,7 +81,12 @@ func initializeVideoOrExit(cfg *config.Config, prx *proxy.Proxy, db litellmdb.Ma
 		os.Exit(1)
 	}
 
-	billing := proxy.NewVideoBilling(committer)
+	tokens, ok := db.(proxy.VideoTokenLoader)
+	if !ok {
+		logger.Error("Video requires transactional token reads")
+		os.Exit(1)
+	}
+	billing := proxy.NewVideoBilling(committer, db.GetPool(), tokens)
 	service, err := video.NewService(video.ServiceConfig{
 		Store:     store,
 		Objects:   objects,
@@ -94,7 +99,7 @@ func initializeVideoOrExit(cfg *config.Config, prx *proxy.Proxy, db litellmdb.Ma
 	}
 	handler, err := video.NewHandler(video.HandlerConfig{
 		Service:          service,
-		Resolver:         proxy.NewVideoPrincipalResolver(prx),
+		Resolver:         proxy.NewVideoPrincipalResolver(prx, store),
 		UploadSigningKey: []byte(cfg.Video.UploadSigningKey),
 	})
 	if err != nil {

@@ -73,7 +73,7 @@ func (c *RunwayClient) Submit(ctx context.Context, j *Job, promptImage string) (
 	if ratio == "" {
 		ratio = runwayRatioFromSize(j.Request.Size)
 	}
-	payload := map[string]any{"model": model, "promptText": j.Request.Prompt, "ratio": ratio, "duration": j.Request.DurationSeconds, "watermark": false}
+	payload := map[string]any{"model": model, "promptText": j.Request.Prompt, "ratio": ratio, "duration": j.Request.DurationSeconds}
 	if j.Request.Seed != nil {
 		payload["seed"] = *j.Request.Seed
 	}
