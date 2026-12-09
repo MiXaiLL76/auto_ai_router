@@ -58,7 +58,7 @@ func TestVideoPrincipalResolverUsesOrganizationPolicyPrice(t *testing.T) {
 	request := httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
 	request.Header.Set("Authorization", "Bearer video-key")
 	response := httptest.NewRecorder()
-	principal, err := NewVideoPrincipalResolver(prx).ResolvePrincipal(response, request, "runway/gen4_turbo")
+	principal, err := NewVideoPrincipalResolver(prx, nil).ResolvePrincipal(response, request, "runway/gen4_turbo")
 	require.NoError(t, err)
 	require.Equal(t, "org-1", principal.OrganizationID)
 	require.Equal(t, "video-key-hash", principal.APIKeyHash)
@@ -77,7 +77,7 @@ func TestVideoPrincipalResolverUsesOrganizationPolicyPrice(t *testing.T) {
 
 		request := httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
 		request.Header.Set("Authorization", "Bearer video-key")
-		principal, err := NewVideoPrincipalResolver(prx).ResolvePrincipal(httptest.NewRecorder(), request, "runway/gen4_turbo")
+		principal, err := NewVideoPrincipalResolver(prx, nil).ResolvePrincipal(httptest.NewRecorder(), request, "runway/gen4_turbo")
 		require.NoError(t, err)
 		require.Equal(t, "0.02", principal.RatePerSecond)
 	})
@@ -85,7 +85,7 @@ func TestVideoPrincipalResolverUsesOrganizationPolicyPrice(t *testing.T) {
 	t.Run("credential restriction blocks creation and keeps existing jobs accessible", func(t *testing.T) {
 		db.tokens["video-key"].TeamMetadata = map[string]interface{}{"allowed_cred": []string{"route-01"}}
 		t.Cleanup(func() { db.tokens["video-key"].TeamMetadata = nil })
-		resolver := NewVideoPrincipalResolver(prx)
+		resolver := NewVideoPrincipalResolver(prx, nil)
 		request := httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
 		request.Header.Set("Authorization", "Bearer video-key")
 		response := httptest.NewRecorder()
@@ -109,14 +109,27 @@ func TestVideoPrincipalResolverUsesOrganizationPolicyPrice(t *testing.T) {
 	prx.keyRateLimiter = ratelimit.New()
 	limit := int64(1)
 	db.tokens["video-key"].RPMLimit = &limit
-	for _, want := range []int{http.StatusOK, http.StatusTooManyRequests} {
+	// A repeat of an existing Idempotency-Key gets its job back and does not
+	// count against RPM; any other create does.
+	resolver := NewVideoPrincipalResolver(prx, videoKnownKeys{"org-1/known": true})
+	for _, step := range []struct {
+		idem string
+		want int
+	}{{"", http.StatusOK}, {"known", http.StatusOK}, {"new", http.StatusTooManyRequests}} {
 		request := httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
 		request.Header.Set("Authorization", "Bearer video-key")
+		request.Header.Set("Idempotency-Key", step.idem)
 		response := httptest.NewRecorder()
-		_, err = NewVideoPrincipalResolver(prx).ResolvePrincipal(response, request, "runway/gen4_turbo")
-		require.Equal(t, want, response.Code)
-		require.Equal(t, want == http.StatusOK, err == nil)
+		_, err = resolver.ResolvePrincipal(response, request, "runway/gen4_turbo")
+		require.Equal(t, step.want, response.Code, "idempotency key %q", step.idem)
+		require.Equal(t, step.want == http.StatusOK, err == nil)
 	}
+}
+
+type videoKnownKeys map[string]bool
+
+func (k videoKnownKeys) HasIdempotencyKey(_ context.Context, org, idem string) (bool, error) {
+	return k[org+"/"+idem], nil
 }
 
 func TestVideoRateLimitedAppliesRPMOnly(t *testing.T) {

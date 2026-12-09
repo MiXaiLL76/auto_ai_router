@@ -539,3 +539,22 @@ func TestCreateReturnsJobWhenActivationOrReservationRaces(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, StateCancelRequested, job.State)
 }
+
+type failingRejectStore struct{ *MemoryStore }
+
+func (failingRejectStore) RejectJob(context.Context, *Job, string, string) (*Job, error) {
+	return nil, errors.New("connection reset")
+}
+
+// A quota refusal answers 402 only once it is saved. Otherwise the job could
+// still run later, so the client gets the job and its ID instead.
+func TestCreateAnswers402OnlyAfterSavingTheRefusal(t *testing.T) {
+	principal := Principal{OrganizationID: "org-a", PriceProfileID: "r8", PriceProfileSHA256: "sha", RatePerSecond: "0.07", Currency: "USD"}
+	request := CreateRequest{Model: "runway/gen4.5", Prompt: "test", DurationSeconds: 5, AspectRatio: "16:9"}
+	repo := NewMemoryStore()
+	service, err := NewService(ServiceConfig{Store: failingRejectStore{repo}, Objects: NewMemoryObjectStore(), Billing: &testBilling{reserveErr: ErrQuota}})
+	require.NoError(t, err)
+	job, _, err := service.Create(t.Context(), principal, "reject-fails", request)
+	require.NoError(t, err)
+	require.Equal(t, StateReserving, job.State)
+}

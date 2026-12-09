@@ -40,7 +40,7 @@ func TestVideoBillingHoldsBudgetAcrossParallelJobs(t *testing.T) {
 
 	budget := 1.0 // 0.35 per job: two fit, the third does not
 	billing := NewVideoBilling(nil, pool, fixedVideoTokens{dbmodels.TokenInfo{
-		Token: "key-hash", OrganizationID: org, MaxBudget: &budget, Spend: 0.2,
+		Token: "key-hash", OrganizationID: org, DirectOrganizationID: org, MaxBudget: &budget, Spend: 0.2,
 	}})
 	store := video.NewPostgresStore(pool)
 	principal := video.Principal{
@@ -111,4 +111,14 @@ func TestVideoBillingHoldsBudgetAcrossParallelJobs(t *testing.T) {
 	}
 	require.NoError(t, teamResults[0])
 	require.ErrorIs(t, teamResults[1], video.ErrQuota)
+
+	// A key moved to another team since its job was created is refused: the
+	// job's holds and locks name the old team.
+	movedBilling := NewVideoBilling(nil, pool, fixedVideoTokens{dbmodels.TokenInfo{
+		Token: "team-key-hash", TeamID: "other-team", TeamOrganizationID: org,
+	}})
+	moved, _, err := store.CreateJob(t.Context(), teamPrincipal, uuid.NewString(), request, uuid.NewString())
+	require.NoError(t, err)
+	_, err = movedBilling.Reserve(t.Context(), moved, "")
+	require.ErrorIs(t, err, video.ErrQuota)
 }

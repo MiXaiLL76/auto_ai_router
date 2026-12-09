@@ -99,7 +99,7 @@ func initializeVideoOrExit(cfg *config.Config, prx *proxy.Proxy, db litellmdb.Ma
 	}
 	handler, err := video.NewHandler(video.HandlerConfig{
 		Service:          service,
-		Resolver:         proxy.NewVideoPrincipalResolver(prx),
+		Resolver:         proxy.NewVideoPrincipalResolver(prx, store),
 		UploadSigningKey: []byte(cfg.Video.UploadSigningKey),
 	})
 	if err != nil {

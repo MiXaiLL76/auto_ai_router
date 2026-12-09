@@ -77,11 +77,15 @@ func (s *Service) Create(ctx context.Context, p Principal, idem string, request 
 	}
 	reservation, err = s.billing.Reserve(ctx, job, job.ID+":reserve")
 	if errors.Is(err, ErrQuota) {
-		_, _ = s.store.RejectJob(ctx, job, "insufficient_quota", "usage reservation failed")
-		return nil, false, ErrQuota
+		if _, rejectErr := s.store.RejectJob(ctx, job, "insufficient_quota", "usage reservation failed"); rejectErr == nil {
+			return nil, false, ErrQuota
+		}
+		// The refusal is not saved and the worker may still hold the budget
+		// later, so the client keeps the job rather than a 402 without its ID.
+		err = ErrStateChanged
 	}
 	if errors.Is(err, ErrStateChanged) {
-		// A concurrent cancel moved the job on; report its current state.
+		// Report the job's current state: a concurrent cancel may have moved it on.
 		if current, getErr := s.store.GetJob(ctx, p.OrganizationID, job.ID); getErr == nil {
 			return current, false, nil
 		}

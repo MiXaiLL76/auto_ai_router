@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -16,12 +17,21 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/video"
 )
 
-type VideoPrincipalResolver struct {
-	proxy *Proxy
+// VideoIdempotencyKeys reports whether an organization already has a job for
+// an Idempotency-Key.
+type VideoIdempotencyKeys interface {
+	HasIdempotencyKey(ctx context.Context, org, idem string) (bool, error)
 }
 
-func NewVideoPrincipalResolver(p *Proxy) *VideoPrincipalResolver {
-	return &VideoPrincipalResolver{proxy: p}
+type VideoPrincipalResolver struct {
+	proxy *Proxy
+	keys  VideoIdempotencyKeys
+}
+
+// NewVideoPrincipalResolver builds the resolver. keys may be nil; then every
+// create counts against RPM, including a repeat of an Idempotency-Key.
+func NewVideoPrincipalResolver(p *Proxy, keys VideoIdempotencyKeys) *VideoPrincipalResolver {
+	return &VideoPrincipalResolver{proxy: p, keys: keys}
 }
 
 func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *http.Request, model string) (video.Principal, error) {
@@ -84,11 +94,22 @@ func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *ht
 		limited = tokenInfo.Clone()
 		limited.OrganizationID = policy.OrganizationID
 	}
-	if r.proxy.videoRateLimited(req.Context(), limited) {
+	if !r.isRepeat(req, policy.OrganizationID) && r.proxy.videoRateLimited(req.Context(), limited) {
 		WriteErrorRateLimit(w, "Rate limit exceeded")
 		return video.Principal{}, errors.New("video rate limit exceeded")
 	}
 	return principal, nil
+}
+
+// isRepeat reports a create whose Idempotency-Key already has a job. It
+// returns that job instead of creating one, so it does not count against RPM.
+func (r *VideoPrincipalResolver) isRepeat(req *http.Request, org string) bool {
+	idem := strings.TrimSpace(req.Header.Get("Idempotency-Key"))
+	if r.keys == nil || idem == "" {
+		return false
+	}
+	exists, err := r.keys.HasIdempotencyKey(req.Context(), org, idem)
+	return err == nil && exists
 }
 
 // videoRateLimited records one request against every RPM limit of the key and
@@ -205,7 +226,16 @@ func (b *VideoBilling) Reserve(ctx context.Context, job *video.Job, _ string) (v
 	if err != nil {
 		return video.Reservation{}, err
 	}
-	// The hold sums use the policy organization, as the request path does.
+	// Locks, holds and limits must name the job's team, user and organization.
+	// A key moved since the job was created is refused, not checked against
+	// another team's budget.
+	org := info.DirectOrganizationID
+	if org == "" {
+		org = info.TeamOrganizationID
+	}
+	if info.TeamID != p.TeamID || info.UserID != p.UserID || org != p.OrganizationID {
+		return video.Reservation{}, video.ErrQuota
+	}
 	info.OrganizationID = p.OrganizationID
 	if info.Validate("") != nil || videoBudgetExceeded(budgetLevels(info), holds, amount) {
 		return video.Reservation{}, video.ErrQuota

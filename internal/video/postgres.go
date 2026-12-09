@@ -86,6 +86,13 @@ func (s *PostgresStore) RejectJob(ctx context.Context, job *Job, code, message s
 	return s.GetJob(ctx, job.OrganizationID, job.ID)
 }
 
+// HasIdempotencyKey reports whether org already has a job created with idem.
+func (s *PostgresStore) HasIdempotencyKey(ctx context.Context, org, idem string) (bool, error) {
+	var exists bool
+	err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM air_video_jobs WHERE organization_id=$1 AND idempotency_key=$2)`, org, idem).Scan(&exists)
+	return exists, err
+}
+
 func (s *PostgresStore) getByIdempotency(ctx context.Context, org, idem string) (*Job, error) {
 	return scanJob(s.db.QueryRow(ctx, jobSelect+` WHERE organization_id=$1 AND idempotency_key=$2`, org, idem))
 }
