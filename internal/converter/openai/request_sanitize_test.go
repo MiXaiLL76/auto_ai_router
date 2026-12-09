@@ -41,6 +41,14 @@ func TestMapReasoningEffort(t *testing.T) {
 	assert.Equal(t, map[string]any{"effort": "low", "summary": "auto"}, out["reasoning"])
 
 	for _, body := range []string{
+		`{"reasoning_\u0065ffort":"minimal"}`,
+		`{"chat_template_kwargs":{"reasoning_\u0065ffort":"minimal"}}`,
+		`{"reasoning":{"\u0065ffort":"minimal"}}`,
+	} {
+		assert.JSONEq(t, strings.ReplaceAll(body, `"minimal"`, `"low"`), string(MapReasoningEffort([]byte(body), resolve)))
+	}
+
+	for _, body := range []string{
 		`{"reasoning_effort":"medium"}`,
 		`{"reasoning_effort":null}`,
 		`{"reasoning":{"effort":3}}`,

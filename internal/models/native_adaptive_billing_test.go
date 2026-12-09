@@ -80,10 +80,10 @@ func messagesStream(inputTokens, cacheRead, outputTokens, thinkingTokens, webSea
 
 // passthroughStreamUsage relays stream as the /v1/messages passthrough does and
 // extracts billing usage from its final message_delta, as the stream reader does.
-func passthroughStreamUsage(t *testing.T, stream string) *converter.TokenUsage {
+func passthroughStreamUsage(t *testing.T, stream, model string) *converter.TokenUsage {
 	t.Helper()
 	var relayed strings.Builder
-	require.NoError(t, anthropicconv.PassthroughMessagesStream(strings.NewReader(stream), &relayed, "minimax-m3.1-flash"))
+	require.NoError(t, anthropicconv.PassthroughMessagesStream(strings.NewReader(stream), &relayed, model))
 	var usage *converter.TokenUsage
 	for _, line := range strings.Split(relayed.String(), "\n") {
 		if payload, ok := strings.CutPrefix(line, "data: "); ok && strings.Contains(payload, `"message_delta"`) {
@@ -99,18 +99,24 @@ func passthroughStreamUsage(t *testing.T, stream string) *converter.TokenUsage {
 // and the relayed final message_delta of a streaming /v1/messages passthrough.
 func usagesForAllShapes(t *testing.T, inputTokens, cacheRead, outputTokens, thinkingTokens, webSearches int) map[string]*converter.TokenUsage {
 	t.Helper()
-	body := messagesBody(inputTokens, cacheRead, outputTokens, thinkingTokens, webSearches)
-	chatBody, err := anthropicconv.AnthropicToOpenAI([]byte(body), "minimax-m3.1-flash")
-	require.NoError(t, err)
-	response, err := anthropicresponses.AnthropicToResponsesResponse([]byte(body), "minimax-m3.1-flash", "", 0)
-	require.NoError(t, err)
-	responsesBody, err := json.Marshal(response)
-	require.NoError(t, err)
-	return map[string]*converter.TokenUsage{
-		"chat":            converter.ExtractTokenUsage(chatBody),
-		"responses":       converter.ExtractTokenUsage(responsesBody),
-		"messages stream": passthroughStreamUsage(t, messagesStream(inputTokens, cacheRead, outputTokens, thinkingTokens, webSearches)),
+	usages := make(map[string]*converter.TokenUsage)
+	for _, model := range []string{"MiniMax-M3.1-Flash", "MiniMax-M4"} {
+		body := strings.ReplaceAll(messagesBody(inputTokens, cacheRead, outputTokens, thinkingTokens, webSearches), "MiniMax-M3.1-Flash", model)
+		chatBody, err := anthropicconv.AnthropicToOpenAI([]byte(body), model)
+		require.NoError(t, err)
+		response, err := anthropicresponses.AnthropicToResponsesResponse([]byte(body), model, "", 0)
+		require.NoError(t, err)
+		responsesBody, err := json.Marshal(response)
+		require.NoError(t, err)
+		for shape, usage := range map[string]*converter.TokenUsage{
+			"chat":            converter.ExtractTokenUsage(chatBody),
+			"responses":       converter.ExtractTokenUsage(responsesBody),
+			"messages stream": passthroughStreamUsage(t, strings.ReplaceAll(messagesStream(inputTokens, cacheRead, outputTokens, thinkingTokens, webSearches), "MiniMax-M3.1-Flash", model), model),
+		} {
+			usages[model+"/"+shape] = usage
+		}
 	}
+	return usages
 }
 
 // 100 new + 900 cached input + 100 output (60 of them thinking) = $0.00011505: thinking

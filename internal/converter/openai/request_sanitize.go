@@ -67,7 +67,7 @@ func DropNullParams(body []byte, keys ...string) []byte {
 // chat_template_kwargs.reasoning_effort and the Responses reasoning.effort. resolve
 // returns the new value and whether it changed. Non-string values are left alone.
 func MapReasoningEffort(body []byte, resolve func(string) (string, bool)) []byte {
-	if resolve == nil || !bytes.Contains(body, []byte("effort")) {
+	if resolve == nil || (!bytes.Contains(body, []byte("effort")) && !bytes.ContainsRune(body, '\\')) {
 		return body
 	}
 	var top map[string]json.RawMessage
