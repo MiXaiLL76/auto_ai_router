@@ -170,15 +170,32 @@ const maxThrottleMessageBytes = 1024
 // message from the same parse. A non-429 has no detail: its kind is unknown
 // and both strings are empty (the caller records detail only for a 429, but
 // an empty answer is the only honest one here).
-func ClassifyThrottleDetail(statusCode int, body []byte) ThrottleDetail {
+//
+// maskMessage replaces the provider's own message with a kind-shaped stand-in.
+// It exists because this message is published to the spend event and a durable
+// ClickHouse column -- sinks broader than the admin page -- so a provider whose
+// error body may echo the caller's own credential (CometAPI, ProMan: what
+// shouldMaskUpstreamErrors exists for) must not have its text leave this
+// function either. The code is kept: it is a short machine token, not free text.
+func ClassifyThrottleDetail(statusCode int, body []byte, maskMessage bool) ThrottleDetail {
 	if statusCode != http.StatusTooManyRequests {
 		return ThrottleDetail{Kind: ThrottleKindUnknown}
 	}
 	info := providerErrorInfoFromBody(body)
+	kind := classifyThrottleInfo(info, body)
+	message := truncateThrottleMessage(info.ProviderMessage)
+	if maskMessage {
+		// The same substitution the log and the spend event already make for
+		// these providers: keep what the failure was, drop the free text.
+		message = "429 " + kind.String()
+		if kind == ThrottleKindUnknown {
+			message = ""
+		}
+	}
 	return ThrottleDetail{
-		Kind:    classifyThrottleInfo(info, body),
+		Kind:    kind,
 		Code:    lastThrottleCode(info.Codes),
-		Message: truncateThrottleMessage(info.ProviderMessage),
+		Message: message,
 	}
 }
 

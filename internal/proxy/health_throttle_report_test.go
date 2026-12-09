@@ -93,7 +93,7 @@ func TestReportHealthTagsThrottleKind(t *testing.T) {
 			events := &fakeAccountEvents{}
 			prx := &Proxy{events: events}
 
-			prx.reportHealth(context.Background(), 0, "bedrock", "cred-1", "claude", http.StatusTooManyRequests, 30, []byte(tc.body))
+			prx.reportHealth(context.Background(), 0, &config.CredentialConfig{Name: "cred-1"}, "claude", http.StatusTooManyRequests, 30, []byte(tc.body))
 
 			require.Len(t, events.reported, 1)
 			assert.Equal(t, tc.want, events.reported[0].throttleKind)
@@ -102,11 +102,49 @@ func TestReportHealthTagsThrottleKind(t *testing.T) {
 	}
 }
 
+// A provider whose error body may echo the caller's own credential back
+// (CometAPI, ProMan -- what shouldMaskUpstreamErrors exists for) must not have
+// that text published through the attempt's message: it reaches the spend event
+// and a durable ClickHouse column, sinks broader than the admin page.
+func TestReportHealthMasksTheProviderMessageForEchoingProviders(t *testing.T) {
+	const leaky = `{"error":{"message":"Rate limit exceeded for key sk-LEAKED-UPSTREAM-KEY, please retry in 30s"}}`
+
+	for _, tc := range []struct {
+		name     string
+		cred     *config.CredentialConfig
+		wantsRaw bool
+	}{
+		{"cometapi is masked", &config.CredentialConfig{Name: "comet-cred", Type: config.ProviderTypeCometAPI}, false},
+		{"pro man is masked", &config.CredentialConfig{Name: "proman-cred", Type: config.ProviderTypeProMan}, false},
+		{"a plain provider keeps its own words", &config.CredentialConfig{Name: "openai-cred", Type: config.ProviderTypeOpenAI}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := httputil.WithAttempts(context.Background())
+			attempt := httputil.AttemptsFrom(ctx).Begin(tc.cred.Name)
+			prx := &Proxy{}
+			prx.reportHealth(ctx, attempt, tc.cred, "gpt-4o",
+				http.StatusTooManyRequests, 0, []byte(leaky))
+
+			list := httputil.AttemptsFrom(ctx).List(tc.cred.Name, time.Now())
+			require.Len(t, list, 1)
+			if tc.wantsRaw {
+				assert.Contains(t, list[0].ThrottleMessage, "sk-LEAKED-UPSTREAM-KEY",
+					"a plain provider's own message is the point of the field")
+				return
+			}
+			assert.NotContains(t, list[0].ThrottleMessage, "sk-LEAKED-UPSTREAM-KEY",
+				"the credential must not reach the attempt's message")
+			assert.NotEmpty(t, list[0].ThrottleMessage, "the kind is still recorded")
+			assert.NotEmpty(t, list[0].ThrottleKind)
+		})
+	}
+}
+
 func TestReportHealthHasNoThrottleKindOutside429(t *testing.T) {
 	events := &fakeAccountEvents{}
 	prx := &Proxy{events: events}
 
-	prx.reportHealth(context.Background(), 0, "openai", "cred-1", "gpt-4o", http.StatusInternalServerError, 0,
+	prx.reportHealth(context.Background(), 0, &config.CredentialConfig{Name: "cred-1"}, "gpt-4o", http.StatusInternalServerError, 0,
 		[]byte(`{"error":{"message":"Rate limit exceeded"}}`))
 
 	require.Len(t, events.reported, 1)
@@ -214,7 +252,7 @@ func TestThrottleKindLandsOnTheAttemptThatCarriedThe429(t *testing.T) {
 	require.NoError(t, resp.Body.Close())
 
 	prx := &Proxy{}
-	prx.reportHealth(ctx, number, "bedrock", "bedrock-a", "claude", http.StatusTooManyRequests, 0,
+	prx.reportHealth(ctx, number, &config.CredentialConfig{Name: "bedrock-a"}, "claude", http.StatusTooManyRequests, 0,
 		[]byte(`{"message":"Too many tokens per day, please wait before trying again."}`))
 
 	list := attempts.List("bedrock-a", time.Now())
@@ -249,7 +287,7 @@ func TestThrottleKindLandsOnTheAttemptThatAnswered200(t *testing.T) {
 	require.NoError(t, resp.Body.Close())
 
 	prx := &Proxy{}
-	prx.reportHealth(ctx, number, "bedrock", "bedrock-a", "claude", http.StatusTooManyRequests, 0,
+	prx.reportHealth(ctx, number, &config.CredentialConfig{Name: "bedrock-a"}, "claude", http.StatusTooManyRequests, 0,
 		[]byte(`{"error":{"message":"Too many tokens per minute","code":"rate_limit_exceeded"}}`))
 
 	list := attempts.List("bedrock-a", time.Now())
@@ -276,7 +314,7 @@ func TestReportHealthRecordsThrottleKindMetricWithPublisherOff(t *testing.T) {
 
 	prx := &Proxy{} // no events, no logger: the metric must still be recorded
 
-	prx.reportHealth(context.Background(), 0, "bedrock", "cred-metric", "claude", http.StatusTooManyRequests, 30,
+	prx.reportHealth(context.Background(), 0, &config.CredentialConfig{Name: "cred-metric"}, "claude", http.StatusTooManyRequests, 30,
 		[]byte(`{"message":"Too many tokens per day, please wait before trying again."}`))
 
 	got := testutil.ToFloat64(monitoring.ThrottleKindTotal.WithLabelValues("daily_quota", "cred-metric", "claude"))
@@ -284,7 +322,7 @@ func TestReportHealthRecordsThrottleKindMetricWithPublisherOff(t *testing.T) {
 
 	// A non-429 must not count: on a fresh series the value stays 0 even
 	// though the body would classify as daily_quota if it were a 429.
-	prx.reportHealth(context.Background(), 0, "openai", "cred-other", "gpt-4o", http.StatusInternalServerError, 0,
+	prx.reportHealth(context.Background(), 0, &config.CredentialConfig{Name: "cred-other"}, "gpt-4o", http.StatusInternalServerError, 0,
 		[]byte(`{"message":"Too many tokens per day"}`))
 	assert.Equal(t, 0.0, testutil.ToFloat64(monitoring.ThrottleKindTotal.WithLabelValues("daily_quota", "cred-other", "gpt-4o")),
 		"a non-429 is not a throttle and must not be counted")
