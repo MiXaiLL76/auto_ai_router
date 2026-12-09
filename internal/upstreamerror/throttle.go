@@ -137,9 +137,13 @@ func (k ThrottleKind) String() string { return string(k) }
 //     3600s"): long enough not to be a window, short enough to be a daily reset.
 //     It runs after the billing branch so a terminal cap keeps its own kind, and
 //     after the window above so a stated seconds window is never read as a day.
-//  7. The ambiguous quota wording, after the delay: OpenAI's out-of-credits
-//     body says "exceeded your current quota", but so does Gemini's per-minute
-//     quota; checking it after the delay keeps the Gemini shape a window.
+//  7. The ambiguous quota wording, after the delay, and only with a billing
+//     marker beside it: OpenAI's out-of-credits body says "exceeded your
+//     current quota", but so does Gemini's ordinary rate limit. The sentence
+//     alone is no information -- production filed 11 554 Gemini rate-limit
+//     429s as billing_cap on it -- so it decides billing only when the body
+//     also carries insufficient_quota, a spending cap, out of credits or a
+//     credit balance.
 //  8. A burst limiter: Alibaba states it with a code and a message that never
 //     says "rate limit" ("scale requests more smoothly"), so the generic
 //     branch below would file it as a per-minute window.
@@ -538,10 +542,23 @@ func classifyThrottleInfo(info ProviderErrorInfo, body []byte) ThrottleKind {
 	}
 
 	// 7. The ambiguous quota wording, after the delay: OpenAI's out-of-credits
-	// body says it, but so does Gemini's per-minute quota. Checking it here
-	// keeps the Gemini shape a window and still files the OpenAI body, which
-	// states no delay, as terminal.
-	if hasSignal(text, "exceeded your current quota") {
+	// body says it, but so does Gemini's per-minute quota.
+	//
+	// "exceeded your current quota" alone is NOT billing: production carried a
+	// Gemini credential whose ordinary rate-limit 429s said exactly this and
+	// nothing else -- 11 554 of them in two hours, every one of them a retry the
+	// router then served on another credential. Filing those as billing_cap is
+	// the most expensive misread in the vocabulary: the worker's rule for it is
+	// a day-long ban with no probe, so one false hit takes a working credential
+	// out of rotation for a day.
+	//
+	// So the sentence decides only when the body also carries an unambiguous
+	// billing marker -- OpenAI's "insufficient_quota" code, the words step 5
+	// catches (a spending cap, out of credits, an empty balance), or a stated
+	// billing limit. Without one it falls through to the generic rate-limit
+	// branch below, which is the honest reading of a body that says "quota"
+	// and nothing about paying.
+	if hasSignal(text, "exceeded your current quota") && hasBillingConfirmation(text) {
 		return ThrottleKindBillingCap
 	}
 
@@ -642,6 +659,28 @@ func hasShortRetryDelay(text string) bool {
 		}
 	}
 	return false
+}
+
+// hasBillingConfirmation reports whether the body carries evidence beyond the
+// ambiguous "exceeded your current quota" sentence that the account cannot pay.
+// The sentence alone is shared by OpenAI (out of credits) and Gemini (an
+// ordinary per-minute quota), so it decides billing only with one of these
+// markers beside it.
+func hasBillingConfirmation(text string) bool {
+	// "billing" is deliberately NOT a marker: it is a word the ambiguous
+	// sentence itself carries ("...please check your plan and billing
+	// details"), so matching it would confirm the very sentence it is meant to
+	// confirm. Production had exactly that -- a Gemini credential whose
+	// ordinary rate-limit 429s said only that sentence and were filed as
+	// billing_cap.
+	return hasSignal(text,
+		"insufficient_quota", // OpenAI's code for out-of-credits
+		"spending cap",       // a cap a person set, in the words step 5 takes
+		"billing hard limit",
+		"out of credits",
+		"credit balance",
+		"payment required",
+	)
 }
 
 // hasStatedSubHourWindow reports whether the body states a window narrower than
