@@ -1707,7 +1707,9 @@ func TestHandleSimulatedNonStream_SuccessfulRetryLogsSuccess(t *testing.T) {
 	prx := NewTestProxyBuilder().WithCredentials(
 		config.CredentialConfig{Name: "primary", Type: config.ProviderTypeOpenAI, BaseURL: "http://primary.invalid", APIKey: "primary-key", RPM: 100, TPM: 100000},
 		config.CredentialConfig{Name: "secondary", Type: config.ProviderTypeOpenAI, BaseURL: secondary.URL, APIKey: "secondary-key", Priority: 1, RPM: 100, TPM: 100000},
-	).WithMaxProviderRetries(2).Build()
+	).WithMaxProviderRetries(2).WithDrainUpstreamOnAbort(true).Build()
+	transport := &contextRecordingTransport{RoundTripper: prx.client.Transport}
+	prx.client.Transport = transport
 
 	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{}`))
 	req.Header.Set("Authorization", "Bearer master-key")
@@ -1718,10 +1720,15 @@ func TestHandleSimulatedNonStream_SuccessfulRetryLogsSuccess(t *testing.T) {
 	sse := openAIChatSSE(
 		`{"id":"chatcmpl-1","object":"chat.completion.chunk","model":"gpt-4o","choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":null}]}`,
 	)
+	primaryCtx, cancelPrimary := context.WithCancel(req.Context())
+	defer cancelPrimary()
 	resp := &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-		Body:       io.NopCloser(&errReader{data: []byte(sse), err: io.ErrUnexpectedEOF}),
+		Body: &cancelOnCloseBody{
+			ReadCloser: io.NopCloser(&errReader{data: []byte(sse), err: io.ErrUnexpectedEOF}),
+			cancel:     cancelPrimary,
+		},
 	}
 	logCtx := &RequestLogContext{StartTime: time.Now(), RequestID: "test-req-retry-logs-success", Request: req}
 	cred := &config.CredentialConfig{Name: "primary", Type: config.ProviderTypeOpenAI, BaseURL: "http://primary.invalid"}
@@ -1734,6 +1741,9 @@ func TestHandleSimulatedNonStream_SuccessfulRetryLogsSuccess(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Equal(t, int32(1), secondaryHits.Load())
+	assert.ErrorIs(t, primaryCtx.Err(), context.Canceled)
+	require.NotNil(t, transport.upstreamCtx)
+	assert.ErrorIs(t, transport.upstreamCtx.Err(), context.Canceled)
 
 	assert.Equal(t, "success", logCtx.Status, "the dead primary attempt must not leak 'failure' into a successfully retried request")
 	assert.NotEqual(t, "stream_error", logCtx.StreamOutcome)

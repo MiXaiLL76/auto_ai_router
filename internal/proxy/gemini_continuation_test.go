@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	// The native Vertex Responses converter, registered as cmd/server registers it:
@@ -127,6 +128,7 @@ func TestProxyRequest_GeminiLongDecodeContinuesNonStreamed(t *testing.T) {
 		_, _ = w.Write([]byte(argonSecondSegment))
 	})
 	prx, dbStub := upstream.proxy()
+	prx.drainUpstreamOnAbort = true
 
 	w := postJSON(prx, "/v1/chat/completions", argonChatBody)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
@@ -200,11 +202,16 @@ func TestProxyRequest_GeminiLongDecodeContinuesStreamed(t *testing.T) {
 				`{"candidates":[{"content":{"role":"model","parts":[{"text":" plan","thought":true}]},"finishReason":"CONTINUATION","continuationToken":"dG9rLTE=","groundingMetadata":{"webSearchQueries":["argon"]}}],"usageMetadata":{"promptTokenCount":1000,"thoughtsTokenCount":32768,"totalTokenCount":33768}}`)))
 			return
 		}
+		// Send the follow-up headers before its data. The previous body is
+		// closed after the headers arrive, while this body is still in flight.
+		w.(http.Flusher).Flush()
+		time.Sleep(100 * time.Millisecond)
 		_, _ = w.Write([]byte(sseFrames(
 			`{"candidates":[{"content":{"role":"model","parts":[{"text":"The answer"}]}}],"usageMetadata":{"promptTokenCount":33768,"cachedContentTokenCount":33000,"candidatesTokenCount":200}}`,
 			`{"candidates":[{"content":{"role":"model","parts":[{"text":" is 42."}]},"finishReason":"STOP","groundingMetadata":{"webSearchQueries":["argon"]}}],"usageMetadata":{"promptTokenCount":33768,"cachedContentTokenCount":33000,"candidatesTokenCount":500,"totalTokenCount":34268}}`)))
 	})
 	prx, dbStub := upstream.proxy()
+	prx.drainUpstreamOnAbort = true
 
 	w := postJSON(prx, "/v1/chat/completions", strings.Replace(argonChatBody, `"model"`, `"stream": true, "model"`, 1))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())

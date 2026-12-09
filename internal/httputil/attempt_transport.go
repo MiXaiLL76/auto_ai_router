@@ -70,7 +70,7 @@ func (t *attemptTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 			if current.reason != "" {
 				attrs = append(attrs, attribute.String("aar.attempt.reason", current.reason))
 			}
-			if tier, _ := ctx.Value(serviceTierKey{}).(string); tier != "" {
+			if tier := ServiceTierFromContext(ctx); tier != "" {
 				attrs = append(attrs, attribute.String("aar.request.service_tier", tier))
 			}
 		}
