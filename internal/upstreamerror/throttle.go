@@ -111,12 +111,15 @@ func (k ThrottleKind) String() string { return string(k) }
 //     daily_quota, and the worker then waited for a reset the allocation does
 //     not have. The Gemini PerDay body carries no allocation marker, so it
 //     still lands on the daily branch below.
-//  3. A daily window: the phrase "per day"/"daily quota"/"daily token" (or the
-//     PerDay quota id a Vertex body carries), never the bare word "daily" -- a
-//     URL path such as ".../daily" is not a reset window. This runs BEFORE the
-//     retry delay: a free-tier daily 429 can state "retry in 34s" beside a
-//     PerDay quota id, and a 30-second ban on a quota that resets in a day is
-//     the exact failure this classifier exists to prevent.
+//  3. A daily window: "daily quota"/"daily limit"/"daily token"/"too many
+//     tokens per day", a reset stated as a moment of the day or in hours/days
+//     ("resets at midnight UTC", "resets in 6 hours", "available again
+//     tomorrow"), or the PerDay quota id a Vertex body carries -- never the bare
+//     word "daily" (a URL path such as ".../daily" is not a reset window). The
+//     weaker "per day" is honored only when nothing narrower is stated.
+//     This runs BEFORE the retry delay: a free-tier daily 429 can state "retry
+//     in 34s" beside a PerDay quota id, and a 30-second ban on a quota that
+//     resets in a day is the exact failure this classifier exists to prevent.
 //  4. An account/project token quota that is not day-scoped: IBM watsonx's
 //     "token_quota_reached". It runs after the day branch so a body that says
 //     "daily token quota" keeps its reset window instead of taking the shorter
@@ -127,21 +130,90 @@ func (k ThrottleKind) String() string { return string(k) }
 //     quota" wording is deliberately NOT here -- Gemini uses the same sentence
 //     for its per-minute quota, and its RetryInfo is what makes that a window.
 //  6. A retry delay stated in seconds or minutes, under an hour: a window.
-//     "retry in 30 days" or "12h" states the opposite and falls through.
+//     "retry in 30 days" or "12h" states the opposite and falls through. Its
+//     sibling, checked right after it, is a stated reset of an hour or more and
+//     under two days ("resets in 6 hours", "available in 24h", "retry after
+//     3600s"): long enough not to be a window, short enough to be a daily reset.
+//     It runs after the billing branch so a terminal cap keeps its own kind, and
+//     after the window above so a stated seconds window is never read as a day.
 //  7. The ambiguous quota wording, after the delay: OpenAI's out-of-credits
 //     body says "exceeded your current quota", but so does Gemini's per-minute
 //     quota; checking it after the delay keeps the Gemini shape a window.
 //  8. A burst limiter: Alibaba states it with a code and a message that never
 //     says "rate limit" ("scale requests more smoothly"), so the generic
 //     branch below would file it as a per-minute window.
-//  9. Capacity, then the generic "rate limit" wording.
+//  9. Capacity (by code first: Throttling.ModelBusy), then the generic
+//     "rate limit" wording.
+//
+// A body with no recognizable marker is unknown -- the fail-safe value, which
+// the worker reads as "no information" and bans for its ordinary 429 cooldown.
+// Callers that have the provider's Retry-After header may promote such a body
+// with ClassifyThrottleWithRetryAfter rather than guess here.
 func ClassifyThrottle(statusCode int, body []byte) ThrottleKind {
 	if statusCode != http.StatusTooManyRequests {
 		return ThrottleKindUnknown
 	}
 	// Parse the body once: both haystacks are views of the same reading, and
 	// re-parsing it for each was measurable on the hot path.
+	return classifyThrottleInfo(providerErrorInfoFromBody(body), body)
+}
+
+// ClassifyThrottleWithRetryAfter is ClassifyThrottle with the provider's
+// Retry-After header as a second signal. The header is the provider stating
+// when it will accept work again, and it is the one signal a 429 usually
+// carries even when the body is an HTML gateway page or a JSON the vocabulary
+// does not cover.
+//
+// The header refines two weak readings, and never a strong one:
+//
+//   - unknown: the body named nothing. A stated 12h reset becomes daily_quota,
+//     a stated 30s becomes per_minute; past the daily ceiling it stays unknown,
+//     where the worker's fail-safe policy applies rather than a guessed
+//     duration.
+//   - a GENERIC per_minute: the body matched only the catch-all "rate limit" /
+//     "too many requests" wording (an HTML gateway page does), which says
+//     nothing about the window. A header that states an hour or more is then
+//     the better evidence and makes it daily_quota -- otherwise a 12-hour reset
+//     announced through the header would be banned for half a minute forever.
+//
+// Everything else keeps the body's own verdict: a body that names a window, a
+// kind, or a terminal state is the provider's own words, and they beat a header
+// it may set mechanically (a gateway answering "rate limit exceeded" with a flat
+// 60s). "Per minute" stated outright therefore stays per_minute even beside a
+// long header -- the body is more specific than the header.
+func ClassifyThrottleWithRetryAfter(statusCode int, body []byte, retryAfterSeconds int64) ThrottleKind {
+	if statusCode != http.StatusTooManyRequests {
+		return ThrottleKindUnknown
+	}
 	info := providerErrorInfoFromBody(body)
+	kind := classifyThrottleInfo(info, body)
+	switch kind {
+	case ThrottleKindUnknown:
+		// falls through to the promotion below
+	case ThrottleKindPerMinute:
+		if hasStatedNarrowWindow(throttleText(info, body), throttleMessageText(info)) {
+			return kind
+		}
+		if retryAfterSeconds < shortRetryDelayMaxSeconds || retryAfterSeconds > longResetSpanMaxSeconds {
+			return kind
+		}
+		return ThrottleKindDailyQuota
+	default:
+		return kind
+	}
+	switch {
+	case retryAfterSeconds >= shortRetryDelayMaxSeconds && retryAfterSeconds <= longResetSpanMaxSeconds:
+		return ThrottleKindDailyQuota
+	case retryAfterSeconds > 0 && retryAfterSeconds < shortRetryDelayMaxSeconds:
+		return ThrottleKindPerMinute
+	}
+	return kind
+}
+
+// classifyThrottleInfo is the classifier proper: the exported entry points
+// differ only in the promotion they add beside the kind, and both parse the
+// body once and hand the result here.
+func classifyThrottleInfo(info ProviderErrorInfo, body []byte) ThrottleKind {
 	text := throttleText(info, body)
 	if text == "" {
 		return ThrottleKindUnknown
@@ -177,8 +249,36 @@ func ClassifyThrottle(statusCode int, body []byte) ThrottleKind {
 	// the retry delay on purpose: see the comment above. "daily token" is here
 	// so "daily token quota reached" lands on the day branch, not on the
 	// account-quota branch below.
-	if hasSignal(message, "too many tokens per day", "per day", "perday", "daily quota", "daily limit", "daily token") ||
-		hasSignal(text, "perday", "too many tokens per day", "daily token") {
+	//
+	// "per day" is the weakest of these markers: "your plan allows 10000
+	// requests per day. Please retry in 30 seconds" describes the tariff, not
+	// the reset, and filing it as daily_quota bans an ordinary window for
+	// hours. It is honored only when the body states no narrower window; the
+	// explicit markers (daily quota/limit/token, "too many tokens per day") are
+	// the provider naming a day outright and always win.
+	if hasSignal(message, "too many tokens per day", "perday", "daily quota", "daily limit", "daily token") ||
+		hasSignal(text, "perday", "too many tokens per day", "daily token") ||
+		(hasSignal(message, "per day") && !hasStatedNarrowWindow(text, message)) {
+		return ThrottleKindDailyQuota
+	}
+
+	// 3a. A reset stated as a moment of the day rather than with the word
+	// "daily": "Quota resets at midnight UTC", "reset at 00:00", "available
+	// again tomorrow". These are the wordings a provider uses when it does not
+	// call its own quota "daily"; without this they fell through to unknown,
+	// which the worker treats as "no information" and bans for its ordinary 429
+	// cooldown -- the exact 30-second loop step 3 exists to prevent. A stated
+	// moment is unambiguous (a per-minute window is never "at midnight"), so it
+	// needs no delay check beside it.
+	if hasSignal(message,
+		"resets at midnight",
+		"reset at midnight",
+		"resets at 00:00",
+		"reset at 00:00",
+		"resets tomorrow",
+		"reset tomorrow",
+		"available again tomorrow",
+		"available again next day") {
 		return ThrottleKindDailyQuota
 	}
 
@@ -214,6 +314,15 @@ func ClassifyThrottle(statusCode int, body []byte) ThrottleKind {
 		return ThrottleKindPerMinute
 	}
 
+	// 6a. A stated reset of hours or days: "resets in 6 hours", "available in
+	// 24h", "retry after 3600s". Long enough not to be a window, short enough
+	// to be a daily reset. Runs AFTER the billing branch so "Monthly spending
+	// cap ... retry in 30 days" stays terminal, and after the short-delay
+	// branch so a stated seconds window is never read as a day.
+	if hasLongResetSpan(text) {
+		return ThrottleKindDailyQuota
+	}
+
 	// 7. The ambiguous quota wording, after the delay: OpenAI's out-of-credits
 	// body says it, but so does Gemini's per-minute quota. Checking it here
 	// keeps the Gemini shape a window and still files the OpenAI body, which
@@ -234,9 +343,19 @@ func ClassifyThrottle(statusCode int, body []byte) ThrottleKind {
 		return ThrottleKindBurst
 	}
 
+	// Capacity. The provider's own code is the stronger evidence: Alibaba's
+	// Throttling.ModelBusy names a busy model with a dot, and its message reads
+	// "The model is busy" -- which does not contain the marker "model busy".
+	// Matching only the prose let the generic "throttl" branch below (which
+	// matches the code itself) file the same answer as a per-minute window.
 	if hasSignal(text,
+		"throttling.modelbusy",
+		"throttling.modelbusyexception",
+		"engine_overloaded",
+		"engineoverloaded",
 		"overloaded",
 		"model busy",
+		"model is busy",
 		"at capacity",
 		"too many concurrent",
 		"server is busy") {
@@ -272,8 +391,21 @@ func ClassifyThrottle(statusCode int, body []byte) ThrottleKind {
 // "exampleRetryDelay" is not read as the provider's instruction.
 var shortRetryDelayRe = regexp.MustCompile(`(?i)(?:retry in |retry after |\bwait |(?:^|[^a-z])retrydelay"?\s*:?\s*"?)((?:\d+(?:\.\d+)?\s*(?:seconds?|secs?|minutes?|mins?|s|m)\s*)+)`)
 
-// retryDelayComponentRe splits one captured duration into its parts.
-var retryDelayComponentRe = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*(seconds?|secs?|minutes?|mins?|s|m)`)
+// spanUnitRe splits one captured span into its parts. It covers both the short
+// units and the long ones (hours, days), so every matcher shares one summer.
+var spanUnitRe = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|s|m|h|d)`)
+
+// longResetSpanRe finds a span the provider stated for coming back when it is
+// worded as a reset ("resets in", "available again in") or in a unit longer than
+// minutes ("6 hours", "24h"). The seconds/minutes forms are matched too,
+// because the same day-level span is often written that way ("retry after
+// 3600s"): hasLongResetSpan then keeps only values at or above an hour, so a
+// 30-second window never lands there.
+//
+// It reuses the short matcher's prefixes ("retry in", "wait", "retrydelay") so a
+// body that says "retry after 7200s" is read as the reset it names, not dropped
+// for lacking the word "resets".
+var longResetSpanRe = regexp.MustCompile(`(?i)(?:retry in |retry after |\bwait |(?:^|[^a-z])retrydelay"?\s*:?\s*"?|resets? in |reset in |available again in |available in )((?:\d+(?:\.\d+)?\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|s|m|h|d)\s*)+)`)
 
 // shortRetryDelayMaxSeconds is the longest retry delay that still reads as a
 // per-minute window. An hour is the ceiling: a provider that says "retry in
@@ -281,34 +413,100 @@ var retryDelayComponentRe = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*(seconds?|
 // keeps retrying.
 const shortRetryDelayMaxSeconds = 3600
 
+// longResetSpanMaxSeconds is the longest stated span that still reads as a
+// daily reset. Two days leaves room for a body that rounds "24 hours" up or
+// counts a timezone shift; a weekly or monthly window (168h and beyond) is not
+// a daily quota, and guessing one would hand the worker a duration the provider
+// never stated.
+const longResetSpanMaxSeconds = 48 * 3600
+
 func hasShortRetryDelay(text string) bool {
-	for _, match := range shortRetryDelayRe.FindAllStringSubmatchIndex(text, 4) {
-		start, end := match[2], match[3]
-		duration := text[start:end]
-		total := 0.0
-		for _, part := range retryDelayComponentRe.FindAllStringSubmatchIndex(duration, -1) {
-			// Reject a unit that is really the start of a longer word
-			// ("1month" matches "1m", but the next letter says it is not a
-			// minute). A digit or the end of the text is a valid compound.
-			if at := start + part[1]; at < len(text) {
-				if c := text[at]; c >= 'a' && c <= 'z' {
-					continue
-				}
-			}
-			value, err := strconv.ParseFloat(duration[part[2]:part[3]], 64)
-			if err != nil {
-				continue
-			}
-			if strings.HasPrefix(strings.ToLower(duration[part[4]:part[5]]), "m") {
-				value *= 60
-			}
-			total += value
-		}
+	for _, total := range statedSpanSeconds(text, shortRetryDelayRe) {
 		if total > 0 && total < shortRetryDelayMaxSeconds {
 			return true
 		}
 	}
 	return false
+}
+
+// hasStatedNarrowWindow reports whether the body states a window narrower than a
+// day: an explicit per-minute/per-second marker, or a retry delay under an hour.
+// It keeps "your plan allows N per day. Please retry in 30 seconds" a
+// per-minute window -- the "per day" there describes the tariff's allowance,
+// while the delay says when this failure actually clears. The explicit markers
+// are checked first because they are the provider naming the window outright;
+// the delay is the fallback for bodies that only state a span.
+func hasStatedNarrowWindow(text, message string) bool {
+	for _, haystack := range []string{message, text} {
+		if hasSignal(haystack, "per minute", "perminute", "per second", "per-second") {
+			return true
+		}
+	}
+	return hasShortRetryDelay(text)
+}
+
+// hasLongResetSpan reports whether the text states a reset span of an hour or
+// more and under two days: "resets in 6 hours", "available in 24h", "retry
+// after 3600s". Below an hour the span is a window (hasShortRetryDelay's job);
+// beyond two days it is not the daily quota this classifier knows how to ban.
+//
+// A provider that writes its reset as hours, days or "tomorrow" does not
+// necessarily call its quota "daily", and those bodies used to fall through to
+// unknown -- which carries the worker's ordinary 429 policy: a 30-second ban on
+// a quota that only clears at midnight. The span is the provider's own statement
+// of when it comes back, so it is the honest thing to read.
+func hasLongResetSpan(text string) bool {
+	for _, total := range statedSpanSeconds(text, longResetSpanRe) {
+		if total >= shortRetryDelayMaxSeconds && total <= longResetSpanMaxSeconds {
+			return true
+		}
+	}
+	return false
+}
+
+// statedSpanSeconds returns every span the text states after a retry/reset
+// wording, in seconds. The caller passes the matcher whose wording it means to
+// read (the short one for "retry in 30s", the long one for "resets in 6 hours")
+// and picks the band of durations it cares about.
+func statedSpanSeconds(text string, re *regexp.Regexp) []float64 {
+	out := make([]float64, 0, 4)
+	for _, match := range re.FindAllStringSubmatchIndex(text, 4) {
+		if total, ok := sumSpanComponents(text, match[2], match[3]); ok {
+			out = append(out, total)
+		}
+	}
+	return out
+}
+
+// sumSpanComponents sums one captured duration ("1m30s", "1 hour 30 minutes",
+// "6 hours") to seconds. start is the capture's offset in text, needed for the
+// trailing-letter check that rejects a unit which is really the start of a
+// longer word ("1month" matches "1m", but the next letter says it is not a
+// minute).
+func sumSpanComponents(text string, start, end int) (float64, bool) {
+	duration := text[start:end]
+	total := 0.0
+	for _, part := range spanUnitRe.FindAllStringSubmatchIndex(duration, -1) {
+		if at := start + part[1]; at < len(text) {
+			if c := text[at]; c >= 'a' && c <= 'z' {
+				continue
+			}
+		}
+		value, err := strconv.ParseFloat(duration[part[2]:part[3]], 64)
+		if err != nil {
+			continue
+		}
+		switch unit := strings.ToLower(duration[part[4]:part[5]]); {
+		case strings.HasPrefix(unit, "d"):
+			value *= 24 * 3600
+		case strings.HasPrefix(unit, "h"):
+			value *= 3600
+		case strings.HasPrefix(unit, "m"):
+			value *= 60
+		}
+		total += value
+	}
+	return total, total > 0
 }
 
 // throttleText is the lowercased haystack the markers above are matched

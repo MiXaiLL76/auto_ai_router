@@ -42,6 +42,8 @@ The `reason` of `auto_ai_router_spend_dropped_total` is `queue_full_timeout` whe
 
 `auto_ai_router_throttle_kind_total` labels each provider 429 with the subtype AIR's classifier read from the response body: `burst`, `per_minute`, `quota_allocation`, `daily_quota`, `billing_cap`, `capacity`, or `unknown` when the body carries no recognised marker. It counts the same kind that is sent to the health worker in the account event, so an operator can see which kinds are driving a 429 storm. The kind is also added as `throttle_kind` to the `ERROR` line of a failed upstream request (`"Upstream request completed with error status"`), which is the level production keeps — a per-429 `INFO` line would be filtered out at the default `logging_level: error`.
 
+A body the vocabulary does not cover is promoted with the provider's `Retry-After` header, and the health worker receives the promoted kind: a body that names no kind with a stated reset of an hour or more (up to two days) becomes `daily_quota`, a stated window under an hour becomes `per_minute`, and a body that only matched the generic "rate limit" wording becomes `daily_quota` when the header states an hour or more. A body that names a kind or an explicit window keeps its own verdict — the header never overrides it.
+
 ```promql
 sum by (kind) (rate(auto_ai_router_throttle_kind_total[5m]))
 ```

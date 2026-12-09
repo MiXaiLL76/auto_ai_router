@@ -82,9 +82,13 @@ func TestReportHealthTagsThrottleKind(t *testing.T) {
 			want: "per_minute",
 		},
 		{
-			name: "unreadable body",
+			// The body says nothing; the 30-second Retry-After the call passes
+			// is the provider's own statement of the window, so the kind is no
+			// longer "unknown" -- the worker would otherwise ban a stated
+			// window for its ordinary cooldown instead of the stated one.
+			name: "unreadable body with a window header",
 			body: ``,
-			want: "unknown",
+			want: "per_minute",
 		},
 	}
 
@@ -314,6 +318,31 @@ func TestLogUpstreamErrorCarriesThrottleKind(t *testing.T) {
 		http.StatusBadGateway, &config.CredentialConfig{Name: "qwen-cred", Type: config.ProviderTypeOpenAI},
 		"qwen-max", []byte(`{"error":{"message":"Bad gateway"}}`))
 	assert.NotContains(t, buf.String(), "throttle_kind")
+}
+
+// The ERROR line must name the same kind the worker receives. A body only an
+// HTML gateway page explains carries no marker, but the provider's Retry-After
+// states when it comes back; the line said "unknown" while the event said
+// "daily_quota", and two records of one request disagreeing is what makes a 429
+// storm hard to read.
+func TestLogUpstreamErrorUsesRetryAfterForTheKind(t *testing.T) {
+	var buf bytes.Buffer
+	prx := &Proxy{logger: slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelError}))}
+
+	prx.logUpstreamErrorWithRetryAfter(context.Background(), "Upstream request completed with error status",
+		http.StatusTooManyRequests, &config.CredentialConfig{Name: "gw-cred", Type: config.ProviderTypeOpenAI},
+		"gpt-4o", []byte(`<html><body>429 Too Many Requests</body></html>`), 12*3600)
+
+	out := buf.String()
+	assert.Contains(t, out, `"throttle_kind":"daily_quota"`,
+		"a stated 12h reset must reach the ERROR line, not stay unknown")
+
+	// A body that names its own kind keeps it, header or not.
+	buf.Reset()
+	prx.logUpstreamErrorWithRetryAfter(context.Background(), "Upstream request completed with error status",
+		http.StatusTooManyRequests, &config.CredentialConfig{Name: "qwen-cred", Type: config.ProviderTypeOpenAI},
+		"qwen-max", []byte(`{"code":"Throttling.BurstRate","message":"Request rate increased too quickly."}`), 12*3600)
+	assert.Contains(t, buf.String(), `"throttle_kind":"burst"`)
 }
 
 // Proxy/AIR credentials are dynamic relays: their 429 is downstream capacity,

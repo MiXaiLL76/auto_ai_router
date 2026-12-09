@@ -3099,7 +3099,8 @@ dispatch:
 					body = nil
 				}
 				masked := maskedUpstreamErrorBody(proxyResp.StatusCode, logCtx.RequestID, body)
-				p.logUpstreamError(r.Context(), "Proxy request completed with error status (streaming)", proxyResp.StatusCode, cred, modelID, body,
+				p.logUpstreamErrorWithRetryAfter(r.Context(), "Proxy request completed with error status (streaming)", proxyResp.StatusCode, cred, modelID, body,
+					httputil.RetryAfterSeconds(proxyResp.Headers.Get("Retry-After")),
 					"url", security.RedactURLForLog(cred.BaseURL),
 					"request_id", logCtx.RequestID)
 				w.Header().Set("Content-Type", "application/json")
@@ -3309,7 +3310,8 @@ dispatch:
 				// Final error returned to the client — single unified ERROR record.
 				// For streaming responses the body was forwarded to the client and is
 				// not available here (response_body is omitted).
-				p.logUpstreamError(r.Context(), "Proxy request completed with error status", proxyResp.StatusCode, cred, modelID, proxyResp.Body,
+				p.logUpstreamErrorWithRetryAfter(r.Context(), "Proxy request completed with error status", proxyResp.StatusCode, cred, modelID, proxyResp.Body,
+					httputil.RetryAfterSeconds(proxyResp.Headers.Get("Retry-After")),
 					"url", cred.BaseURL,
 					"streaming", proxyResp.IsStreaming,
 					"actual_credential", logCtx.ActualCredentialName,
@@ -4218,7 +4220,8 @@ func (p *Proxy) writeDirectStreamingResponse(
 	if resp.StatusCode >= 400 {
 		// Error status on a streaming response — the body is forwarded to the
 		// client as a stream and is not available here for logging.
-		p.logUpstreamError(r.Context(), "Upstream returned error status on streaming response", resp.StatusCode, cred, modelID, nil,
+		p.logUpstreamErrorWithRetryAfter(r.Context(), "Upstream returned error status on streaming response", resp.StatusCode, cred, modelID, nil,
+			httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")),
 			"url", security.RedactURLForLog(targetURL),
 			"request_id", logCtx.RequestID)
 		body := maskedUpstreamErrorBody(resp.StatusCode, logCtx.RequestID)
@@ -4905,7 +4908,8 @@ func (p *Proxy) prepareDirectBufferedResponse(
 		logCtx.ClientResponseBody = extractErrorBodyRaw(clientBody)
 		// Final error returned to the client — single unified ERROR record
 		// with everything needed for debugging.
-		p.logUpstreamError(r.Context(), "Upstream request completed with error status", resp.StatusCode, cred, modelID, rawErrorBody,
+		p.logUpstreamErrorWithRetryAfter(r.Context(), "Upstream request completed with error status", resp.StatusCode, cred, modelID, rawErrorBody,
+			httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")),
 			"url", security.RedactURLForLog(targetURL),
 			"request_id", logCtx.RequestID)
 		p.billKeptEmbedFanOutReplies(r.Context(), logCtx, embedFanOutReplies)
@@ -5309,7 +5313,14 @@ func (p *Proxy) reportHealth(ctx context.Context, attempt int, provider, credent
 	// told to read as 400) is not counted here -- only the raw 429 is.
 	throttleKind := ""
 	if statusCode == http.StatusTooManyRequests {
-		throttleKind = upstreamerror.ClassifyThrottle(statusCode, body).String()
+		// The Retry-After header is passed in as the second signal: a body the
+		// vocabulary does not cover (an HTML gateway page, a provider-specific
+		// JSON) still states when the provider comes back through that header,
+		// and without it such a 429 reaches the worker as "unknown" -- its
+		// ordinary 30-second policy -- even when the provider said "12 hours".
+		// A body that named a kind keeps it: the provider's own words beat a
+		// header a gateway may have set mechanically.
+		throttleKind = upstreamerror.ClassifyThrottleWithRetryAfter(statusCode, body, int64(retryAfterSeconds)).String()
 		monitoring.ThrottleKindTotal.WithLabelValues(throttleKind, credential, model).Inc()
 		// The same kind on the attempt the 429 came on: the spend row keeps
 		// one row an attempt, and the attempt is what tells a per-minute
