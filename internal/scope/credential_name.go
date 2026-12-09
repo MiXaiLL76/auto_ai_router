@@ -28,3 +28,25 @@ func ValidCredentialName(name string) bool {
 	}
 	return true
 }
+
+// RestrictCredentialNames applies a case-insensitive allowlist. An empty list
+// permits no credentials.
+func (c Context) RestrictCredentialNames(names []string) Context {
+	allowed := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		name = strings.ToLower(name)
+		if c.AllowsCredentialName(name) {
+			allowed[name] = struct{}{}
+		}
+	}
+	c.credentialNames = allowed
+	return c
+}
+
+func (c Context) AllowsCredentialName(name string) bool {
+	if c.credentialNames == nil {
+		return true
+	}
+	_, allowed := c.credentialNames[strings.ToLower(name)]
+	return allowed
+}

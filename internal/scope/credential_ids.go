@@ -8,6 +8,7 @@ var credentialRoutingIDPattern = regexp.MustCompile(`^route-[0-9]{1,12}$`)
 // without correlating the routing IDs in metadata with account names.
 func (c Context) WithoutCredentialRestriction() Context {
 	c.credentialIDs = nil
+	c.credentialNames = nil
 	return c
 }
 
@@ -30,12 +31,15 @@ func (c Context) RestrictCredentialIDs(ids []string) Context {
 }
 
 func (c Context) HasCredentialRestriction() bool {
-	return c.credentialIDs != nil
+	return c.credentialIDs != nil || c.credentialNames != nil
 }
 
 func (c Context) AllowsCredentialID(id string) bool {
-	if !c.HasCredentialRestriction() {
+	if c.credentialIDs == nil {
 		return true
+	}
+	if id == "" {
+		return false
 	}
 	_, allowed := c.credentialIDs[id]
 	return allowed

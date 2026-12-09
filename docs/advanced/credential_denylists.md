@@ -82,13 +82,12 @@ provider, rather than silently using one of them. An entry that names no configu
 changes nothing for the denylist; for the allowlist it leaves nothing permitted, which fails
 the request.
 
-A proxy-like credential is excluded locally **unless** it forwards the denylist to the peer it
-calls — an `air` credential, or a `proxy` credential pointed at an in-cluster AIR service over
-plain HTTP on an `air-*` host. Those apply the same list to the request they receive, so
-excluding them here would only narrow routing without adding safety. A proxy credential that
-forwards nothing — an external gateway over HTTPS, a third-party aggregator — enforces nothing
-of the sort, so excluding it locally is the only thing keeping the request off it. An
-allowlist never re-enables a proxy credential.
+A configured allowlist permits only named direct credentials on the current AIR router.
+Routes through external proxies and AIR peers are ineligible, even if the proxy credential
+is listed by name. A model served only through a peer is unavailable to that identity.
+
+A denylist still follows the request through trusted AIR peers. Entries naming an external
+proxy are enforced locally, while AIR peers that forward the denylist remain eligible.
 
 ## Protecting the fields
 
@@ -121,5 +120,4 @@ WebSocket selections. It does not cover:
 - standalone non-model features, which use their own authorization.
 
 When a request is served by a chained AIR peer, the effective denylist is forwarded to that
-peer over the internal header, so the exclusion follows the request through the chain. The
-allowlist is applied locally as the complement of the permitted set and is not forwarded.
+peer over the internal header, so the exclusion follows the request through the chain.

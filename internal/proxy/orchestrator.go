@@ -192,16 +192,11 @@ func (p *Proxy) orchestrateRequest(
 		metadataDenylist = denylist.Names
 		p.warnMalformedCredentialRestriction(r.Context(), logCtx, "credential_denylist", denylist.Malformed)
 	}
-	// And the positive form: metadata.credential_allowlist names the only
-	// credentials an identity may use. It is applied as the complement of the
-	// configured set, so the single exclusion list below stays the one place
-	// that decides what a request may reach.
 	if logCtx.TokenInfo != nil {
 		allowlist := logCtx.TokenInfo.CredentialAllowlist()
 		p.warnMalformedCredentialRestriction(r.Context(), logCtx, "credential_allowlist", allowlist.Malformed)
 		if allowlist.Configured {
-			metadataDenylist = mergeCredentialDenylists(metadataDenylist,
-				p.credentialsOutsideAllowlist(allowlist.Names))
+			logCtx.Scope = logCtx.Scope.RestrictCredentialNames(allowlist.Names)
 		}
 	}
 	effectiveDenylist := mergeCredentialDenylists(inboundDenylist, policyDenylist, metadataDenylist)

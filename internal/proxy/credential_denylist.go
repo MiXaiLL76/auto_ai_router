@@ -174,37 +174,6 @@ func carriesCredentialDenylist(credential *config.CredentialConfig) bool {
 		strings.HasSuffix(host, ".svc.cluster.local")
 }
 
-// credentialsOutsideAllowlist turns a metadata credential allowlist into the
-// exclusion list the balancer already understands: every direct credential the
-// identity did not name. Keeping one exclusion list rather than teaching the
-// balancer a second, positive filter means the allowlist inherits the retry,
-// fallback, sticky-session and ban behaviour the denylist already has.
-//
-// Proxy-like credentials are left out, matching VisibleTo: a routing-ID
-// restriction also refuses them, because the peer router applies its own
-// policy to the request it receives and this router cannot speak for it. An
-// allowlist naming a proxy credential therefore does not re-enable it.
-//
-// The names are matched exactly and case-sensitively, like every other
-// credential reference in the router. A name that matches nothing simply
-// contributes no exclusion; an allowlist that matches no credential at all
-// leaves every direct credential excluded, which fails the request rather
-// than silently widening it.
-func (p *Proxy) credentialsOutsideAllowlist(allowed []string) []string {
-	allowedSet := make(map[string]struct{}, len(allowed))
-	for _, name := range allowed {
-		allowedSet[strings.ToLower(name)] = struct{}{}
-	}
-	excluded := p.balancer.CredentialNamesMatching(func(credential *config.CredentialConfig) bool {
-		if credential.IsProxyLike() {
-			return false
-		}
-		_, permitted := allowedSet[strings.ToLower(credential.Name)]
-		return !permitted
-	})
-	return excluded
-}
-
 // warnMalformedCredentialRestriction reports a metadata field that was present
 // but not a usable list. Without this the restriction is silently absent, and
 // nothing distinguishes "the operator configured it and it is working" from

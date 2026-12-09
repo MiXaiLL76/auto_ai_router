@@ -255,6 +255,37 @@ func TestKeyMetadataAllowlistNamingNothingFails(t *testing.T) {
 	assert.Zero(t, calls.Load(), "an allowlist that matches nothing must not widen")
 }
 
+func TestKeyMetadataEmptyAllowlistRejectsProxyOnlyRoute(t *testing.T) {
+	for _, providerType := range []config.ProviderType{config.ProviderTypeProxy, config.ProviderTypeAIR} {
+		t.Run(string(providerType), func(t *testing.T) {
+			var calls atomic.Int32
+			var header atomic.Bool
+			provider := denylistProvider(t, &calls, &header)
+			defer provider.Close()
+
+			db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{
+				"restricted-token": {
+					Token: "restricted-hash", UserID: "restricted-user",
+					Metadata: map[string]interface{}{
+						"credential_allowlist": []interface{}{},
+					},
+				},
+				"unrestricted-token": {Token: "unrestricted-hash", UserID: "unrestricted-user"},
+			}}
+			credential := proxyCred("gateway", provider.URL, 1)
+			credential.Type = providerType
+			proxy := newKeyDenylistProxy(t, []config.CredentialConfig{credential}, db)
+
+			require.Equal(t, http.StatusOK, keyDenylistRequest(t, proxy, "unrestricted-token").Code)
+			require.Equal(t, int32(1), calls.Load())
+
+			response := keyDenylistRequest(t, proxy, "restricted-token")
+			assert.GreaterOrEqual(t, response.Code, http.StatusBadRequest)
+			assert.Equal(t, int32(1), calls.Load(), "the restricted request must not reach the gateway")
+		})
+	}
+}
+
 // A proxy-like credential cannot be re-enabled by naming it in an allowlist:
 // the peer router applies its own policy, so this router does not speak for it.
 func TestKeyMetadataAllowlistDoesNotReenableProxyCredentials(t *testing.T) {
