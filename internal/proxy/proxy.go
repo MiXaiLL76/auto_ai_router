@@ -2311,7 +2311,7 @@ func (p *Proxy) sendToCredential(
 			// No attempt was begun for this credential (the token is fetched
 			// before the request is built), so the outcome belongs to no
 			// attempt: 0 says so, and no kind is put on one.
-			p.reportHealth(r.Context(), 0, string(cred.Type), cred.Name, modelID, http.StatusInternalServerError, 0, nil)
+			p.reportHealth(r.Context(), 0, cred, modelID, http.StatusInternalServerError, 0, nil)
 			// Per-attempt failure only — the client-facing RequestsTotal/RequestDuration
 			// metrics are recorded exactly once at the final outcome below.
 			p.metrics.RecordCredentialAttemptError(cred.Name)
@@ -2587,7 +2587,7 @@ func (p *Proxy) sendToCredential(
 				"credential", cred.Name, "model", modelID, "error", upstreamErrorForLog(doErr, targetURL), "url", security.RedactURLForLog(targetURL))
 		}
 		p.recordBanSignal(cred, modelID, statusCode, nil)
-		p.reportHealth(r.Context(), attemptNumber, string(cred.Type), cred.Name, modelID, statusCode, retryAfterSeconds, nil, reason)
+		p.reportHealth(r.Context(), attemptNumber, cred, modelID, statusCode, retryAfterSeconds, nil, reason)
 		// Per-attempt failure only — the client-facing RequestsTotal/RequestDuration
 		// metrics are recorded exactly once at the final outcome below.
 		p.metrics.RecordCredentialAttemptError(cred.Name)
@@ -3737,7 +3737,7 @@ dispatch:
 						retryAfterSeconds = banSeconds
 					}
 					p.recordBanSignal(cred, modelID, timeoutStatus, nil)
-					p.reportHealth(r.Context(), attemptNumber, string(cred.Type), cred.Name, modelID, timeoutStatus, retryAfterSeconds, nil, attemptTimeoutReason)
+					p.reportHealth(r.Context(), attemptNumber, cred, modelID, timeoutStatus, retryAfterSeconds, nil, attemptTimeoutReason)
 				}
 				p.logger.WarnContext(r.Context(), "Upstream first token exceeded budget, will retry",
 					"credential", cred.Name, "model", modelID,
@@ -3798,7 +3798,7 @@ dispatch:
 		if readErr != nil {
 			closeBody()
 			p.recordBanSignal(cred, modelID, resp.StatusCode, nil)
-			p.reportHealth(r.Context(), attemptNumber, string(cred.Type), cred.Name, modelID, resp.StatusCode,
+			p.reportHealth(r.Context(), attemptNumber, cred, modelID, resp.StatusCode,
 				httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")), nil)
 			// This attempt genuinely failed (got a response, then lost the body).
 			// Only record here if the earlier `resp.StatusCode != http.StatusOK`
@@ -5306,7 +5306,11 @@ func (p *Proxy) recordBanSignal(cred *config.CredentialConfig, modelID string, s
 // attempt's own status is not consulted (a provider that hides a rate limit
 // in the body of a 200 is a 429 the router read out of the body, and the
 // attempt's status stays the 200 the provider answered).
-func (p *Proxy) reportHealth(ctx context.Context, attempt int, provider, credential, model string, statusCode int, retryAfterSeconds int, body []byte, reason ...string) {
+func (p *Proxy) reportHealth(ctx context.Context, attempt int, cred *config.CredentialConfig, model string, statusCode int, retryAfterSeconds int, body []byte, reason ...string) {
+	provider, credential := "", ""
+	if cred != nil {
+		provider, credential = string(cred.Type), cred.Name
+	}
 	// The 429 subtype, read here rather than at the caller: every provider
 	// 429 that reaches the worker goes through this function, and the body is
 	// already in hand (the same decoded copy the ban signal reads). A
@@ -5319,20 +5323,31 @@ func (p *Proxy) reportHealth(ctx context.Context, attempt int, provider, credent
 	// told to read as 400) is not counted here -- only the raw 429 is.
 	throttleKind := ""
 	if statusCode == http.StatusTooManyRequests {
-		// The Retry-After header is passed in as the second signal: a body the
-		// vocabulary does not cover (an HTML gateway page, a provider-specific
-		// JSON) still states when the provider comes back through that header,
-		// and without it such a 429 reaches the worker as "unknown" -- its
-		// ordinary 30-second policy -- even when the provider said "12 hours".
-		// A body that named a kind keeps it: the provider's own words beat a
-		// header a gateway may have set mechanically.
-		throttleKind = upstreamerror.ClassifyThrottleWithRetryAfter(statusCode, body, int64(retryAfterSeconds)).String()
+		// The Retry-After header is the second signal: a body the vocabulary
+		// does not cover (an HTML gateway page, a provider-specific JSON) still
+		// states when the provider comes back through that header, and without
+		// it such a 429 reaches the worker as "unknown" -- its ordinary
+		// 30-second policy -- even when the provider said "12 hours". A body
+		// that named a kind keeps it: the provider's own words beat a header a
+		// gateway may have set mechanically.
+		//
+		// The detail carries the same promoted kind, so the attempt's history
+		// and the event agree, and it masks the provider's own message for the
+		// credentials whose bodies may echo one back (shouldMaskUpstreamErrors):
+		// that message is published to the spend event and a durable ClickHouse
+		// column, the same sinks the log masks.
+		detail := upstreamerror.ClassifyThrottleDetailWithRetryAfter(
+			statusCode, body, int64(retryAfterSeconds), shouldMaskUpstreamErrors(cred))
+		throttleKind = detail.Kind.String()
 		monitoring.ThrottleKindTotal.WithLabelValues(throttleKind, credential, model).Inc()
-		// The same kind on the attempt the 429 came on: the spend row keeps
-		// one row an attempt, and the attempt is what tells a per-minute
-		// window from a daily quota in the history -- the status alone
-		// cannot, and both look the same in air.attempts.
-		httputil.AttemptsFrom(ctx).Throttle(attempt, throttleKind)
+		// The same kind on the attempt the 429 came on, beside the provider's
+		// own code and message: the spend row keeps one row an attempt, and
+		// the attempt is what tells a per-minute window from a daily quota in
+		// the history -- the status alone cannot, and both look the same in
+		// air.attempts. The code and message matter for the recovered 429s:
+		// their body is never saved, so this is the only record of what the
+		// provider said.
+		httputil.AttemptsFrom(ctx).Throttle(attempt, throttleKind, detail.Code, detail.Message)
 	}
 	if p.events == nil {
 		return

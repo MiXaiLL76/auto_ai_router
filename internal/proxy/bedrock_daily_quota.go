@@ -265,7 +265,7 @@ func (p *Proxy) recordProviderResponse(
 		// puts the pair in the worker's ban window; see the banreader guard in
 		// reconcile, which must not lift this longer local ban when the
 		// worker's short one expires.
-		p.reportHealth(ctx, attempt, string(credential.Type), credential.Name, model, statusCode, retryAfterSeconds, classificationBody)
+		p.reportHealth(ctx, attempt, credential, model, statusCode, retryAfterSeconds, classificationBody)
 		return true
 	}
 
@@ -273,7 +273,7 @@ func (p *Proxy) recordProviderResponse(
 		p.bedrockDailyQuota.reset(credential.Name, bedrockDailyQuotaProviderModelKey(model, providerModel))
 	}
 	p.recordBanSignal(credential, model, statusCode, classificationBody)
-	p.reportHealth(ctx, attempt, string(credential.Type), credential.Name, model, statusCode, retryAfterSeconds, classificationBody)
+	p.reportHealth(ctx, attempt, credential, model, statusCode, retryAfterSeconds, classificationBody)
 	return false
 }
 
