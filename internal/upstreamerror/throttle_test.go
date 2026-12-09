@@ -2,7 +2,9 @@ package upstreamerror
 
 import (
 	"net/http"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -403,4 +405,107 @@ func TestThrottleKindValues(t *testing.T) {
 	}
 	assert.Equal(t, "per_minute", ThrottleKindPerMinute.String())
 	assert.Equal(t, "quota_allocation", ThrottleKindQuotaAllocation.String())
+}
+
+// The detail is what a recovered 429 leaves behind: its body is never saved,
+// so the provider's own code and message have to travel with the kind.
+func TestClassifyThrottleDetailKeepsTheProvidersWords(t *testing.T) {
+	body := []byte(`{"error":{"code":"insufficient_quota","message":"You exceeded your current quota, please check your plan and billing details."}}`)
+
+	detail := ClassifyThrottleDetail(http.StatusTooManyRequests, body, false)
+
+	assert.Equal(t, ThrottleKindBillingCap, detail.Kind)
+	assert.Equal(t, "insufficient_quota", detail.Code)
+	assert.Equal(t, "You exceeded your current quota, please check your plan and billing details.", detail.Message)
+}
+
+// A body nobody could classify is still a 429, and its code is still evidence:
+// the kind is the fail-safe, not a reason to drop what the provider said.
+func TestClassifyThrottleDetailKeepsTheCodeOfAnUnknownKind(t *testing.T) {
+	detail := ClassifyThrottleDetail(
+		http.StatusTooManyRequests,
+		[]byte(`{"error":{"code":"weird_provider_code","message":"no rule matches this"}}`),
+		false,
+	)
+
+	assert.Equal(t, ThrottleKindUnknown, detail.Kind)
+	assert.Equal(t, "weird_provider_code", detail.Code)
+	assert.Equal(t, "no rule matches this", detail.Message)
+}
+
+// A provider whose error body may echo the caller's credential must not have
+// its message returned: the detail's message is published to the spend event and
+// a durable ClickHouse column. The kind and code stay -- neither is free text.
+func TestClassifyThrottleDetailMasksTheMessage(t *testing.T) {
+	body := []byte(`{"error":{"code":"rate_limit_exceeded","message":"Rate limit for key sk-LEAKED, retry in 30s"}}`)
+
+	masked := ClassifyThrottleDetail(http.StatusTooManyRequests, body, true)
+	assert.Equal(t, ThrottleKindPerMinute, masked.Kind)
+	assert.Equal(t, "rate_limit_exceeded", masked.Code, "the code is a token, not free text")
+	assert.NotContains(t, masked.Message, "sk-LEAKED")
+	assert.NotEmpty(t, masked.Message)
+
+	unmasked := ClassifyThrottleDetail(http.StatusTooManyRequests, body, false)
+	assert.Contains(t, unmasked.Message, "sk-LEAKED",
+		"without the mask the provider's own message is kept")
+}
+
+// Only a 429 has a throttle detail: another status must not manufacture one
+// (the caller records it only for a 429, but an empty answer is the honest
+// one here).
+func TestClassifyThrottleDetailIsEmptyForAnotherStatus(t *testing.T) {
+	detail := ClassifyThrottleDetail(
+		http.StatusBadGateway,
+		[]byte(`{"error":{"code":"bad_gateway","message":"upstream failed"}}`),
+		false,
+	)
+
+	assert.Equal(t, ThrottleKindUnknown, detail.Kind)
+	assert.Empty(t, detail.Code)
+	assert.Empty(t, detail.Message)
+}
+
+// The message is bounded for the history column, and the cut must not leave
+// half a UTF-8 sequence: the column is read as text.
+func TestClassifyThrottleDetailBoundsTheMessage(t *testing.T) {
+	long := strings.Repeat("ж", maxThrottleMessageBytes)
+	body := []byte(`{"error":{"code":"rate_limit_exceeded","message":"` + long + `"}}`)
+
+	detail := ClassifyThrottleDetail(http.StatusTooManyRequests, body, false)
+
+	require.LessOrEqual(t, len(detail.Message), maxThrottleMessageBytes)
+	assert.True(t, utf8.ValidString(detail.Message))
+}
+
+// The code is the provider's own name for the failure, not the envelope it
+// wraps it in: Anthropic opens with {"type":"error"} and names the real type
+// inside, so the first code-shaped value is the useless one.
+func TestClassifyThrottleDetailPrefersTheSpecificCode(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "anthropic envelope type",
+			body: `{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your organization's rate limit."}}`,
+			want: "rate_limit_error",
+		},
+		{
+			name: "a generic type beside the code that names it",
+			body: `{"error":{"message":"Model busy, retry later","type":"invalid_request_error","code":"engine_overloaded"}}`,
+			want: "engine_overloaded",
+		},
+		{
+			name: "an envelope type alone names no code",
+			body: `{"type":"error","error":{"message":"Rate limit exceeded"}}`,
+			want: "",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			detail := ClassifyThrottleDetail(http.StatusTooManyRequests, []byte(tc.body), false)
+			assert.Equal(t, tc.want, detail.Code)
+		})
+	}
 }

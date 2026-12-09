@@ -509,7 +509,7 @@ func (p *Proxy) handleSimulatedNonStream(
 				// Mirror the main loop: a failed attempt counts against the
 				// credential (ban signal + per-attempt error metric).
 				p.recordBanSignal(cred, modelID, httpResp.StatusCode, errBody)
-				p.reportHealth(r.Context(), sendOutcome.attempt, string(cred.Type), cred.Name, modelID, httpResp.StatusCode,
+				p.reportHealth(r.Context(), sendOutcome.attempt, cred, modelID, httpResp.StatusCode,
 					httputil.RetryAfterSeconds(httpResp.Header.Get("Retry-After")), errBody)
 				p.metrics.RecordCredentialAttemptError(cred.Name)
 				if readErr != nil {
@@ -577,7 +577,7 @@ func (p *Proxy) handleSimulatedNonStream(
 				break
 			}
 			p.recordBanSignal(cred, modelID, result.httpStatus, result.httpBody)
-			p.reportHealth(r.Context(), attemptNumber, string(cred.Type), cred.Name, modelID, result.httpStatus, 0, result.httpBody)
+			p.reportHealth(r.Context(), attemptNumber, cred, modelID, result.httpStatus, 0, result.httpBody)
 			p.metrics.RecordCredentialAttemptError(cred.Name)
 			continue
 		}
@@ -592,7 +592,7 @@ func (p *Proxy) handleSimulatedNonStream(
 		// but delivered nothing. No response here, so no Retry-After: the worker
 		// falls back to its cooldown.
 		p.recordBanSignal(cred, modelID, http.StatusBadGateway, nil)
-		p.reportHealth(r.Context(), attemptNumber, string(cred.Type), cred.Name, modelID, http.StatusBadGateway, 0, nil)
+		p.reportHealth(r.Context(), attemptNumber, cred, modelID, http.StatusBadGateway, 0, nil)
 		p.metrics.RecordCredentialAttemptError(cred.Name)
 	}
 

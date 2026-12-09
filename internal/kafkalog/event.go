@@ -247,7 +247,13 @@ type Attempt struct {
 	// quota that clears tomorrow, and the two need opposite reactions, so
 	// the kind travels with the attempt: it is what makes the history in
 	// air.attempts say WHICH limit was hit.
-	ThrottleKind      string    `json:"throttle_kind,omitempty"`
+	ThrottleKind string `json:"throttle_kind,omitempty"`
+	// ThrottleCode and ThrottleMessage are the provider's own error code and
+	// message for that 429, from the same body. The kind is a fixed
+	// vocabulary; these are what the provider actually said, kept because a
+	// recovered 429 leaves no saved response body.
+	ThrottleCode      string    `json:"throttle_code,omitempty"`
+	ThrottleMessage   string    `json:"throttle_message,omitempty"`
 	UpstreamRequestID string    `json:"upstream_request_id,omitempty"`
 	ErrorType         string    `json:"error_type,omitempty"`
 	ErrorMessage      string    `json:"error_message,omitempty"`

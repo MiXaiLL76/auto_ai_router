@@ -37,6 +37,8 @@ func spendAttempts(list []httputil.Attempt) []kafkalog.Attempt {
 			ErrorType:         at.ErrorType,
 			ErrorMessage:      at.ErrorMessage,
 			ThrottleKind:      at.ThrottleKind,
+			ThrottleCode:      at.ThrottleCode,
+			ThrottleMessage:   at.ThrottleMessage,
 			StartTime:         at.Began.UTC(),
 			DurationMs:        at.Duration.Milliseconds(),
 			TTFBMs:            milliseconds(at.TTFB),
