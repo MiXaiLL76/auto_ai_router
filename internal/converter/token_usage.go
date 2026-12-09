@@ -377,7 +377,7 @@ func (tu *TokenUsage) MergeUsageExtensions(src *TokenUsage) {
 // replaces the earlier one, as in MergeNonZero.
 func (tu *TokenUsage) mergeToolUsage(src *TokenUsage) {
 	replaceSearch := src.WebSearchRequestsReported || src.ServerToolUsageReported
-	if replaceSearch || !(tu.WebSearchRequestsReported || tu.ServerToolUsageReported) {
+	if replaceSearch || !tu.WebSearchRequestsReported && !tu.ServerToolUsageReported {
 		mergeToolCounter(&tu.WebSearchRequests, src.WebSearchRequests, replaceSearch)
 	}
 	tu.WebSearchRequestsReported = tu.WebSearchRequestsReported || src.WebSearchRequestsReported
