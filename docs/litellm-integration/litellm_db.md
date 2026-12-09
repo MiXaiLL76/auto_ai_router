@@ -157,18 +157,19 @@ same rule `config.yaml` uses. Values that are real keys are encrypted by LiteLLM
 
 **`credential_info`** - the credential's own fields:
 
-| Key                                                                                                                                                    | Meaning                                               |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------- |
-| `air_auth_type`                                                                                                                                        | `bearer` or `x-api-key` (Anthropic-family providers)  |
-| `air_routing_id`                                                                                                                                       | scope-visibility id, `route-<digits>`                 |
-| `air_priority`, `air_fallback_priority`, `air_weight`, `air_is_fallback`                                                                               | the balancer's ordering                               |
-| `air_rpm`, `air_tpm`                                                                                                                                   | the credential's limits (absent = unlimited)          |
-| `air_system_one`, `air_deepseek_tools`, `air_moonshot_tools`, `air_google_proto`, `air_openai_proto`                                                   | protocol switches                                     |
-| `air_request_headers`                                                                                                                                  | fixed upstream headers, `{name: value}`               |
-| `air_proxy_url`                                                                                                                                        | the egress exit; absent = straight from the cluster   |
-| `air_response_header_timeout`, `air_first_token_timeout`, `air_commit_deadline`, `air_attempt_reserve`, `air_drain_timeout`, `air_attempt_timeout_ban` | budgets, `"15s"` or seconds                           |
-| `air_drain_upstream_on_abort`                                                                                                                          | bool, an explicit false is kept (it is not "inherit") |
-| `air_active`, `air_disabled_reason`, `air_disabled_until`, `air_note`, `air_position`                                                                  | the catalog's metadata, so the panel's view survives  |
+| Key                                                                                                                                                    | Meaning                                                                                                           |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
+| `air_auth_type`                                                                                                                                        | `bearer` or `x-api-key` (Anthropic-family providers)                                                              |
+| `air_routing_id`                                                                                                                                       | scope-visibility id, `route-<digits>`                                                                             |
+| `air_priority`, `air_fallback_priority`, `air_weight`, `air_is_fallback`                                                                               | the balancer's ordering                                                                                           |
+| `air_rpm`, `air_tpm`                                                                                                                                   | the credential's limits (absent = unlimited)                                                                      |
+| `air_system_one`, `air_deepseek_tools`, `air_moonshot_tools`, `air_google_proto`, `air_openai_proto`                                                   | protocol switches                                                                                                 |
+| `air_request_headers`                                                                                                                                  | fixed upstream headers, `{name: value}`                                                                           |
+| `air_proxy_url`                                                                                                                                        | the egress exit; absent = straight from the cluster                                                               |
+| `air_credentials_file`                                                                                                                                 | a Vertex service account's path, as `config.yaml`'s `credentials_file`; wins over the inline `vertex_credentials` |
+| `air_response_header_timeout`, `air_first_token_timeout`, `air_commit_deadline`, `air_attempt_reserve`, `air_drain_timeout`, `air_attempt_timeout_ban` | budgets, `"15s"` or seconds                                                                                       |
+| `air_drain_upstream_on_abort`                                                                                                                          | bool, an explicit false is kept (it is not "inherit")                                                             |
+| `air_active`, `air_disabled_reason`, `air_disabled_until`, `air_note`, `air_position`                                                                  | the catalog's metadata, so the panel's view survives                                                              |
 
 **`litellm_params`** - the model's own fields, beside LiteLLM's `model`, `rpm`, `tpm` and `credential_name`:
 

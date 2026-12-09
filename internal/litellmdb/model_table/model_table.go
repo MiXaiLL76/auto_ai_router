@@ -625,10 +625,14 @@ func convertCredentialTableToConfig(cred queries.CredentialTable) config.Credent
 		cfg.Scopes = scope.NormalizeList(cred.CredentialInfo.AirScopes)
 		cfg.DeniedScopes = scope.NormalizeList(append(cred.CredentialInfo.AirDeniedScopes, cred.CredentialInfo.AirForbiddenScopes...))
 		cfg.ReasoningOnly = cred.CredentialInfo.AirReasoningOnly
-		applyAirCredentialInfo(&cfg, cred.CredentialInfo)
 	}
 
+	// LiteLLM's own values first, then the catalog's `air_*` on top: a catalog states `air_credentials_file` as an
+	// alternative to an inline `vertex_credentials`, and it must win - so it is applied after the plain fields.
 	fillCredentialFromParams(&cfg, cred.CredentialParams)
+	if cred.CredentialInfo != nil {
+		applyAirCredentialInfo(&cfg, cred.CredentialInfo)
+	}
 
 	return cfg
 }
@@ -710,6 +714,14 @@ func applyAirCredentialInfo(cfg *config.CredentialConfig, info *queries.Credenti
 	if info.AirProxyURL != nil {
 		cfg.ProxyURL = *info.AirProxyURL
 	}
+	// A Vertex service account's path, read from the mount as config.yaml's `credentials_file` is. It wins over an
+	// inline `vertex_credentials` JSON when both are present, matching config.yaml (which refuses both at once) by
+	// preferring the file a catalog states explicitly.
+	if info.AirCredentialsFile != nil {
+		cfg.CredentialsFile = *info.AirCredentialsFile
+		cfg.CredentialsJSON = "" // a path and an inline JSON are alternatives; the file is the explicit one
+	}
+
 }
 
 // applyAirModelParams fills the catalog's own model fields, which LiteLLM has no column for and litellm_params

@@ -369,3 +369,40 @@ func TestConvertCredentialTableToConfigLeavesAbsentAirFieldsAtDefaults(t *testin
 	assert.Zero(t, cfg.Priority)
 	assert.False(t, cfg.IsFallback)
 }
+
+// A Vertex service account kept in a mounted file is a path, as config.yaml's `credentials_file` - and it wins over
+// an inline `vertex_credentials` JSON LiteLLM may also carry, so a Vertex route is identical to infra's own.
+func TestConvertCredentialTableToConfigReadsAVertexCredentialsFile(t *testing.T) {
+	provider := "vertex-ai"
+	path := "/app/creds/proj-1.json"
+	inlineJSON := `{"type":"service_account"}`
+	name := "v"
+	cfg := convertCredentialTableToConfig(queries.CredentialTable{
+		CredentialName: &name,
+		CredentialParams: &queries.CredentialLiteLLMParams{
+			VertexProject:     strPtr("proj-1"),
+			VertexCredentials: &inlineJSON,
+		},
+		CredentialInfo: &queries.CredentialLiteLLMInfo{
+			CustomLLMProvider:  &provider,
+			AirCredentialsFile: &path,
+		},
+	})
+	assert.Equal(t, path, cfg.CredentialsFile, "the file path is a first-class way to give a Vertex key")
+	assert.Empty(t, cfg.CredentialsJSON, "the file wins; the inline JSON is not also set")
+	assert.Equal(t, "proj-1", cfg.ProjectID)
+}
+
+// Without the air file, an inline vertex_credentials JSON still works (LiteLLM's own way).
+func TestConvertCredentialTableToConfigKeepsInlineVertexJSONWithoutAFile(t *testing.T) {
+	provider := "vertex-ai"
+	inlineJSON := `{"type":"service_account","project_id":"p"}`
+	name := "v"
+	cfg := convertCredentialTableToConfig(queries.CredentialTable{
+		CredentialName:   &name,
+		CredentialParams: &queries.CredentialLiteLLMParams{VertexProject: strPtr("p"), VertexCredentials: &inlineJSON},
+		CredentialInfo:   &queries.CredentialLiteLLMInfo{CustomLLMProvider: &provider},
+	})
+	assert.Empty(t, cfg.CredentialsFile)
+	assert.Equal(t, inlineJSON, cfg.CredentialsJSON)
+}
