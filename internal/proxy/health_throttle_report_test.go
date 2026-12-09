@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -406,6 +407,43 @@ func TestReportHealthRecordsTheSameKindOnTheAttempt(t *testing.T) {
 				"the attempt's history must carry the same kind the worker was told")
 		})
 	}
+}
+
+// A restored earlier 429 (the client is answered with the response an earlier
+// attempt got, because every later attempt died on the transport) is logged
+// with the same Retry-After that response carried. Without it the ERROR line
+// read the body alone and said unknown while the worker's event and the
+// attempt's history -- both written when the response first arrived -- said
+// daily_quota: the same two-records-disagree defect this promotion exists to
+// remove, at the one call site that restores a response.
+func TestRestoredRetryResponseLogsTheSameKindAsTheEvent(t *testing.T) {
+	const body = `<html><body>429 Too Many Requests</body></html>`
+	const retryAfter = 12 * 3600
+	headers := http.Header{}
+	headers.Set("Retry-After", strconv.Itoa(retryAfter))
+
+	var buf bytes.Buffer
+	prx := &Proxy{logger: slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelError}))}
+
+	// The event path, as reportHealth writes it when the response arrives.
+	events := &fakeAccountEvents{}
+	prx.events = events
+	ctx := httputil.WithAttempts(context.Background())
+	attempt := httputil.AttemptsFrom(ctx).Begin("cred-1")
+	prx.reportHealth(ctx, attempt, "openai", "cred-1", "gpt-4o",
+		http.StatusTooManyRequests, retryAfter, []byte(body))
+	require.Len(t, events.reported, 1)
+
+	// The log path for the same response, restored later.
+	prx.logUpstreamErrorWithRetryAfter(context.Background(),
+		"Earlier retry response returned after a later transport error",
+		http.StatusTooManyRequests, &config.CredentialConfig{Name: "cred-1", Type: config.ProviderTypeOpenAI},
+		"gpt-4o", []byte(body), httputil.RetryAfterSeconds(headers.Get("Retry-After")))
+
+	out := buf.String()
+	assert.Contains(t, out, `"throttle_kind":"`+events.reported[0].throttleKind+`"`,
+		"the restored response's ERROR line must carry the kind its event carried")
+	assert.Contains(t, out, `"throttle_kind":"daily_quota"`)
 }
 
 // Proxy/AIR credentials are dynamic relays: their 429 is downstream capacity,

@@ -3948,7 +3948,13 @@ dispatch:
 			logCtx.ErrorMsg = extractErrorMessage(priorRetryResp.Body)
 			logCtx.ErrorBodyRaw = extractErrorBodyRaw(priorRetryResp.Body)
 			logCtx.TargetURL = cred.BaseURL
-			p.logUpstreamError(r.Context(), "Earlier retry response returned after a later transport error", priorRetryResp.StatusCode, cred, modelID, priorRetryResp.Body,
+			// Retry-After from the same restored response: when it was first
+			// received, recordProviderResponse already reported this 429 to the
+			// worker and the attempt's history with this header's value, so the
+			// ERROR line must read the same header -- otherwise one request's log
+			// says "unknown" while its event and attempt say "daily_quota".
+			p.logUpstreamErrorWithRetryAfter(r.Context(), "Earlier retry response returned after a later transport error", priorRetryResp.StatusCode, cred, modelID, priorRetryResp.Body,
+				httputil.RetryAfterSeconds(priorRetryResp.Headers.Get("Retry-After")),
 				"url", cred.BaseURL, "request_id", logCtx.RequestID)
 			p.metrics.RecordRequest(cred.Name, r.URL.Path, modelID, priorRetryResp.StatusCode, time.Since(start))
 			return
