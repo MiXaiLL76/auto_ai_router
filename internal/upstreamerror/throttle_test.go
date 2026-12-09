@@ -284,10 +284,27 @@ func TestClassifyThrottle(t *testing.T) {
 			want: ThrottleKindPerMinute,
 		},
 		{
-			// The same sentence with no delay and no per-minute marker is
-			// OpenAI's out-of-credits body: a human has to pay.
-			name: "ambiguous quota wording with no delay",
+			// The sentence alone is NOT billing. Production carried a Gemini
+			// credential whose ordinary rate-limit 429s said exactly this and
+			// nothing else -- 11 554 in two hours, every one a retry the router
+			// then served -- and the worker's billing rule is a day-long ban
+			// with no probe. Without an unambiguous billing marker the honest
+			// reading is "no information", so the fail-safe applies.
+			name: "ambiguous quota wording with no billing evidence",
 			body: `{"error":{"message":"You exceeded your current quota, please check your plan and billing details."}}`,
+			want: ThrottleKindUnknown,
+		},
+		{
+			// OpenAI's out-of-credits body carries the code that confirms it.
+			name: "ambiguous quota wording with insufficient_quota",
+			body: `{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","code":"insufficient_quota"}}`,
+			want: ThrottleKindBillingCap,
+		},
+		{
+			// A stated billing limit needs no confirmation: the wording itself
+			// is unambiguous.
+			name: "spending cap without the ambiguous sentence",
+			body: `{"error":{"message":"Your billing account has exceeded its monthly spending cap."}}`,
 			want: ThrottleKindBillingCap,
 		},
 		{
@@ -564,6 +581,27 @@ func TestClassifyThrottle(t *testing.T) {
 			assert.Equal(t, tc.want, ClassifyThrottle(http.StatusTooManyRequests, []byte(tc.body)))
 		})
 	}
+}
+
+// The production body that made this rule change: a Gemini credential's
+// ordinary rate-limit 429, worded with the sentence OpenAI uses for
+// out-of-credits. 11 554 of these in two hours were filed as billing_cap --
+// the kind whose worker rule is a day-long ban with no probe -- while the
+// router served every one of those requests on another credential. It must
+// read as no information, and the Retry-After beside it must make it the
+// window it is.
+func TestGeminiQuotaSentenceIsNotBilling(t *testing.T) {
+	body := []byte(`{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details.","status":"RESOURCE_EXHAUSTED"}}`)
+
+	assert.Equal(t, ThrottleKindUnknown, ClassifyThrottle(http.StatusTooManyRequests, body),
+		"the sentence alone must not decide billing")
+	assert.Equal(t, ThrottleKindPerMinute, ClassifyThrottleWithRetryAfter(http.StatusTooManyRequests, body, 30),
+		"a 30s header makes it the window it is")
+
+	// A daily-scoped Gemini quota keeps its day: the PerDay id is a reset, not
+	// a payment problem.
+	daily := []byte(`{"error":{"code":429,"message":"You exceeded your current quota. Please retry in 34.5s.","status":"RESOURCE_EXHAUSTED","details":[{"violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]}}`)
+	assert.Equal(t, ThrottleKindDailyQuota, ClassifyThrottle(http.StatusTooManyRequests, daily))
 }
 
 // Only a 429 is throttling. A 200 or a 500 whose body happens to carry the
