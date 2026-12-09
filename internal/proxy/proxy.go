@@ -1587,8 +1587,7 @@ type ProxyResponse struct {
 }
 
 // cancelOnCloseBody wraps an upstream response body so the context that
-// governs its lifetime is only canceled once the caller is actually done
-// reading — i.e. on Close(), not on the return from executeProxyRequest.
+// governs its lifetime is canceled when the caller closes the body.
 type cancelOnCloseBody struct {
 	io.ReadCloser
 	cancel context.CancelFunc
@@ -1601,29 +1600,29 @@ func (b *cancelOnCloseBody) Close() error {
 }
 
 // upstreamRequestContext returns the context to use for the outbound provider
-// call, derived from the incoming request r.
+// call, derived from the incoming request's context.
 //
-// When drainUpstreamOnAbort is false (the default), it returns r.Context()
+// When drainUpstreamOnAbort is false (the default), it returns the client context
 // unchanged: a client disconnect cancels the upstream call immediately, same
 // as always — no extra spend, no phantom token counting.
 //
-// When drainUpstreamOnAbort is true, the returned context keeps r.Context()'s
+// When drainUpstreamOnAbort is true, the returned context keeps the client's
 // values (so OTEL span/trace propagation still works) but detaches
 // cancellation: a client disconnect no longer tears down the upstream
 // connection outright, giving streamToClient's abort path a real chance to
 // drain the response, capture actual usage, and return the TCP connection to
 // the pool. The detached call is still bounded — it gets canceled
-// StreamDrainTimeout after the client goes away, and always via the returned
-// cancel func once the request finishes normally.
-func (p *Proxy) upstreamRequestContext(r *http.Request, cred *config.CredentialConfig, modelID string) (context.Context, context.CancelFunc) {
+// after the configured drain timeout once the client goes away, and by the
+// returned cancel func once the upstream attempt finishes normally.
+func (p *Proxy) upstreamRequestContext(clientCtx context.Context, cred *config.CredentialConfig, modelID string) (context.Context, context.CancelFunc) {
 	if !p.effectiveDrainUpstreamOnAbort(cred, modelID) {
-		return r.Context(), func() {}
+		return clientCtx, func() {}
 	}
 
-	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
+	ctx, cancel := context.WithCancel(context.WithoutCancel(clientCtx))
 	go func() {
 		select {
-		case <-r.Context().Done():
+		case <-clientCtx.Done():
 			timer := time.NewTimer(p.effectiveDrainTimeout(cred, modelID))
 			defer timer.Stop()
 			select {
@@ -1687,7 +1686,7 @@ func (p *Proxy) executeProxyRequest(
 	// non-streaming body read), but a streaming caller drains — and closes —
 	// the body well after this function returns, so canceling here would tear
 	// down the connection before a single chunk is read.
-	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r, cred, modelID)
+	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r.Context(), cred, modelID)
 	cancelOwned := true
 	defer func() {
 		if cancelOwned {
@@ -2319,7 +2318,7 @@ func (p *Proxy) sendToCredential(
 		}
 	}
 
-	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r, cred, modelID)
+	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r.Context(), cred, modelID)
 	cancelOwned := true
 	defer func() {
 		if cancelOwned {
@@ -3803,8 +3802,9 @@ dispatch:
 		var readErr error
 		responseBody, readErr = p.readLimitedResponseBody(resp.Body)
 		bodyReadDeadline.disarm()
+		// Release the upstream body before the buffered response replaces it.
+		closeBody()
 		if readErr != nil {
-			closeBody()
 			p.recordBanSignal(cred, modelID, resp.StatusCode, nil)
 			p.reportHealth(r.Context(), attemptNumber, string(cred.Type), cred.Name, modelID, resp.StatusCode,
 				httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")), nil)
@@ -4102,11 +4102,6 @@ dispatch:
 		return
 	}
 
-	// Ensure response body is closed at function exit
-	if closeBody != nil {
-		defer closeBody()
-	}
-
 	if isStreamingResp {
 		// Streaming: unlike the non-streaming branch below, resp.StatusCode here
 		// is never remapped from a body/SSE-detected provider error (that only
@@ -4132,10 +4127,6 @@ dispatch:
 		}()
 	}
 
-	// === Process final response ===
-	var finalResponseBody []byte
-	outgoingAudioUsageContract := audioUsageContractUnknown
-
 	if isStreamingResp {
 		// force_stream_for_ttft: the client asked for a non-streaming response,
 		// but applyForceStream sent "stream": true upstream. Consume the SSE,
@@ -4143,10 +4134,22 @@ dispatch:
 		// into the non-stream JSON the client expects.
 		chatResponse := p.forceStreamForTTFT && !streaming && !prepared.nativeResponses && !prepared.passthroughResponses
 		if (chatResponse || prepared.forcedNativeNonStream || prepared.forcedPassthroughNonStream) && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+			// The simulated handler owns the initial response and any retries.
 			p.handleSimulatedNonStream(w, r, resp, prepared, cred, provResponses, modelID, realModelID, logCtx, saveResponseFn, targetURL, body,
 				streaming, isEmbeddings, isImageEdit, start, triedCreds, attemptedCreds, attemptNumber)
 			return
 		}
+	}
+
+	if closeBody != nil {
+		defer closeBody()
+	}
+
+	// === Process final response ===
+	var finalResponseBody []byte
+	outgoingAudioUsageContract := audioUsageContractUnknown
+
+	if isStreamingResp {
 		p.logger.DebugContext(r.Context(), "Response is streaming", "credential", cred.Name)
 	} else {
 		var preparedResponse bool

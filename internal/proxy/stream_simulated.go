@@ -308,7 +308,8 @@ func (p *Proxy) readSimulatedResponse(
 // because applyForceStream set "stream": true for a client that asked for a
 // non-streaming response, reassembles it into the non-stream JSON the client
 // actually wanted, and writes that body to w. It owns the whole client-facing
-// outcome: headers, compression, spend logging and the TTFT metric. The
+// outcome: headers, compression, spend logging and the TTFT metric. It closes
+// the upstream body after each attempt. The
 // caller must return immediately afterwards.
 //
 // On a genuine transport break mid-stream (connection reset, timeout), on a
@@ -413,12 +414,7 @@ func (p *Proxy) handleSimulatedNonStream(
 				break
 			}
 
-			if resp != nil {
-				if closeErr := resp.Body.Close(); closeErr != nil {
-					p.logger.WarnContext(respCtx(resp), "Failed to close simulated non-stream response body before retry", "error", closeErr)
-				}
-				resp = nil
-			}
+			resp = nil
 
 			cred = nextCred
 			triedCreds[cred.Name] = true
@@ -554,6 +550,9 @@ func (p *Proxy) handleSimulatedNonStream(
 		}
 
 		result = p.readSimulatedResponse(resp, prepared, cred, provResponses, modelID, logCtx)
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			p.logger.WarnContext(respCtx(resp), "Failed to close simulated non-stream response body", "error", closeErr)
+		}
 		if result.streamErr == nil {
 			break
 		}
@@ -566,7 +565,6 @@ func (p *Proxy) handleSimulatedNonStream(
 			break
 		}
 		if result.httpStatus >= http.StatusBadRequest {
-			_ = resp.Body.Close()
 			resp = nil
 			result = simulatedNonStreamAttemptResult{
 				httpStatus:    result.httpStatus,
@@ -670,14 +668,6 @@ func (p *Proxy) finishSimulatedNonStream(
 	result simulatedNonStreamAttemptResult,
 	rateLimitExhausted bool,
 ) {
-	if resp != nil {
-		defer func() {
-			if closeErr := resp.Body.Close(); closeErr != nil {
-				p.logger.WarnContext(respCtx(resp), "Failed to close simulated non-stream response body", "error", closeErr)
-			}
-		}()
-	}
-
 	publicModel := clientVisibleResponseModel(logCtx, modelID)
 	tokenUsageOptions := result.tokenUsageOptions
 	providerLabel := result.providerLabel

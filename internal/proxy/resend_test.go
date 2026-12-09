@@ -2,18 +2,69 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/httputil"
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
 )
+
+func TestResendToCredential_OwnsItsUpstreamContext(t *testing.T) {
+	transportErr := errors.New("transport failed")
+	for _, tt := range []struct {
+		name      string
+		transport http.RoundTripper
+	}{
+		{"success", clientErrorTransport{status: http.StatusOK, body: "ok"}},
+		{"HTTP error", clientErrorTransport{status: http.StatusServiceUnavailable, body: "overloaded"}},
+		{"transport error", erroringTransport{err: transportErr}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cred := config.CredentialConfig{Name: "openai", Type: config.ProviderTypeOpenAI}
+			p := NewTestProxyBuilder().WithDrainUpstreamOnAbort(true).Build()
+			transport := &contextRecordingTransport{RoundTripper: tt.transport}
+			p.client = &http.Client{Transport: transport}
+
+			//nolint:staticcheck // request-scoped value used only to assert propagation below
+			clientCtx := context.WithValue(t.Context(), testTraceKey{}, "trace-123")
+			deadline := time.Now().Add(time.Minute)
+			attemptCtx, cancel := context.WithDeadline(clientCtx, deadline)
+			template, err := http.NewRequestWithContext(httputil.WithServiceTier(attemptCtx, "priority"), http.MethodPost, "https://example.com", nil)
+			require.NoError(t, err)
+			cancel() // The previous attempt's body has already closed.
+
+			resp, err := p.resendToCredential(clientCtx, template, []byte(`{}`), &cred, "")
+			require.NotNil(t, transport.upstreamCtx)
+			actualDeadline, ok := transport.upstreamCtx.Deadline()
+			require.True(t, ok)
+			assert.Equal(t, deadline, actualDeadline)
+			assert.Equal(t, "trace-123", transport.upstreamCtx.Value(testTraceKey{}))
+			assert.Equal(t, "priority", httputil.ServiceTierFromContext(transport.upstreamCtx))
+			switch tt.name {
+			case "success":
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = resp.Body.Close() })
+				assert.NoError(t, transport.upstreamCtx.Err())
+				require.NoError(t, resp.Body.Close())
+			case "HTTP error":
+				require.ErrorAs(t, err, new(*credentialStatusError))
+			case "transport error":
+				require.ErrorIs(t, err, transportErr)
+			}
+			assert.ErrorIs(t, transport.upstreamCtx.Err(), context.Canceled)
+			assert.NoError(t, clientCtx.Err())
+		})
+	}
+}
 
 func TestResendToCredential(t *testing.T) {
 	monitoring.CredentialErrorsTotal.Reset()

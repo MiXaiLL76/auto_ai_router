@@ -28,8 +28,8 @@ func (e *credentialStatusError) retryable() bool {
 }
 
 // resendToCredential sends body to the credential of an upstream attempt
-// already made, as a clone of template (method, URL, headers, and a context
-// carrying the upstream deadline and the credential's proxy_url). It is
+// already made, reusing the template's method, URL, headers and absolute
+// deadline. The resend owns its context until its response body closes. It is
 // refused once clientCtx is done, so a generation nobody reads is never
 // started. Used by the loop gate's restarts and the Gemini long-decode
 // follow-ups, it counts as a request to the credential like any other:
@@ -56,7 +56,7 @@ func (p *Proxy) resendToCredential(clientCtx context.Context, template *http.Req
 			p.rateLimiter.AllowModel(cred.Name, modelID)
 		}
 	}
-	req := template.Clone(template.Context())
+	req := template.Clone(clientCtx)
 	req.Body = io.NopCloser(bytes.NewReader(body))
 	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
 	req.ContentLength = int64(len(body))
@@ -67,6 +67,21 @@ func (p *Proxy) resendToCredential(clientCtx context.Context, template *http.Req
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	upstreamCtx, cancelUpstream := p.upstreamRequestContext(clientCtx, cred, modelID)
+	upstreamCtx = httputil.WithProxyURL(upstreamCtx, cred.ProxyURL)
+	if tier := httputil.ServiceTierFromContext(template.Context()); tier != "" {
+		upstreamCtx = httputil.WithServiceTier(upstreamCtx, tier)
+	}
+	cancel := cancelUpstream
+	if deadline, ok := template.Context().Deadline(); ok {
+		ctx, cancelDeadline := context.WithDeadline(upstreamCtx, deadline)
+		upstreamCtx = ctx
+		cancel = func() {
+			cancelDeadline()
+			cancelUpstream()
+		}
+	}
+	req = req.WithContext(upstreamCtx)
 	// The resend is an upstream call of its own, so it gets an attempt of its
 	// own: the answer it gets -- and a 429 it carries, with the kind the
 	// router reads out of its body -- is recorded on the row of that call and
@@ -75,6 +90,7 @@ func (p *Proxy) resendToCredential(clientCtx context.Context, template *http.Req
 	attempt := httputil.AttemptsFrom(req.Context()).Resend(cred.Name)
 	resp, err := p.client.Do(req) //nolint:gosec // G704: the URL of the attempt being resent, from the credential's configuration
 	if err != nil {
+		cancel()
 		if clientCtx.Err() != nil {
 			// The client left: not the credential's failure.
 			return nil, err
@@ -88,6 +104,7 @@ func (p *Proxy) resendToCredential(clientCtx context.Context, template *http.Req
 		p.metrics.RecordCredentialAttemptError(cred.Name)
 		return nil, err
 	}
+	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
 	// The body is read before the outcome is reported, so that a refusal the
 	// provider words as a 403 can be told apart from a revoked key (see
 	// statusForHealthWorker). Reading it here rather than below changes
