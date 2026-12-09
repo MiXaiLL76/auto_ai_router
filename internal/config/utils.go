@@ -77,6 +77,13 @@ func parseField[T any](tempValue string, defaultValue T, parser parseFunc[T], fi
 	return parsed, nil
 }
 
+// ParseDurationOrSeconds parses a timeout value written either as a Go duration ("2.5s", "900ms", "-1s") or as a
+// bare number of seconds ("2.5", "8"). Exported for a source that carries budgets as data rather than YAML: a LiteLLM
+// catalog row's `air_*` budgets are the same strings this file reads, and must parse to the same durations.
+func ParseDurationOrSeconds(value string) (time.Duration, error) {
+	return parseDurationOrSeconds(value)
+}
+
 // parseDurationOrSeconds parses a timeout value written either as a Go
 // duration ("2.5s", "900ms", "-1s") or as a bare number of seconds ("2.5",
 // "8"). Fractional values are the reason this is not just time.ParseDuration:
