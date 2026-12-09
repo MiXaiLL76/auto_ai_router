@@ -1357,7 +1357,7 @@ func (p *Proxy) finalizeStreamingLogParsed(logCtx *RequestLogContext, fallbackCo
 		if usageInfo.CacheCreation12hTokens > 0 {
 			logCtx.TokenUsage.CacheCreation12hTokens = usageInfo.CacheCreation12hTokens
 		}
-		if usageInfo.WebSearchRequests > 0 {
+		if usageInfo.WebSearchRequests > 0 && !logCtx.TokenUsage.WebSearchRequestsReported {
 			logCtx.TokenUsage.WebSearchRequests = usageInfo.WebSearchRequests
 		}
 

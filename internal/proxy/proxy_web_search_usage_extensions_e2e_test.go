@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -24,7 +25,7 @@ func TestProxyRequest_WebSearchUsageExtensionsBilling(t *testing.T) {
 		`{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"ok","annotations":[]}]}` +
 		`]`
 
-	tests := []struct {
+	type testCase struct {
 		name          string
 		path          string
 		request       string
@@ -34,7 +35,8 @@ func TestProxyRequest_WebSearchUsageExtensionsBilling(t *testing.T) {
 		wantInBody    []string
 		wantPrompt    int
 		wantCompleted int
-	}{
+	}
+	tests := []testCase{
 		{
 			name:        "responses x_tools and x_details with one output item",
 			path:        "/v1/responses",
@@ -122,6 +124,26 @@ func TestProxyRequest_WebSearchUsageExtensionsBilling(t *testing.T) {
 		},
 	}
 
+	// Alibaba's native Responses API reports the count outside usage.
+	// A single output item can represent several searches; zero is explicit.
+	for _, stream := range []bool{false, true} {
+		for _, count := range []int{0, 3} {
+			counter := fmt.Sprintf(`"tool_usage":{"web_search":{"num_requests":%d}}`, count)
+			response := `{"id":"resp_ali","object":"response","status":"completed","model":"search-model","output":` + completedOutput + `,"usage":{"input_tokens":10,"output_tokens":4,"total_tokens":14},` + counter + `}`
+			contentType := "application/json"
+			if stream {
+				contentType = "text/event-stream"
+				response = "event: response.completed\ndata: " + `{"type":"response.completed","response":` + response + "}\n\n"
+			}
+			tests = append(tests, testCase{
+				name:        fmt.Sprintf("responses tool_usage stream=%t count=%d", stream, count),
+				path:        "/v1/responses",
+				request:     fmt.Sprintf(`{"model":"search-model","input":"news?","stream":%t,"tools":[{"type":"web_search"}]}`, stream),
+				contentType: contentType, response: response, wantRequests: count,
+				wantInBody: []string{counter}, wantPrompt: 10, wantCompleted: 4,
+			})
+		}
+	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			upstream := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

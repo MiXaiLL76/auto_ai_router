@@ -96,6 +96,9 @@ type TokenUsage struct {
 	AttachmentSearchCalls   int // attachment_search over files attached to the request
 	CollectionsSearchCalls  int // collections_search (alias file_search)
 	MCPCalls                int // remote MCP calls (only their tokens are billed)
+	// WebSearchRequestsReported marks a search-only counter (Responses tool_usage).
+	// Its zero is authoritative without resetting counters for other tools.
+	WebSearchRequestsReported bool
 	// ImageToolGenerations and ImageToolEdits count the images a built-in
 	// image_generation tool produced inside a chat/Responses request, priced
 	// at the image model's own tariff (ModelPrice.ImageGenerationToolModel).
@@ -247,6 +250,7 @@ func (tu *TokenUsage) IsZero() bool {
 	// the reasoning accounting verdict is consumption.
 	usage := *tu
 	usage.ServerToolUsageReported = false
+	usage.WebSearchRequestsReported = false
 	usage.ReasoningAccounting = ""
 	return usage == TokenUsage{}
 }
@@ -372,12 +376,16 @@ func (tu *TokenUsage) MergeUsageExtensions(src *TokenUsage) {
 // citations of later chunks no longer apply. Without one, a non-zero count
 // replaces the earlier one, as in MergeNonZero.
 func (tu *TokenUsage) mergeToolUsage(src *TokenUsage) {
+	replaceSearch := src.WebSearchRequestsReported || src.ServerToolUsageReported
+	if replaceSearch || !(tu.WebSearchRequestsReported || tu.ServerToolUsageReported) {
+		mergeToolCounter(&tu.WebSearchRequests, src.WebSearchRequests, replaceSearch)
+	}
+	tu.WebSearchRequestsReported = tu.WebSearchRequestsReported || src.WebSearchRequestsReported
 	replace := src.ServerToolUsageReported
 	if !replace && tu.ServerToolUsageReported {
 		return // Keep the authoritative counters.
 	}
 	tu.ServerToolUsageReported = replace
-	mergeToolCounter(&tu.WebSearchRequests, src.WebSearchRequests, replace)
 	// WebFetchRequests is the router's own count of the fetches it executed,
 	// never a provider-reported counter, so it is added rather than replaced:
 	// a provider's zero must not erase the fetches the router already billed

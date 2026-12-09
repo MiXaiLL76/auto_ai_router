@@ -297,9 +297,12 @@ func IsReasoningModel(modelID string) bool {
 }
 
 // SupportsReasoningEffortNone reports whether effort "none" turns reasoning off
-// for modelID (GPT-5.1+, GPT-6) rather than being a value to drop. The codex,
-// pro, chat and astra variants reject it.
+// for modelID (GPT-5.1+, GPT-6, Qwen4 Max/35B-A3B) rather than being a value to
+// drop. The GPT codex, pro, chat and astra variants reject it.
 func SupportsReasoningEffortNone(modelID string) bool {
+	if matchModelFamily(modelID, "qwen4-35b-a3b") || matchModelFamily(modelID, "qwen4-max") {
+		return true
+	}
 	lower := strings.ToLower(modelID)
 	for _, variant := range []string{"codex", "-pro", "chat", "astra"} {
 		if strings.Contains(lower, variant) {

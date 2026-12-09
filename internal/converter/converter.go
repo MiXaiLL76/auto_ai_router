@@ -844,13 +844,15 @@ type tokenUsageShapeUsage struct {
 // Named (rather than a function-local anonymous struct) so both entry points
 // can share it and so tokenUsageFromShape can take it as a parameter.
 type tokenUsageResponseShape struct {
-	Usage   tokenUsageShapeUsage             `json:"usage"`
-	Choices []extractedChoiceWithAnnotations `json:"choices,omitempty"`
-	Output  []extractedOutputItem            `json:"output,omitempty"`
+	ToolUsage json.RawMessage                  `json:"tool_usage,omitempty"`
+	Usage     tokenUsageShapeUsage             `json:"usage"`
+	Choices   []extractedChoiceWithAnnotations `json:"choices,omitempty"`
+	Output    []extractedOutputItem            `json:"output,omitempty"`
 	// Responses API streaming event format: {"type":"response.completed","response":{"usage":{...}}}
 	Response struct {
-		Usage  *responsesUsageDetails `json:"usage,omitempty"`
-		Output []extractedOutputItem  `json:"output,omitempty"`
+		ToolUsage json.RawMessage        `json:"tool_usage,omitempty"`
+		Usage     *responsesUsageDetails `json:"usage,omitempty"`
+		Output    []extractedOutputItem  `json:"output,omitempty"`
 	} `json:"response,omitempty"`
 	WebSearch json.RawMessage `json:"web_search,omitempty"`
 }
@@ -924,10 +926,17 @@ func tokenUsageFromShape(resp *tokenUsageResponseShape, opts TokenUsageExtractio
 	// top-level one wins for the per-tool counters, like the other fields.
 	toolUsage, toolUsageReported := resp.Usage.ServerSideToolUsage()
 	usageRequests := resp.Usage.webSearchRequests(toolUsage)
-	var nestedUsageRequests reportedCount
+	searchUsage := webSearchRequestsFromToolUsage(resp.ToolUsage)
+	if !usageRequests.reported {
+		usageRequests = searchUsage
+	}
+	nestedSearchUsage := webSearchRequestsFromToolUsage(resp.Response.ToolUsage)
+	nestedUsageRequests := nestedSearchUsage
 	if nested != nil {
 		nestedToolUsage, nestedToolUsageReported := nested.ServerSideToolUsage()
-		nestedUsageRequests = nested.webSearchRequests(nestedToolUsage)
+		if requests := nested.webSearchRequests(nestedToolUsage); requests.reported {
+			nestedUsageRequests = requests
+		}
 		if !toolUsageReported {
 			toolUsage, toolUsageReported = nestedToolUsage, nestedToolUsageReported
 		}
@@ -964,7 +973,7 @@ func tokenUsageFromShape(resp *tokenUsageResponseShape, opts TokenUsageExtractio
 		nestedDetails = nested
 	}
 	if promptTokens == 0 && completionTokens == 0 && webSearchRequests == 0 &&
-		!toolUsageReported && imageToolGenerations == 0 && imageToolEdits == 0 {
+		!toolUsageReported && !searchUsage.reported && !nestedSearchUsage.reported && imageToolGenerations == 0 && imageToolEdits == 0 {
 		return nil
 	}
 
@@ -1021,6 +1030,7 @@ func tokenUsageFromShape(resp *tokenUsageResponseShape, opts TokenUsageExtractio
 	usage.AcceptedPredictionTokens = resp.Usage.CompletionTokensDetails.AcceptedPredictionTokens
 	usage.RejectedPredictionTokens = resp.Usage.CompletionTokensDetails.RejectedPredictionTokens
 	usage.WebSearchRequests = webSearchRequests + routerWebSearchRequests
+	usage.WebSearchRequestsReported = searchUsage.reported || nestedSearchUsage.reported
 	usage.ServerToolUsageReported = toolUsageReported
 	usage.XSearchCalls = toolUsage.XSearchCalls
 	usage.XSearchPosts = toolUsage.XPostsFetched
@@ -1255,6 +1265,20 @@ type extractedOutputItem struct {
 type reportedCount struct {
 	count    int
 	reported bool
+}
+
+// Alibaba Responses reports search executions outside usage. Keep malformed
+// extensions from discarding token usage; a valid zero overrides output items.
+func webSearchRequestsFromToolUsage(raw json.RawMessage) reportedCount {
+	var usage struct {
+		WebSearch struct {
+			NumRequests *int `json:"num_requests"`
+		} `json:"web_search"`
+	}
+	if json.Unmarshal(raw, &usage) != nil || usage.WebSearch.NumRequests == nil || *usage.WebSearch.NumRequests < 0 {
+		return reportedCount{}
+	}
+	return reportedCount{*usage.WebSearch.NumRequests, true}
 }
 
 func webSearchRequestsFromUsage(values ...int) int {
