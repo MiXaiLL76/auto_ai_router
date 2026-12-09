@@ -16,6 +16,17 @@ import (
 
 // resolveEnvString resolves environment variable if value is in format "os.environ/VAR_NAME"
 func resolveEnvString(value string) string {
+	return ResolveEnvString(value)
+}
+
+// ResolveEnvString resolves an "os.environ/VAR_NAME" reference to the variable's value, or returns the value as it
+// is when it names no variable. An empty result for a reference means the variable is unset (a warning is logged).
+//
+// Exported for the sources that carry values as data rather than as YAML: a LiteLLM credential row's `api_key` may be
+// such a reference (the catalog keeps keys in Vault and names them, never storing a value), and that path had no
+// resolver at all - it sent the literal string "os.environ/…" to the provider as the bearer. Both entry points must
+// resolve a reference the same way.
+func ResolveEnvString(value string) string {
 	const prefix = "os.environ/"
 	if strings.HasPrefix(value, prefix) {
 		envVar := strings.TrimPrefix(value, prefix)

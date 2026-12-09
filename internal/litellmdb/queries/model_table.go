@@ -134,6 +134,24 @@ type GenericLiteLLMParams struct {
 	MaxTokens *json.Number `json:"max_tokens,omitempty"`
 	Seed      *json.Number `json:"seed,omitempty"`
 
+	// The catalog's route fields LiteLLM has no column for, carried in litellm_params beside the rest (a
+	// deployment's params ARE the route). `air_*`, as the credential's own additions are, so LiteLLM's UI shows
+	// them as foreign keys it does not edit. Pointers keep "absent" (inherit) distinct from a stated 0/false.
+	AirWeight                *int    `json:"air_weight,omitempty"`
+	AirServiceTier           *string `json:"air_service_tier,omitempty"`
+	AirResponseHeaderTimeout *string `json:"air_response_header_timeout,omitempty"`
+	AirFirstTokenTimeout     *string `json:"air_first_token_timeout,omitempty"`
+	AirCommitDeadline        *string `json:"air_commit_deadline,omitempty"`
+	AirAttemptReserve        *string `json:"air_attempt_reserve,omitempty"`
+	AirDrainTimeout          *string `json:"air_drain_timeout,omitempty"`
+	AirAttemptTimeoutBan     *string `json:"air_attempt_timeout_ban,omitempty"`
+	// Tri-state in the router (nil = auto-detect), so pointers.
+	AirPassthroughResponses *bool             `json:"air_passthrough_responses,omitempty"`
+	AirPassthroughMessages  *bool             `json:"air_passthrough_messages,omitempty"`
+	AirWebSocketResponses   *bool             `json:"air_websocket_responses,omitempty"`
+	AirSupportsVision       *bool             `json:"air_supports_vision,omitempty"`
+	AirReasoningEffortMap   map[string]string `json:"air_reasoning_effort_map,omitempty"`
+
 	ModelInfo map[string]interface{} `json:"model_info,omitempty"`
 }
 
