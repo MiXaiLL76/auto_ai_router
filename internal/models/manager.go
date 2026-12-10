@@ -475,21 +475,21 @@ func (c credScoped[T]) set(alias, credential string, value T) {
 
 // Manager handles model discovery and mapping
 type Manager struct {
-	mu                              sync.RWMutex
-	credentialModels                map[string][]string          // credential name -> list of model IDs
-	allModels                       []Model                      // deduplicated list of all models
-	modelToCredentials              map[string][]string          // model ID -> list of credential names
-	modelLimits                     map[string][]ModelLimits     // model ID -> limits (may have multiple entries for different credentials)
-	staticModelLimits               map[string][]ModelLimits     // immutable snapshot of limits from config.yaml (never modified after New())
-	staticModelRealNames            map[string]string            // immutable snapshot of global real names from config.yaml
-	staticModelRealNamesPerCred     map[string]map[string]string // immutable snapshot of per-credential real names: credential -> alias -> real name
+	mu                          sync.RWMutex
+	credentialModels            map[string][]string          // credential name -> list of model IDs
+	allModels                   []Model                      // deduplicated list of all models
+	modelToCredentials          map[string][]string          // model ID -> list of credential names
+	modelLimits                 map[string][]ModelLimits     // model ID -> limits (may have multiple entries for different credentials)
+	staticModelLimits           map[string][]ModelLimits     // immutable snapshot of limits from config.yaml (never modified after New())
+	staticModelRealNames        map[string]string            // immutable snapshot of global real names from config.yaml
+	staticModelRealNamesPerCred map[string]map[string]string // immutable snapshot of per-credential real names: credential -> alias -> real name
 	// websocket_responses has no credential at its one read site (proxy_websocket.go decides whether to go
 	// native before a credential is picked for the request), so it stays a plain per-alias map: true if any
 	// credential of the alias ever states it, by design (see applyModelOverrides below), not a per-credential
 	// lookup like the two below it.
-	modelWebSocketResponses   map[string]bool
-	modelPassthroughResponses credScoped[*bool] // alias -> credential ("" = every credential) -> explicit passthrough_responses override (nil = auto)
-	modelPassthroughMessages  credScoped[*bool] // alias -> credential ("" = every credential) -> explicit passthrough_messages override (nil = provider default)
+	modelWebSocketResponses         map[string]bool
+	modelPassthroughResponses       credScoped[*bool]          // alias -> credential ("" = every credential) -> explicit passthrough_responses override (nil = auto)
+	modelPassthroughMessages        credScoped[*bool]          // alias -> credential ("" = every credential) -> explicit passthrough_messages override (nil = provider default)
 	modelResponsesOnly              map[string]bool            // model name -> true if only /v1/responses is accepted upstream (responses_only: true), for entries with no specific credential
 	modelResponsesOnlyPerCred       map[string]map[string]bool // credential -> model name -> true (for credential-specific responses_only entries -- the same alias can be served by another credential that doesn't need it)
 	staticModelResponsesOnly        map[string]bool            // immutable snapshot of modelResponsesOnly from config.yaml (never modified after New())
