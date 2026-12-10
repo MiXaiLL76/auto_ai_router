@@ -823,6 +823,19 @@ func (tcw *tokenCapturingWriter) Write(p []byte) (n int, err error) {
 	// inputLen bytes of p, not whatever the rewrite rebuilt).
 	inputLen := len(p)
 
+	if tcw.cost == nil {
+		tcw.observe(p)
+	} else if p = tcw.cost.rewrite(p, false); len(p) == 0 {
+		return inputLen, nil
+	}
+
+	if _, writeErr := tcw.writer.Write(p); writeErr != nil {
+		return 0, writeErr
+	}
+	return inputLen, nil
+}
+
+func (tcw *tokenCapturingWriter) observe(p []byte) {
 	// One parse per chunk: split once, reuse the sub-slices for the token
 	// count below, the completion accumulator, and onChunk.
 	tcw.payloadBuf = splitSSEPayloads(p, tcw.payloadBuf)
@@ -856,18 +869,6 @@ func (tcw *tokenCapturingWriter) Write(p []byte) (n int, err error) {
 	if tcw.onChunk != nil {
 		tcw.onChunk(p, tcw.payloadBuf, hasUsage)
 	}
-
-	if tcw.cost != nil {
-		// A converter may write an event in pieces.
-		if p = tcw.cost.rewrite(p, false); len(p) == 0 {
-			return inputLen, nil
-		}
-	}
-
-	if _, writeErr := tcw.writer.Write(p); writeErr != nil {
-		return 0, writeErr
-	}
-	return inputLen, nil
 }
 
 // rememberLastStreamDataChunk stores each chunk, keeping only the last one
@@ -958,7 +959,7 @@ func (p *Proxy) handleTransformedStreaming(
 	chunkCount := 0
 	go func() {
 		defer wg.Done()
-		err := transformFunc(providerReader, modelID, &tokenCapturingWriter{
+		capture := &tokenCapturingWriter{
 			writer:     pw,
 			tokens:     &totalTokens,
 			completion: completion,
@@ -993,7 +994,11 @@ func (p *Proxy) handleTransformedStreaming(
 				// Store each chunk, keeping only the last one that contains actual data and isn't [DONE]
 				rememberLastStreamDataChunk(&lastChunk, chunk)
 			},
-		})
+		}
+		if cost != nil {
+			cost.observe = capture.observe
+		}
+		err := transformFunc(providerReader, modelID, capture)
 		if tail := cost.rewrite(nil, true); len(tail) > 0 {
 			_, _ = pw.Write(tail)
 		}
@@ -1874,6 +1879,16 @@ func (p *Proxy) streamToClient(
 		w.WriteHeader(statusCode)
 	}
 	var initialCommit streamInitialCommitGate
+	if cost != nil {
+		cost.observe = onChunk
+		defer func() {
+			// On a write error the caller can drain the rest of the upstream.
+			// Give its usage observer the bytes already read before it does.
+			if onChunk != nil && len(cost.events.pending) > 0 {
+				onChunk(cost.events.pending)
+			}
+		}()
+	}
 
 	writeStreamChunk := func(chunk []byte) error {
 		if len(chunk) == 0 {
@@ -1923,6 +1938,9 @@ func (p *Proxy) streamToClient(
 	}
 
 	writeEarlyStreamError := func(payload string) error {
+		if cost != nil && onChunk != nil {
+			onChunk(initialCommit.Release())
+		}
 		statusCode := statusCodeFromProviderStreamError(payload)
 		// Nothing has committed yet, so writeProviderStreamErrorBeforeCommit
 		// below replaces the body entirely with maskedUpstreamErrorBody --
@@ -1957,7 +1975,7 @@ func (p *Proxy) streamToClient(
 					ttftScan = ttftScanState{}
 				}
 			}
-			if onChunk != nil {
+			if onChunk != nil && cost == nil {
 				onChunk(chunk)
 			}
 
@@ -1966,18 +1984,14 @@ func (p *Proxy) streamToClient(
 				if payload != "" {
 					return writeEarlyStreamError(payload)
 				}
-				if !ready {
-					if err == nil {
-						continue
-					}
-				} else {
+				if ready {
 					chunk = initialCommit.Release()
 					w.WriteHeader(statusCode)
 					committed = true
 				}
 			}
 			if committed {
-				if writeErr := writeStreamChunk(cost.rewrite(finishFilter.filter(chunk, false), false)); writeErr != nil {
+				if writeErr := writeStreamChunk(finishFilter.filter(cost.rewrite(chunk, false), false)); writeErr != nil {
 					return writeErr
 				}
 			}
@@ -1991,7 +2005,7 @@ func (p *Proxy) streamToClient(
 				w.WriteHeader(statusCode)
 				tail = initialCommit.Release()
 			}
-			if writeErr := writeStreamChunk(cost.rewrite(finishFilter.filter(tail, true), true)); writeErr != nil {
+			if writeErr := writeStreamChunk(finishFilter.filter(cost.rewrite(tail, true), true)); writeErr != nil {
 				return writeErr
 			}
 			if flushPending {

@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync/atomic"
 
+	"github.com/google/uuid"
 	"github.com/mixaill76/auto_ai_router/internal/converter"
 )
 
@@ -173,14 +173,14 @@ func spliceBytesFrom(frame []byte, from int, old, replacement []byte) ([]byte, b
 // the closing brace otherwise. Never writes a second, duplicate "cost" key,
 // which would be invalid JSON. Touches no other byte either way: no
 // remarshal, no key reordering, no re-escaping.
-func appendCostField(objectRaw []byte, cost float64) ([]byte, bool) {
+func appendCostField(objectRaw []byte, field string, cost float64) ([]byte, bool) {
 	trimmed := bytes.TrimSpace(objectRaw)
 	entries, ok := topLevelEntries(trimmed)
 	if !ok {
 		return nil, false
 	}
 	costField := []byte(strconv.FormatFloat(cost, 'f', -1, 64))
-	if existing, has := entries["cost"]; has {
+	if existing, has := entries[field]; has {
 		return spliceBytesFrom(trimmed, existing.searchFrom, existing.value, costField)
 	}
 	inner := bytes.TrimSpace(trimmed[1 : len(trimmed)-1])
@@ -191,7 +191,8 @@ func appendCostField(objectRaw []byte, cost float64) ([]byte, bool) {
 		result = append(result, trimmed[:len(trimmed)-1]...)
 		result = append(result, ',')
 	}
-	result = append(result, `"cost":`...)
+	result = strconv.AppendQuote(result, field)
+	result = append(result, ':')
 	result = append(result, costField...)
 	result = append(result, '}')
 	return result, true
@@ -204,7 +205,7 @@ func (p *Proxy) withClientCost(logCtx *RequestLogContext, body []byte, usage *co
 		return body
 	}
 	cost, known := p.clientCost(logCtx, usage)
-	withCost, _ := setUsageCost(body, cost, known)
+	withCost, _ := setUsageCost(body, "cost", cost, known)
 	return withCost
 }
 
@@ -263,7 +264,7 @@ func withoutCostField(objectRaw []byte) (result []byte, removed bool, ok bool) {
 // setCostField makes the router's figure the only "cost" of a JSON object:
 // any existing one is removed, then cost is added when known. changed
 // reports whether the bytes differ from objectRaw.
-func setCostField(objectRaw []byte, cost float64, known bool) (result []byte, changed bool) {
+func setCostField(objectRaw []byte, field string, cost float64, known bool) (result []byte, changed bool) {
 	stripped, removed, ok := withoutCostField(bytes.TrimSpace(objectRaw))
 	if !ok {
 		return objectRaw, false
@@ -271,7 +272,7 @@ func setCostField(objectRaw []byte, cost float64, known bool) (result []byte, ch
 	if !known {
 		return stripped, removed
 	}
-	withCost, ok := appendCostField(stripped, cost)
+	withCost, ok := appendCostField(stripped, field, cost)
 	if !ok {
 		return objectRaw, false
 	}
@@ -287,7 +288,7 @@ func isJSONObject(raw json.RawMessage) bool {
 // setUsageCost sets the cost of the "usage" object of a JSON document: a
 // response body, or one SSE event's payload. A document without a usage
 // object is returned unchanged.
-func setUsageCost(document []byte, cost float64, known bool) ([]byte, bool) {
+func setUsageCost(document []byte, field string, cost float64, known bool) ([]byte, bool) {
 	entries, ok := topLevelEntries(document)
 	if !ok {
 		return document, false
@@ -296,7 +297,7 @@ func setUsageCost(document []byte, cost float64, known bool) ([]byte, bool) {
 	if !ok || !isJSONObject(usage.value) {
 		return document, false
 	}
-	newUsage, changed := setCostField(usage.value, cost, known)
+	newUsage, changed := setCostField(usage.value, field, cost, known)
 	if !changed {
 		return document, false
 	}
@@ -313,14 +314,14 @@ func setUsageCost(document []byte, cost float64, known bool) ([]byte, bool) {
 // API's events). message.usage (Messages' message_start) holds only the
 // opening counts, so it gets no cost; a provider's figure there is removed.
 // price is asked only when the payload has usage to price.
-func rewriteUsageCost(payload []byte, price func() (float64, bool)) ([]byte, bool) {
+func rewriteUsageCost(payload []byte, field string, price func() (float64, bool)) ([]byte, bool) {
 	entries, ok := topLevelEntries(payload)
 	if !ok {
 		return payload, false
 	}
 	if usage, ok := entries["usage"]; ok && isJSONObject(usage.value) {
 		cost, known := price()
-		return setUsageCost(payload, cost, known)
+		return setUsageCost(payload, field, cost, known)
 	}
 	for _, parent := range []string{"response", "message"} {
 		nested, ok := entries[parent]
@@ -334,7 +335,7 @@ func rewriteUsageCost(payload []byte, price func() (float64, bool)) ([]byte, boo
 			}
 			cost, known = price()
 		}
-		newNested, changed := setUsageCost(nested.value, cost, known)
+		newNested, changed := setUsageCost(nested.value, field, cost, known)
 		if !changed {
 			return payload, false
 		}
@@ -358,16 +359,17 @@ func rewriteUsageCost(payload []byte, price func() (float64, bool)) ([]byte, boo
 type sseCostRewriter struct {
 	// price returns the cost to report in an event carrying payload.
 	price func(payload []byte) (float64, bool)
-	// beforeTail, when set, runs once when the stream ends, before its last
-	// bytes are priced: it lets the usage observer take in an unterminated
-	// last line, which it otherwise only does after the stream.
+	// beforeTail finalizes observed usage before pricing the end of the stream,
+	// including a last data line without a newline.
 	beforeTail func()
 	// upstreamError, when set, watches the provider's stream before a
 	// converter, which can drop its error events or turn them into text; an
 	// error there stops pricing too.
 	upstreamError *proxyStreamErrorCapture
-	// stopped is the response's streamCostStopped.
-	stopped *atomic.Bool
+	// observe updates usage from the original event before it is priced.
+	observe func([]byte)
+	field   string
+	stopped bool
 	events  sseEventBuffer
 }
 
@@ -404,7 +406,11 @@ func (p *Proxy) newSSECostRewriter(logCtx *RequestLogContext, header http.Header
 		}
 		return p.clientCost(logCtx, u)
 	}
-	return &sseCostRewriter{price: price, beforeTail: beforeTail, stopped: &logCtx.streamCostStopped}
+	field := logCtx.compatStreamCostField
+	if field == "" {
+		field = "cost"
+	}
+	return &sseCostRewriter{price: price, beforeTail: beforeTail, field: field}
 }
 
 // streamUsageSoFar is the usage a stream has reported so far, with a
@@ -425,17 +431,22 @@ func (r *sseCostRewriter) rewrite(chunk []byte, final bool) []byte {
 	if r == nil {
 		return chunk
 	}
-	if final && r.beforeTail != nil {
-		r.beforeTail()
-		r.beforeTail = nil
-	}
-	if len(r.events.pending) == 0 && !mayNeedCostRewrite(chunk) && (final || endsWithSSEFrame(chunk)) {
+	if r.observe == nil && r.beforeTail == nil && len(r.events.pending) == 0 && !mayNeedCostRewrite(chunk) && (final || endsWithSSEFrame(chunk)) {
 		return chunk
 	}
-	out := r.events.next(chunk, final, r.rewriteEvent)
+	out := r.events.next(chunk, final, func(event []byte) []byte {
+		if r.observe != nil && len(event) > 0 {
+			r.observe(event)
+		}
+		if final && r.beforeTail != nil {
+			r.beforeTail()
+		}
+		return r.rewriteEvent(event)
+	})
 	if len(r.events.pending) > maxSSEModelRewriteLineBytes {
-		// Far larger than any usage event: pass it on rather than buffer
-		// without bound.
+		if r.observe != nil {
+			r.observe(r.events.pending)
+		}
 		out = append(out, r.events.pending...)
 		r.events = sseEventBuffer{}
 	}
@@ -444,24 +455,32 @@ func (r *sseCostRewriter) rewrite(chunk []byte, final bool) []byte {
 
 // rewriteEvent rewrites one whole SSE event.
 func (r *sseCostRewriter) rewriteEvent(event []byte) []byte {
-	if !r.stopped.Load() && r.upstreamError != nil && r.upstreamError.Seen() {
-		r.stopped.Store(true)
+	if !r.stopped && r.upstreamError != nil && r.upstreamError.Seen() {
+		r.stopped = true
 	}
-	if !r.stopped.Load() && frameMayCarryStreamError(event) && extractStreamErrorEvent(event) != "" {
-		r.stopped.Store(true)
+	if !r.stopped && frameMayCarryStreamError(event) && extractStreamErrorEvent(event) != "" {
+		r.stopped = true
 	}
 	if !bytes.Contains(event, sseUsageNeedle) {
 		return event
 	}
 	payload := sseEventData(event)
-	newPayload, changed := rewriteUsageCost(payload, func() (float64, bool) {
-		if r.stopped.Load() {
+	newPayload, changed := rewriteUsageCost(payload, r.field, func() (float64, bool) {
+		if r.stopped {
 			return 0, false
 		}
 		return r.price(payload)
 	})
 	if !changed {
 		return event
+	}
+	if r.field != "cost" && bytes.IndexByte(newPayload, '\n') >= 0 {
+		// The compatibility transformer reads JSON from a single data line.
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, newPayload); err != nil {
+			return event
+		}
+		newPayload = compact.Bytes()
 	}
 	return withSSEEventData(event, newPayload)
 }
@@ -507,17 +526,9 @@ func (r *sseCostReader) Read(dst []byte) (int, error) {
 	return n, nil
 }
 
-// ==================== LiteLLM response-compatibility interop ====================
-//
-// response_compatibility: litellm (see response_compat.go) reshapes every
-// response through compatlitellm.Transformer, which strips any usage cost it
-// finds (dropProviderCost) and cannot tell the router's apart from a
-// provider's. So the cost is added after the transform: the JSON body once
-// written, the stream as it leaves the transformer. The stream runs on the
-// compatibility writer's own goroutine, so it prices each event's own usage
-// instead of reading the accumulators the handler is still updating. A no-op
-// when w isn't that writer; whether cost is on is checked lazily, since w is
-// wrapped before the organization policy is resolved.
+// The compatibility transformer strips provider prices. Give the router's
+// streaming cost a private per-response field so it survives transformation
+// without exposing provider prices, even when an event bypasses rewriting.
 func wireCostInjectionForCompatWriter(w http.ResponseWriter, proxy *Proxy, logCtx *RequestLogContext) {
 	cw, ok := w.(*responseCompatibilityWriter)
 	if !ok || cw == nil {
@@ -526,9 +537,7 @@ func wireCostInjectionForCompatWriter(w http.ResponseWriter, proxy *Proxy, logCt
 	cw.costInjector = func(body []byte) []byte {
 		return proxy.withClientCost(logCtx, body, logCtx.TokenUsage)
 	}
-	cw.streamCostInjector = func(stream io.Reader) io.Reader {
-		return newSSECostReader(stream, proxy.newSSECostRewriter(logCtx, nil, func(payload []byte) *converter.TokenUsage {
-			return converter.ExtractTokenUsageWithOptions(payload, converter.TokenUsageExtractionOptions{})
-		}, nil))
-	}
+	field := "air_cost_" + uuid.NewString()
+	logCtx.compatStreamCostField = field
+	cw.streamCostField = field
 }

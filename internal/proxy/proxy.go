@@ -672,10 +672,8 @@ type RequestLogContext struct {
 	// costInBody records that the node's response_cost_in_body covers this
 	// request: a client (not another router) on one of the cost routes. Set
 	// once after authentication; read through shouldExposeCostToClient.
-	costInBody bool
-	// streamCostStopped is set once a provider error shows in the stream:
-	// no event of the response gets a cost from then on, in any rewriter.
-	streamCostStopped atomic.Bool
+	costInBody            bool
+	compatStreamCostField string // private field carrying cost through the LiteLLM stream transformer
 	// responseCostBreakdown is the per-component cost breakdown (JSON), recorded
 	// alongside the total and emitted as X-Cost-Breakdown for organizations whose
 	// response_cost_mode is breakdown. Nil until the cost is computed.

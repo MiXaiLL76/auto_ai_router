@@ -9,7 +9,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"testing/iotest"
 
@@ -121,13 +120,13 @@ func TestClientCost(t *testing.T) {
 
 func TestSetCostField(t *testing.T) {
 	t.Run("replaces a provider's cost", func(t *testing.T) {
-		out, changed := setCostField([]byte(`{"prompt_tokens":1,"cost":9.99}`), 0.5, true)
+		out, changed := setCostField([]byte(`{"prompt_tokens":1,"cost":9.99}`), "cost", 0.5, true)
 		require.True(t, changed)
 		assert.JSONEq(t, `{"prompt_tokens":1,"cost":0.5}`, string(out))
 	})
 
 	t.Run("removes every repeated cost key", func(t *testing.T) {
-		out, changed := setCostField([]byte(`{"cost":1, "prompt_tokens":1,"cost":2}`), 0.5, true)
+		out, changed := setCostField([]byte(`{"cost":1, "prompt_tokens":1,"cost":2}`), "cost", 0.5, true)
 		require.True(t, changed)
 		assert.Equal(t, 1, strings.Count(string(out), `"cost"`))
 		assert.Contains(t, string(out), `"cost":0.5`)
@@ -135,14 +134,14 @@ func TestSetCostField(t *testing.T) {
 	})
 
 	t.Run("removes a provider's cost when there is none to put", func(t *testing.T) {
-		out, changed := setCostField([]byte(`{"cost":1,"prompt_tokens":1,"cost_details":{"a":1}}`), 0, false)
+		out, changed := setCostField([]byte(`{"cost":1,"prompt_tokens":1,"cost_details":{"a":1}}`), "cost", 0, false)
 		require.True(t, changed)
 		assert.JSONEq(t, `{"prompt_tokens":1,"cost_details":{"a":1}}`, string(out))
 	})
 
 	t.Run("no cost and none to put leaves the bytes", func(t *testing.T) {
 		in := []byte(`{"prompt_tokens":1}`)
-		out, changed := setCostField(in, 0, false)
+		out, changed := setCostField(in, "cost", 0, false)
 		assert.False(t, changed)
 		assert.Equal(t, in, out)
 	})
@@ -151,14 +150,14 @@ func TestSetCostField(t *testing.T) {
 func TestSetUsageCost(t *testing.T) {
 	t.Run("targets the top-level usage, not a nested one", func(t *testing.T) {
 		body := []byte(`{"metadata":{"usage":{"prompt_tokens":10}},"usage":{"prompt_tokens":10}}`)
-		out, changed := setUsageCost(body, 0.25, true)
+		out, changed := setUsageCost(body, "cost", 0.25, true)
 		require.True(t, changed)
 		assert.Equal(t, `{"metadata":{"usage":{"prompt_tokens":10}},"usage":{"prompt_tokens":10,"cost":0.25}}`, string(out))
 	})
 
 	t.Run("keeps the bytes around usage", func(t *testing.T) {
 		body := []byte(`{"id":"resp1","choices":[{"message":{"content":"if (a < b && b > c) { ok(); }"}}],"usage":{"prompt_tokens":10}}`)
-		out, changed := setUsageCost(body, 0.0001, true)
+		out, changed := setUsageCost(body, "cost", 0.0001, true)
 		require.True(t, changed)
 		assert.True(t, strings.HasPrefix(string(out), `{"id":"resp1","choices":[{"message":{"content":"if (a < b && b > c) { ok(); }"}}],`))
 	})
@@ -170,7 +169,7 @@ func TestSetUsageCost(t *testing.T) {
 		"not a object": `[1]`,
 	} {
 		t.Run(name+" is left alone", func(t *testing.T) {
-			out, changed := setUsageCost([]byte(body), 1, true)
+			out, changed := setUsageCost([]byte(body), "cost", 1, true)
 			assert.False(t, changed)
 			assert.Equal(t, body, string(out))
 		})
@@ -206,7 +205,7 @@ func TestRewriteUsageCost(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			out, changed := rewriteUsageCost([]byte(tc.in), tc.price)
+			out, changed := rewriteUsageCost([]byte(tc.in), "cost", tc.price)
 			require.True(t, changed)
 			assert.Equal(t, tc.want, string(out))
 		})
@@ -214,7 +213,7 @@ func TestRewriteUsageCost(t *testing.T) {
 
 	t.Run("an event without usage is not priced", func(t *testing.T) {
 		in := `{"type":"response.created","response":{"id":"r","usage":null}}`
-		out, changed := rewriteUsageCost([]byte(in), unpriced)
+		out, changed := rewriteUsageCost([]byte(in), "cost", unpriced)
 		assert.False(t, changed)
 		assert.Equal(t, in, string(out))
 	})
@@ -223,7 +222,7 @@ func TestRewriteUsageCost(t *testing.T) {
 func TestSSECostRewriter(t *testing.T) {
 	newRewriter := func(costs ...float64) (*sseCostRewriter, *int) {
 		calls := 0
-		return &sseCostRewriter{stopped: new(atomic.Bool), price: func([]byte) (float64, bool) {
+		return &sseCostRewriter{field: "cost", price: func([]byte) (float64, bool) {
 			cost := costs[min(calls, len(costs)-1)]
 			calls++
 			return cost, true
@@ -278,7 +277,7 @@ func TestSSECostRewriter(t *testing.T) {
 			rw := &sseCostRewriter{
 				price:      func([]byte) (float64, bool) { return usage, true },
 				beforeTail: func() { usage = 2 },
-				stopped:    new(atomic.Bool),
+				field:      "cost",
 			}
 			out := string(rw.rewrite([]byte("data: {\"usage\":{\"prompt_tokens\":2}}"), false))
 			assert.Empty(t, out, name)
@@ -316,6 +315,51 @@ func TestSSECostReader(t *testing.T) {
 	unpriced := p.newSSECostRewriter(logCtx, nil, nil, nil)
 	out = mustReadAll(t, newSSECostReader(strings.NewReader(stream), unpriced))
 	assert.NotContains(t, string(out), `"cost"`, "without usage to price only the provider's figure goes")
+}
+
+func TestStreamCostIsIndependentOfReadBoundaries(t *testing.T) {
+	const first = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1}}\n\n"
+	const second = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2}}\n\n"
+	for name, chunks := range map[string][]string{
+		"coalesced": {first + second},
+		"separate":  {first, second},
+		"split":     {first[:20], first[20:] + second[:20], second[20:]},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := NewTestProxyBuilder().Build()
+			logCtx := testLogCtxWithFlatPrice()
+			logCtx.costInBody = true
+			logCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/completions", nil)
+			logCtx.Credential = &config.CredentialConfig{Name: "openai", Type: config.ProviderTypeOpenAI}
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       &fragmentedStreamReadCloser{chunks: stringChunks(chunks)},
+				Request:    logCtx.Request,
+			}
+			w := httptest.NewRecorder()
+			require.NoError(t, p.handleStreamingWithTokens(w, resp, "openai", "test-model", logCtx))
+			costs := regexp.MustCompile(`"cost":[0-9.]+`).FindAllString(w.Body.String(), -1)
+			assert.Equal(t, []string{`"cost":0.000001`, `"cost":0.000002`}, costs)
+		})
+	}
+}
+
+func TestLiteLLMStreamCostUsesCumulativeUsage(t *testing.T) {
+	const stream = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}],\"usage\":{\"prompt_tokens\":10,\"cost\":9.99}}\n\n" +
+		"data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"completion_tokens\":5,\"cost\":9.99}}\n\n" +
+		"data: [DONE]\n\n"
+	upstream := costInBodyUpstream(t, "text/event-stream", stream)
+	p, db := costInBodyProxy(config.ProviderTypeOpenAI, upstream.URL, true)
+	p.responseCompat = compatlitellm.New()
+	w := httptest.NewRecorder()
+	p.ProxyRequest(w, costInBodyRequest("/v1/chat/completions", `{"model":"test-model","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}`))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Len(t, db.loggedEntries, 1)
+	assert.Equal(t, float64(10), db.loggedEntries[0].Spend)
+	assert.Equal(t, []string{`"cost":5`, `"cost":10`}, regexp.MustCompile(`"cost":[0-9.]+`).FindAllString(w.Body.String(), -1))
+	assert.NotContains(t, w.Body.String(), "9.99")
+	assert.NotContains(t, w.Body.String(), "air_cost_")
 }
 
 // A LiteLLM-compatible stream keeps the usage frame of a client that asked
@@ -381,7 +425,7 @@ func TestTransformedStreamCost(t *testing.T) {
 		return responses.TransformResponsesStreamToChat(r, model, w)
 	}
 
-	t.Run("an event written in pieces loses the provider's cost", func(t *testing.T) {
+	t.Run("an event written in pieces is billed from complete usage", func(t *testing.T) {
 		const usage = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"cost\":9.99}}\n\n"
 		out := run(t, false, "data: [DONE]\n\n", func(r io.Reader, _ string, w io.Writer) error {
 			if _, err := io.Copy(io.Discard, r); err != nil {
@@ -394,7 +438,7 @@ func TestTransformedStreamCost(t *testing.T) {
 			}
 			return nil
 		})
-		assert.Equal(t, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000}}\n\n", out)
+		assert.Equal(t, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"cost\":0.001}}\n\n", out)
 	})
 
 	const failedUsage = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"boom\"},\"usage\":{\"input_tokens\":1000,\"output_tokens\":1000,\"total_tokens\":2000}}}"
@@ -469,13 +513,13 @@ func mustReadAll(t *testing.T, r interface{ Read([]byte) (int, error) }) []byte 
 
 func TestAppendCostField(t *testing.T) {
 	t.Run("inserts before the closing brace with a leading comma", func(t *testing.T) {
-		out, ok := appendCostField([]byte(`{"a":1,"b":2}`), 0.5)
+		out, ok := appendCostField([]byte(`{"a":1,"b":2}`), "cost", 0.5)
 		require.True(t, ok)
 		assert.JSONEq(t, `{"a":1,"b":2,"cost":0.5}`, string(out))
 	})
 
 	t.Run("an empty object gets no leading comma", func(t *testing.T) {
-		out, ok := appendCostField([]byte(`{}`), 0.5)
+		out, ok := appendCostField([]byte(`{}`), "cost", 0.5)
 		require.True(t, ok)
 		assert.JSONEq(t, `{"cost":0.5}`, string(out))
 	})
@@ -487,19 +531,19 @@ func TestAppendCostField(t *testing.T) {
 		// strconv.FormatFloat(_, 'f', -1, 64) prints the shortest decimal
 		// that round-trips instead.
 		cost := 1000*0.000001 + 1000*0.000002
-		out, ok := appendCostField([]byte(`{}`), cost)
+		out, ok := appendCostField([]byte(`{}`), "cost", cost)
 		require.True(t, ok)
 		assert.Contains(t, string(out), `"cost":0.003}`)
 
-		small, ok := appendCostField([]byte(`{}`), 0.0000001)
+		small, ok := appendCostField([]byte(`{}`), "cost", 0.0000001)
 		require.True(t, ok)
 		assert.NotContains(t, string(small), "e-", "must not use exponent notation")
 	})
 
 	t.Run("rejects non-object or garbage bytes", func(t *testing.T) {
-		_, ok := appendCostField([]byte(`[1,2]`), 1.0)
+		_, ok := appendCostField([]byte(`[1,2]`), "cost", 1.0)
 		assert.False(t, ok)
-		_, ok = appendCostField([]byte(`{not json}`), 1.0)
+		_, ok = appendCostField([]byte(`{not json}`), "cost", 1.0)
 		assert.False(t, ok)
 	})
 }
@@ -806,28 +850,27 @@ func TestProxyRequest_ImageResponseCostInBody(t *testing.T) {
 	const countOnly = "event: image_generation.completed\ndata: {\"type\":\"image_generation.completed\",\"usage\":{\"generated_images\":2}}\n\n"
 	const inputOnly = "data: {\"type\":\"image_generation.input\",\"usage\":{\"input_images\":1}}\n\n"
 	// 0.25 per image, 0.001 per input token; without a count the request's
-	// n of 3 is billed. LiteLLM compatibility prices each event's own usage
-	// after its transform (litellmCost where that differs from spend).
+	// n of 3 is billed.
 	for _, tc := range []struct {
 		name, path, request, contentType, upstream string
 		credType                                   config.ProviderType
-		spend, litellmCost                         float64
+		spend                                      float64
 	}{
-		{"json", "/v1/images/generations", generate, "application/json", imagesJSON, config.ProviderTypeOpenAI, 0.51, 0},
-		{"json through a router", "/v1/images/generations", generate, "application/json", imagesJSON, config.ProviderTypeAIR, 0.51, 0},
-		{"json with a count and no data", "/v1/images/generations", generate, "application/json", countOnlyJSON, config.ProviderTypeOpenAI, 0.51, 0},
-		{"edit json", "/v1/images/edits", `{"model":"test-model","prompt":"a hat","image":"https://img.example/cat.png","n":3}`, "application/json", imagesJSON, config.ProviderTypeOpenAI, 0.51, 0},
-		{"stream", "/v1/images/generations", generateStream, "text/event-stream", partial + completed + "data: [DONE]\n\n", config.ProviderTypeOpenAI, 0.51, 0},
-		{"stream through a router", "/v1/images/generations", generateStream, "text/event-stream", partial + completed + "data: [DONE]\n\n", config.ProviderTypeAIR, 0.51, 0},
-		{"stream with only a count", "/v1/images/generations", generateStream, "text/event-stream", countOnly + "data: [DONE]\n\n", config.ProviderTypeOpenAI, 0.5, 0},
-		{"stream with only counts, input images last", "/v1/images/generations", generateStream, "text/event-stream", countOnly + inputOnly + "data: [DONE]\n\n", config.ProviderTypeOpenAI, 0.75, 0},
+		{"json", "/v1/images/generations", generate, "application/json", imagesJSON, config.ProviderTypeOpenAI, 0.51},
+		{"json through a router", "/v1/images/generations", generate, "application/json", imagesJSON, config.ProviderTypeAIR, 0.51},
+		{"json with a count and no data", "/v1/images/generations", generate, "application/json", countOnlyJSON, config.ProviderTypeOpenAI, 0.51},
+		{"edit json", "/v1/images/edits", `{"model":"test-model","prompt":"a hat","image":"https://img.example/cat.png","n":3}`, "application/json", imagesJSON, config.ProviderTypeOpenAI, 0.51},
+		{"stream", "/v1/images/generations", generateStream, "text/event-stream", partial + completed + "data: [DONE]\n\n", config.ProviderTypeOpenAI, 0.51},
+		{"stream through a router", "/v1/images/generations", generateStream, "text/event-stream", partial + completed + "data: [DONE]\n\n", config.ProviderTypeAIR, 0.51},
+		{"stream with only a count", "/v1/images/generations", generateStream, "text/event-stream", countOnly + "data: [DONE]\n\n", config.ProviderTypeOpenAI, 0.5},
+		{"stream with only counts, input images last", "/v1/images/generations", generateStream, "text/event-stream", countOnly + inputOnly + "data: [DONE]\n\n", config.ProviderTypeOpenAI, 0.75},
 		{"stream with tokens and count in two events", "/v1/images/generations", generateStream, "text/event-stream",
-			"data: {\"type\":\"image_generation.partial_image\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}\n\n" + countOnly + "data: [DONE]\n\n", config.ProviderTypeOpenAI, 0.51, 0.5},
-		{"stream with input images after the count", "/v1/images/generations", generateStream, "text/event-stream", completed + inputOnly + "data: [DONE]\n\n", config.ProviderTypeOpenAI, 0.76, 0.75},
+			"data: {\"type\":\"image_generation.partial_image\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}\n\n" + countOnly + "data: [DONE]\n\n", config.ProviderTypeOpenAI, 0.51},
+		{"stream with input images after the count", "/v1/images/generations", generateStream, "text/event-stream", completed + inputOnly + "data: [DONE]\n\n", config.ProviderTypeOpenAI, 0.76},
 		{"gemini stream with fewer images than asked", "/v1/images/generations", `{"model":"gemini-image","prompt":"a cat","n":3,"stream":true}`, "text/event-stream",
-			"data: {\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"aW1n\"}}],\"role\":\"model\"},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"totalTokenCount\":15}}\n\n", config.ProviderTypeGemini, 0.76, 0},
+			"data: {\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"aW1n\"}}],\"role\":\"model\"},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"totalTokenCount\":15}}\n\n", config.ProviderTypeGemini, 0.76},
 		{"stream without usage", "/v1/images/generations", generateStream, "text/event-stream",
-			"event: image_generation.completed\ndata: {\"type\":\"image_generation.completed\",\"b64_json\":\"aGk=\"}\n\ndata: [DONE]\n\n", config.ProviderTypeOpenAI, 0.75, 0},
+			"event: image_generation.completed\ndata: {\"type\":\"image_generation.completed\",\"b64_json\":\"aGk=\"}\n\ndata: [DONE]\n\n", config.ProviderTypeOpenAI, 0.75},
 	} {
 		for _, litellm := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s litellm=%v", tc.name, litellm), func(t *testing.T) {
@@ -857,11 +900,7 @@ func TestProxyRequest_ImageResponseCostInBody(t *testing.T) {
 					require.NotEmpty(t, costs, w.Body.String())
 					last, err := strconv.ParseFloat(costs[len(costs)-1][1], 64)
 					require.NoError(t, err)
-					want := db.loggedEntries[0].Spend
-					if litellm && tc.litellmCost != 0 {
-						want = tc.litellmCost
-					}
-					assert.InDelta(t, want, last, 1e-9, "the cost the client reads last")
+					assert.InDelta(t, db.loggedEntries[0].Spend, last, 1e-9, "the cost the client reads last")
 					assert.NotContains(t, w.Body.String(), `"cost":9.99`)
 				}
 			})

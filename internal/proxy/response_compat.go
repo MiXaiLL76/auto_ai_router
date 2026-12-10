@@ -75,26 +75,19 @@ type responseCompatibilityWriter struct {
 	// /v1/responses -> /v1/chat/completions when converting), and the URL is
 	// shared with this request, so reading it at transform time would reshape
 	// a Responses body as a chat completion.
-	endpoint       string
-	header         http.Header
-	initialHeaders http.Header
-	body           bytes.Buffer
-	statusCode     int
-	stream         bool
-	streamPipe     *io.PipeWriter
-	streamDone     chan error
-	streamErr      error
-	closeOnce      sync.Once
-	closeErr       error
-	// costInjector and streamCostInjector, when set, let the router re-add
-	// its own final cost to the body/stream after the LiteLLM transform has
-	// already stripped any provider-reported cost from "usage" -- see
-	// wireCostInjectionForCompatWriter in client_cost.go. Set from
-	// proxyRequest, once logCtx exists -- which is after this writer is
-	// already constructed in WithResponseCompatibility, hence the late,
-	// mutable fields rather than constructor parameters.
-	costInjector       func([]byte) []byte
-	streamCostInjector func(io.Reader) io.Reader
+	endpoint        string
+	header          http.Header
+	initialHeaders  http.Header
+	body            bytes.Buffer
+	statusCode      int
+	stream          bool
+	streamPipe      *io.PipeWriter
+	streamDone      chan error
+	streamErr       error
+	closeOnce       sync.Once
+	closeErr        error
+	costInjector    func([]byte) []byte
+	streamCostField string
 }
 
 func newResponseCompatibilityWriter(
@@ -223,13 +216,9 @@ func (w *responseCompatibilityWriter) startStream() {
 	w.streamPipe = writer
 	w.streamDone = make(chan error, 1)
 	go func() {
-		stream := w.transformer.Stream(w.compatContext(), reader)
-		// Same re-add-after-transform as Close(), for the streaming case:
-		// Stream already strips any provider-reported cost from every
-		// event's usage the same way Transform does for the whole body.
-		if w.streamCostInjector != nil {
-			stream = w.streamCostInjector(stream)
-		}
+		ctx := w.compatContext()
+		ctx.StreamCostField = w.streamCostField
+		stream := w.transformer.Stream(ctx, reader)
 		_, err := io.Copy(flushingWriter{target: w.target}, stream)
 		_ = reader.CloseWithError(err)
 		w.streamDone <- err
