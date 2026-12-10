@@ -24,6 +24,46 @@ type CredentialLiteLLMInfo struct {
 	AirDeniedScopes    []string `json:"air_denied_scopes,omitempty"`
 	AirForbiddenScopes []string `json:"air_forbidden_scopes,omitempty"`
 	AirReasoningOnly   bool     `json:"air_reasoning_only,omitempty"`
+
+	// The catalog's own credential fields (the account-service `CatalogCredential`), which LiteLLM has no column
+	// for. Spelled `air_*` like the scopes above so LiteLLM's UI shows them as foreign keys it will not edit.
+	// They are pointers so "absent" (inherit the router's default) stays distinct from a stated zero/false.
+	AirAuthType         *string `json:"air_auth_type,omitempty"`
+	AirRoutingID        *string `json:"air_routing_id,omitempty"`
+	AirPriority         *int    `json:"air_priority,omitempty"`
+	AirFallbackPriority *int    `json:"air_fallback_priority,omitempty"`
+	AirWeight           *int    `json:"air_weight,omitempty"`
+	AirIsFallback       *bool   `json:"air_is_fallback,omitempty"`
+	AirRPM              *int    `json:"air_rpm,omitempty"`
+	AirTPM              *int    `json:"air_tpm,omitempty"`
+	AirSystemOne        *bool   `json:"air_system_one,omitempty"`
+	AirDeepseekTools    *bool   `json:"air_deepseek_tools,omitempty"`
+	AirMoonshotTools    *bool   `json:"air_moonshot_tools,omitempty"`
+	AirGoogleProto      *bool   `json:"air_google_proto,omitempty"`
+	AirOpenAIProto      *bool   `json:"air_openai_proto,omitempty"`
+	AirProbeMaxTokens   *int    `json:"air_probe_max_tokens,omitempty"`
+	// AirCredentialsFile is a Vertex service account's path, as config.yaml's `credentials_file` states it (the
+	// router reads the file, it does not hold the JSON). LiteLLM's `vertex_credentials` is the JSON inline; a
+	// catalog that keeps the key in a mounted file uses this instead, so a Vertex route is identical to infra's.
+	AirCredentialsFile   *string           `json:"air_credentials_file,omitempty"`
+	AirResponseHeader    *string           `json:"air_response_header_timeout,omitempty"`
+	AirFirstTokenTimeout *string           `json:"air_first_token_timeout,omitempty"`
+	AirCommitDeadline    *string           `json:"air_commit_deadline,omitempty"`
+	AirAttemptReserve    *string           `json:"air_attempt_reserve,omitempty"`
+	AirDrainTimeout      *string           `json:"air_drain_timeout,omitempty"`
+	AirAttemptTimeoutBan *string           `json:"air_attempt_timeout_ban,omitempty"`
+	AirDrainOnAbort      *bool             `json:"air_drain_upstream_on_abort,omitempty"`
+	AirRequestHeaders    map[string]string `json:"air_request_headers,omitempty"`
+	// AirProxyURL is the credential's egress exit, a router-level field with no LiteLLM column. It lives here, on
+	// the credential, not on a deployment's params: one credential serves many models through the same exit.
+	AirProxyURL *string `json:"air_proxy_url,omitempty"`
+	// The catalog's metadata, so the panel's view survives the move: why a row is out of rotation, the person's
+	// own switch, and its position in the router's list.
+	AirActive         *bool   `json:"air_active,omitempty"`
+	AirDisabledReason *string `json:"air_disabled_reason,omitempty"`
+	AirDisabledUntil  *string `json:"air_disabled_until,omitempty"`
+	AirNote           *string `json:"air_note,omitempty"`
+	AirPosition       *int    `json:"air_position,omitempty"`
 }
 
 type CredentialTable struct {

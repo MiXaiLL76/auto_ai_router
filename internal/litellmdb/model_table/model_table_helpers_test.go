@@ -2,6 +2,9 @@ package modeltable
 
 import (
 	"testing"
+	"time"
+
+	"github.com/mixaill76/auto_ai_router/internal/config"
 
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/queries"
 	"github.com/stretchr/testify/assert"
@@ -268,4 +271,138 @@ func TestConvertPricingToModelPrice_NilCases(t *testing.T) {
 		assert.NotNil(t, result)
 		assert.Equal(t, 0.00002, result.OutputCostPerToken)
 	})
+}
+
+// The catalog keeps provider keys in Vault and names them; a LiteLLM credential row therefore carries a reference,
+// not a value. Both entry points must resolve it, or the router sends the literal "os.environ/…" as the bearer.
+func TestFillCredentialFromParamsResolvesAnEnvReference(t *testing.T) {
+	t.Setenv("CATALOG_TEST_KEY", "sk-from-env")
+	key := "os.environ/CATALOG_TEST_KEY"
+	cfg := config.CredentialConfig{}
+	fillCredentialFromParams(&cfg, &queries.CredentialLiteLLMParams{APIKey: &key})
+	assert.Equal(t, "sk-from-env", cfg.APIKey)
+
+	// A literal value is untouched.
+	plain := "sk-literal"
+	cfg = config.CredentialConfig{}
+	fillCredentialFromParams(&cfg, &queries.CredentialLiteLLMParams{APIKey: &plain})
+	assert.Equal(t, "sk-literal", cfg.APIKey)
+}
+
+// The catalog's own credential fields have no LiteLLM column; they ride in credential_info as `air_*`, and every one
+// must land in the field the router acts on - a dropped field routes differently from the same row in config.yaml.
+func TestConvertCredentialTableToConfigCarriesAirFields(t *testing.T) {
+	provider := "openai"
+	authType := "Bearer"
+	routingID := "route-7"
+	priority, fallbackPriority, weight, rpm, tpm, probe := 3, 999, 50, 200, 900000, 1024
+	isFallback, systemOne, deepseek, moonshot, google, openaiProto, drainOnAbort := true, true, true, true, true, false, true
+	header, first, commit, reserve, drain, ban := "15s", "5s", "30s", "2s", "450s", "1m"
+	proxy := "http://de-ber-01.egress:3128"
+
+	info := &queries.CredentialLiteLLMInfo{
+		CustomLLMProvider:    &provider,
+		AirAuthType:          &authType,
+		AirRoutingID:         &routingID,
+		AirPriority:          &priority,
+		AirFallbackPriority:  &fallbackPriority,
+		AirWeight:            &weight,
+		AirRPM:               &rpm,
+		AirTPM:               &tpm,
+		AirProbeMaxTokens:    &probe,
+		AirIsFallback:        &isFallback,
+		AirSystemOne:         &systemOne,
+		AirDeepseekTools:     &deepseek,
+		AirMoonshotTools:     &moonshot,
+		AirGoogleProto:       &google,
+		AirOpenAIProto:       &openaiProto,
+		AirDrainOnAbort:      &drainOnAbort,
+		AirProxyURL:          &proxy,
+		AirResponseHeader:    &header,
+		AirFirstTokenTimeout: &first,
+		AirCommitDeadline:    &commit,
+		AirAttemptReserve:    &reserve,
+		AirDrainTimeout:      &drain,
+		AirAttemptTimeoutBan: &ban,
+		AirRequestHeaders:    map[string]string{"User-Agent": "air/1"},
+	}
+	name := "c"
+	cfg := convertCredentialTableToConfig(queries.CredentialTable{CredentialName: &name, CredentialInfo: info})
+
+	assert.Equal(t, "bearer", cfg.AuthType, "auth_type is lower-cased as config.yaml does it")
+	assert.Equal(t, routingID, cfg.RoutingID)
+	assert.Equal(t, priority, cfg.Priority)
+	assert.Equal(t, fallbackPriority, cfg.FallbackPriority)
+	assert.Equal(t, weight, cfg.Weight)
+	assert.Equal(t, rpm, cfg.RPM)
+	assert.Equal(t, tpm, cfg.TPM)
+	assert.True(t, cfg.IsFallback)
+	assert.True(t, cfg.SystemOne)
+	assert.True(t, cfg.DeepSeekTools)
+	assert.True(t, cfg.MoonshotTools)
+	assert.True(t, cfg.GoogleProtocol)
+	assert.False(t, cfg.OpenAIProtocol)
+	assert.Equal(t, proxy, cfg.ProxyURL, "egress")
+	assert.Equal(t, "air/1", cfg.RequestHeaders["User-Agent"])
+	assert.Equal(t, 15*time.Second, cfg.ResponseHeaderTimeout)
+	assert.Equal(t, 5*time.Second, cfg.FirstTokenTimeout)
+	assert.Equal(t, 30*time.Second, cfg.CommitDeadline)
+	assert.Equal(t, 2*time.Second, cfg.AttemptReserve)
+	assert.Equal(t, 450*time.Second, cfg.DrainTimeout)
+	assert.Equal(t, time.Minute, cfg.AttemptTimeoutBan)
+	assert.True(t, cfg.DrainUpstreamOnAbort)
+	assert.True(t, cfg.DrainUpstreamOnAbortSet)
+}
+
+// Absent air fields must leave the router's defaults alone (absent means inherit, as in config.yaml).
+func TestConvertCredentialTableToConfigLeavesAbsentAirFieldsAtDefaults(t *testing.T) {
+	provider := "openai"
+	name := "c"
+	cfg := convertCredentialTableToConfig(queries.CredentialTable{
+		CredentialName: &name,
+		CredentialInfo: &queries.CredentialLiteLLMInfo{CustomLLMProvider: &provider},
+	})
+	assert.Equal(t, -1, cfg.RPM, "no stated rpm keeps the unlimited default")
+	assert.Equal(t, -1, cfg.TPM)
+	assert.False(t, cfg.DrainUpstreamOnAbortSet, "no stated drain flag stays unset")
+	assert.Empty(t, cfg.ProxyURL)
+	assert.Zero(t, cfg.Priority)
+	assert.False(t, cfg.IsFallback)
+}
+
+// A Vertex service account kept in a mounted file is a path, as config.yaml's `credentials_file` - and it wins over
+// an inline `vertex_credentials` JSON LiteLLM may also carry, so a Vertex route is identical to infra's own.
+func TestConvertCredentialTableToConfigReadsAVertexCredentialsFile(t *testing.T) {
+	provider := "vertex-ai"
+	path := "/app/creds/proj-1.json"
+	inlineJSON := `{"type":"service_account"}`
+	name := "v"
+	cfg := convertCredentialTableToConfig(queries.CredentialTable{
+		CredentialName: &name,
+		CredentialParams: &queries.CredentialLiteLLMParams{
+			VertexProject:     strPtr("proj-1"),
+			VertexCredentials: &inlineJSON,
+		},
+		CredentialInfo: &queries.CredentialLiteLLMInfo{
+			CustomLLMProvider:  &provider,
+			AirCredentialsFile: &path,
+		},
+	})
+	assert.Equal(t, path, cfg.CredentialsFile, "the file path is a first-class way to give a Vertex key")
+	assert.Empty(t, cfg.CredentialsJSON, "the file wins; the inline JSON is not also set")
+	assert.Equal(t, "proj-1", cfg.ProjectID)
+}
+
+// Without the air file, an inline vertex_credentials JSON still works (LiteLLM's own way).
+func TestConvertCredentialTableToConfigKeepsInlineVertexJSONWithoutAFile(t *testing.T) {
+	provider := "vertex-ai"
+	inlineJSON := `{"type":"service_account","project_id":"p"}`
+	name := "v"
+	cfg := convertCredentialTableToConfig(queries.CredentialTable{
+		CredentialName:   &name,
+		CredentialParams: &queries.CredentialLiteLLMParams{VertexProject: strPtr("p"), VertexCredentials: &inlineJSON},
+		CredentialInfo:   &queries.CredentialLiteLLMInfo{CustomLLMProvider: &provider},
+	})
+	assert.Empty(t, cfg.CredentialsFile)
+	assert.Equal(t, inlineJSON, cfg.CredentialsJSON)
 }

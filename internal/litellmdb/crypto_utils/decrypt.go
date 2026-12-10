@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
+	"strings"
 
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/queries"
 	"golang.org/x/crypto/nacl/secretbox"
@@ -68,6 +69,13 @@ func DecryptCredentialLiteLLMParams(params *queries.CredentialLiteLLMParams, sig
 
 	decryptField := func(fieldName string, ptr **string) error {
 		if *ptr == nil || **ptr == "" {
+			return nil
+		}
+		// A reference the catalog writes (a Vault key's name, `os.environ/KEY01`) is not ciphertext: it is resolved
+		// later (`config.ResolveEnvString`), and trying to decrypt it only logs a warning per sync and - worse - a
+		// value that happens to be valid base64 of 24+ bytes would decrypt to garbage or fail as "tampered". Leave it
+		// as it is.
+		if strings.HasPrefix(**ptr, "os.environ/") {
 			return nil
 		}
 		decrypted, err := DecryptValueHelper(**ptr, fieldName, signingKey)

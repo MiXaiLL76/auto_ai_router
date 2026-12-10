@@ -425,6 +425,7 @@ func buildAIRModels(
 				rpmCfg.Model = realName
 			}
 		}
+		applyAirModelParams(&rpmCfg, model.LlmParams)
 		// Default request params are a vLLM-deployment feature only.
 		if credTypeByName[credName] == config.ProviderTypeVLLM {
 			rpmCfg.DefaultParams = model.LlmParams.DefaultRequestParams()
@@ -589,7 +590,10 @@ func fillCredentialFromParams(cfg *config.CredentialConfig, params *queries.Cred
 		return
 	}
 	if params.APIKey != nil {
-		cfg.APIKey = *params.APIKey
+		// A key may be a reference (`os.environ/KEY01`): the catalog keeps keys in Vault and names them, so the value
+		// arrives here as a reference exactly as from config.yaml. Both entry points must resolve it the same way -
+		// without this the router sent the literal "os.environ/…" to the provider as the bearer.
+		cfg.APIKey = config.ResolveEnvString(*params.APIKey)
 	}
 	if params.APIBase != nil {
 		cfg.BaseURL = *params.APIBase
@@ -601,7 +605,7 @@ func fillCredentialFromParams(cfg *config.CredentialConfig, params *queries.Cred
 		cfg.Location = *params.VertexLocation
 	}
 	if params.VertexCredentials != nil {
-		cfg.CredentialsJSON = *params.VertexCredentials
+		cfg.CredentialsJSON = config.ResolveEnvString(*params.VertexCredentials)
 	}
 }
 
@@ -623,9 +627,152 @@ func convertCredentialTableToConfig(cred queries.CredentialTable) config.Credent
 		cfg.ReasoningOnly = cred.CredentialInfo.AirReasoningOnly
 	}
 
+	// LiteLLM's own values first, then the catalog's `air_*` on top: a catalog states `air_credentials_file` as an
+	// alternative to an inline `vertex_credentials`, and it must win - so it is applied after the plain fields.
 	fillCredentialFromParams(&cfg, cred.CredentialParams)
+	if cred.CredentialInfo != nil {
+		applyAirCredentialInfo(&cfg, cred.CredentialInfo)
+	}
 
 	return cfg
+}
+
+// applyAirCredentialInfo fills the catalog's own credential fields, which LiteLLM has no column for and the
+// credential_info JSON carries (`air_*`). A field absent from the JSON is left at the router's default - the same
+// "absent means inherit" rule config.yaml has - so every assignment is behind a nil check.
+func applyAirCredentialInfo(cfg *config.CredentialConfig, info *queries.CredentialLiteLLMInfo) {
+	if info.AirAuthType != nil {
+		cfg.AuthType = strings.ToLower(strings.TrimSpace(*info.AirAuthType))
+	}
+	if info.AirRoutingID != nil {
+		cfg.RoutingID = *info.AirRoutingID
+	}
+	if info.AirPriority != nil {
+		cfg.Priority = *info.AirPriority
+	}
+	if info.AirFallbackPriority != nil {
+		cfg.FallbackPriority = *info.AirFallbackPriority
+	}
+	if info.AirWeight != nil {
+		cfg.Weight = *info.AirWeight
+	}
+	if info.AirIsFallback != nil {
+		cfg.IsFallback = *info.AirIsFallback
+	}
+	if info.AirRPM != nil {
+		cfg.RPM = *info.AirRPM
+	}
+	if info.AirTPM != nil {
+		cfg.TPM = *info.AirTPM
+	}
+	if info.AirSystemOne != nil {
+		cfg.SystemOne = *info.AirSystemOne
+	}
+	if info.AirDeepseekTools != nil {
+		cfg.DeepSeekTools = *info.AirDeepseekTools
+	}
+	if info.AirMoonshotTools != nil {
+		cfg.MoonshotTools = *info.AirMoonshotTools
+	}
+	if info.AirGoogleProto != nil {
+		cfg.GoogleProtocol = *info.AirGoogleProto
+	}
+	if info.AirOpenAIProto != nil {
+		cfg.OpenAIProtocol = *info.AirOpenAIProto
+	}
+	if info.AirRequestHeaders != nil {
+		cfg.RequestHeaders = info.AirRequestHeaders
+	}
+	for _, d := range []struct {
+		src   *string
+		dst   *time.Duration
+		field string
+	}{
+		{info.AirResponseHeader, &cfg.ResponseHeaderTimeout, "response_header_timeout"},
+		{info.AirFirstTokenTimeout, &cfg.FirstTokenTimeout, "first_token_timeout"},
+		{info.AirCommitDeadline, &cfg.CommitDeadline, "commit_deadline"},
+		{info.AirAttemptReserve, &cfg.AttemptReserve, "attempt_reserve"},
+		{info.AirDrainTimeout, &cfg.DrainTimeout, "drain_timeout"},
+		{info.AirAttemptTimeoutBan, &cfg.AttemptTimeoutBan, "attempt_timeout_ban"},
+	} {
+		// A time a snapshot or a person wrote as a duration string; a value that does not parse is left unset rather
+		// than failing the whole catalog load (unlike the catalog snapshot, a DB row here never fails the router - it
+		// is one deployment among many, and the rest must still serve).
+		if d.src == nil || *d.src == "" {
+			continue
+		}
+		if parsed, err := config.ParseDurationOrSeconds(*d.src); err == nil {
+			*d.dst = parsed
+		}
+	}
+	if info.AirDrainOnAbort != nil {
+		cfg.DrainUpstreamOnAbort = *info.AirDrainOnAbort
+		cfg.DrainUpstreamOnAbortSet = true
+	}
+	// The credential's egress exit. Without it every route goes direct - 117 of 130 production credentials
+	// route through an exit, so a credential row that states none is served straight from the cluster.
+	if info.AirProxyURL != nil {
+		cfg.ProxyURL = *info.AirProxyURL
+	}
+	// A Vertex service account's path, read from the mount as config.yaml's `credentials_file` is. It wins over an
+	// inline `vertex_credentials` JSON when both are present, matching config.yaml (which refuses both at once) by
+	// preferring the file a catalog states explicitly.
+	if info.AirCredentialsFile != nil {
+		cfg.CredentialsFile = *info.AirCredentialsFile
+		cfg.CredentialsJSON = "" // a path and an inline JSON are alternatives; the file is the explicit one
+	}
+
+}
+
+// applyAirModelParams fills the catalog's own model fields, which LiteLLM has no column for and litellm_params
+// carries (`air_*`). Absent stays at the router's default (a pointer nil check each), the same rule config.yaml has.
+func applyAirModelParams(cfg *config.ModelRPMConfig, params *queries.GenericLiteLLMParams) {
+	if params.AirWeight != nil {
+		cfg.Weight = *params.AirWeight
+	}
+	if params.AirServiceTier != nil {
+		cfg.ServiceTier = *params.AirServiceTier
+	}
+	// Tri-state: a pointer is exactly the router's own convention, so copy it as it is (nil means auto-detect).
+	if params.AirPassthroughResponses != nil {
+		cfg.PassthroughResponses = params.AirPassthroughResponses
+	}
+	if params.AirPassthroughMessages != nil {
+		cfg.PassthroughMessages = params.AirPassthroughMessages
+	}
+	if params.AirWebSocketResponses != nil {
+		cfg.WebSocketResponses = *params.AirWebSocketResponses
+	}
+	if params.AirSupportsVision != nil {
+		cfg.SupportsVision = params.AirSupportsVision
+	}
+	if params.AirDrainOnAbort != nil {
+		cfg.DrainUpstreamOnAbort = *params.AirDrainOnAbort
+		cfg.DrainUpstreamOnAbortSet = true
+	}
+	for _, d := range []struct {
+		src *string
+		dst *time.Duration
+	}{
+		{params.AirResponseHeaderTimeout, &cfg.ResponseHeaderTimeout},
+		{params.AirFirstTokenTimeout, &cfg.FirstTokenTimeout},
+		{params.AirCommitDeadline, &cfg.CommitDeadline},
+		{params.AirAttemptReserve, &cfg.AttemptReserve},
+		{params.AirDrainTimeout, &cfg.DrainTimeout},
+		{params.AirAttemptTimeoutBan, &cfg.AttemptTimeoutBan},
+	} {
+		if d.src == nil || *d.src == "" {
+			continue
+		}
+		if parsed, err := config.ParseDurationOrSeconds(*d.src); err == nil {
+			*d.dst = parsed
+		}
+	}
+	if len(params.AirReasoningEffortMap) > 0 {
+		if parsed, err := config.NewReasoningEffortMap(params.AirReasoningEffortMap); err == nil && !parsed.IsEmpty() {
+			cfg.ReasoningEffortMap = &parsed
+		}
+	}
 }
 
 // convertInlineCredToConfig creates a CredentialConfig from model inline params

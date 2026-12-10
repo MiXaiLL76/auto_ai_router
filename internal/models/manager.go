@@ -484,111 +484,240 @@ type Manager struct {
 	staticModelRealNames            map[string]string            // immutable snapshot of global real names from config.yaml
 	staticModelRealNamesPerCred     map[string]map[string]string // immutable snapshot of per-credential real names: credential -> alias -> real name
 	modelWebSocketResponses         map[string]bool
-	modelPassthroughResponses       map[string]*bool                                   // model name -> explicit passthrough_responses override (nil = auto)
-	modelPassthroughMessages        map[string]*bool                                   // model name -> explicit passthrough_messages override (nil = provider default)
-	modelResponsesOnly              map[string]bool                                    // model name -> true if only /v1/responses is accepted upstream (responses_only: true), for entries with no specific credential
-	modelResponsesOnlyPerCred       map[string]map[string]bool                         // credential -> model name -> true (for credential-specific responses_only entries -- the same alias can be served by another credential that doesn't need it)
-	staticModelResponsesOnly        map[string]bool                                    // immutable snapshot of modelResponsesOnly from config.yaml (never modified after New())
-	staticModelResponsesOnlyPerCred map[string]map[string]bool                         // immutable snapshot of modelResponsesOnlyPerCred from config.yaml
-	dynamicModelWeights             map[string]map[string]int                          // model ID -> credential -> weight learned from upstream /health
-	dynamicModelPriorities          map[string]map[string]int                          // model ID -> credential -> priority learned from upstream /health (scalar; MIN of live tiers when tiers exist)
-	dynamicModelPriorityTiers       map[string]map[string][]httputil.ModelPriorityTier // model ID -> proxy/AIR credential -> per-priority-tier breakdown learned from upstream /health
-	dynamicModelSourceCreds         map[string]map[string]string                       // model ID -> local (proxy/AIR) credential -> real upstream credential name learned from /health
-	dynamicModelScopes              map[string]map[string]ScopeMetadata
-	dbModelNames                    map[string]bool                        // model names that were loaded from LiteLLM DB (for hot-reload diffing)
-	modelAliases                    map[string]string                      // alias -> real model name (from model_alias config)
-	clientModelIDs                  map[string]struct{}                    // exact advertised canonical client IDs
-	clientModelSurfaceConfigured    bool                                   // distinguishes an omitted boundary from an explicit empty boundary
-	publicModelAliases              map[string]string                      // effective client alias -> canonical LiteLLM public deployment identity
-	staticPublicModelAliases        map[string]string                      // public_model_alias from config; wins over the DB ones
-	dbPublicModelAliases            map[string]string                      // LiteLLM router_settings.model_group_alias
-	acceptedModelAliases            map[string]string                      // accepted client alias -> canonical model, hidden from discovery
-	externalModelIDs                map[string]struct{}                    // client-visible models handled outside the inference balancer
-	modelRealNames                  map[string]string                      // alias name -> real model name (global, no specific credential)
-	modelRealNamesPerCred           map[string]map[string]string           // credential -> alias -> real model name (for credential-specific entries)
-	modelDefaultParams              map[string]map[string]map[string]any   // credential -> alias -> request-body defaults (DB-sourced vLLM deployments only)
-	modelServiceTiers               credScoped[string]                     // alias -> credential -> service_tier from config.yaml
-	modelReasoningEffortMaps        credScoped[*config.ReasoningEffortMap] // alias -> credential ("" = every credential) -> reasoning_effort_map from config.yaml
-	modelLoopGates                  credScoped[*config.LoopGateOverride]   // alias -> credential ("" = every credential) -> loop_gate from config.yaml
-	modelResponseHeaderTimeouts     credScoped[time.Duration]              // alias -> credential ("" = every credential) -> response_header_timeout from config.yaml
-	modelAttemptTimeoutBans         credScoped[time.Duration]              // alias -> credential ("" = every credential) -> attempt_timeout_ban from config.yaml
-	modelFirstTokenTimeouts         credScoped[time.Duration]              // alias -> credential ("" = every credential) -> first_token_timeout from config.yaml
-	modelDrainUpstreamOnAbort       credScoped[bool]                       // alias -> credential ("" = every credential) -> drain_upstream_on_abort from config.yaml
-	modelDrainTimeouts              credScoped[time.Duration]              // alias -> credential ("" = every credential) -> drain_timeout from config.yaml
-	modelCommitDeadlines            credScoped[time.Duration]              // alias -> credential ("" = every credential) -> commit_deadline from config.yaml
-	modelAttemptReserves            credScoped[time.Duration]              // alias -> credential ("" = every credential) -> attempt_reserve from config.yaml
-	staticVisionSupport             map[string]bool                        // model name -> supports_vision from config.yaml
-	modelVisionSupport              map[string]bool                        // model name -> effective supports_vision (static + DB model_info)
-	credentialMappingsReady         bool                                   // true after static/DB credential mappings have been initialized
-	defaultModelsRPM                int                                    // default RPM for models
-	logger                          *slog.Logger
-	credentials                     []config.CredentialConfig // credentials for fetching remote models
-	credentialsConfigured           bool
-	remoteModelsCache               map[string]remoteModelCache        // cache for remote models per credential (credentialName -> cache)
-	cacheExpiration                 time.Duration                      // how long to cache remote models (default 5 minutes)
-	allModelsCache                  allModelsCache                     // cached result of GetAllModels (3 second TTL)
-	scopedAllModelsCache            *lru.Cache[string, allModelsCache] // cached scoped /v1/models responses
+	modelPassthroughResponses       map[string]*bool           // model name -> explicit passthrough_responses override (nil = auto)
+	modelPassthroughMessages        map[string]*bool           // model name -> explicit passthrough_messages override (nil = provider default)
+	modelResponsesOnly              map[string]bool            // model name -> true if only /v1/responses is accepted upstream (responses_only: true), for entries with no specific credential
+	modelResponsesOnlyPerCred       map[string]map[string]bool // credential -> model name -> true (for credential-specific responses_only entries -- the same alias can be served by another credential that doesn't need it)
+	staticModelResponsesOnly        map[string]bool            // immutable snapshot of modelResponsesOnly from config.yaml (never modified after New())
+	staticModelResponsesOnlyPerCred map[string]map[string]bool // immutable snapshot of modelResponsesOnlyPerCred from config.yaml
+	// The per-model overrides config.yaml sets, snapshotted so UpdateDBModels can rebuild them as
+	// static + DB on every sync. They are credScoped like their live counterparts, so the same alias
+	// can carry a different value per credential.
+	staticModelServiceTiers           credScoped[string]
+	staticModelReasoningEffortMaps    credScoped[*config.ReasoningEffortMap]
+	staticModelResponseHeaderTimeouts credScoped[time.Duration]
+	staticModelAttemptTimeoutBans     credScoped[time.Duration]
+	staticModelFirstTokenTimeouts     credScoped[time.Duration]
+	staticModelDrainUpstreamOnAbort   credScoped[bool]
+	staticModelDrainTimeouts          credScoped[time.Duration]
+	staticModelCommitDeadlines        credScoped[time.Duration]
+	staticModelAttemptReserves        credScoped[time.Duration]
+	staticModelLoopGates              credScoped[*config.LoopGateOverride]
+	staticModelPassthroughResponses   map[string]*bool
+	staticModelPassthroughMessages    map[string]*bool
+	staticModelWebSocketResponses     map[string]bool
+	dynamicModelWeights               map[string]map[string]int                          // model ID -> credential -> weight learned from upstream /health
+	dynamicModelPriorities            map[string]map[string]int                          // model ID -> credential -> priority learned from upstream /health (scalar; MIN of live tiers when tiers exist)
+	dynamicModelPriorityTiers         map[string]map[string][]httputil.ModelPriorityTier // model ID -> proxy/AIR credential -> per-priority-tier breakdown learned from upstream /health
+	dynamicModelSourceCreds           map[string]map[string]string                       // model ID -> local (proxy/AIR) credential -> real upstream credential name learned from /health
+	dynamicModelScopes                map[string]map[string]ScopeMetadata
+	dbModelNames                      map[string]bool                        // model names that were loaded from LiteLLM DB (for hot-reload diffing)
+	modelAliases                      map[string]string                      // alias -> real model name (from model_alias config)
+	clientModelIDs                    map[string]struct{}                    // exact advertised canonical client IDs
+	clientModelSurfaceConfigured      bool                                   // distinguishes an omitted boundary from an explicit empty boundary
+	publicModelAliases                map[string]string                      // effective client alias -> canonical LiteLLM public deployment identity
+	staticPublicModelAliases          map[string]string                      // public_model_alias from config; wins over the DB ones
+	dbPublicModelAliases              map[string]string                      // LiteLLM router_settings.model_group_alias
+	acceptedModelAliases              map[string]string                      // accepted client alias -> canonical model, hidden from discovery
+	externalModelIDs                  map[string]struct{}                    // client-visible models handled outside the inference balancer
+	modelRealNames                    map[string]string                      // alias name -> real model name (global, no specific credential)
+	modelRealNamesPerCred             map[string]map[string]string           // credential -> alias -> real model name (for credential-specific entries)
+	modelDefaultParams                map[string]map[string]map[string]any   // credential -> alias -> request-body defaults (DB-sourced vLLM deployments only)
+	modelServiceTiers                 credScoped[string]                     // alias -> credential -> service_tier from config.yaml
+	modelReasoningEffortMaps          credScoped[*config.ReasoningEffortMap] // alias -> credential ("" = every credential) -> reasoning_effort_map from config.yaml
+	modelLoopGates                    credScoped[*config.LoopGateOverride]   // alias -> credential ("" = every credential) -> loop_gate from config.yaml
+	modelResponseHeaderTimeouts       credScoped[time.Duration]              // alias -> credential ("" = every credential) -> response_header_timeout from config.yaml
+	modelAttemptTimeoutBans           credScoped[time.Duration]              // alias -> credential ("" = every credential) -> attempt_timeout_ban from config.yaml
+	modelFirstTokenTimeouts           credScoped[time.Duration]              // alias -> credential ("" = every credential) -> first_token_timeout from config.yaml
+	modelDrainUpstreamOnAbort         credScoped[bool]                       // alias -> credential ("" = every credential) -> drain_upstream_on_abort from config.yaml
+	modelDrainTimeouts                credScoped[time.Duration]              // alias -> credential ("" = every credential) -> drain_timeout from config.yaml
+	modelCommitDeadlines              credScoped[time.Duration]              // alias -> credential ("" = every credential) -> commit_deadline from config.yaml
+	modelAttemptReserves              credScoped[time.Duration]              // alias -> credential ("" = every credential) -> attempt_reserve from config.yaml
+	staticVisionSupport               map[string]bool                        // model name -> supports_vision from config.yaml
+	modelVisionSupport                map[string]bool                        // model name -> effective supports_vision (static + DB model_info)
+	credentialMappingsReady           bool                                   // true after static/DB credential mappings have been initialized
+	defaultModelsRPM                  int                                    // default RPM for models
+	logger                            *slog.Logger
+	credentials                       []config.CredentialConfig // credentials for fetching remote models
+	credentialsConfigured             bool
+	remoteModelsCache                 map[string]remoteModelCache        // cache for remote models per credential (credentialName -> cache)
+	cacheExpiration                   time.Duration                      // how long to cache remote models (default 5 minutes)
+	allModelsCache                    allModelsCache                     // cached result of GetAllModels (3 second TTL)
+	scopedAllModelsCache              *lru.Cache[string, allModelsCache] // cached scoped /v1/models responses
+}
+
+// modelOverrides is where a model's per-model settings live: the maps on the Manager that the
+// proxy's Get* methods read. Grouping them lets one function fill them from config.yaml and from a
+// DB row alike -- before, the DB path silently dropped every one of them but a handful, because
+// only the config.yaml loop ever set these maps.
+type modelOverrides struct {
+	serviceTiers           credScoped[string]
+	reasoningEffortMaps    credScoped[*config.ReasoningEffortMap]
+	loopGates              credScoped[*config.LoopGateOverride]
+	responseHeaderTimeouts credScoped[time.Duration]
+	attemptTimeoutBans     credScoped[time.Duration]
+	firstTokenTimeouts     credScoped[time.Duration]
+	drainUpstreamOnAbort   credScoped[bool]
+	drainTimeouts          credScoped[time.Duration]
+	commitDeadlines        credScoped[time.Duration]
+	attemptReserves        credScoped[time.Duration]
+	passthroughResponses   map[string]*bool
+	passthroughMessages    map[string]*bool
+	webSocketResponses     map[string]bool
+}
+
+// applyModelOverrides records what one model states, keyed by its alias and credential. A field
+// the entry leaves unset is not written, so the map's absence keeps meaning "inherit".
+func applyModelOverrides(o modelOverrides, model config.ModelRPMConfig) {
+	if model.ServiceTier != "" {
+		o.serviceTiers.set(model.Name, model.Credential, model.ServiceTier)
+	}
+	if model.ReasoningEffortMap != nil {
+		o.reasoningEffortMaps.set(model.Name, model.Credential, model.ReasoningEffortMap)
+	}
+	if model.LoopGate != nil {
+		o.loopGates.set(model.Name, model.Credential, model.LoopGate)
+	}
+	if model.ResponseHeaderTimeout != 0 {
+		o.responseHeaderTimeouts.set(model.Name, model.Credential, model.ResponseHeaderTimeout)
+	}
+	if model.AttemptTimeoutBan != 0 {
+		o.attemptTimeoutBans.set(model.Name, model.Credential, model.AttemptTimeoutBan)
+	}
+	if model.FirstTokenTimeout != 0 {
+		o.firstTokenTimeouts.set(model.Name, model.Credential, model.FirstTokenTimeout)
+	}
+	if model.DrainUpstreamOnAbortSet {
+		o.drainUpstreamOnAbort.set(model.Name, model.Credential, model.DrainUpstreamOnAbort)
+	}
+	if model.DrainTimeout != 0 {
+		o.drainTimeouts.set(model.Name, model.Credential, model.DrainTimeout)
+	}
+	if model.CommitDeadline != 0 {
+		o.commitDeadlines.set(model.Name, model.Credential, model.CommitDeadline)
+	}
+	if model.AttemptReserve != 0 {
+		o.attemptReserves.set(model.Name, model.Credential, model.AttemptReserve)
+	}
+	// Explicit passthrough overrides are pointers: nil means "let the provider/auto-detect decide".
+	if model.PassthroughResponses != nil {
+		o.passthroughResponses[model.Name] = model.PassthroughResponses
+	}
+	if model.PassthroughMessages != nil {
+		o.passthroughMessages[model.Name] = model.PassthroughMessages
+	}
+	if model.WebSocketResponses {
+		o.webSocketResponses[model.Name] = true
+	}
+}
+
+// copyOverrides deep-copies a credScoped map so a rebuild never edits the snapshot it starts from.
+func copyOverrides[V any](src credScoped[V]) credScoped[V] {
+	out := make(credScoped[V], len(src))
+	for alias, byCred := range src {
+		inner := make(map[string]V, len(byCred))
+		for cred, value := range byCred {
+			inner[cred] = value
+		}
+		out[alias] = inner
+	}
+	return out
+}
+
+// copyBoolPointers copies a model -> *bool map (the passthrough overrides), keeping each pointer.
+func copyBoolPointers(src map[string]*bool) map[string]*bool {
+	out := make(map[string]*bool, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
 }
 
 // New creates a new model manager
 func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelRPMConfig) *Manager {
 	m := &Manager{
-		credentialModels:                make(map[string][]string),
-		allModels:                       make([]Model, 0),
-		modelToCredentials:              make(map[string][]string),
-		modelLimits:                     make(map[string][]ModelLimits),
-		staticModelLimits:               make(map[string][]ModelLimits),
-		staticModelRealNames:            make(map[string]string),
-		staticModelRealNamesPerCred:     make(map[string]map[string]string),
-		dbModelNames:                    make(map[string]bool),
-		modelAliases:                    make(map[string]string),
-		clientModelIDs:                  make(map[string]struct{}),
-		publicModelAliases:              make(map[string]string),
-		staticPublicModelAliases:        make(map[string]string),
-		dbPublicModelAliases:            make(map[string]string),
-		acceptedModelAliases:            make(map[string]string),
-		externalModelIDs:                make(map[string]struct{}),
-		modelRealNames:                  make(map[string]string),
-		modelRealNamesPerCred:           make(map[string]map[string]string),
-		modelDefaultParams:              make(map[string]map[string]map[string]any),
-		modelServiceTiers:               make(credScoped[string]),
-		modelReasoningEffortMaps:        make(credScoped[*config.ReasoningEffortMap]),
-		modelLoopGates:                  make(credScoped[*config.LoopGateOverride]),
-		modelResponseHeaderTimeouts:     make(credScoped[time.Duration]),
-		modelAttemptTimeoutBans:         make(credScoped[time.Duration]),
-		modelFirstTokenTimeouts:         make(credScoped[time.Duration]),
-		modelDrainUpstreamOnAbort:       make(credScoped[bool]),
-		modelDrainTimeouts:              make(credScoped[time.Duration]),
-		modelCommitDeadlines:            make(credScoped[time.Duration]),
-		modelAttemptReserves:            make(credScoped[time.Duration]),
-		staticVisionSupport:             collectVisionSupport(staticModels),
-		modelWebSocketResponses:         make(map[string]bool),
-		modelPassthroughResponses:       make(map[string]*bool),
-		modelPassthroughMessages:        make(map[string]*bool),
-		modelResponsesOnly:              make(map[string]bool),
-		modelResponsesOnlyPerCred:       make(map[string]map[string]bool),
-		staticModelResponsesOnly:        make(map[string]bool),
-		staticModelResponsesOnlyPerCred: make(map[string]map[string]bool),
-		dynamicModelWeights:             make(map[string]map[string]int),
-		dynamicModelPriorities:          make(map[string]map[string]int),
-		dynamicModelPriorityTiers:       make(map[string]map[string][]httputil.ModelPriorityTier),
-		dynamicModelSourceCreds:         make(map[string]map[string]string),
-		dynamicModelScopes:              make(map[string]map[string]ScopeMetadata),
-		defaultModelsRPM:                defaultModelsRPM,
-		logger:                          logger,
-		credentials:                     make([]config.CredentialConfig, 0),
-		remoteModelsCache:               make(map[string]remoteModelCache),
-		cacheExpiration:                 5 * time.Minute, // Default cache TTL: 5 minutes
-		scopedAllModelsCache:            newScopedAllModelsCache(),
+		credentialModels:                  make(map[string][]string),
+		allModels:                         make([]Model, 0),
+		modelToCredentials:                make(map[string][]string),
+		modelLimits:                       make(map[string][]ModelLimits),
+		staticModelLimits:                 make(map[string][]ModelLimits),
+		staticModelRealNames:              make(map[string]string),
+		staticModelRealNamesPerCred:       make(map[string]map[string]string),
+		dbModelNames:                      make(map[string]bool),
+		modelAliases:                      make(map[string]string),
+		clientModelIDs:                    make(map[string]struct{}),
+		publicModelAliases:                make(map[string]string),
+		staticPublicModelAliases:          make(map[string]string),
+		dbPublicModelAliases:              make(map[string]string),
+		acceptedModelAliases:              make(map[string]string),
+		externalModelIDs:                  make(map[string]struct{}),
+		modelRealNames:                    make(map[string]string),
+		modelRealNamesPerCred:             make(map[string]map[string]string),
+		modelDefaultParams:                make(map[string]map[string]map[string]any),
+		modelServiceTiers:                 make(credScoped[string]),
+		modelReasoningEffortMaps:          make(credScoped[*config.ReasoningEffortMap]),
+		modelLoopGates:                    make(credScoped[*config.LoopGateOverride]),
+		modelResponseHeaderTimeouts:       make(credScoped[time.Duration]),
+		modelAttemptTimeoutBans:           make(credScoped[time.Duration]),
+		modelFirstTokenTimeouts:           make(credScoped[time.Duration]),
+		modelDrainUpstreamOnAbort:         make(credScoped[bool]),
+		modelDrainTimeouts:                make(credScoped[time.Duration]),
+		modelCommitDeadlines:              make(credScoped[time.Duration]),
+		modelAttemptReserves:              make(credScoped[time.Duration]),
+		staticVisionSupport:               collectVisionSupport(staticModels),
+		modelWebSocketResponses:           make(map[string]bool),
+		modelPassthroughResponses:         make(map[string]*bool),
+		modelPassthroughMessages:          make(map[string]*bool),
+		modelResponsesOnly:                make(map[string]bool),
+		modelResponsesOnlyPerCred:         make(map[string]map[string]bool),
+		staticModelResponsesOnly:          make(map[string]bool),
+		staticModelServiceTiers:           make(credScoped[string]),
+		staticModelReasoningEffortMaps:    make(credScoped[*config.ReasoningEffortMap]),
+		staticModelResponseHeaderTimeouts: make(credScoped[time.Duration]),
+		staticModelAttemptTimeoutBans:     make(credScoped[time.Duration]),
+		staticModelFirstTokenTimeouts:     make(credScoped[time.Duration]),
+		staticModelDrainUpstreamOnAbort:   make(credScoped[bool]),
+		staticModelDrainTimeouts:          make(credScoped[time.Duration]),
+		staticModelCommitDeadlines:        make(credScoped[time.Duration]),
+		staticModelAttemptReserves:        make(credScoped[time.Duration]),
+		staticModelLoopGates:              make(credScoped[*config.LoopGateOverride]),
+		staticModelPassthroughResponses:   make(map[string]*bool),
+		staticModelPassthroughMessages:    make(map[string]*bool),
+		staticModelWebSocketResponses:     make(map[string]bool),
+		staticModelResponsesOnlyPerCred:   make(map[string]map[string]bool),
+		dynamicModelWeights:               make(map[string]map[string]int),
+		dynamicModelPriorities:            make(map[string]map[string]int),
+		dynamicModelPriorityTiers:         make(map[string]map[string][]httputil.ModelPriorityTier),
+		dynamicModelSourceCreds:           make(map[string]map[string]string),
+		dynamicModelScopes:                make(map[string]map[string]ScopeMetadata),
+		defaultModelsRPM:                  defaultModelsRPM,
+		logger:                            logger,
+		credentials:                       make([]config.CredentialConfig, 0),
+		remoteModelsCache:                 make(map[string]remoteModelCache),
+		cacheExpiration:                   5 * time.Minute, // Default cache TTL: 5 minutes
+		scopedAllModelsCache:              newScopedAllModelsCache(),
 	}
 
 	// Load static models from config.yaml
+	// One view of the live maps, so the shared apply function fills the same places the proxy reads.
+	overridesStatic := modelOverrides{
+		serviceTiers:           m.modelServiceTiers,
+		reasoningEffortMaps:    m.modelReasoningEffortMaps,
+		loopGates:              m.modelLoopGates,
+		responseHeaderTimeouts: m.modelResponseHeaderTimeouts,
+		attemptTimeoutBans:     m.modelAttemptTimeoutBans,
+		firstTokenTimeouts:     m.modelFirstTokenTimeouts,
+		drainUpstreamOnAbort:   m.modelDrainUpstreamOnAbort,
+		drainTimeouts:          m.modelDrainTimeouts,
+		commitDeadlines:        m.modelCommitDeadlines,
+		attemptReserves:        m.modelAttemptReserves,
+		passthroughResponses:   m.modelPassthroughResponses,
+		passthroughMessages:    m.modelPassthroughMessages,
+		webSocketResponses:     m.modelWebSocketResponses,
+	}
 	if len(staticModels) > 0 {
 		logger.Info("Loading static models from config.yaml", "models_count", len(staticModels))
 		for _, staticModel := range staticModels {
-			if staticModel.WebSocketResponses {
-				m.modelWebSocketResponses[staticModel.Name] = true
-			}
 			m.modelLimits[staticModel.Name] = append(m.modelLimits[staticModel.Name], ModelLimits{
 				RPM:        staticModel.RPM,
 				TPM:        staticModel.TPM,
@@ -613,48 +742,7 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 					"real", staticModel.Model,
 					"credential", staticModel.Credential)
 			}
-			if staticModel.ServiceTier != "" {
-				m.modelServiceTiers.set(staticModel.Name, staticModel.Credential, staticModel.ServiceTier)
-			}
-			if staticModel.ReasoningEffortMap != nil {
-				m.modelReasoningEffortMaps.set(staticModel.Name, staticModel.Credential, staticModel.ReasoningEffortMap)
-			}
-			if staticModel.LoopGate != nil {
-				m.modelLoopGates.set(staticModel.Name, staticModel.Credential, staticModel.LoopGate)
-			}
-			if staticModel.ResponseHeaderTimeout != 0 {
-				m.modelResponseHeaderTimeouts.set(staticModel.Name, staticModel.Credential, staticModel.ResponseHeaderTimeout)
-			}
-			if staticModel.AttemptTimeoutBan != 0 {
-				m.modelAttemptTimeoutBans.set(staticModel.Name, staticModel.Credential, staticModel.AttemptTimeoutBan)
-			}
-			if staticModel.FirstTokenTimeout != 0 {
-				m.modelFirstTokenTimeouts.set(staticModel.Name, staticModel.Credential, staticModel.FirstTokenTimeout)
-			}
-			if staticModel.DrainUpstreamOnAbortSet {
-				m.modelDrainUpstreamOnAbort.set(staticModel.Name, staticModel.Credential, staticModel.DrainUpstreamOnAbort)
-			}
-			if staticModel.DrainTimeout != 0 {
-				m.modelDrainTimeouts.set(staticModel.Name, staticModel.Credential, staticModel.DrainTimeout)
-			}
-			if staticModel.CommitDeadline != 0 {
-				m.modelCommitDeadlines.set(staticModel.Name, staticModel.Credential, staticModel.CommitDeadline)
-			}
-			if staticModel.AttemptReserve != 0 {
-				m.modelAttemptReserves.set(staticModel.Name, staticModel.Credential, staticModel.AttemptReserve)
-			}
-			// Register explicit passthrough_responses override if set
-			if staticModel.PassthroughResponses != nil {
-				m.modelPassthroughResponses[staticModel.Name] = staticModel.PassthroughResponses
-				logger.Debug("Registered passthrough_responses override",
-					"model", staticModel.Name, "value", *staticModel.PassthroughResponses)
-			}
-			// Register explicit passthrough_messages override if set
-			if staticModel.PassthroughMessages != nil {
-				m.modelPassthroughMessages[staticModel.Name] = staticModel.PassthroughMessages
-				logger.Debug("Registered passthrough_messages override",
-					"model", staticModel.Name, "value", *staticModel.PassthroughMessages)
-			}
+			applyModelOverrides(overridesStatic, staticModel)
 			if staticModel.ResponsesOnly {
 				if staticModel.Credential != "" {
 					if m.modelResponsesOnlyPerCred[staticModel.Credential] == nil {
@@ -703,6 +791,20 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 		}
 		m.staticModelResponsesOnlyPerCred[cred] = snapshot
 	}
+	// The per-model overrides, snapshotted so a DB sync rebuilds them as static + DB (UpdateDBModels).
+	m.staticModelServiceTiers = copyOverrides(m.modelServiceTiers)
+	m.staticModelReasoningEffortMaps = copyOverrides(m.modelReasoningEffortMaps)
+	m.staticModelResponseHeaderTimeouts = copyOverrides(m.modelResponseHeaderTimeouts)
+	m.staticModelAttemptTimeoutBans = copyOverrides(m.modelAttemptTimeoutBans)
+	m.staticModelFirstTokenTimeouts = copyOverrides(m.modelFirstTokenTimeouts)
+	m.staticModelDrainUpstreamOnAbort = copyOverrides(m.modelDrainUpstreamOnAbort)
+	m.staticModelDrainTimeouts = copyOverrides(m.modelDrainTimeouts)
+	m.staticModelCommitDeadlines = copyOverrides(m.modelCommitDeadlines)
+	m.staticModelAttemptReserves = copyOverrides(m.modelAttemptReserves)
+	m.staticModelLoopGates = copyOverrides(m.modelLoopGates)
+	m.staticModelPassthroughResponses = copyBoolPointers(m.modelPassthroughResponses)
+	m.staticModelPassthroughMessages = copyBoolPointers(m.modelPassthroughMessages)
+	m.staticModelWebSocketResponses = maps.Clone(m.modelWebSocketResponses)
 
 	return m
 }
@@ -1783,6 +1885,31 @@ func (m *Manager) UpdateDBModels(dbModels []config.ModelRPMConfig, staticCreds [
 		newDBNames[dm.Name] = true
 	}
 
+	// 3b. Rebuild the per-model overrides = static snapshot + DB entries. These are exactly the
+	//     fields applyAirModelParams fills from a row's air_* keys (service_tier, the budgets,
+	//     drain_upstream_on_abort, the passthrough switches), and before this the proxy's Get*
+	//     methods never saw a DB-sourced value: only the config.yaml loop in New() set these maps.
+	//     Rebuilding from the snapshot rather than adding on top is what lets a removed DB row go
+	//     away again -- the same rule the limits and real-name maps above follow.
+	newOverrides := modelOverrides{
+		serviceTiers:           copyOverrides(m.staticModelServiceTiers),
+		reasoningEffortMaps:    copyOverrides(m.staticModelReasoningEffortMaps),
+		loopGates:              copyOverrides(m.staticModelLoopGates), // no DB-sourced loop gate; static only
+		responseHeaderTimeouts: copyOverrides(m.staticModelResponseHeaderTimeouts),
+		attemptTimeoutBans:     copyOverrides(m.staticModelAttemptTimeoutBans),
+		firstTokenTimeouts:     copyOverrides(m.staticModelFirstTokenTimeouts),
+		drainUpstreamOnAbort:   copyOverrides(m.staticModelDrainUpstreamOnAbort),
+		drainTimeouts:          copyOverrides(m.staticModelDrainTimeouts),
+		commitDeadlines:        copyOverrides(m.staticModelCommitDeadlines),
+		attemptReserves:        copyOverrides(m.staticModelAttemptReserves),
+		passthroughResponses:   copyBoolPointers(m.staticModelPassthroughResponses),
+		passthroughMessages:    copyBoolPointers(m.staticModelPassthroughMessages),
+		webSocketResponses:     maps.Clone(m.staticModelWebSocketResponses),
+	}
+	for _, dm := range dbModels {
+		applyModelOverrides(newOverrides, dm)
+	}
+
 	m.modelLimits = newLimits
 	m.modelRealNames = newRealNames
 	m.modelRealNamesPerCred = newRealNamesPerCred
@@ -1795,6 +1922,19 @@ func (m *Manager) UpdateDBModels(dbModels []config.ModelRPMConfig, staticCreds [
 	m.modelVisionSupport = newVisionSupport
 	m.modelResponsesOnly = newResponsesOnly
 	m.modelResponsesOnlyPerCred = newResponsesOnlyPerCred
+	m.modelServiceTiers = newOverrides.serviceTiers
+	m.modelReasoningEffortMaps = newOverrides.reasoningEffortMaps
+	m.modelResponseHeaderTimeouts = newOverrides.responseHeaderTimeouts
+	m.modelAttemptTimeoutBans = newOverrides.attemptTimeoutBans
+	m.modelFirstTokenTimeouts = newOverrides.firstTokenTimeouts
+	m.modelDrainUpstreamOnAbort = newOverrides.drainUpstreamOnAbort
+	m.modelDrainTimeouts = newOverrides.drainTimeouts
+	m.modelCommitDeadlines = newOverrides.commitDeadlines
+	m.modelAttemptReserves = newOverrides.attemptReserves
+	m.modelLoopGates = newOverrides.loopGates
+	m.modelPassthroughResponses = newOverrides.passthroughResponses
+	m.modelPassthroughMessages = newOverrides.passthroughMessages
+	m.modelWebSocketResponses = newOverrides.webSocketResponses
 
 	// 4. Rebuild ALL credential↔model mappings from the merged modelLimits.
 	//    Proxy-fetched entries (from GetAllModels) are discarded but auto-refresh
