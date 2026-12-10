@@ -43,15 +43,23 @@ func TestCredentialRoutingIDValidation(t *testing.T) {
 }
 
 func TestCredentialVisibleToRoutingRestriction(t *testing.T) {
-	cred := CredentialConfig{Type: ProviderTypeOpenAI, RoutingID: "route-01", Scopes: []string{"team-a"}}
+	cred := CredentialConfig{Name: "Premium", Type: ProviderTypeOpenAI, RoutingID: "route-01", Scopes: []string{"team-a"}}
 	team := scope.NewContext([]string{"team-a"}, nil)
 	require.True(t, cred.VisibleTo(team))
 	require.True(t, cred.VisibleTo(team.RestrictCredentialIDs([]string{"route-01"})))
 	require.False(t, cred.VisibleTo(team.RestrictCredentialIDs([]string{"route-02"})))
 	require.False(t, cred.VisibleTo(team.RestrictCredentialIDs(nil)))
 	require.False(t, cred.VisibleTo(scope.PublicContext().RestrictCredentialIDs([]string{"route-01"})))
+	byName := team.RestrictCredentialNames([]string{"premium"})
+	require.True(t, cred.VisibleTo(byName.RestrictCredentialIDs([]string{"route-01"})))
+	require.False(t, cred.VisibleTo(byName.RestrictCredentialIDs([]string{"route-02"})))
+	require.False(t, cred.VisibleTo(team.RestrictCredentialNames(nil)))
+	cred.RoutingID = ""
+	require.True(t, cred.VisibleTo(byName))
+	cred.RoutingID = "route-01"
 
 	cred.Type = ProviderTypeAIR
+	require.False(t, cred.VisibleTo(byName))
 	require.False(t, cred.VisibleTo(team.RestrictCredentialIDs([]string{"route-01"})))
 	require.True(t, cred.VisibleTo(team))
 }

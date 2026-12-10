@@ -173,3 +173,24 @@ func carriesCredentialDenylist(credential *config.CredentialConfig) bool {
 		strings.HasSuffix(host, ".svc") ||
 		strings.HasSuffix(host, ".svc.cluster.local")
 }
+
+// warnMalformedCredentialRestriction reports a metadata field that was present
+// but not a usable list. Without this the restriction is silently absent, and
+// nothing distinguishes "the operator configured it and it is working" from
+// "the operator configured it and it was ignored" — the exact question that
+// costs an afternoon to answer from the outside.
+//
+// Logged once per request rather than once per key: the value lives in the
+// authentication cache, so a per-key throttle would need state this path does
+// not have, and a request that routes under a broken restriction is worth a
+// line each time until it is fixed.
+func (p *Proxy) warnMalformedCredentialRestriction(ctx context.Context, logCtx *RequestLogContext, field string, levels []string) {
+	if len(levels) == 0 {
+		return
+	}
+	p.logger.WarnContext(ctx, "Credential restriction metadata is not a usable list; ignoring that level",
+		"field", field,
+		"levels", levels,
+		"request_id", logCtx.RequestID,
+	)
+}

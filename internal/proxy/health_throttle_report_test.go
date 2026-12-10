@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -82,9 +83,13 @@ func TestReportHealthTagsThrottleKind(t *testing.T) {
 			want: "per_minute",
 		},
 		{
-			name: "unreadable body",
+			// The body says nothing; the 30-second Retry-After the call passes
+			// is the provider's own statement of the window, so the kind is no
+			// longer "unknown" -- the worker would otherwise ban a stated
+			// window for its ordinary cooldown instead of the stated one.
+			name: "unreadable body with a window header",
 			body: ``,
-			want: "unknown",
+			want: "per_minute",
 		},
 	}
 
@@ -93,7 +98,7 @@ func TestReportHealthTagsThrottleKind(t *testing.T) {
 			events := &fakeAccountEvents{}
 			prx := &Proxy{events: events}
 
-			prx.reportHealth(context.Background(), 0, "bedrock", "cred-1", "claude", http.StatusTooManyRequests, 30, []byte(tc.body))
+			prx.reportHealth(context.Background(), 0, &config.CredentialConfig{Name: "cred-1"}, "claude", http.StatusTooManyRequests, 30, []byte(tc.body))
 
 			require.Len(t, events.reported, 1)
 			assert.Equal(t, tc.want, events.reported[0].throttleKind)
@@ -102,11 +107,49 @@ func TestReportHealthTagsThrottleKind(t *testing.T) {
 	}
 }
 
+// A provider whose error body may echo the caller's own credential back
+// (CometAPI, ProMan -- what shouldMaskUpstreamErrors exists for) must not have
+// that text published through the attempt's message: it reaches the spend event
+// and a durable ClickHouse column, sinks broader than the admin page.
+func TestReportHealthMasksTheProviderMessageForEchoingProviders(t *testing.T) {
+	const leaky = `{"error":{"message":"Rate limit exceeded for key sk-LEAKED-UPSTREAM-KEY, please retry in 30s"}}`
+
+	for _, tc := range []struct {
+		name     string
+		cred     *config.CredentialConfig
+		wantsRaw bool
+	}{
+		{"cometapi is masked", &config.CredentialConfig{Name: "comet-cred", Type: config.ProviderTypeCometAPI}, false},
+		{"pro man is masked", &config.CredentialConfig{Name: "proman-cred", Type: config.ProviderTypeProMan}, false},
+		{"a plain provider keeps its own words", &config.CredentialConfig{Name: "openai-cred", Type: config.ProviderTypeOpenAI}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := httputil.WithAttempts(context.Background())
+			attempt := httputil.AttemptsFrom(ctx).Begin(tc.cred.Name)
+			prx := &Proxy{}
+			prx.reportHealth(ctx, attempt, tc.cred, "gpt-4o",
+				http.StatusTooManyRequests, 0, []byte(leaky))
+
+			list := httputil.AttemptsFrom(ctx).List(tc.cred.Name, time.Now())
+			require.Len(t, list, 1)
+			if tc.wantsRaw {
+				assert.Contains(t, list[0].ThrottleMessage, "sk-LEAKED-UPSTREAM-KEY",
+					"a plain provider's own message is the point of the field")
+				return
+			}
+			assert.NotContains(t, list[0].ThrottleMessage, "sk-LEAKED-UPSTREAM-KEY",
+				"the credential must not reach the attempt's message")
+			assert.NotEmpty(t, list[0].ThrottleMessage, "the kind is still recorded")
+			assert.NotEmpty(t, list[0].ThrottleKind)
+		})
+	}
+}
+
 func TestReportHealthHasNoThrottleKindOutside429(t *testing.T) {
 	events := &fakeAccountEvents{}
 	prx := &Proxy{events: events}
 
-	prx.reportHealth(context.Background(), 0, "openai", "cred-1", "gpt-4o", http.StatusInternalServerError, 0,
+	prx.reportHealth(context.Background(), 0, &config.CredentialConfig{Name: "cred-1"}, "gpt-4o", http.StatusInternalServerError, 0,
 		[]byte(`{"error":{"message":"Rate limit exceeded"}}`))
 
 	require.Len(t, events.reported, 1)
@@ -214,7 +257,7 @@ func TestThrottleKindLandsOnTheAttemptThatCarriedThe429(t *testing.T) {
 	require.NoError(t, resp.Body.Close())
 
 	prx := &Proxy{}
-	prx.reportHealth(ctx, number, "bedrock", "bedrock-a", "claude", http.StatusTooManyRequests, 0,
+	prx.reportHealth(ctx, number, &config.CredentialConfig{Name: "bedrock-a"}, "claude", http.StatusTooManyRequests, 0,
 		[]byte(`{"message":"Too many tokens per day, please wait before trying again."}`))
 
 	list := attempts.List("bedrock-a", time.Now())
@@ -249,7 +292,7 @@ func TestThrottleKindLandsOnTheAttemptThatAnswered200(t *testing.T) {
 	require.NoError(t, resp.Body.Close())
 
 	prx := &Proxy{}
-	prx.reportHealth(ctx, number, "bedrock", "bedrock-a", "claude", http.StatusTooManyRequests, 0,
+	prx.reportHealth(ctx, number, &config.CredentialConfig{Name: "bedrock-a"}, "claude", http.StatusTooManyRequests, 0,
 		[]byte(`{"error":{"message":"Too many tokens per minute","code":"rate_limit_exceeded"}}`))
 
 	list := attempts.List("bedrock-a", time.Now())
@@ -276,7 +319,7 @@ func TestReportHealthRecordsThrottleKindMetricWithPublisherOff(t *testing.T) {
 
 	prx := &Proxy{} // no events, no logger: the metric must still be recorded
 
-	prx.reportHealth(context.Background(), 0, "bedrock", "cred-metric", "claude", http.StatusTooManyRequests, 30,
+	prx.reportHealth(context.Background(), 0, &config.CredentialConfig{Name: "cred-metric"}, "claude", http.StatusTooManyRequests, 30,
 		[]byte(`{"message":"Too many tokens per day, please wait before trying again."}`))
 
 	got := testutil.ToFloat64(monitoring.ThrottleKindTotal.WithLabelValues("daily_quota", "cred-metric", "claude"))
@@ -284,7 +327,7 @@ func TestReportHealthRecordsThrottleKindMetricWithPublisherOff(t *testing.T) {
 
 	// A non-429 must not count: on a fresh series the value stays 0 even
 	// though the body would classify as daily_quota if it were a 429.
-	prx.reportHealth(context.Background(), 0, "openai", "cred-other", "gpt-4o", http.StatusInternalServerError, 0,
+	prx.reportHealth(context.Background(), 0, &config.CredentialConfig{Name: "cred-other"}, "gpt-4o", http.StatusInternalServerError, 0,
 		[]byte(`{"message":"Too many tokens per day"}`))
 	assert.Equal(t, 0.0, testutil.ToFloat64(monitoring.ThrottleKindTotal.WithLabelValues("daily_quota", "cred-other", "gpt-4o")),
 		"a non-429 is not a throttle and must not be counted")
@@ -314,6 +357,131 @@ func TestLogUpstreamErrorCarriesThrottleKind(t *testing.T) {
 		http.StatusBadGateway, &config.CredentialConfig{Name: "qwen-cred", Type: config.ProviderTypeOpenAI},
 		"qwen-max", []byte(`{"error":{"message":"Bad gateway"}}`))
 	assert.NotContains(t, buf.String(), "throttle_kind")
+}
+
+// The ERROR line must name the same kind the worker receives. A body only an
+// HTML gateway page explains carries no marker, but the provider's Retry-After
+// states when it comes back; the line said "unknown" while the event said
+// "daily_quota", and two records of one request disagreeing is what makes a 429
+// storm hard to read.
+func TestLogUpstreamErrorUsesRetryAfterForTheKind(t *testing.T) {
+	var buf bytes.Buffer
+	prx := &Proxy{logger: slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelError}))}
+
+	prx.logUpstreamErrorWithRetryAfter(context.Background(), "Upstream request completed with error status",
+		http.StatusTooManyRequests, &config.CredentialConfig{Name: "gw-cred", Type: config.ProviderTypeOpenAI},
+		"gpt-4o", []byte(`<html><body>429 Too Many Requests</body></html>`), 12*3600)
+
+	out := buf.String()
+	assert.Contains(t, out, `"throttle_kind":"daily_quota"`,
+		"a stated 12h reset must reach the ERROR line, not stay unknown")
+
+	// A body that names its own kind keeps it, header or not.
+	buf.Reset()
+	prx.logUpstreamErrorWithRetryAfter(context.Background(), "Upstream request completed with error status",
+		http.StatusTooManyRequests, &config.CredentialConfig{Name: "qwen-cred", Type: config.ProviderTypeOpenAI},
+		"qwen-max", []byte(`{"code":"Throttling.BurstRate","message":"Request rate increased too quickly."}`), 12*3600)
+	assert.Contains(t, buf.String(), `"throttle_kind":"burst"`)
+}
+
+// The attempt's history and the worker's event are two records of one 429. A
+// promotion applied to only one of them leaves exactly the 429s it exists for
+// reading "unknown" on the other side -- the admin panel would show an
+// unclassified 429 while the worker banned for a day. reportHealth is the one
+// place both are written, so this pins that they agree there.
+func TestReportHealthRecordsTheSameKindOnTheAttempt(t *testing.T) {
+	tests := []struct {
+		name       string
+		body       string
+		retryAfter int
+		want       string
+	}{
+		{
+			// The case the promotion exists for: an HTML gateway page says
+			// nothing, the header says twelve hours.
+			name:       "unreadable body promoted by the header",
+			body:       `<html><body>429 Too Many Requests</body></html>`,
+			retryAfter: 12 * 3600,
+			want:       "daily_quota",
+		},
+		{
+			name:       "short header is the short bucket",
+			body:       `<html><body>429 Too Many Requests</body></html>`,
+			retryAfter: 3600,
+			want:       "quota_allocation",
+		},
+		{
+			// A body that names its own kind keeps it: the header must not
+			// reach either record.
+			name:       "stated kind is not overridden",
+			body:       `{"code":"Throttling.BurstRate","message":"Request rate increased too quickly."}`,
+			retryAfter: 12 * 3600,
+			want:       "burst",
+		},
+		{
+			name:       "no header, unreadable body",
+			body:       `{}`,
+			retryAfter: 0,
+			want:       "unknown",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			events := &fakeAccountEvents{}
+			prx := &Proxy{events: events}
+			ctx := httputil.WithAttempts(context.Background())
+			attempt := httputil.AttemptsFrom(ctx).Begin("cred-1")
+
+			prx.reportHealth(ctx, attempt, &config.CredentialConfig{Name: "cred-1"}, "gpt-4o",
+				http.StatusTooManyRequests, tc.retryAfter, []byte(tc.body))
+
+			require.Len(t, events.reported, 1)
+			eventKind := events.reported[0].throttleKind
+			require.Equal(t, tc.want, eventKind, "the worker's event")
+
+			list := httputil.AttemptsFrom(ctx).List("cred-1", time.Now())
+			require.Len(t, list, 1)
+			assert.Equal(t, eventKind, list[0].ThrottleKind,
+				"the attempt's history must carry the same kind the worker was told")
+		})
+	}
+}
+
+// A restored earlier 429 (the client is answered with the response an earlier
+// attempt got, because every later attempt died on the transport) is logged
+// with the same Retry-After that response carried. Without it the ERROR line
+// read the body alone and said unknown while the worker's event and the
+// attempt's history -- both written when the response first arrived -- said
+// daily_quota: the same two-records-disagree defect this promotion exists to
+// remove, at the one call site that restores a response.
+func TestRestoredRetryResponseLogsTheSameKindAsTheEvent(t *testing.T) {
+	const body = `<html><body>429 Too Many Requests</body></html>`
+	const retryAfter = 12 * 3600
+	headers := http.Header{}
+	headers.Set("Retry-After", strconv.Itoa(retryAfter))
+
+	var buf bytes.Buffer
+	prx := &Proxy{logger: slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelError}))}
+
+	// The event path, as reportHealth writes it when the response arrives.
+	events := &fakeAccountEvents{}
+	prx.events = events
+	ctx := httputil.WithAttempts(context.Background())
+	attempt := httputil.AttemptsFrom(ctx).Begin("cred-1")
+	prx.reportHealth(ctx, attempt, &config.CredentialConfig{Name: "cred-1"}, "gpt-4o",
+		http.StatusTooManyRequests, retryAfter, []byte(body))
+	require.Len(t, events.reported, 1)
+
+	// The log path for the same response, restored later.
+	prx.logUpstreamErrorWithRetryAfter(context.Background(),
+		"Earlier retry response returned after a later transport error",
+		http.StatusTooManyRequests, &config.CredentialConfig{Name: "cred-1", Type: config.ProviderTypeOpenAI},
+		"gpt-4o", []byte(body), httputil.RetryAfterSeconds(headers.Get("Retry-After")))
+
+	out := buf.String()
+	assert.Contains(t, out, `"throttle_kind":"`+events.reported[0].throttleKind+`"`,
+		"the restored response's ERROR line must carry the kind its event carried")
+	assert.Contains(t, out, `"throttle_kind":"daily_quota"`)
 }
 
 // Proxy/AIR credentials are dynamic relays: their 429 is downstream capacity,

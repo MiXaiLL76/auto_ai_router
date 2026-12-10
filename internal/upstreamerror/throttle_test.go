@@ -2,7 +2,9 @@ package upstreamerror
 
 import (
 	"net/http"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -282,10 +284,27 @@ func TestClassifyThrottle(t *testing.T) {
 			want: ThrottleKindPerMinute,
 		},
 		{
-			// The same sentence with no delay and no per-minute marker is
-			// OpenAI's out-of-credits body: a human has to pay.
-			name: "ambiguous quota wording with no delay",
+			// The sentence alone is NOT billing. Production carried a Gemini
+			// credential whose ordinary rate-limit 429s said exactly this and
+			// nothing else -- 11 554 in two hours, every one a retry the router
+			// then served -- and the worker's billing rule is a day-long ban
+			// with no probe. Without an unambiguous billing marker the honest
+			// reading is "no information", so the fail-safe applies.
+			name: "ambiguous quota wording with no billing evidence",
 			body: `{"error":{"message":"You exceeded your current quota, please check your plan and billing details."}}`,
+			want: ThrottleKindUnknown,
+		},
+		{
+			// OpenAI's out-of-credits body carries the code that confirms it.
+			name: "ambiguous quota wording with insufficient_quota",
+			body: `{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","code":"insufficient_quota"}}`,
+			want: ThrottleKindBillingCap,
+		},
+		{
+			// A stated billing limit needs no confirmation: the wording itself
+			// is unambiguous.
+			name: "spending cap without the ambiguous sentence",
+			body: `{"error":{"message":"Your billing account has exceeded its monthly spending cap."}}`,
 			want: ThrottleKindBillingCap,
 		},
 		{
@@ -363,6 +382,198 @@ func TestClassifyThrottle(t *testing.T) {
 			body: `{"error":{"message":"upstream is having a bad day"}}`,
 			want: ThrottleKindUnknown,
 		},
+		{
+			// The reset is stated as a moment of the day, not with the word
+			// "daily". These used to fall through to unknown, which the worker
+			// treats as "no information" and bans for its ordinary 429
+			// cooldown -- a 30-second loop on a quota that clears at midnight.
+			name: "quota that resets at midnight",
+			body: `{"error":{"message":"You have exceeded your quota. Quota resets at midnight UTC."}}`,
+			want: ThrottleKindDailyQuota,
+		},
+		{
+			name: "quota that resets at 00:00",
+			body: `{"error":{"message":"Token quota exhausted. Reset at 00:00 UTC."}}`,
+			want: ThrottleKindDailyQuota,
+		},
+		{
+			name: "quota available again tomorrow",
+			body: `{"error":{"message":"Your quota is exhausted. Available again tomorrow."}}`,
+			want: ThrottleKindDailyQuota,
+		},
+		{
+			// A reset stated in hours: long enough to be a day, not a window.
+			name: "quota that resets in six hours",
+			body: `{"error":{"message":"Daily quota exhausted. Resets in 6 hours."}}`,
+			want: ThrottleKindDailyQuota,
+		},
+		{
+			// The hour boundary is exclusive on the window side: 3600s is a
+			// reset, not a per-minute window. It is also the short half of the
+			// daily band: an hour is what the worker's quota_allocation already
+			// bans for, with a probe, so the stated hour is applied as stated
+			// instead of becoming a twelve-hour daily bucket.
+			name: "retry delay of exactly an hour in seconds",
+			body: `{"error":{"message":"Quota exceeded. Retry after 3600s."}}`,
+			want: ThrottleKindQuotaAllocation,
+		},
+		{
+			// Two hours is still the short half: quota_allocation's fixed hour
+			// plus its probe re-checks a quota that clears in a couple of hours,
+			// where daily_quota's twelve hours without a probe would sit out a
+			// reset that is much sooner.
+			name: "retry delay of two hours in seconds",
+			body: `{"error":{"message":"Quota exceeded. Retry after 7200s."}}`,
+			want: ThrottleKindQuotaAllocation,
+		},
+		{
+			// Six hours is the split: from here the reset is daily enough that
+			// the worker's daily_quota (twelve hours, no probe) is the closer
+			// bucket.
+			name: "retry delay of six hours in seconds",
+			body: `{"error":{"message":"Quota exceeded. Retry after 21600s."}}`,
+			want: ThrottleKindDailyQuota,
+		},
+		{
+			// Past two days the body names no quota this classifier can ban for;
+			// guessing a duration the provider never stated is what the
+			// fail-safe unknown exists for.
+			name: "retry delay of a week is not a daily quota",
+			body: `{"error":{"message":"Quota exceeded. Retry after 604800s."}}`,
+			want: ThrottleKindUnknown,
+		},
+		{
+			// The band's upper bound is inclusive: two days is still a daily
+			// reset.
+			name: "retry delay of exactly two days",
+			body: `{"error":{"message":"Quota exceeded. Retry after 172800s."}}`,
+			want: ThrottleKindDailyQuota,
+		},
+		{
+			name: "retry delay a second past two days",
+			body: `{"error":{"message":"Quota exceeded. Retry after 172801s."}}`,
+			want: ThrottleKindUnknown,
+		},
+		{
+			// "per day" here describes the plan's allowance; the stated 30s
+			// window is when this failure actually clears. Filing it as a daily
+			// quota would ban an ordinary window for hours.
+			name: "plan allowance per day with a stated seconds window",
+			body: `{"error":{"message":"Rate limit exceeded: your plan allows 10000 requests per day. Please retry in 30 seconds.","code":"rate_limit_exceeded"}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			// The same allowance with no narrower window stated keeps its day.
+			name: "plan allowance per day without a stated window",
+			body: `{"error":{"message":"Rate limit exceeded: your plan allows 10000 requests per day.","code":"rate_limit_exceeded"}}`,
+			want: ThrottleKindDailyQuota,
+		},
+		{
+			// The code names the class; the message words it as "The model is
+			// busy", which does not contain the marker "model busy". Matching
+			// only the prose let the generic "throttl" branch (matching the code
+			// itself) file the same answer as a per-minute window.
+			name: "alibaba model busy, prose with an article",
+			body: `{"code":"Throttling.ModelBusy","message":"The model is busy, please try again later.","request_id":"x"}`,
+			want: ThrottleKindCapacity,
+		},
+		{
+			name: "alibaba model busy, code only",
+			body: `{"code":"Throttling.ModelBusy","message":"model busy"}`,
+			want: ThrottleKindCapacity,
+		},
+		{
+			// A reset worded as a short wait is a window: the reset wording and
+			// the retry wording are read by the same matcher, so "resets in 30
+			// minutes" is not silently unknown while "resets in 90 minutes" is
+			// a reset. Before this, the sub-hour half of the reset wording was
+			// read by neither matcher.
+			name: "quota that resets in thirty minutes",
+			body: `{"error":{"message":"Quota resets in 30 minutes."}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			name: "quota available again in 45 minutes",
+			body: `{"error":{"message":"Available again in 45 minutes."}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			// Ninety minutes is the short half of the daily band.
+			name: "quota that resets in ninety minutes",
+			body: `{"error":{"message":"Quota resets in 90 minutes."}}`,
+			want: ThrottleKindQuotaAllocation,
+		},
+		{
+			// The plan's "per day" allowance beside a stated reset of thirty
+			// minutes: the reset is the narrower fact and must win, or the
+			// allowance buys a twelve-hour ban on a half-hour window.
+			name: "plan allowance per day with a stated half-hour reset",
+			body: `{"error":{"message":"Your plan allows 10000 requests per day. Quota resets in 30 minutes."}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			// A busy model that states a long wait is capacity, not a quota:
+			// the duration says how long the model is expected to stay busy,
+			// not how long the account's quota takes to reset. Filing it as
+			// daily_quota would ban for twelve hours with no probe, when
+			// capacity's own policy is fifteen seconds and a probe.
+			name: "alibaba model busy that states a two-hour wait",
+			body: `{"code":"Throttling.ModelBusy","message":"The model is busy. Retry after 2 hours."}`,
+			want: ThrottleKindCapacity,
+		},
+		{
+			// The same for a burst limiter: the stated wait is how long the
+			// burst is expected to last, not a quota window.
+			name: "alibaba burst rate that states a two-hour wait",
+			body: `{"code":"Throttling.BurstRate","message":"Request rate increased too quickly. Retry after 2 hours."}`,
+			want: ThrottleKindBurst,
+		},
+		{
+			// "per hour" is a window narrower than a day: it must not be
+			// promoted to a daily quota by a header a gateway set mechanically.
+			name: "rate limit per hour with a daily header",
+			body: `{"error":{"message":"Rate limit exceeded per hour."}}`,
+			want: ThrottleKindPerMinute,
+		},
+		{
+			// "per day" beside a stated reset of an hour or more: the reset is
+			// the narrower, more specific fact and must decide the kind. Only
+			// the sub-hour reset was handled before, so 90 minutes and 2 hours
+			// still became a twelve-hour daily bucket on a tariff's allowance.
+			name: "plan allowance per day with a stated ninety-minute reset",
+			body: `{"error":{"message":"Your plan allows 10000 requests per day. Quota resets in 90 minutes."}}`,
+			want: ThrottleKindQuotaAllocation,
+		},
+		{
+			name: "plan allowance per day with a stated two-hour reset",
+			body: `{"error":{"message":"Your plan allows 10000 requests per day. Quota resets in 2 hours."}}`,
+			want: ThrottleKindQuotaAllocation,
+		},
+		{
+			// A busy model's stated wait is its expected recovery, not a quota,
+			// whatever its length: a thirty-second one is still capacity, and
+			// the sub-hour branch before it used to file it as a window.
+			name: "alibaba model busy that states a thirty-second wait",
+			body: `{"code":"Throttling.ModelBusy","message":"The model is busy. Retry after 30 seconds."}`,
+			want: ThrottleKindCapacity,
+		},
+		{
+			name: "alibaba burst rate that states a thirty-second wait",
+			body: `{"code":"Throttling.BurstRate","message":"Request rate increased too quickly. Retry after 30 seconds."}`,
+			want: ThrottleKindBurst,
+		},
+		{
+			name: "alibaba model busy that states a ninety-second wait",
+			body: `{"code":"Throttling.ModelBusy","message":"The model is busy. Retry after 90s."}`,
+			want: ThrottleKindCapacity,
+		},
+		{
+			// The billing branch runs before the long-reset branch: a monthly cap
+			// with a stated 30-day retry is terminal, not a daily quota.
+			name: "monthly cap with retry delay in days stays terminal",
+			body: `{"error":{"message":"Monthly spending cap reached. Please retry in 30 days."}}`,
+			want: ThrottleKindBillingCap,
+		},
 	}
 
 	for _, tc := range tests {
@@ -372,6 +583,27 @@ func TestClassifyThrottle(t *testing.T) {
 	}
 }
 
+// The production body that made this rule change: a Gemini credential's
+// ordinary rate-limit 429, worded with the sentence OpenAI uses for
+// out-of-credits. 11 554 of these in two hours were filed as billing_cap --
+// the kind whose worker rule is a day-long ban with no probe -- while the
+// router served every one of those requests on another credential. It must
+// read as no information, and the Retry-After beside it must make it the
+// window it is.
+func TestGeminiQuotaSentenceIsNotBilling(t *testing.T) {
+	body := []byte(`{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details.","status":"RESOURCE_EXHAUSTED"}}`)
+
+	assert.Equal(t, ThrottleKindUnknown, ClassifyThrottle(http.StatusTooManyRequests, body),
+		"the sentence alone must not decide billing")
+	assert.Equal(t, ThrottleKindPerMinute, ClassifyThrottleWithRetryAfter(http.StatusTooManyRequests, body, 30),
+		"a 30s header makes it the window it is")
+
+	// A daily-scoped Gemini quota keeps its day: the PerDay id is a reset, not
+	// a payment problem.
+	daily := []byte(`{"error":{"code":429,"message":"You exceeded your current quota. Please retry in 34.5s.","status":"RESOURCE_EXHAUSTED","details":[{"violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]}}`)
+	assert.Equal(t, ThrottleKindDailyQuota, ClassifyThrottle(http.StatusTooManyRequests, daily))
+}
+
 // Only a 429 is throttling. A 200 or a 500 whose body happens to carry the
 // same words must not be tagged as one: the worker would ban on a status it
 // judged separately.
@@ -379,6 +611,158 @@ func TestClassifyThrottleIgnoresOtherStatuses(t *testing.T) {
 	body := []byte(`{"error":{"message":"Rate limit exceeded","code":"rate_limit_exceeded"}}`)
 	for _, status := range []int{http.StatusOK, http.StatusBadRequest, http.StatusInternalServerError, http.StatusServiceUnavailable} {
 		assert.Equal(t, ThrottleKindUnknown, ClassifyThrottle(status, body), "status %d", status)
+	}
+}
+
+// ClassifyThrottleWithRetryAfter promotes a body the vocabulary does not cover
+// using the provider's own Retry-After: an HTML gateway page or a
+// provider-specific JSON still says when it comes back through that header, and
+// without it the worker applies its ordinary 30-second policy to a 12-hour
+// reset. A body that named a kind is never overridden -- its own words are
+// stronger evidence than a header a gateway may set mechanically.
+func TestClassifyThrottleWithRetryAfter(t *testing.T) {
+	tests := []struct {
+		name       string
+		body       string
+		retryAfter int64
+		want       ThrottleKind
+	}{
+		{
+			name:       "unreadable body with a daily reset header",
+			body:       `<html><body>429 Too Many Requests</body></html>`,
+			retryAfter: 12 * 3600,
+			want:       ThrottleKindDailyQuota,
+		},
+		{
+			name:       "unreadable body with a window header",
+			body:       `<html><body>429 Too Many Requests</body></html>`,
+			retryAfter: 30,
+			want:       ThrottleKindPerMinute,
+		},
+		{
+			name:       "empty body with a daily reset header",
+			body:       ``,
+			retryAfter: 86400,
+			want:       ThrottleKindDailyQuota,
+		},
+		{
+			// The header is read in the same band the body's spans are: an hour
+			// is the short half of the daily band, which the worker bans for an
+			// hour WITH a probe -- so a stated hour is not turned into a
+			// twelve-hour daily bucket.
+			name:       "the hour boundary is the short half of the band",
+			body:       `{}`,
+			retryAfter: 3600,
+			want:       ThrottleKindQuotaAllocation,
+		},
+		{
+			name:       "a six-hour header is the daily half",
+			body:       `{}`,
+			retryAfter: 6 * 3600,
+			want:       ThrottleKindDailyQuota,
+		},
+		{
+			// An hourly limit is a quota, and per_minute's 30 seconds only
+			// repeats the loop once an hour: a stated one-hour header moves it
+			// into the short daily bucket, where the worker bans for an hour
+			// and probes.
+			name:       "hourly limit with a one-hour header",
+			body:       `{"error":{"message":"Rate limit exceeded per hour."}}`,
+			retryAfter: 3600,
+			want:       ThrottleKindQuotaAllocation,
+		},
+		{
+			name:       "hourly limit with a two-hour header",
+			body:       `{"error":{"message":"Rate limit exceeded per hour."}}`,
+			retryAfter: 7200,
+			want:       ThrottleKindQuotaAllocation,
+		},
+		{
+			// A gateway that stamps a flat twelve hours on every 429 must not
+			// turn an hourly limit into a daily quota: past the split the
+			// header is no longer the better evidence than "per hour" itself.
+			name:       "hourly limit with a daily header stays a window",
+			body:       `{"error":{"message":"Rate limit exceeded per hour."}}`,
+			retryAfter: 43200,
+			want:       ThrottleKindPerMinute,
+		},
+		{
+			// A per-minute window stated outright is never overridden.
+			name:       "per-minute limit with a one-hour header stays a window",
+			body:       `{"error":{"message":"Rate limit exceeded per minute."}}`,
+			retryAfter: 3600,
+			want:       ThrottleKindPerMinute,
+		},
+		{
+			// A generic "rate limit" body refined by a one-hour header: the
+			// short half, because an hour is worth re-asking.
+			name:       "generic body with a one-hour header",
+			body:       `{"error":{"message":"Rate limit exceeded"}}`,
+			retryAfter: 3600,
+			want:       ThrottleKindQuotaAllocation,
+		},
+		{
+			name:       "beyond two days stays unknown",
+			body:       `{}`,
+			retryAfter: 7 * 24 * 3600,
+			want:       ThrottleKindUnknown,
+		},
+		{
+			name:       "no header keeps unknown",
+			body:       `{}`,
+			retryAfter: 0,
+			want:       ThrottleKindUnknown,
+		},
+		{
+			// A body that named a kind keeps it: burst is the provider's own
+			// classification, and a flat header must not turn it into a window.
+			name:       "a stated kind is not overridden by the header",
+			body:       `{"code":"Throttling.BurstRate","message":"Request rate increased too quickly."}`,
+			retryAfter: 12 * 3600,
+			want:       ThrottleKindBurst,
+		},
+		{
+			name:       "a non-429 is never promoted",
+			body:       `<html></html>`,
+			retryAfter: 12 * 3600,
+			want:       ThrottleKindUnknown,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			status := http.StatusTooManyRequests
+			if tc.name == "a non-429 is never promoted" {
+				status = http.StatusOK
+			}
+			assert.Equal(t, tc.want, ClassifyThrottleWithRetryAfter(status, []byte(tc.body), tc.retryAfter))
+		})
+	}
+}
+
+// The promotion is only applied through the exported entry point, and the
+// attempt's history (Attempts.Throttle) must be written from that same call --
+// see the proxy-side TestReportHealthRecordsTheSameKindOnTheAttempt, which is
+// the test that pins the invariant across the two records. This one pins the
+// entry point's own verdict on the body it is given.
+func TestClassifyThrottleWithRetryAfterPromotesUnreadableBody(t *testing.T) {
+	// A gateway's HTML page matches only the generic "too many requests"
+	// wording, which says nothing about the window; the header is the evidence.
+	html := []byte(`<html><body>429 Too Many Requests</body></html>`)
+	if got := ClassifyThrottleWithRetryAfter(http.StatusTooManyRequests, html, 12*3600); got != ThrottleKindDailyQuota {
+		t.Fatalf("the event's kind must be the promoted one, got %q", got)
+	}
+	if got := ClassifyThrottle(http.StatusTooManyRequests, html); got != ThrottleKindPerMinute {
+		t.Fatalf("the body-only verdict is the generic window, got %q", got)
+	}
+	// A body that names nothing at all stays unknown without the header: the
+	// promotion is the caller's decision, not something the body classifier
+	// guesses.
+	empty := []byte(`{}`)
+	if got := ClassifyThrottle(http.StatusTooManyRequests, empty); got != ThrottleKindUnknown {
+		t.Fatalf("the body-only verdict must not guess, got %q", got)
+	}
+	if got := ClassifyThrottleWithRetryAfter(http.StatusTooManyRequests, empty, 12*3600); got != ThrottleKindDailyQuota {
+		t.Fatalf("an unreadable body with a stated reset is promoted, got %q", got)
 	}
 }
 
@@ -403,4 +787,107 @@ func TestThrottleKindValues(t *testing.T) {
 	}
 	assert.Equal(t, "per_minute", ThrottleKindPerMinute.String())
 	assert.Equal(t, "quota_allocation", ThrottleKindQuotaAllocation.String())
+}
+
+// The detail is what a recovered 429 leaves behind: its body is never saved,
+// so the provider's own code and message have to travel with the kind.
+func TestClassifyThrottleDetailKeepsTheProvidersWords(t *testing.T) {
+	body := []byte(`{"error":{"code":"insufficient_quota","message":"You exceeded your current quota, please check your plan and billing details."}}`)
+
+	detail := ClassifyThrottleDetail(http.StatusTooManyRequests, body, false)
+
+	assert.Equal(t, ThrottleKindBillingCap, detail.Kind)
+	assert.Equal(t, "insufficient_quota", detail.Code)
+	assert.Equal(t, "You exceeded your current quota, please check your plan and billing details.", detail.Message)
+}
+
+// A body nobody could classify is still a 429, and its code is still evidence:
+// the kind is the fail-safe, not a reason to drop what the provider said.
+func TestClassifyThrottleDetailKeepsTheCodeOfAnUnknownKind(t *testing.T) {
+	detail := ClassifyThrottleDetail(
+		http.StatusTooManyRequests,
+		[]byte(`{"error":{"code":"weird_provider_code","message":"no rule matches this"}}`),
+		false,
+	)
+
+	assert.Equal(t, ThrottleKindUnknown, detail.Kind)
+	assert.Equal(t, "weird_provider_code", detail.Code)
+	assert.Equal(t, "no rule matches this", detail.Message)
+}
+
+// A provider whose error body may echo the caller's credential must not have
+// its message returned: the detail's message is published to the spend event and
+// a durable ClickHouse column. The kind and code stay -- neither is free text.
+func TestClassifyThrottleDetailMasksTheMessage(t *testing.T) {
+	body := []byte(`{"error":{"code":"rate_limit_exceeded","message":"Rate limit for key sk-LEAKED, retry in 30s"}}`)
+
+	masked := ClassifyThrottleDetail(http.StatusTooManyRequests, body, true)
+	assert.Equal(t, ThrottleKindPerMinute, masked.Kind)
+	assert.Equal(t, "rate_limit_exceeded", masked.Code, "the code is a token, not free text")
+	assert.NotContains(t, masked.Message, "sk-LEAKED")
+	assert.NotEmpty(t, masked.Message)
+
+	unmasked := ClassifyThrottleDetail(http.StatusTooManyRequests, body, false)
+	assert.Contains(t, unmasked.Message, "sk-LEAKED",
+		"without the mask the provider's own message is kept")
+}
+
+// Only a 429 has a throttle detail: another status must not manufacture one
+// (the caller records it only for a 429, but an empty answer is the honest
+// one here).
+func TestClassifyThrottleDetailIsEmptyForAnotherStatus(t *testing.T) {
+	detail := ClassifyThrottleDetail(
+		http.StatusBadGateway,
+		[]byte(`{"error":{"code":"bad_gateway","message":"upstream failed"}}`),
+		false,
+	)
+
+	assert.Equal(t, ThrottleKindUnknown, detail.Kind)
+	assert.Empty(t, detail.Code)
+	assert.Empty(t, detail.Message)
+}
+
+// The message is bounded for the history column, and the cut must not leave
+// half a UTF-8 sequence: the column is read as text.
+func TestClassifyThrottleDetailBoundsTheMessage(t *testing.T) {
+	long := strings.Repeat("ж", maxThrottleMessageBytes)
+	body := []byte(`{"error":{"code":"rate_limit_exceeded","message":"` + long + `"}}`)
+
+	detail := ClassifyThrottleDetail(http.StatusTooManyRequests, body, false)
+
+	require.LessOrEqual(t, len(detail.Message), maxThrottleMessageBytes)
+	assert.True(t, utf8.ValidString(detail.Message))
+}
+
+// The code is the provider's own name for the failure, not the envelope it
+// wraps it in: Anthropic opens with {"type":"error"} and names the real type
+// inside, so the first code-shaped value is the useless one.
+func TestClassifyThrottleDetailPrefersTheSpecificCode(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "anthropic envelope type",
+			body: `{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your organization's rate limit."}}`,
+			want: "rate_limit_error",
+		},
+		{
+			name: "a generic type beside the code that names it",
+			body: `{"error":{"message":"Model busy, retry later","type":"invalid_request_error","code":"engine_overloaded"}}`,
+			want: "engine_overloaded",
+		},
+		{
+			name: "an envelope type alone names no code",
+			body: `{"type":"error","error":{"message":"Rate limit exceeded"}}`,
+			want: "",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			detail := ClassifyThrottleDetail(http.StatusTooManyRequests, []byte(tc.body), false)
+			assert.Equal(t, tc.want, detail.Code)
+		})
+	}
 }

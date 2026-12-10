@@ -9,3 +9,8 @@ type serviceTierKey struct{}
 func WithServiceTier(ctx context.Context, tier string) context.Context {
 	return context.WithValue(ctx, serviceTierKey{}, tier)
 }
+
+func ServiceTierFromContext(ctx context.Context) string {
+	tier, _ := ctx.Value(serviceTierKey{}).(string)
+	return tier
+}

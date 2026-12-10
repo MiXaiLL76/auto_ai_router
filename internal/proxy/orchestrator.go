@@ -181,18 +181,51 @@ func (p *Proxy) orchestrateRequest(
 	if logCtx.OrganizationPolicy != nil {
 		policyDenylist = logCtx.OrganizationPolicy.CredentialDenylist()
 	}
-	effectiveDenylist := mergeCredentialDenylists(inboundDenylist, policyDenylist)
+	// The identity's own metadata may also name credentials to stay off (key,
+	// team and organization levels, unioned — see TokenInfo.CredentialDenylist).
+	// This is the counterpart of allowed_cred for the "everything but these"
+	// case: excluding an account for one key no longer means taking it off
+	// every model of the whole organization.
+	var metadataDenylist []string
+	if logCtx.TokenInfo != nil {
+		denylist := logCtx.TokenInfo.CredentialDenylist()
+		metadataDenylist = denylist.Names
+		p.warnMalformedCredentialRestriction(r.Context(), logCtx, "credential_denylist", denylist.Malformed)
+	}
+	if logCtx.TokenInfo != nil {
+		allowlist := logCtx.TokenInfo.CredentialAllowlist()
+		p.warnMalformedCredentialRestriction(r.Context(), logCtx, "credential_allowlist", allowlist.Malformed)
+		if allowlist.Configured {
+			logCtx.Scope = logCtx.Scope.RestrictCredentialNames(allowlist.Names)
+		}
+	}
+	effectiveDenylist := mergeCredentialDenylists(inboundDenylist, policyDenylist, metadataDenylist)
 	r = withEffectiveCredentialDenylist(r, effectiveDenylist)
 	routingExclusions := p.reasoningOnlyExclusions(logCtx.ReasoningRequested)
 	reasoningExcluded := maps.Clone(routingExclusions)
 	for _, credentialName := range effectiveDenylist {
-		if p.balancer.IsProxyCredential(credentialName) {
+		// Metadata entries are matched case-insensitively, but every exclusion
+		// map here is keyed by the credential's exact configured name, and
+		// operators do configure names with capitals. Resolve to the
+		// credential's own spelling first, or a lowercased entry never matches
+		// and the exclusion silently does nothing.
+		canonical := p.balancer.CanonicalCredentialName(credentialName)
+		// A proxy-like credential that forwards the denylist is left to the peer
+		// it calls: that peer applies the same list to the request it receives,
+		// so excluding it here would only narrow routing without adding safety.
+		// One that does not forward it — an external gateway over https, a
+		// third-party aggregator — enforces nothing of the sort, so excluding it
+		// locally is the only thing keeping the request off it. Skipping every
+		// proxy credential, as this loop used to, let a denied gateway keep
+		// serving the identity that denied it.
+		if credential := p.balancer.CredentialByName(canonical); credential != nil &&
+			credential.IsProxyLike() && carriesCredentialDenylist(credential) {
 			continue
 		}
 		if routingExclusions == nil {
 			routingExclusions = make(map[string]bool)
 		}
-		routingExclusions[credentialName] = true
+		routingExclusions[canonical] = true
 	}
 	// The System One API and every other endpoint are served by disjoint
 	// credentials (system_one); a model that has none for this endpoint is

@@ -1587,8 +1587,7 @@ type ProxyResponse struct {
 }
 
 // cancelOnCloseBody wraps an upstream response body so the context that
-// governs its lifetime is only canceled once the caller is actually done
-// reading — i.e. on Close(), not on the return from executeProxyRequest.
+// governs its lifetime is canceled when the caller closes the body.
 type cancelOnCloseBody struct {
 	io.ReadCloser
 	cancel context.CancelFunc
@@ -1601,29 +1600,29 @@ func (b *cancelOnCloseBody) Close() error {
 }
 
 // upstreamRequestContext returns the context to use for the outbound provider
-// call, derived from the incoming request r.
+// call, derived from the incoming request's context.
 //
-// When drainUpstreamOnAbort is false (the default), it returns r.Context()
+// When drainUpstreamOnAbort is false (the default), it returns the client context
 // unchanged: a client disconnect cancels the upstream call immediately, same
 // as always — no extra spend, no phantom token counting.
 //
-// When drainUpstreamOnAbort is true, the returned context keeps r.Context()'s
+// When drainUpstreamOnAbort is true, the returned context keeps the client's
 // values (so OTEL span/trace propagation still works) but detaches
 // cancellation: a client disconnect no longer tears down the upstream
 // connection outright, giving streamToClient's abort path a real chance to
 // drain the response, capture actual usage, and return the TCP connection to
 // the pool. The detached call is still bounded — it gets canceled
-// StreamDrainTimeout after the client goes away, and always via the returned
-// cancel func once the request finishes normally.
-func (p *Proxy) upstreamRequestContext(r *http.Request, cred *config.CredentialConfig, modelID string) (context.Context, context.CancelFunc) {
+// after the configured drain timeout once the client goes away, and by the
+// returned cancel func once the upstream attempt finishes normally.
+func (p *Proxy) upstreamRequestContext(clientCtx context.Context, cred *config.CredentialConfig, modelID string) (context.Context, context.CancelFunc) {
 	if !p.effectiveDrainUpstreamOnAbort(cred, modelID) {
-		return r.Context(), func() {}
+		return clientCtx, func() {}
 	}
 
-	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
+	ctx, cancel := context.WithCancel(context.WithoutCancel(clientCtx))
 	go func() {
 		select {
-		case <-r.Context().Done():
+		case <-clientCtx.Done():
 			timer := time.NewTimer(p.effectiveDrainTimeout(cred, modelID))
 			defer timer.Stop()
 			select {
@@ -1687,7 +1686,7 @@ func (p *Proxy) executeProxyRequest(
 	// non-streaming body read), but a streaming caller drains — and closes —
 	// the body well after this function returns, so canceling here would tear
 	// down the connection before a single chunk is read.
-	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r, cred, modelID)
+	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r.Context(), cred, modelID)
 	cancelOwned := true
 	defer func() {
 		if cancelOwned {
@@ -2311,7 +2310,7 @@ func (p *Proxy) sendToCredential(
 			// No attempt was begun for this credential (the token is fetched
 			// before the request is built), so the outcome belongs to no
 			// attempt: 0 says so, and no kind is put on one.
-			p.reportHealth(r.Context(), 0, string(cred.Type), cred.Name, modelID, http.StatusInternalServerError, 0, nil)
+			p.reportHealth(r.Context(), 0, cred, modelID, http.StatusInternalServerError, 0, nil)
 			// Per-attempt failure only — the client-facing RequestsTotal/RequestDuration
 			// metrics are recorded exactly once at the final outcome below.
 			p.metrics.RecordCredentialAttemptError(cred.Name)
@@ -2319,8 +2318,13 @@ func (p *Proxy) sendToCredential(
 		}
 	}
 
-	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r, cred, modelID)
-	defer cancelUpstream()
+	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r.Context(), cred, modelID)
+	cancelOwned := true
+	defer func() {
+		if cancelOwned {
+			cancelUpstream()
+		}
+	}()
 	// Record only the tier, from the final outgoing body, on this attempt's span.
 	// Do not retain prompts or replace the ingress-only RequestBodyRaw snapshot.
 	if p.modelManager != nil && p.modelManager.GetServiceTier(modelID, cred.Name) != "" {
@@ -2587,7 +2591,7 @@ func (p *Proxy) sendToCredential(
 				"credential", cred.Name, "model", modelID, "error", upstreamErrorForLog(doErr, targetURL), "url", security.RedactURLForLog(targetURL))
 		}
 		p.recordBanSignal(cred, modelID, statusCode, nil)
-		p.reportHealth(r.Context(), attemptNumber, string(cred.Type), cred.Name, modelID, statusCode, retryAfterSeconds, nil, reason)
+		p.reportHealth(r.Context(), attemptNumber, cred, modelID, statusCode, retryAfterSeconds, nil, reason)
 		// Per-attempt failure only — the client-facing RequestsTotal/RequestDuration
 		// metrics are recorded exactly once at the final outcome below.
 		p.metrics.RecordCredentialAttemptError(cred.Name)
@@ -2599,6 +2603,11 @@ func (p *Proxy) sendToCredential(
 		// armed for the rest of the window.
 		resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: commitCancel}
 	}
+
+	// The caller reads the body after this function returns. Keep the upstream
+	// context alive until that body is closed.
+	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancelUpstream}
+	cancelOwned = false
 
 	return credentialSendOutcome{
 		resp:             resp,
@@ -3099,7 +3108,8 @@ dispatch:
 					body = nil
 				}
 				masked := maskedUpstreamErrorBody(proxyResp.StatusCode, logCtx.RequestID, body)
-				p.logUpstreamError(r.Context(), "Proxy request completed with error status (streaming)", proxyResp.StatusCode, cred, modelID, body,
+				p.logUpstreamErrorWithRetryAfter(r.Context(), "Proxy request completed with error status (streaming)", proxyResp.StatusCode, cred, modelID, body,
+					httputil.RetryAfterSeconds(proxyResp.Headers.Get("Retry-After")),
 					"url", security.RedactURLForLog(cred.BaseURL),
 					"request_id", logCtx.RequestID)
 				w.Header().Set("Content-Type", "application/json")
@@ -3309,7 +3319,8 @@ dispatch:
 				// Final error returned to the client — single unified ERROR record.
 				// For streaming responses the body was forwarded to the client and is
 				// not available here (response_body is omitted).
-				p.logUpstreamError(r.Context(), "Proxy request completed with error status", proxyResp.StatusCode, cred, modelID, proxyResp.Body,
+				p.logUpstreamErrorWithRetryAfter(r.Context(), "Proxy request completed with error status", proxyResp.StatusCode, cred, modelID, proxyResp.Body,
+					httputil.RetryAfterSeconds(proxyResp.Headers.Get("Retry-After")),
 					"url", cred.BaseURL,
 					"streaming", proxyResp.IsStreaming,
 					"actual_credential", logCtx.ActualCredentialName,
@@ -3735,7 +3746,7 @@ dispatch:
 						retryAfterSeconds = banSeconds
 					}
 					p.recordBanSignal(cred, modelID, timeoutStatus, nil)
-					p.reportHealth(r.Context(), attemptNumber, string(cred.Type), cred.Name, modelID, timeoutStatus, retryAfterSeconds, nil, attemptTimeoutReason)
+					p.reportHealth(r.Context(), attemptNumber, cred, modelID, timeoutStatus, retryAfterSeconds, nil, attemptTimeoutReason)
 				}
 				p.logger.WarnContext(r.Context(), "Upstream first token exceeded budget, will retry",
 					"credential", cred.Name, "model", modelID,
@@ -3793,10 +3804,11 @@ dispatch:
 		var readErr error
 		responseBody, readErr = p.readLimitedResponseBody(resp.Body)
 		bodyReadDeadline.disarm()
+		// Release the upstream body before the buffered response replaces it.
+		closeBody()
 		if readErr != nil {
-			closeBody()
 			p.recordBanSignal(cred, modelID, resp.StatusCode, nil)
-			p.reportHealth(r.Context(), attemptNumber, string(cred.Type), cred.Name, modelID, resp.StatusCode,
+			p.reportHealth(r.Context(), attemptNumber, cred, modelID, resp.StatusCode,
 				httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")), nil)
 			// This attempt genuinely failed (got a response, then lost the body).
 			// Only record here if the earlier `resp.StatusCode != http.StatusOK`
@@ -3946,7 +3958,13 @@ dispatch:
 			logCtx.ErrorMsg = extractErrorMessage(priorRetryResp.Body)
 			logCtx.ErrorBodyRaw = extractErrorBodyRaw(priorRetryResp.Body)
 			logCtx.TargetURL = cred.BaseURL
-			p.logUpstreamError(r.Context(), "Earlier retry response returned after a later transport error", priorRetryResp.StatusCode, cred, modelID, priorRetryResp.Body,
+			// Retry-After from the same restored response: when it was first
+			// received, recordProviderResponse already reported this 429 to the
+			// worker and the attempt's history with this header's value, so the
+			// ERROR line must read the same header -- otherwise one request's log
+			// says "unknown" while its event and attempt say "daily_quota".
+			p.logUpstreamErrorWithRetryAfter(r.Context(), "Earlier retry response returned after a later transport error", priorRetryResp.StatusCode, cred, modelID, priorRetryResp.Body,
+				httputil.RetryAfterSeconds(priorRetryResp.Headers.Get("Retry-After")),
 				"url", cred.BaseURL, "request_id", logCtx.RequestID)
 			p.metrics.RecordRequest(cred.Name, r.URL.Path, modelID, priorRetryResp.StatusCode, time.Since(start))
 			return
@@ -4092,11 +4110,6 @@ dispatch:
 		return
 	}
 
-	// Ensure response body is closed at function exit
-	if closeBody != nil {
-		defer closeBody()
-	}
-
 	if isStreamingResp {
 		// Streaming: unlike the non-streaming branch below, resp.StatusCode here
 		// is never remapped from a body/SSE-detected provider error (that only
@@ -4122,10 +4135,6 @@ dispatch:
 		}()
 	}
 
-	// === Process final response ===
-	var finalResponseBody []byte
-	outgoingAudioUsageContract := audioUsageContractUnknown
-
 	if isStreamingResp {
 		// force_stream_for_ttft: the client asked for a non-streaming response,
 		// but applyForceStream sent "stream": true upstream. Consume the SSE,
@@ -4133,10 +4142,22 @@ dispatch:
 		// into the non-stream JSON the client expects.
 		chatResponse := p.forceStreamForTTFT && !streaming && !prepared.nativeResponses && !prepared.passthroughResponses
 		if (chatResponse || prepared.forcedNativeNonStream || prepared.forcedPassthroughNonStream) && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+			// The simulated handler owns the initial response and any retries.
 			p.handleSimulatedNonStream(w, r, resp, prepared, cred, provResponses, modelID, realModelID, logCtx, saveResponseFn, targetURL, body,
 				streaming, isEmbeddings, isImageEdit, start, triedCreds, attemptedCreds, attemptNumber)
 			return
 		}
+	}
+
+	if closeBody != nil {
+		defer closeBody()
+	}
+
+	// === Process final response ===
+	var finalResponseBody []byte
+	outgoingAudioUsageContract := audioUsageContractUnknown
+
+	if isStreamingResp {
 		p.logger.DebugContext(r.Context(), "Response is streaming", "credential", cred.Name)
 	} else {
 		var preparedResponse bool
@@ -4218,7 +4239,8 @@ func (p *Proxy) writeDirectStreamingResponse(
 	if resp.StatusCode >= 400 {
 		// Error status on a streaming response — the body is forwarded to the
 		// client as a stream and is not available here for logging.
-		p.logUpstreamError(r.Context(), "Upstream returned error status on streaming response", resp.StatusCode, cred, modelID, nil,
+		p.logUpstreamErrorWithRetryAfter(r.Context(), "Upstream returned error status on streaming response", resp.StatusCode, cred, modelID, nil,
+			httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")),
 			"url", security.RedactURLForLog(targetURL),
 			"request_id", logCtx.RequestID)
 		body := maskedUpstreamErrorBody(resp.StatusCode, logCtx.RequestID)
@@ -4905,7 +4927,8 @@ func (p *Proxy) prepareDirectBufferedResponse(
 		logCtx.ClientResponseBody = extractErrorBodyRaw(clientBody)
 		// Final error returned to the client — single unified ERROR record
 		// with everything needed for debugging.
-		p.logUpstreamError(r.Context(), "Upstream request completed with error status", resp.StatusCode, cred, modelID, rawErrorBody,
+		p.logUpstreamErrorWithRetryAfter(r.Context(), "Upstream request completed with error status", resp.StatusCode, cred, modelID, rawErrorBody,
+			httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")),
 			"url", security.RedactURLForLog(targetURL),
 			"request_id", logCtx.RequestID)
 		p.billKeptEmbedFanOutReplies(r.Context(), logCtx, embedFanOutReplies)
@@ -5296,7 +5319,11 @@ func (p *Proxy) recordBanSignal(cred *config.CredentialConfig, modelID string, s
 // attempt's own status is not consulted (a provider that hides a rate limit
 // in the body of a 200 is a 429 the router read out of the body, and the
 // attempt's status stays the 200 the provider answered).
-func (p *Proxy) reportHealth(ctx context.Context, attempt int, provider, credential, model string, statusCode int, retryAfterSeconds int, body []byte, reason ...string) {
+func (p *Proxy) reportHealth(ctx context.Context, attempt int, cred *config.CredentialConfig, model string, statusCode int, retryAfterSeconds int, body []byte, reason ...string) {
+	provider, credential := "", ""
+	if cred != nil {
+		provider, credential = string(cred.Type), cred.Name
+	}
 	// The 429 subtype, read here rather than at the caller: every provider
 	// 429 that reaches the worker goes through this function, and the body is
 	// already in hand (the same decoded copy the ban signal reads). A
@@ -5309,13 +5336,31 @@ func (p *Proxy) reportHealth(ctx context.Context, attempt int, provider, credent
 	// told to read as 400) is not counted here -- only the raw 429 is.
 	throttleKind := ""
 	if statusCode == http.StatusTooManyRequests {
-		throttleKind = upstreamerror.ClassifyThrottle(statusCode, body).String()
+		// The Retry-After header is the second signal: a body the vocabulary
+		// does not cover (an HTML gateway page, a provider-specific JSON) still
+		// states when the provider comes back through that header, and without
+		// it such a 429 reaches the worker as "unknown" -- its ordinary
+		// 30-second policy -- even when the provider said "12 hours". A body
+		// that named a kind keeps it: the provider's own words beat a header a
+		// gateway may have set mechanically.
+		//
+		// The detail carries the same promoted kind, so the attempt's history
+		// and the event agree, and it masks the provider's own message for the
+		// credentials whose bodies may echo one back (shouldMaskUpstreamErrors):
+		// that message is published to the spend event and a durable ClickHouse
+		// column, the same sinks the log masks.
+		detail := upstreamerror.ClassifyThrottleDetailWithRetryAfter(
+			statusCode, body, int64(retryAfterSeconds), shouldMaskUpstreamErrors(cred))
+		throttleKind = detail.Kind.String()
 		monitoring.ThrottleKindTotal.WithLabelValues(throttleKind, credential, model).Inc()
-		// The same kind on the attempt the 429 came on: the spend row keeps
-		// one row an attempt, and the attempt is what tells a per-minute
-		// window from a daily quota in the history -- the status alone
-		// cannot, and both look the same in air.attempts.
-		httputil.AttemptsFrom(ctx).Throttle(attempt, throttleKind)
+		// The same kind on the attempt the 429 came on, beside the provider's
+		// own code and message: the spend row keeps one row an attempt, and
+		// the attempt is what tells a per-minute window from a daily quota in
+		// the history -- the status alone cannot, and both look the same in
+		// air.attempts. The code and message matter for the recovered 429s:
+		// their body is never saved, so this is the only record of what the
+		// provider said.
+		httputil.AttemptsFrom(ctx).Throttle(attempt, throttleKind, detail.Code, detail.Message)
 	}
 	if p.events == nil {
 		return

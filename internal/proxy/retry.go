@@ -509,7 +509,8 @@ func (p *Proxy) writeFallbackResponse(
 		if logCtx != nil {
 			requestID = logCtx.RequestID
 		}
-		p.logUpstreamError(r.Context(), "Fallback proxy completed with error status", proxyResp.StatusCode, fallbackCred, modelID, proxyResp.Body,
+		p.logUpstreamErrorWithRetryAfter(r.Context(), "Fallback proxy completed with error status", proxyResp.StatusCode, fallbackCred, modelID, proxyResp.Body,
+			httputil.RetryAfterSeconds(proxyResp.Headers.Get("Retry-After")),
 			"url", fallbackCred.BaseURL,
 			"streaming", proxyResp.IsStreaming,
 			"original_credential", originalCredName,

@@ -92,6 +92,7 @@ type RoundRobin struct {
 	credentials     []config.CredentialConfig
 	staticCreds     []config.CredentialConfig // immutable snapshot of YAML-defined credentials
 	credentialIndex map[string]int            // O(1) lookup by name instead of O(n) search
+	credentialFold  map[string]int            // same, keyed by lowercased name: metadata restrictions match case-insensitively
 	swrr            map[schedKey]*swrrState   // smooth weighted round-robin state per selection cycle
 	fail2ban        *fail2ban.Fail2Ban
 	rateLimiter     *ratelimit.RPMLimiter
@@ -112,6 +113,7 @@ func New(credentials []config.CredentialConfig, f2b *fail2ban.Fail2Ban, rl *rate
 	}
 
 	credentialIndex := make(map[string]int, len(credentials))
+	credentialFold := make(map[string]int, len(credentials))
 	for i, c := range credentials {
 		// Normalize TPM: 0 means "not configured" → treat as unlimited (-1).
 		// Convention: -1 = unlimited, positive = limit.
@@ -121,12 +123,14 @@ func New(credentials []config.CredentialConfig, f2b *fail2ban.Fail2Ban, rl *rate
 		}
 		rl.AddCredentialWithTPM(c.Name, c.RPM, tpm)
 		credentialIndex[c.Name] = i
+		credentialFold[strings.ToLower(c.Name)] = i
 	}
 
 	rr := &RoundRobin{
 		credentials:     credentials,
 		staticCreds:     append([]config.CredentialConfig(nil), credentials...),
 		credentialIndex: credentialIndex,
+		credentialFold:  credentialFold,
 		swrr:            make(map[schedKey]*swrrState),
 		fail2ban:        f2b,
 		rateLimiter:     rl,
@@ -192,6 +196,39 @@ func (r *RoundRobin) IsProxyCredential(credentialName string) bool {
 
 	cred := r.getCredentialByName(credentialName)
 	return cred != nil && cred.IsProxyLike()
+}
+
+// CredentialByName returns a copy of the named credential, or nil when no
+// credential has that name. Callers that need more than the two predicates
+// below use this instead of reaching into the balancer's slice.
+func (r *RoundRobin) CredentialByName(credentialName string) *config.CredentialConfig {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	cred := r.getCredentialByName(credentialName)
+	if cred == nil {
+		return nil
+	}
+	clone := *cred
+	return &clone
+}
+
+// CanonicalCredentialName resolves a name to the credential's own configured
+// spelling, or returns it unchanged when no credential has that name.
+//
+// Restrictions that come from metadata are matched case-insensitively (see
+// models.TokenInfo.CredentialDenylist), while every exclusion map in this
+// package is keyed by the credential's exact name. Without this resolution a
+// lowercased entry never matches a credential configured with capitals, and
+// the exclusion silently does nothing.
+func (r *RoundRobin) CanonicalCredentialName(credentialName string) string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	if idx, ok := r.credentialFold[strings.ToLower(credentialName)]; ok {
+		return r.credentials[idx].Name
+	}
+	return credentialName
 }
 
 // IsBanned checks if a specific credential+model pair is currently banned
@@ -1228,12 +1265,15 @@ func (r *RoundRobin) UpdateDBCredentials(dbCreds []config.CredentialConfig) {
 
 	// Rebuild the O(1) index.
 	newIndex := make(map[string]int, len(newCreds))
+	newFold := make(map[string]int, len(newCreds))
 	for i, c := range newCreds {
 		newIndex[c.Name] = i
+		newFold[strings.ToLower(c.Name)] = i
 	}
 
 	r.credentials = newCreds
 	r.credentialIndex = newIndex
+	r.credentialFold = newFold
 }
 
 func preserveProviderScopeMetadata(next *config.CredentialConfig, previous config.CredentialConfig) {

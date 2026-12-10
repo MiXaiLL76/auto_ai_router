@@ -240,6 +240,26 @@ func (a *Authenticator) fetchTokenFromDB(ctx context.Context, hashedToken string
 	return info, nil
 }
 
+// TokenQuerier is a connection or transaction a token is read through.
+type TokenQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// LoadTokenInfo reads a token's limits and committed spend through q,
+// bypassing the cache, so a caller can check a budget inside its own
+// transaction. It does not validate the token.
+func (a *Authenticator) LoadTokenInfo(ctx context.Context, q TokenQuerier, hashedToken string) (*models.TokenInfo, error) {
+	info, err := a.tokenFromRow(q.QueryRow(ctx, queries.QueryValidateTokenWithHierarchy, hashedToken, a.budgetWindowsEnabled), hashedToken)
+	if err != nil || !a.budgetWindowsEnabled {
+		return info, err
+	}
+	if err := a.loadBudgetWindowSpend(ctx, q, info, utils.NowUTC()); err != nil {
+		return nil, err
+	}
+	return info, nil
+}
+
 // tokenFromRow reads one QueryValidateTokenWithHierarchy row into a TokenInfo.
 func (a *Authenticator) tokenFromRow(row pgx.Row, hashedToken string) (*models.TokenInfo, error) {
 	var info models.TokenInfo

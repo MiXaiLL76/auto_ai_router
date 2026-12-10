@@ -13,7 +13,8 @@ type Context struct {
 	Denied  map[string]struct{}
 	Admin   bool
 
-	credentialIDs map[string]struct{} // nil means unrestricted, empty means no credentials
+	credentialIDs   map[string]struct{} // nil means unrestricted, empty means no credentials
+	credentialNames map[string]struct{}
 }
 
 func AdminContext() Context {
@@ -90,8 +91,11 @@ func (c Context) HasScopes() bool {
 
 func (c Context) Key() string {
 	prefix := ""
-	if c.HasCredentialRestriction() {
+	if c.credentialIDs != nil {
 		prefix = "r:" + encodeKeyValues(setToList(c.credentialIDs)) + "|"
+	}
+	if c.credentialNames != nil {
+		prefix += "n:" + encodeKeyValues(setToList(c.credentialNames)) + "|"
 	}
 	if c.Admin {
 		return prefix + "admin"

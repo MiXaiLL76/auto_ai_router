@@ -5,20 +5,33 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
+	"github.com/mixaill76/auto_ai_router/internal/litellmdb/auth"
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	"github.com/mixaill76/auto_ai_router/internal/video"
 )
 
-type VideoPrincipalResolver struct {
-	proxy *Proxy
+// VideoIdempotencyKeys reports whether an organization already has a job for
+// an Idempotency-Key.
+type VideoIdempotencyKeys interface {
+	HasIdempotencyKey(ctx context.Context, org, idem string) (bool, error)
 }
 
-func NewVideoPrincipalResolver(p *Proxy) *VideoPrincipalResolver {
-	return &VideoPrincipalResolver{proxy: p}
+type VideoPrincipalResolver struct {
+	proxy *Proxy
+	keys  VideoIdempotencyKeys
+}
+
+// NewVideoPrincipalResolver builds the resolver. keys may be nil; then every
+// create counts against RPM, including a repeat of an Idempotency-Key.
+func NewVideoPrincipalResolver(p *Proxy, keys VideoIdempotencyKeys) *VideoPrincipalResolver {
+	return &VideoPrincipalResolver{proxy: p, keys: keys}
 }
 
 func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *http.Request, model string) (video.Principal, error) {
@@ -59,10 +72,6 @@ func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *ht
 		WriteErrorServiceUnavailable(w, errNoPermittedCredential.Error())
 		return video.Principal{}, errNoPermittedCredential
 	}
-	if videoAdmissionHasUnsupportedLimits(tokenInfo) {
-		WriteErrorServiceUnavailable(w, "Video generation is unavailable for budgeted or rate-limited keys")
-		return video.Principal{}, errors.New("video admission limits require durable reservation support")
-	}
 
 	resolution, err := r.proxy.modelManager.ResolveOrganizationModelScoped(policy, model, visibility)
 	if err != nil {
@@ -80,36 +89,220 @@ func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *ht
 	prices := r.proxy.requestBillingPrices(&RequestLogContext{TokenInfo: tokenInfo})
 	price := prices.Apply(resolution.PriceModelID, resolution.ModelPrice)
 	principal.RatePerSecond = strconv.FormatFloat(price.OutputCostPerVideoPerSecond, 'f', -1, 64)
+	limited := tokenInfo
+	if limited.OrganizationID != policy.OrganizationID {
+		limited = tokenInfo.Clone()
+		limited.OrganizationID = policy.OrganizationID
+	}
+	if !r.isRepeat(req, policy.OrganizationID) && r.proxy.videoRateLimited(req.Context(), limited) {
+		WriteErrorRateLimit(w, "Rate limit exceeded")
+		return video.Principal{}, errors.New("video rate limit exceeded")
+	}
 	return principal, nil
 }
 
-func videoAdmissionHasUnsupportedLimits(info *dbmodels.TokenInfo) bool {
+// isRepeat reports a create whose Idempotency-Key already has a job. It
+// returns that job instead of creating one, so it does not count against RPM.
+func (r *VideoPrincipalResolver) isRepeat(req *http.Request, org string) bool {
+	idem := strings.TrimSpace(req.Header.Get("Idempotency-Key"))
+	if r.keys == nil || idem == "" {
+		return false
+	}
+	exists, err := r.keys.HasIdempotencyKey(req.Context(), org, idem)
+	return err == nil && exists
+}
+
+// videoRateLimited records one request against every RPM limit of the key and
+// reports whether one is exceeded. A video job uses no tokens, so TPM limits
+// do not apply to it.
+func (p *Proxy) videoRateLimited(ctx context.Context, info *dbmodels.TokenInfo) bool {
+	if !p.keyRateLimitsEnabled || p.keyRateLimiter == nil {
+		return false
+	}
 	for _, level := range budgetLevels(info) {
-		if level.maxBudget != nil || level.rpm != nil || level.tpm != nil {
+		if level.rpm == nil {
+			continue
+		}
+		// Register as the request path does: the limiter config is shared.
+		p.keyRateLimiter.AddCredentialWithTPM(level.entity, int(*level.rpm), limitOrUnlimited(level.tpm))
+		if !p.keyRateLimiter.AllowCtx(ctx, level.entity) {
 			return true
 		}
 	}
 	return false
 }
 
+// VideoTokenLoader reads a token's limits and committed spend inside a
+// transaction.
+type VideoTokenLoader interface {
+	LoadTokenInfo(context.Context, auth.TokenQuerier, string) (*dbmodels.TokenInfo, error)
+}
+
+// VideoTxBeginner starts the transaction a video budget hold is taken in.
+type VideoTxBeginner interface {
+	BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+}
+
+// VideoBilling holds a job's quoted amount against every budget of its key
+// from admission until the job ends. A hold is a job that is not terminal and
+// has a reservation_id; settling turns it into spend before the job completes.
 type VideoBilling struct {
 	committer litellmdb.SpendCommitter
+	db        VideoTxBeginner
+	tokens    VideoTokenLoader
 }
 
-func NewVideoBilling(committer litellmdb.SpendCommitter) *VideoBilling {
-	return &VideoBilling{committer: committer}
+func NewVideoBilling(committer litellmdb.SpendCommitter, db VideoTxBeginner, tokens VideoTokenLoader) *VideoBilling {
+	return &VideoBilling{committer: committer, db: db, tokens: tokens}
 }
 
-func (b *VideoBilling) Reserve(_ context.Context, job *video.Job, _ string) (video.Reservation, error) {
-	if job == nil {
+// videoHoldsQuery sums the amounts other jobs hold, per budget level of the
+// key. User-level holds include the user's team jobs, which only overcounts.
+const videoHoldsQuery = `
+SELECT
+  COALESCE(SUM(amount) FILTER (WHERE principal->>'api_key_hash' = $2), 0)::float8,
+  COALESCE(SUM(amount) FILTER (WHERE principal->>'user_id' = $3), 0)::float8,
+  COALESCE(SUM(amount) FILTER (WHERE principal->>'team_id' = $4), 0)::float8,
+  COALESCE(SUM(amount) FILTER (WHERE organization_id = $5), 0)::float8,
+  COALESCE(SUM(amount) FILTER (WHERE principal->>'team_id' = $4 AND principal->>'user_id' = $3), 0)::float8,
+  COALESCE(SUM(amount) FILTER (WHERE organization_id = $5 AND principal->>'user_id' = $3), 0)::float8
+FROM (
+  SELECT organization_id, principal, NULLIF(quoted_amount, '')::numeric AS amount
+  FROM air_video_jobs
+  WHERE reservation_id <> '' AND id <> $1
+    AND state NOT IN ('completed','failed','cancelled','submission_unknown')
+    AND (principal->>'api_key_hash' = $2 OR principal->>'user_id' = $3
+      OR principal->>'team_id' = $4 OR organization_id = $5)
+) held`
+
+// Reserve takes the hold. Under per-entity advisory locks it reads the holds
+// of other jobs first and the committed spend second, both READ COMMITTED: a
+// job that settles in between is then counted twice, never missed, because
+// settling commits its spend before the job leaves the held states.
+func (b *VideoBilling) Reserve(ctx context.Context, job *video.Job, _ string) (video.Reservation, error) {
+	if job == nil || b == nil || b.db == nil || b.tokens == nil {
 		return video.Reservation{}, video.ErrInvalid
 	}
-	return video.Reservation{
-		ID:       job.ID,
-		Handle:   job.ID,
-		Amount:   job.QuotedAmount,
-		Currency: job.Currency,
-	}, nil
+	amount, err := strconv.ParseFloat(job.QuotedAmount, 64)
+	if err != nil || amount < 0 {
+		return video.Reservation{}, video.ErrInvalid
+	}
+	reservation := video.Reservation{ID: job.ID, Handle: job.ID, Amount: job.QuotedAmount, Currency: job.Currency}
+
+	tx, err := b.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return video.Reservation{}, err
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+
+	var held string
+	err = tx.QueryRow(ctx, `SELECT reservation_id FROM air_video_jobs WHERE id=$1 AND state='reserving' FOR UPDATE`, job.ID).Scan(&held)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return video.Reservation{}, video.ErrStateChanged
+	}
+	if err != nil {
+		return video.Reservation{}, err
+	}
+	if held != "" {
+		return reservation, nil
+	}
+
+	p := job.Principal
+	for _, entity := range videoHoldEntities(p) {
+		if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "air_video_hold:"+entity); err != nil {
+			return video.Reservation{}, err
+		}
+	}
+	var holds videoHolds
+	err = tx.QueryRow(ctx, videoHoldsQuery, job.ID, p.APIKeyHash, p.UserID, p.TeamID, p.OrganizationID).Scan(
+		&holds.key, &holds.user, &holds.team, &holds.org, &holds.teamMember, &holds.orgMember)
+	if err != nil {
+		return video.Reservation{}, err
+	}
+	info, err := b.tokens.LoadTokenInfo(ctx, tx, p.APIKeyHash)
+	if errors.Is(err, dbmodels.ErrTokenNotFound) {
+		return video.Reservation{}, video.ErrQuota
+	}
+	if err != nil {
+		return video.Reservation{}, err
+	}
+	// Locks, holds and limits must name the job's team, user and organization.
+	// A key moved since the job was created is refused, not checked against
+	// another team's budget.
+	org := info.DirectOrganizationID
+	if org == "" {
+		org = info.TeamOrganizationID
+	}
+	if info.TeamID != p.TeamID || info.UserID != p.UserID || org != p.OrganizationID {
+		return video.Reservation{}, video.ErrQuota
+	}
+	info.OrganizationID = p.OrganizationID
+	if info.Validate("") != nil || videoBudgetExceeded(budgetLevels(info), holds, amount) {
+		return video.Reservation{}, video.ErrQuota
+	}
+
+	if _, err = tx.Exec(ctx, `UPDATE air_video_jobs SET reservation_id=$1,updated_at=now() WHERE id=$1`, job.ID); err != nil {
+		return video.Reservation{}, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return video.Reservation{}, err
+	}
+	return reservation, nil
+}
+
+// videoHoldEntities are the lock names of every budget a job of p can hold
+// against, in a fixed order so concurrent reservations cannot deadlock.
+func videoHoldEntities(p video.Principal) []string {
+	entities := []string{"key:" + p.APIKeyHash}
+	if p.UserID != "" {
+		entities = append(entities, "user:"+p.UserID)
+	}
+	if p.TeamID != "" {
+		entities = append(entities, "team:"+p.TeamID)
+		if p.UserID != "" {
+			entities = append(entities, "teammember:"+p.TeamID+":"+p.UserID)
+		}
+	}
+	if p.OrganizationID != "" {
+		entities = append(entities, "org:"+p.OrganizationID)
+		if p.UserID != "" {
+			entities = append(entities, "orgmember:"+p.OrganizationID+":"+p.UserID)
+		}
+	}
+	slices.Sort(entities)
+	return entities
+}
+
+type videoHolds struct{ key, user, team, org, teamMember, orgMember float64 }
+
+func (h videoHolds) of(level dbmodels.BudgetLevel) float64 {
+	switch level {
+	case dbmodels.BudgetLevelKey:
+		return h.key
+	case dbmodels.BudgetLevelUser:
+		return h.user
+	case dbmodels.BudgetLevelTeam:
+		return h.team
+	case dbmodels.BudgetLevelOrganization:
+		return h.org
+	case dbmodels.BudgetLevelTeamMember:
+		return h.teamMember
+	case dbmodels.BudgetLevelOrganizationMember:
+		return h.orgMember
+	}
+	return 0
+}
+
+// videoBudgetExceeded applies the reservation rule of the request path: the
+// spend, the other holds and this job may reach the budget but not pass it.
+// Key budget windows count every hold of the key, which only overcounts.
+func videoBudgetExceeded(levels []budgetLevel, holds videoHolds, amount float64) bool {
+	for _, level := range levels {
+		if level.maxBudget != nil && level.dbSpend+holds.of(level.level)+amount > *level.maxBudget {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *VideoBilling) Settle(ctx context.Context, job *video.Job, _ string) error {

@@ -233,6 +233,12 @@ func (m *DefaultManager) ValidateTokenForModel(ctx context.Context, rawToken, mo
 	return m.auth.ValidateTokenForModel(ctx, rawToken, model)
 }
 
+// LoadTokenInfo reads a token's limits and committed spend through q,
+// bypassing the auth cache.
+func (m *DefaultManager) LoadTokenInfo(ctx context.Context, q auth.TokenQuerier, hashedToken string) (*models.TokenInfo, error) {
+	return m.auth.LoadTokenInfo(ctx, q, hashedToken)
+}
+
 // LogSpend adds an entry to the logging queue
 func (m *DefaultManager) LogSpend(entry *models.SpendLogEntry) error {
 	if m.config.DisableSpendLogsWrite || m.spendLogger == nil {

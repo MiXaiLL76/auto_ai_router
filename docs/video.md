@@ -68,7 +68,12 @@ video:
 Video requires LiteLLM SpendLogs writes.
 Startup fails when video is enabled without PostgreSQL, object storage, Runway credentials or synchronous spend settlement.
 
-Video generation rejects applicable budget and rate limits until durable asynchronous reservations are supported.
+Video generation holds the quoted amount against every applicable budget when the job is created.
+The hold is taken in PostgreSQL under per-budget locks, so parallel jobs cannot together exceed a budget.
+A request whose hold does not fit is rejected with `insufficient_quota`.
+The hold lasts until the job ends: a completed job turns it into spend, a failed or cancelled job frees it.
+Chat requests do not see video holds yet, so chat and video together can still pass a budget.
+Creating a video job counts as one request against the applicable RPM limits; TPM limits do not apply to video.
 Personal user limits do not apply to team keys, matching normal AIR admission.
 
 ## Database migrations

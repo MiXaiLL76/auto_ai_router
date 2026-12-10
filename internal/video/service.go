@@ -76,9 +76,24 @@ func (s *Service) Create(ctx context.Context, p Principal, idem string, request 
 		return job, true, nil
 	}
 	reservation, err = s.billing.Reserve(ctx, job, job.ID+":reserve")
+	if errors.Is(err, ErrQuota) {
+		if _, rejectErr := s.store.RejectJob(ctx, job, "insufficient_quota", "usage reservation failed"); rejectErr == nil {
+			return nil, false, ErrQuota
+		}
+		// The refusal is not saved and the worker may still hold the budget
+		// later, so the client keeps the job rather than a 402 without its ID.
+		err = ErrStateChanged
+	}
+	if errors.Is(err, ErrStateChanged) {
+		// Report the job's current state: a concurrent cancel may have moved it on.
+		if current, getErr := s.store.GetJob(ctx, p.OrganizationID, job.ID); getErr == nil {
+			return current, false, nil
+		}
+	}
 	if err != nil {
-		_, _ = s.store.RejectJob(ctx, job, "insufficient_quota", "usage reservation failed")
-		return nil, false, ErrQuota
+		// The job stays in reserving and the worker retries the hold before
+		// submitting, so the client keeps the job it would otherwise lose.
+		return job, false, nil
 	}
 	if reservation.Amount == "" {
 		reservation.Amount = amount
@@ -86,15 +101,19 @@ func (s *Service) Create(ctx context.Context, p Principal, idem string, request 
 	if reservation.Currency == "" {
 		reservation.Currency = p.Currency
 	}
-	id := job.ID
-	job, err = s.store.ActivateJob(ctx, job, reservation)
+	activated, err := s.store.ActivateJob(ctx, job, reservation)
+	if err == nil {
+		return activated, false, nil
+	}
 	if errors.Is(err, ErrStateChanged) {
-		current, getErr := s.store.GetJob(ctx, p.OrganizationID, id)
+		current, getErr := s.store.GetJob(ctx, p.OrganizationID, job.ID)
 		if getErr == nil && current.RequestHash == hash {
 			return current, true, nil
 		}
 	}
-	return job, duplicate, err
+	// The hold is committed and the worker activates the job, so the client
+	// keeps it instead of retrying into a second charged job.
+	return job, false, nil
 }
 
 func (s *Service) Get(ctx context.Context, org, id string) (*Job, error) {

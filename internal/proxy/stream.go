@@ -933,7 +933,7 @@ func (p *Proxy) handleTransformedStreaming(
 	// A converter drops SSE comments, so keepalives during a restart go
 	// straight to the client stream: the converter is blocked in its read
 	// between two events, nothing else writes to pw meanwhile.
-	if loopGate := p.newLoopGateObserver(respCtx(resp), logCtx, modelID, resp.StatusCode, loopGateFormatOf(logCtx)); loopGate != nil {
+	if loopGate := p.newLoopGateObserver(logCtx.Context(), logCtx, modelID, resp.StatusCode, loopGateFormatOf(logCtx)); loopGate != nil {
 		defer loopGate.finish()
 		loopGate.keepalive = pw
 		providerReader = loopGate.wrap(resp.Body)
@@ -1091,7 +1091,7 @@ func (p *Proxy) handleStreamingWithTokens(w http.ResponseWriter, resp *http.Resp
 	// and, in enforce mode, ends the stream there. It reads the raw upstream
 	// body, so the closing chunk it adds goes through the same sanitizing and
 	// usage accounting as the upstream chunks. Reports when the handler returns.
-	loopGate := p.newLoopGateObserver(respCtx(resp), logCtx, modelID, resp.StatusCode, loopgate.FormatChat)
+	loopGate := p.newLoopGateObserver(logCtx.Context(), logCtx, modelID, resp.StatusCode, loopgate.FormatChat)
 	if loopGate != nil {
 		defer loopGate.finish()
 		loopGate.normalizeUsage = true // handleProviderStreaming wrapped resp.Body
@@ -2323,7 +2323,7 @@ func (p *Proxy) handlePassthroughResponsesStreaming(
 		providerStreamError   = &proxyStreamErrorCapture{}
 	)
 	providerReader := io.Reader(resp.Body)
-	if loopGate := p.newLoopGateObserver(respCtx(resp), logCtx, modelID, resp.StatusCode, loopgate.FormatResponses); loopGate != nil {
+	if loopGate := p.newLoopGateObserver(logCtx.Context(), logCtx, modelID, resp.StatusCode, loopgate.FormatResponses); loopGate != nil {
 		defer loopGate.finish()
 		providerReader = loopGate.wrap(resp.Body)
 	}
