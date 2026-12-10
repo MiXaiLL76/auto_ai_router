@@ -444,7 +444,7 @@ func TestNewAuthenticator(t *testing.T) {
 	assert.Equal(t, logger, auth.logger)
 }
 
-func TestAuthenticator_CostMarginConfigs(t *testing.T) {
+func TestAuthenticator_CostMarginLayers(t *testing.T) {
 	margin := func(pct float64) []byte {
 		return []byte(fmt.Sprintf(`{"cost_margin_config": {"global": %v}}`, pct))
 	}
@@ -463,28 +463,51 @@ func TestAuthenticator_CostMarginConfigs(t *testing.T) {
 	auth := NewAuthenticator(nil, nil, slog.Default()).WithCostMargin(true)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			configs := auth.costMarginConfigs(&tt.info, key, user, team, org)
+			layers := auth.costMarginLayers(&tt.info, key, user, team, org)
 			var got []float64
-			for _, cfg := range configs {
-				got = append(got, cfg["global"].Percentage)
+			for _, layer := range layers {
+				got = append(got, layer.Providers["global"].Percentage)
 			}
 			assert.Equal(t, tt.want, got)
 		})
 	}
 }
 
-func TestAuthenticator_CostMarginConfigs_SkipsMissingEntities(t *testing.T) {
+func TestAuthenticator_CostMarginLayers_ModelField(t *testing.T) {
 	auth := NewAuthenticator(nil, nil, slog.Default()).WithCostMargin(true)
 	info := &models.TokenInfo{TeamID: "t"}
-	configs := auth.costMarginConfigs(info, []byte(`{}`), nil, []byte(`{"cost_margin_config": {"global": 0.3}}`), nil)
-	assert.Equal(t, []models.CostMarginConfig{{"global": {Percentage: 0.3}}}, configs)
+	key := []byte(`{"model_cost_margin_config": {"m1": 0.05, "bad": "x"}}`)
+	team := []byte(`{"cost_margin_config": {"global": 0.2}, "model_cost_margin_config": {"m2": {"percentage": 0.1, "fixed_amount": 0.001}}}`)
+
+	layers := auth.costMarginLayers(info, key, nil, team, nil)
+	assert.Equal(t, []models.CostMarginLayer{
+		{Models: models.CostMarginConfig{"m1": {Percentage: 0.05}}},
+		{
+			Providers: models.CostMarginConfig{"global": {Percentage: 0.2}},
+			Models:    models.CostMarginConfig{"m2": {Percentage: 0.1, FixedAmount: 0.001}},
+		},
+	}, layers)
 }
 
-func TestAuthenticator_CostMarginConfigs_DisabledByDefault(t *testing.T) {
+func TestAuthenticator_CostMarginLayers_FieldNameCase(t *testing.T) {
+	auth := NewAuthenticator(nil, nil, slog.Default()).WithCostMargin(true)
+	info := &models.TokenInfo{TeamID: "t"}
+	layers := auth.costMarginLayers(info, nil, nil, []byte(`{"Cost_Margin_Config": {"global": 0.2}}`), nil)
+	assert.Equal(t, []models.CostMarginLayer{{Providers: models.CostMarginConfig{"global": {Percentage: 0.2}}}}, layers)
+}
+
+func TestAuthenticator_CostMarginLayers_SkipsMissingEntities(t *testing.T) {
+	auth := NewAuthenticator(nil, nil, slog.Default()).WithCostMargin(true)
+	info := &models.TokenInfo{TeamID: "t"}
+	layers := auth.costMarginLayers(info, []byte(`{}`), nil, []byte(`{"cost_margin_config": {"global": 0.3}}`), nil)
+	assert.Equal(t, []models.CostMarginLayer{{Providers: models.CostMarginConfig{"global": {Percentage: 0.3}}}}, layers)
+}
+
+func TestAuthenticator_CostMarginLayers_DisabledByDefault(t *testing.T) {
 	auth := NewAuthenticator(nil, nil, slog.Default())
 	info := &models.TokenInfo{TeamID: "t"}
 	margin := []byte(`{"cost_margin_config": {"global": 0.3}}`)
-	assert.Nil(t, auth.costMarginConfigs(info, margin, margin, margin, margin))
+	assert.Nil(t, auth.costMarginLayers(info, margin, margin, margin, margin))
 }
 
 func TestAuthenticator_ValidateToken_EmptyToken(t *testing.T) {

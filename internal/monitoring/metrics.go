@@ -93,13 +93,19 @@ var (
 	// that errored before any delta, or weren't streaming at all, don't emit a
 	// sample here, so this histogram's _count is its own "streamed successfully
 	// past first token" denominator.
+	//
+	// model is the name the client asked for (the alias), as on
+	// auto_ai_router_requests_total: one model served by several credentials
+	// (replicas of a self-hosted model) is read per model with
+	// sum by (le, model), next to the model server's and the gateway's own
+	// per-model TTFT.
 	TimeToFirstTokenSeconds = promauto.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Name:    "auto_ai_router_time_to_first_token_seconds",
 			Help:    "Time to first token (TTFT) for streaming responses, from request start to the first real content delta",
 			Buckets: []float64{0.05, 0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 2.5, 3, 4, 5, 7.5, 10, 15, 20, 30, 60},
 		},
-		[]string{"credential", "endpoint"},
+		[]string{"credential", "model", "endpoint"},
 	)
 
 	// TimeToUpstreamSendSeconds measures the router's own processing time
@@ -175,6 +181,20 @@ var (
 		[]string{"credential", "model", "channel"},
 	)
 
+	// LatencyDeadlineMissesTotal counts every firing of the per-model commit
+	// latency SLA: no first token within the wall-clock budget summed over the
+	// whole cascade (streaming) or no response headers within it (buffered). It
+	// is the direct signal that the budget is doing something, so an operator
+	// can tell a budget that never fires (too loose) from one that fires
+	// constantly (too tight).
+	LatencyDeadlineMissesTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "auto_ai_router_latency_deadline_misses_total",
+			Help: "Total number of latency-deadline misses, by stage (commit = no first token/headers in budget)",
+		},
+		[]string{"credential", "model", "stage"},
+	)
+
 	LoopGateRecoveredTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "auto_ai_router_loop_gate_recovered_total",
@@ -207,12 +227,70 @@ var (
 		[]string{"credential"},
 	)
 
+	// BanActive is the health worker's live view of one ban, mirrored from the
+	// shared Redis: 1 while the credential|model pair is banned, absent once
+	// the ban is gone. It carries what the worker's own API reports and the
+	// router used to keep to itself -- the code the worker was told, who
+	// decided the ban, and why -- so that a ban can be explained from the
+	// metrics alone instead of port-forwarding to the worker's API.
+	//
+	// The labels are the worker's, not the router's: `status_code` is the code
+	// the worker received (a content-policy refusal arrives as 400, which no
+	// ban rule counts, while an account-level block arrives as 401/403),
+	// `origin` is "fail2ban" for a decision the worker's rules made and
+	// "multi_model" for its whole-account trigger, and `reason` is the
+	// worker's own wording ("status 403", "attempt_timeout", "admin: ...").
+	//
+	// A wildcard ban -- the whole account -- appears with model "*". It is
+	// emitted beside the per-model bans rather than instead of them, because
+	// the worker keeps both and only the wildcard one makes the account dead.
+	BanActive = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "auto_ai_router_ban_active",
+			Help: "Live health-worker bans (1 per active credential|model pair; model=\"*\" = whole account)",
+		},
+		[]string{"credential", "model", "status_code", "origin", "reason"},
+	)
+
+	// BanRemainingSeconds is how long a live ban has left, refreshed on every
+	// sync. The worker's API reports the same number; the point of mirroring it
+	// is to answer "is this ban about to lift, or did it just start" from a
+	// dashboard, which a 1/0 gauge cannot.
+	//
+	// 0 means permanent, matching the worker's API (where `until` 0 is
+	// "permanent" and `remaining_seconds` 0 alongside it). A reader must
+	// therefore not treat 0 as "expired": an expired ban is not published at
+	// all, so its series disappears instead.
+	BanRemainingSeconds = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "auto_ai_router_ban_remaining_seconds",
+			Help: "Seconds left on a live health-worker ban (0 = permanent)",
+		},
+		[]string{"credential", "model", "origin"},
+	)
+
 	CredentialErrorsTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "auto_ai_router_credential_errors_total",
 			Help: "Total number of errors for each credential",
 		},
 		[]string{"credential"},
+	)
+
+	// ThrottleKindTotal counts provider 429s by the subtype the classifier read
+	// from the body (upstreamerror.ClassifyThrottle: burst, per_minute,
+	// quota_allocation, daily_quota, billing_cap, capacity, unknown). The kind
+	// is the same value published to the health worker in the account event, so
+	// the metric mirrors what the worker sees. It is a metric rather than a log
+	// line on purpose: production runs at logging_level: error, so a per-429
+	// line below Error never reaches the log store, while a counter is scraped
+	// regardless of level.
+	ThrottleKindTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "auto_ai_router_throttle_kind_total",
+			Help: "Provider 429 responses by throttle subtype read from the body",
+		},
+		[]string{"kind", "credential", "model"},
 	)
 
 	ModelRPMCurrent = promauto.NewGaugeVec(
@@ -244,7 +322,26 @@ var (
 			Name: "auto_ai_router_credential_ban_events_total",
 			Help: "Total number of ban events for credential+model pairs",
 		},
-		[]string{"credential", "model", "error_code"},
+		[]string{"credential", "model", "error_code", "origin"},
+	)
+
+	// BanDurationSeconds is how long each ban was set for, observed when it is
+	// created. A histogram rather than a gauge: the question is the shape of
+	// the distribution ("most bans are 30s, a few are hours"), which needs the
+	// buckets, not the last value.
+	//
+	// A permanent ban -- an operator's, or a credential the worker gave up on
+	// -- is not observed here: it has no finite duration, and folding it in as
+	// some very large number would flatten everything else in the histogram.
+	// It is still visible as a ban_active series and in ban_remaining_seconds
+	// (which reports 0 for "permanent", matching the worker's API).
+	BanDurationSeconds = promauto.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name:    "auto_ai_router_ban_duration_seconds",
+			Help:    "Duration a health-worker ban was created with, in seconds",
+			Buckets: []float64{15, 30, 60, 120, 300, 600, 1800, 3600, 7200, 86400},
+		},
+		[]string{"credential", "model", "origin"},
 	)
 
 	CredentialUnbanEvents = promauto.NewCounterVec(
@@ -683,11 +780,11 @@ func (m *Metrics) RecordRequest(credential, endpoint, model string, statusCode i
 // stream, at the point the stream finishes (success or mid-stream failure
 // after content had already started) — ttft is the duration from request
 // start to that first delta, not to the first HTTP byte.
-func (m *Metrics) RecordTTFT(credential, endpoint string, ttft time.Duration) {
+func (m *Metrics) RecordTTFT(credential, model, endpoint string, ttft time.Duration) {
 	if !m.isEnabled() {
 		return
 	}
-	TimeToFirstTokenSeconds.WithLabelValues(credential, endpoint).Observe(ttft.Seconds())
+	TimeToFirstTokenSeconds.WithLabelValues(credential, model, endpoint).Observe(ttft.Seconds())
 }
 
 // RecordUpstreamSendDelay records the router's own processing time before
@@ -756,6 +853,16 @@ func (m *Metrics) RecordLoopGateCut(credential, model, channel string) {
 		return
 	}
 	LoopGateCutsTotal.WithLabelValues(credential, model, channel).Inc()
+}
+
+// RecordLatencyDeadlineMiss records one firing of a model's commit latency SLA.
+// stage is "commit" (no first token / response headers within the end-to-end
+// budget).
+func (m *Metrics) RecordLatencyDeadlineMiss(credential, model, stage string) {
+	if !m.isEnabled() {
+		return
+	}
+	LatencyDeadlineMissesTotal.WithLabelValues(credential, model, stage).Inc()
 }
 
 // RecordLoopGateRestart counts a looping generation the loop gate restarted.

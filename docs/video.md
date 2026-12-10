@@ -30,6 +30,11 @@ Uploaded images are converted to data URIs no larger than 5,000,000 bytes.
 
 The public AIR process authenticates every request through the LiteLLM database.
 Organization policies control model admission and provide the exact USD price per output second.
+User and team keys without an organization use the models from `video.models` and their `output_cost_per_video_per_second` from `server.model_prices_link`, with the team and key price overrides.
+Their jobs and uploads belong to the key: another key gets 404.
+A key of an organization without a policy gets 404.
+The cost margin of the key's hierarchy (the model name, provider `runway` or `global`) applies to every video job, as it does to text requests.
+The master key gets 404, and a key whose team was deleted gets 403.
 
 PostgreSQL stores jobs, immutable pricing snapshots, leases and uploads.
 Every AIR replica runs one lease based worker by default.
@@ -68,7 +73,12 @@ video:
 Video requires LiteLLM SpendLogs writes.
 Startup fails when video is enabled without PostgreSQL, object storage, Runway credentials or synchronous spend settlement.
 
-Video generation rejects applicable budget and rate limits until durable asynchronous reservations are supported.
+Video generation holds the quoted amount against every applicable budget when the job is created.
+The hold is taken in PostgreSQL under per-budget locks, so parallel jobs cannot together exceed a budget.
+A request whose hold does not fit is rejected with `insufficient_quota`.
+The hold lasts until the job ends: a completed job turns it into spend, a failed or cancelled job frees it.
+Chat requests do not see video holds yet, so chat and video together can still pass a budget.
+Creating a video job counts as one request against the applicable RPM limits; TPM limits do not apply to video.
 Personal user limits do not apply to team keys, matching normal AIR admission.
 
 ## Database migrations

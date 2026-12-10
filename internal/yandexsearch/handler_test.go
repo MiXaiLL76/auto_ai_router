@@ -15,6 +15,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/kafkalog"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
+	"github.com/mixaill76/auto_ai_router/internal/litellmdb/spendlog"
 	"github.com/mixaill76/auto_ai_router/internal/requestid"
 	"github.com/mixaill76/auto_ai_router/internal/scope"
 )
@@ -103,6 +104,16 @@ func newTestHandler(auth Authenticator, searcher Searcher, spend SpendRecorder) 
 
 func newRequest(body string) *http.Request {
 	return httptest.NewRequest(http.MethodPost, "/v1/search/yandex", bytes.NewReader([]byte(body)))
+}
+
+// The handler spells its call_type on its own (this adapter does not go
+// through spendlog.LiteLLMCallTypeForPath the way the LLM proxy does), so
+// nothing but this test ties the two together. A drift leaves the daily
+// aggregation unable to recognize the route, and paid search requests silently
+// stop appearing on the Usage page.
+func TestHandlerCallTypeMatchesSpendRoute(t *testing.T) {
+	assert.Equal(t, callType, spendlog.LiteLLMCallTypeForPath(apiBase),
+		"the handler's call_type must be the one the spend routes resolve /v1/search/yandex to")
 }
 
 func TestHandlerDeniesKeyWithoutScope(t *testing.T) {

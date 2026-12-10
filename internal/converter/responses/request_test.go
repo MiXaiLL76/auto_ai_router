@@ -754,24 +754,58 @@ func TestRequestToChat_InputFileUnsupported(t *testing.T) {
 	assert.Equal(t, "file_id is not supported for this route", validationErr.Message)
 }
 
-func TestRequestToChat_InputFileDataUnsupported(t *testing.T) {
+func TestRequestToChat_InputFile(t *testing.T) {
 	body := `{
 		"model": "gpt-4o",
 		"input": [
 			{
 				"role": "user",
 				"content": [
-					{"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0="}
+					{"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0=", "filename": "test.pdf"}
 				]
 			}
 		]
 	}`
+	result, err := RequestToChat([]byte(body))
+	require.NoError(t, err)
+
+	var parsed struct {
+		Messages []struct {
+			Content []map[string]interface{} `json:"content"`
+		} `json:"messages"`
+	}
+	require.NoError(t, json.Unmarshal(result, &parsed))
+	require.Len(t, parsed.Messages, 1)
+	assert.Equal(t, []map[string]interface{}{
+		{"type": "file", "file": map[string]interface{}{"file_data": "data:application/pdf;base64,JVBERi0=", "filename": "test.pdf"}},
+	}, parsed.Messages[0].Content)
+}
+
+func TestRequestToChat_InputFileWithoutSource(t *testing.T) {
+	body := `{"model":"gpt-4o","input":[{"role":"user","content":[{"type":"input_file","filename":"a.pdf"}]}]}`
+
 	_, err := RequestToChat([]byte(body))
-	require.Error(t, err)
+
 	var validationErr *converterutil.RequestValidationError
 	require.True(t, errors.As(err, &validationErr))
 	assert.Equal(t, "input_file", validationErr.Param)
-	assert.Equal(t, "input_file is not supported in chat completions", validationErr.Message)
+}
+
+func TestRequestToChat_InputFileURLUnsupported(t *testing.T) {
+	for _, fileURL := range []string{
+		"https://example.com/report.pdf",
+		"https://arxiv.org/pdf/2301.00001",
+		"https://example.com/report.docx",
+	} {
+		// file_data next to the URL does not hide it.
+		body := `{"model":"gpt-4o","input":[{"role":"user","content":[{"type":"input_file","file_url":"` + fileURL + `","file_data":"data:application/pdf;base64,JVBERi0="}]}]}`
+		_, err := RequestToChat([]byte(body))
+		require.Error(t, err, fileURL)
+		var validationErr *converterutil.RequestValidationError
+		require.True(t, errors.As(err, &validationErr), fileURL)
+		assert.Equal(t, "input_file.file_url", validationErr.Param)
+		assert.Equal(t, "file_url is not supported for this route", validationErr.Message)
+	}
 }
 
 func TestRequestToChat_Reasoning(t *testing.T) {
@@ -825,7 +859,7 @@ func TestPrepareCodexPassthrough_DropsReasoningNone(t *testing.T) {
 // On GPT-5.1+ / GPT-6 an omitted effort means the default one: dropping "none"
 // turned reasoning back on.
 func TestPrepareCodexPassthrough_KeepsReasoningNoneWhereItIsASetting(t *testing.T) {
-	for _, model := range []string{"gpt-6-sol", "openai/gpt-6-luna", "gpt-5.6-terra"} {
+	for _, model := range []string{"gpt-6-sol", "openai/gpt-6-luna", "gpt-5.6-terra", "qwen4-35b-a3b", "qwen/qwen4-max"} {
 		t.Run(model, func(t *testing.T) {
 			body := []byte(`{"model": "` + model + `", "input": "Say pong", "reasoning": {"effort": "none"}}`)
 
@@ -847,14 +881,18 @@ func TestPrepareCodexPassthrough_KeepsReasoningNoneWhereItIsASetting(t *testing.
 }
 
 func TestRequestToChat_ReasoningNoneWhereItIsASetting(t *testing.T) {
-	result, err := RequestToChat([]byte(`{"model": "gpt-6-sol", "input": "Say pong", "reasoning": {"effort": "none"}}`))
-	require.NoError(t, err)
+	for _, model := range []string{"gpt-6-sol", "qwen4-35b-a3b", "qwen/qwen4-max"} {
+		t.Run(model, func(t *testing.T) {
+			result, err := RequestToChat([]byte(`{"model": "` + model + `", "input": "Say pong", "reasoning": {"effort": "none"}}`))
+			require.NoError(t, err)
 
-	var parsed map[string]interface{}
-	require.NoError(t, json.Unmarshal(result, &parsed))
+			var parsed map[string]interface{}
+			require.NoError(t, json.Unmarshal(result, &parsed))
 
-	assert.Equal(t, "none", parsed["reasoning_effort"])
-	assert.NotContains(t, parsed, "reasoning")
+			assert.Equal(t, "none", parsed["reasoning_effort"])
+			assert.NotContains(t, parsed, "reasoning")
+		})
+	}
 }
 
 // TestPrepareCodexPassthrough_RecoversReasoningSummaryFromContent reproduces the

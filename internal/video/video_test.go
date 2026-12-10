@@ -37,12 +37,16 @@ func (r testResolver) ResolvePrincipal(w http.ResponseWriter, req *http.Request,
 type testBilling struct {
 	mu                          sync.Mutex
 	reserved, settled, released int
+	reserveErr                  error
 }
 
 func (b *testBilling) Reserve(_ context.Context, j *Job, _ string) (Reservation, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.reserved++
+	if b.reserveErr != nil {
+		return Reservation{}, b.reserveErr
+	}
 	return Reservation{ID: "res_" + j.ID, Handle: "opaque", Amount: j.QuotedAmount, Currency: "USD"}, nil
 }
 func (b *testBilling) Settle(_ context.Context, _ *Job, _ string) error {
@@ -466,4 +470,124 @@ func TestRecoveredSubmittingJobIsNotSubmittedAgain(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, StateSubmissionUnknown, job.State)
 	require.Zero(t, provider.calls)
+}
+
+// Only a quota refusal rejects a new job. Any other reservation failure keeps
+// it in reserving for the worker, which rejects it once retries run out.
+func TestReserveFailureKeepsJobUnlessQuotaRefused(t *testing.T) {
+	repo := NewMemoryStore()
+	billing := &testBilling{reserveErr: errors.New("database unavailable")}
+	service, err := NewService(ServiceConfig{Store: repo, Objects: NewMemoryObjectStore(), Billing: billing})
+	require.NoError(t, err)
+	principal := Principal{OrganizationID: "org-a", PriceProfileID: "r8", PriceProfileSHA256: "sha", RatePerSecond: "0.07", Currency: "USD"}
+	request := CreateRequest{Model: "runway/gen4.5", Prompt: "test", DurationSeconds: 5, AspectRatio: "16:9"}
+
+	job, _, err := service.Create(t.Context(), principal, "transient", request)
+	require.NoError(t, err)
+	require.Equal(t, StateReserving, job.State)
+	require.Equal(t, StatusQueued, job.Status)
+
+	worker, err := NewWorker(WorkerConfig{
+		Store: repo, Provider: &neverProvider{}, Objects: NewMemoryObjectStore(), Billing: billing,
+		MaxAttempts: 1, Now: func() time.Time { return time.Now().Add(time.Hour) },
+	})
+	require.NoError(t, err)
+	require.NoError(t, worker.RunOnce(t.Context()))
+	job, err = repo.GetJob(t.Context(), "org-a", job.ID)
+	require.NoError(t, err)
+	require.Equal(t, StateFailed, job.State)
+	require.Equal(t, "internal_error", job.ErrorCode)
+
+	billing.reserveErr = ErrQuota
+	_, _, err = service.Create(t.Context(), principal, "quota", request)
+	require.ErrorIs(t, err, ErrQuota)
+}
+
+type failingActivateStore struct{ *MemoryStore }
+
+func (failingActivateStore) ActivateJob(context.Context, *Job, Reservation) (*Job, error) {
+	return nil, errors.New("connection reset")
+}
+
+type cancellingBilling struct {
+	testBilling
+	store *MemoryStore
+}
+
+func (b *cancellingBilling) Reserve(ctx context.Context, j *Job, _ string) (Reservation, error) {
+	_, _ = b.store.RequestCancel(ctx, j.OrganizationID, j.ID)
+	return Reservation{}, ErrStateChanged
+}
+
+// Once the hold may be committed, Create hands the client its job instead of
+// an error, so a retry cannot start a second charged job.
+func TestCreateReturnsJobWhenActivationOrReservationRaces(t *testing.T) {
+	principal := Principal{OrganizationID: "org-a", PriceProfileID: "r8", PriceProfileSHA256: "sha", RatePerSecond: "0.07", Currency: "USD"}
+	request := CreateRequest{Model: "runway/gen4.5", Prompt: "test", DurationSeconds: 5, AspectRatio: "16:9"}
+
+	repo := NewMemoryStore()
+	service, err := NewService(ServiceConfig{Store: failingActivateStore{repo}, Objects: NewMemoryObjectStore(), Billing: new(testBilling)})
+	require.NoError(t, err)
+	job, _, err := service.Create(t.Context(), principal, "activate-fails", request)
+	require.NoError(t, err)
+	require.Equal(t, StateReserving, job.State)
+
+	repo = NewMemoryStore()
+	service, err = NewService(ServiceConfig{Store: repo, Objects: NewMemoryObjectStore(), Billing: &cancellingBilling{store: repo}})
+	require.NoError(t, err)
+	job, _, err = service.Create(t.Context(), principal, "cancelled", request)
+	require.NoError(t, err)
+	require.Equal(t, StateCancelRequested, job.State)
+}
+
+type failingRejectStore struct{ *MemoryStore }
+
+func (failingRejectStore) RejectJob(context.Context, *Job, string, string) (*Job, error) {
+	return nil, errors.New("connection reset")
+}
+
+// A quota refusal answers 402 only once it is saved. Otherwise the job could
+// still run later, so the client gets the job and its ID instead.
+func TestCreateAnswers402OnlyAfterSavingTheRefusal(t *testing.T) {
+	principal := Principal{OrganizationID: "org-a", PriceProfileID: "r8", PriceProfileSHA256: "sha", RatePerSecond: "0.07", Currency: "USD"}
+	request := CreateRequest{Model: "runway/gen4.5", Prompt: "test", DurationSeconds: 5, AspectRatio: "16:9"}
+	repo := NewMemoryStore()
+	service, err := NewService(ServiceConfig{Store: failingRejectStore{repo}, Objects: NewMemoryObjectStore(), Billing: &testBilling{reserveErr: ErrQuota}})
+	require.NoError(t, err)
+	job, _, err := service.Create(t.Context(), principal, "reject-fails", request)
+	require.NoError(t, err)
+	require.Equal(t, StateReserving, job.State)
+}
+
+// A key without an organization owns its jobs: another key cannot see them.
+func TestKeyWithoutOrganizationOwnsItsJobs(t *testing.T) {
+	repo := NewMemoryStore()
+	service, err := NewService(ServiceConfig{Store: repo, Objects: NewMemoryObjectStore(), Billing: new(testBilling)})
+	require.NoError(t, err)
+	owner := Principal{APIKeyHash: "key-a", RatePerSecond: "0.05", Currency: "USD"}
+	job, _, err := service.Create(t.Context(), owner, "own", CreateRequest{Model: "runway/gen4.5", Prompt: "test", DurationSeconds: 2, AspectRatio: "16:9"})
+	require.NoError(t, err)
+	require.Equal(t, "0.10", job.QuotedAmount)
+
+	_, err = service.Get(t.Context(), owner.Scope(), job.ID)
+	require.NoError(t, err)
+	other := Principal{APIKeyHash: "key-b"}
+	_, err = service.Get(t.Context(), other.Scope(), job.ID)
+	require.ErrorIs(t, err, ErrNotFound)
+
+	// An organization principal still needs its price profile.
+	_, _, err = service.Create(t.Context(), Principal{OrganizationID: "org", RatePerSecond: "0.05", Currency: "USD"}, "org", CreateRequest{Model: "runway/gen4.5", Prompt: "test", DurationSeconds: 2, AspectRatio: "16:9"})
+	require.ErrorIs(t, err, ErrAuthentication)
+}
+
+// The cost margin multiplies the base amount and adds its fixed amount.
+func TestQuoteAppliesCostMargin(t *testing.T) {
+	amount, err := quote(Principal{RatePerSecond: "0.05", MarginPercent: "0.2", MarginFixedAmount: "0.01"}, 2)
+	require.NoError(t, err)
+	require.Equal(t, "0.130", amount)
+	amount, err = quote(Principal{RatePerSecond: "0.05"}, 2)
+	require.NoError(t, err)
+	require.Equal(t, "0.10", amount)
+	_, err = quote(Principal{RatePerSecond: "0.05", MarginPercent: "x"}, 2)
+	require.ErrorIs(t, err, ErrInvalid)
 }

@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/mixaill76/auto_ai_router/internal/upstreamerror"
@@ -234,4 +235,155 @@ func TestShouldRetry_ContentPolicyRefusalIsNotReplayed(t *testing.T) {
 
 	retry, _ := ShouldRetryWithFallback(http.StatusBadRequest, body)
 	assert.False(t, retry, "a refusal must not be replayed")
+}
+
+// TestStatusCodeFromProviderStreamError_RequestSideIsNot502 covers the reason
+// the coarse classifier now recognizes request-side failures.
+//
+// A terminal SSE event reaches ClassifyProviderErrorInfo, which knew rate
+// limit / timeout / overload / internal / a stated status and otherwise
+// answered 502. Production carried 119 context_length_exceeded events in 10
+// days (plus 48 malformed-schema and 60 tool-protocol ones), all answered
+// "Request failed" and retried across credentials that could only answer
+// identically -- while the same context_length_exceeded as an HTTP body was a
+// correct 400.
+func TestStatusCodeFromProviderStreamError_RequestSideIsNot502(t *testing.T) {
+	requestSide := map[string]string{
+		"context window":      `{"type":"error","sequence_number":2,"error":{"message":"Your input exceeds the context window of this model. Please adjust your input and try again.","type":"invalid_request_error","param":"input","code":"context_length_exceeded"}}`,
+		"context, body shape": `{"type":"error","error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Your input exceeds the context window of this model.","param":"input"}}`,
+		"invalid json schema": `{"type":"error","error":{"message":"Invalid JSON schema: regex lookaround is not supported.","type":"invalid_request_error","param":"tools","code":"invalid_json_schema"}}`,
+		"tool call protocol":  `{"type":"error","error":{"message":"No tool call found for function call output with call_id call_x.","type":"invalid_request_error","param":"input"}}`,
+	}
+	for name, payload := range requestSide {
+		assert.Equal(t, http.StatusBadRequest, statusCodeFromProviderStreamError(payload),
+			"%s: a request-side failure must be a 400 on the stream path too", name)
+	}
+}
+
+// TestStatusCodeFromProviderStreamError_KeepsMomentaryStatuses guards the
+// other direction: recognizing more request-side failures must not relabel a
+// momentary account state as a permanent request fault. A rate limit or a
+// timeout is retryable; a content-policy refusal that ALSO reports a rate
+// limit is still the rate limit (signals.go's hasRequestSideSignal exists for
+// exactly this); and ordinary prose ("should be retried") must not be read as
+// a validation complaint.
+func TestStatusCodeFromProviderStreamError_KeepsMomentaryStatuses(t *testing.T) {
+	cases := map[string]struct {
+		payload string
+		want    int
+	}{
+		"rate limit":        {`{"type":"error","error":{"message":"Rate limit exceeded","type":"rate_limit_error","code":"rate_limit_exceeded"}}`, http.StatusTooManyRequests},
+		"timeout":           {`{"error":{"message":"Request timed out while generating","type":"timeout_error"}}`, http.StatusRequestTimeout},
+		"overloaded":        {`{"type":"error","error":{"message":"The engine is currently overloaded","type":"engine_overloaded_error"}}`, http.StatusServiceUnavailable},
+		"content+ratelimit": {`{"type":"error","error":{"message":"Request was blocked by content policy; rate limit exceeded, please slow down","type":"rate_limit_error"}}`, http.StatusTooManyRequests},
+		"prose 'should be'": {`{"error":{"message":"The model is temporarily overloaded. This should be retried after a short delay.","type":"overloaded_error"}}`, http.StatusServiceUnavailable},
+		"prose 'must be'":   {`{"error":{"message":"Rate limit exceeded: this request must be retried after the window resets.","type":"rate_limit_error","code":"rate_limit_exceeded"}}`, http.StatusTooManyRequests},
+		"router mid-stream": {`{"error":{"origin":"router","message":"The provider sent an error mid-stream."}}`, http.StatusBadGateway},
+	}
+	for name, tc := range cases {
+		assert.Equal(t, tc.want, statusCodeFromProviderStreamError(tc.payload), name)
+	}
+}
+
+// TestStatusCodeFromProviderStreamError_HonoursRuleStatus pins that a
+// configured provider_messages rule keeps its OWN status on the stream path.
+// The rule's status is what the operator decided the failure is worth, and
+// the coarse classifier already consults it first.
+func TestStatusCodeFromProviderStreamError_HonoursRuleStatus(t *testing.T) {
+	notRetryable := false
+	upstreamerror.SetProviderMessageRules([]upstreamerror.ProviderMessageRule{{
+		Match: "temporarily restricted", Code: "account_restricted",
+		Message: "Account temporarily restricted", Status: http.StatusTooManyRequests, Retryable: &notRetryable,
+	}})
+	t.Cleanup(func() { upstreamerror.SetProviderMessageRules(nil) })
+
+	assert.Equal(t, http.StatusTooManyRequests,
+		statusCodeFromProviderStreamError(`{"type":"error","error":{"message":"temporarily restricted","type":"invalid_request_error"}}`),
+		"a rule's own status must survive the stream path")
+}
+
+// TestStatusCodeFromProviderStreamError_UntruncatedPayload covers a provider
+// error event large enough to lose its tail.
+//
+// ErrorBodyRaw is bounded to maxErrorBodyRawBytes (16 KB) for the log. A
+// provider that echoes a tool schema back in its error -- production carried a
+// 17 KB response.failed from Azure -- then arrives truncated MID-STRING, the
+// JSON no longer parses, and the status falls to the bare 502 catch-all even
+// though the provider's own code said rate_limit_exceeded. The classifier now
+// reads StreamErrorPayload, the untruncated copy; this pins that a stated
+// status survives a payload bigger than the log bound.
+func TestStatusCodeFromProviderStreamError_UntruncatedPayload(t *testing.T) {
+	head := `{"type":"response.failed","response":{"id":"resp_x","status":"failed",` +
+		`"error":{"type":null,"code":"rate_limit_exceeded","message":"Your requests have exceeded token rate limit.","param":null},` +
+		`"model":"gpt-6-sol","output":[],"tools":[`
+	big := head + `{"x":"` + strings.Repeat("A", 17000) + `"}]}}`
+	require.Greater(t, len(big), maxErrorBodyRawBytes, "the fixture must exceed the log bound")
+
+	// The truncated copy is what the log keeps -- and it cannot be parsed.
+	truncated := extractErrorBodyRaw([]byte(big))
+	assert.Equal(t, http.StatusBadGateway, statusCodeFromProviderStreamError(truncated),
+		"the truncated copy proves the bound is what broke the classification")
+
+	// The untruncated copy is what the classifier reads now.
+	assert.Equal(t, http.StatusTooManyRequests, statusCodeFromProviderStreamError(big),
+		"a stated rate limit must survive a payload larger than the log bound")
+}
+
+// TestStreamErrorPayloadPreferredByClassifier pins the accessor's precedence:
+// the untruncated copy wins whenever markProxyProviderStreamError kept one,
+// and the truncated field is only the fallback for paths that never went
+// through it.
+func TestStreamErrorPayloadPreferredByClassifier(t *testing.T) {
+	logCtx := &RequestLogContext{
+		StreamErrorPayload: `{"error":{"code":"rate_limit_exceeded","message":"slow down"}}`,
+		ErrorBodyRaw:       `{"error":{"code":"rate_lim`, // what the bound would leave
+	}
+	assert.Equal(t, logCtx.StreamErrorPayload, streamErrorPayloadForClassification(logCtx))
+
+	logCtx.StreamErrorPayload = ""
+	assert.Equal(t, logCtx.ErrorBodyRaw, streamErrorPayloadForClassification(logCtx),
+		"without an untruncated copy the fallback keeps the old behaviour")
+	assert.Equal(t, "", streamErrorPayloadForClassification(nil))
+}
+
+// TestResetSimulatedAttemptStateClearsStreamErrorPayload pins that the
+// untruncated classifier payload is cleared with the rest of a dead attempt's
+// outcome.
+//
+// The field is the copy the classifier prefers, so leaving it set would carry
+// credential A's error into credential B's attempt: a transport reset on B
+// carries no payload of its own, markStreamFailure sets none, and the accessor
+// would then classify B from A's unrelated failure -- the status, the message
+// and the ban decision all derived from a different credential.
+func TestResetSimulatedAttemptStateClearsStreamErrorPayload(t *testing.T) {
+	logCtx := &RequestLogContext{}
+	markProxyProviderStreamError(logCtx, http.StatusTooManyRequests,
+		`{"type":"error","error":{"code":"rate_limit_exceeded","message":"slow down"}}`, "seen")
+	require.NotEmpty(t, logCtx.StreamErrorPayload, "the attempt must record its payload first")
+
+	resetSimulatedAttemptState(logCtx)
+
+	assert.Empty(t, logCtx.StreamErrorPayload,
+		"a dead attempt's payload must not survive into the next credential's attempt")
+	assert.Empty(t, streamErrorPayloadForClassification(logCtx),
+		"the classifier must see no payload for an attempt that carried none")
+}
+
+// TestErrorMessageForLogUsesUntruncatedPayload pins that the LOGGED message is
+// classified from the same untruncated body the client's status came from.
+// Classifying the log-bounded copy meant the two could disagree on a large
+// event, and the specific detail was lost.
+func TestErrorMessageForLogUsesUntruncatedPayload(t *testing.T) {
+	head := `{"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded",` +
+		`"message":"exceeded token rate limit","param":"max_tokens"},"tools":[`
+	big := head + `{"x":"` + strings.Repeat("A", 17000) + `"}]}}`
+	require.Greater(t, len(big), maxErrorBodyRawBytes)
+
+	logCtx := &RequestLogContext{
+		HTTPStatus:         http.StatusTooManyRequests,
+		StreamErrorPayload: big,
+		ErrorBodyRaw:       extractErrorBodyRaw([]byte(big)), // truncated, unparseable
+	}
+	assert.Equal(t, "Rate limit exceeded", errorMessageForLog(logCtx),
+		"the log message must be classified from the untruncated payload")
 }

@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/mixaill76/auto_ai_router/internal/httputil"
+	"github.com/mixaill76/auto_ai_router/internal/utils"
 )
 
 const (
@@ -22,22 +23,50 @@ const (
 
 // LoadModelPrices loads model prices from a link (file:// or http(s)://)
 func LoadModelPrices(link string) (map[string]*ModelPrice, error) {
-	if link == "" {
-		return nil, fmt.Errorf("empty link")
-	}
+	prices, _, err := loadPriceDocument(link)
+	return prices, err
+}
 
+func (r *ModelPriceRegistry) LoadPriceDocument(link string) (int, error) {
+	prices, overrides, err := loadPriceDocument(link)
+	if err != nil {
+		return 0, err
+	}
+	r.update(prices, overrides)
+	return len(prices), nil
+}
+
+func loadPriceDocument(link string) (map[string]*ModelPrice, priceOverrides, error) {
 	data, err := LoadModelPriceBytes(link)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-
-	// Parse JSON
-	var rawPrices map[string]*ModelPrice
-	if err := json.Unmarshal(data, &rawPrices); err != nil {
-		return nil, fmt.Errorf("failed to parse model prices JSON: %w", err)
+	var rows map[string]json.RawMessage
+	if err := json.Unmarshal(data, &rows); err != nil {
+		return nil, nil, fmt.Errorf("failed to parse model prices JSON: %w", err)
 	}
-
-	return normalizeModelPrices(rawPrices), nil
+	var overrides priceOverrides
+	if raw, ok := rows["$overrides"]; ok {
+		if err := rejectDuplicateJSONKeys(data); err != nil {
+			return nil, nil, err
+		}
+		if err := json.Unmarshal(raw, &overrides); err != nil {
+			return nil, nil, err
+		}
+		delete(rows, "$overrides")
+	}
+	prices := make(map[string]*ModelPrice, len(rows))
+	for id, raw := range rows {
+		var price *ModelPrice
+		if err := json.Unmarshal(raw, &price); err != nil {
+			return nil, nil, fmt.Errorf("failed to parse model prices JSON: %w", err)
+		}
+		if price != nil {
+			price.sourceRow = strings.ToLower(strings.TrimSpace(id))
+		}
+		prices[id] = price
+	}
+	return normalizeModelPrices(prices), overrides, nil
 }
 
 func LoadModelPriceBytes(link string) ([]byte, error) {
@@ -226,15 +255,7 @@ func loadFromHTTP(link string) ([]byte, error) {
 //
 // Versions are preserved (gpt-4-turbo stays gpt-4-turbo)
 func NormalizeModelName(fullName string) string {
-	// Trim whitespace
-	fullName = strings.TrimSpace(fullName)
-
-	// Split by '/' to extract the model name part
-	parts := strings.Split(fullName, "/")
-	modelName := parts[len(parts)-1]
-
-	// Convert to lowercase for case-insensitive matching
-	return strings.ToLower(modelName)
+	return utils.NormalizeModelName(fullName)
 }
 
 // modelNameProviderPrefixes maps well-known bare model-name prefixes to their

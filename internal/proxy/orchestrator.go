@@ -28,6 +28,8 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/security"
 )
 
+var errServiceTierConfiguration = errors.New("invalid configured service_tier")
+
 type orchestratedRequest struct {
 	request *http.Request
 	// imageBudget bounds the image downloads performed while converting this
@@ -59,12 +61,12 @@ type orchestratedRequest struct {
 	// native-Responses upstream request to stream:true for a client that asked
 	// for a non-streaming response. The response path then consumes the
 	// provider SSE and reassembles it into the non-stream JSON the client
-	// expects (see handleSimulatedNativeNonStream).
+	// expects (see handleSimulatedNonStream).
 	forcedNativeNonStream bool
 	// forcedPassthroughNonStream is the same idea for codex/OpenAI passthrough
 	// Responses requests: the upstream SSE is already Responses-shaped, so the
 	// terminal response.completed event is written back as non-stream JSON (see
-	// handleSimulatedPassthroughNonStream).
+	// handleSimulatedNonStream).
 	forcedPassthroughNonStream bool
 	// forcedChatNonStream is true when force_stream_for_ttft forced a
 	// chat-shaped request to stream upstream. The response path reassembles it
@@ -185,18 +187,51 @@ func (p *Proxy) orchestrateRequest(
 	if logCtx.OrganizationPolicy != nil {
 		policyDenylist = logCtx.OrganizationPolicy.CredentialDenylist()
 	}
-	effectiveDenylist := mergeCredentialDenylists(inboundDenylist, policyDenylist)
+	// The identity's own metadata may also name credentials to stay off (key,
+	// team and organization levels, unioned — see TokenInfo.CredentialDenylist).
+	// This is the counterpart of allowed_cred for the "everything but these"
+	// case: excluding an account for one key no longer means taking it off
+	// every model of the whole organization.
+	var metadataDenylist []string
+	if logCtx.TokenInfo != nil {
+		denylist := logCtx.TokenInfo.CredentialDenylist()
+		metadataDenylist = denylist.Names
+		p.warnMalformedCredentialRestriction(r.Context(), logCtx, "credential_denylist", denylist.Malformed)
+	}
+	if logCtx.TokenInfo != nil {
+		allowlist := logCtx.TokenInfo.CredentialAllowlist()
+		p.warnMalformedCredentialRestriction(r.Context(), logCtx, "credential_allowlist", allowlist.Malformed)
+		if allowlist.Configured {
+			logCtx.Scope = logCtx.Scope.RestrictCredentialNames(allowlist.Names)
+		}
+	}
+	effectiveDenylist := mergeCredentialDenylists(inboundDenylist, policyDenylist, metadataDenylist)
 	r = withEffectiveCredentialDenylist(r, effectiveDenylist)
 	routingExclusions := p.reasoningOnlyExclusions(logCtx.ReasoningRequested)
 	reasoningExcluded := maps.Clone(routingExclusions)
 	for _, credentialName := range effectiveDenylist {
-		if p.balancer.IsProxyCredential(credentialName) {
+		// Metadata entries are matched case-insensitively, but every exclusion
+		// map here is keyed by the credential's exact configured name, and
+		// operators do configure names with capitals. Resolve to the
+		// credential's own spelling first, or a lowercased entry never matches
+		// and the exclusion silently does nothing.
+		canonical := p.balancer.CanonicalCredentialName(credentialName)
+		// A proxy-like credential that forwards the denylist is left to the peer
+		// it calls: that peer applies the same list to the request it receives,
+		// so excluding it here would only narrow routing without adding safety.
+		// One that does not forward it — an external gateway over https, a
+		// third-party aggregator — enforces nothing of the sort, so excluding it
+		// locally is the only thing keeping the request off it. Skipping every
+		// proxy credential, as this loop used to, let a denied gateway keep
+		// serving the identity that denied it.
+		if credential := p.balancer.CredentialByName(canonical); credential != nil &&
+			credential.IsProxyLike() && carriesCredentialDenylist(credential) {
 			continue
 		}
 		if routingExclusions == nil {
 			routingExclusions = make(map[string]bool)
 		}
-		routingExclusions[credentialName] = true
+		routingExclusions[canonical] = true
 	}
 	// The System One API and every other endpoint are served by disjoint
 	// credentials (system_one); a model that has none for this endpoint is
@@ -349,6 +384,9 @@ func (p *Proxy) orchestrateRequest(
 	stickyCacheEligible := logCtx.SessionID != "" || preferredCredentialName != ""
 	autoCacheControlDisabled := logCtx.OrganizationPolicy.DisablesAutoCacheControl()
 	forceStreamForTTFTDisabled := logCtx.OrganizationPolicy.DisablesForceStreamForTTFT()
+	// The base body is final here: one scan for the options that rule out a
+	// forced stream serves every attempt of the request.
+	r = withForcedStreamKeyScan(r, baseBody)
 	credentialReq, prepErr := p.prepareRequestForCredential(
 		r,
 		baseBody,
@@ -368,7 +406,9 @@ func (p *Proxy) orchestrateRequest(
 		var validationErr *converterutil.RequestValidationError
 		isValidationErr := errors.As(prepErr, &validationErr)
 		status := http.StatusBadRequest
-		if isValidationErr {
+		if errors.Is(prepErr, errServiceTierConfiguration) {
+			status = http.StatusInternalServerError
+		} else if isValidationErr {
 			status = statusForValidationError(validationErr)
 		}
 		apiName := "request"
@@ -385,7 +425,9 @@ func (p *Proxy) orchestrateRequest(
 		logCtx.Status = "failure"
 		logCtx.HTTPStatus = status
 		logCtx.ErrorMsg = "Failed to convert " + apiName + ": " + prepErr.Error()
-		if isValidationErr {
+		if status == http.StatusInternalServerError {
+			WriteErrorInternal(w, "Invalid route configuration")
+		} else if isValidationErr {
 			writeValidationError(w, validationErr, prepErr.Error())
 		} else {
 			WriteErrorBadRequest(w, "Failed to convert "+apiName)
@@ -463,6 +505,21 @@ func (p *Proxy) prepareRequestForCredential(
 		return req, err
 	}
 	req.body = p.sanitizeClientParams(r, modelID, cred, req)
+	// Ingress strips client-supplied tiers. Use the outgoing path: a Messages
+	// request can become Chat Completions. Leave retry and proxy bodies untouched.
+	if p.modelManager != nil {
+		if tier := p.modelManager.GetServiceTier(modelID, cred.Name); tier != "" {
+			if cred.EffectiveProviderType() != config.ProviderTypeOpenAI ||
+				(req.path != "/v1/chat/completions" && req.path != "/v1/responses") {
+				return req, fmt.Errorf("%w: requires an OpenAI-compatible Chat or Responses route", errServiceTierConfiguration)
+			}
+			// Recheck the resolved model: DB mappings can change after startup.
+			if err := anthropicconv.ValidateServiceTier(tier, req.realModelID); err != nil {
+				return req, fmt.Errorf("%w: %s", errServiceTierConfiguration, err)
+			}
+			req.body = openai.ApplyDefaultParams(req.body, map[string]any{"service_tier": tier})
+		}
+	}
 	// The suffix check also accepts "/responses" (not just "/chat/completions")
 	// so a vLLM deployment's litellm_params defaults (chat_template_kwargs,
 	// temperature, ...) still apply for a model_info.mode:"responses" entry --
@@ -686,6 +743,15 @@ func (p *Proxy) applyForceStream(req credentialPreparedRequest, streaming bool, 
 		// stream:true would hand a non-streaming client raw SSE.
 		return req
 	}
+	if blocker := forcedStreamBlockerForAttempt(r.Context(), req.body, nil); blocker != "" {
+		// The provider refuses this option with stream:true (or silently does
+		// not stream): the request worked non-streamed, so it goes as the
+		// client sent it and only misses the TTFT. Checked before every
+		// branch that forces a stream, the Responses ones included.
+		p.logger.DebugContext(r.Context(), "Request not forced to stream upstream",
+			"credential", cred.Name, "path", req.path, "model", req.realModelID, "option", blocker)
+		return req
+	}
 	if req.nativeResponses {
 		// Native Responses (Anthropic, Vertex): forcing stream:true on the
 		// Responses-shaped body makes the provider converter emit the
@@ -694,7 +760,7 @@ func (p *Proxy) applyForceStream(req credentialPreparedRequest, streaming bool, 
 		// at the converter call site, which reads forcedNativeNonStream. The
 		// provider SSE is then folded back into a single non-stream JSON via
 		// ProviderResponses.StreamTo's onComplete callback (see
-		// handleSimulatedNativeNonStream).
+		// handleSimulatedNonStream).
 		req.rewriteStreamBodies(setStreamTrue)
 		req.forcedNativeNonStream = true
 		p.logger.DebugContext(r.Context(), "Forced streaming upstream for non-streaming native Responses request",
@@ -706,7 +772,7 @@ func (p *Proxy) applyForceStream(req credentialPreparedRequest, streaming bool, 
 		// Responses wire format natively, so forcing stream:true is a plain
 		// body flag and the SSE it returns is already Responses-shaped — the
 		// terminal response.completed event carries the whole final Response,
-		// which handleSimulatedPassthroughNonStream writes back as non-stream
+		// which handleSimulatedNonStream writes back as non-stream
 		// JSON (no converter round-trip needed).
 		req.rewriteStreamBodies(setStreamTrue)
 		req.forcedPassthroughNonStream = true
@@ -714,14 +780,15 @@ func (p *Proxy) applyForceStream(req credentialPreparedRequest, streaming bool, 
 			"credential", cred.Name, "path", req.path, "model", req.realModelID)
 		return req
 	}
-	// Chat-shaped upstream bodies additionally ask for usage in the stream.
-	if req.path == "/v1/chat/completions" {
-		req.rewriteStreamBodies(func(body []byte) []byte {
-			return updateStreamRequest(body, true, true)
-		})
-	} else {
-		req.rewriteStreamBodies(setStreamTrue)
-	}
+	// OpenAI-wire bodies (chat completions and the legacy completions)
+	// additionally ask for usage in the stream: without
+	// stream_options.include_usage the stream carries none, the rebuilt answer
+	// has no usage and billing falls back to an estimate.
+	includeUsage := req.path == "/v1/chat/completions" || req.path == "/v1/completions"
+	req.rewriteStreamBodies(func(body []byte) []byte {
+		out, _ := forcedStreamRequestBody(body, forcedStreamOptions{includeUsage: includeUsage})
+		return out
+	})
 	// Chat-shaped request forced to stream. Recorded so the converter mode can
 	// set IsStreaming=true: for Vertex/Gemini the streaming switch is the URL
 	// (streamGenerateContent?alt=sse), not a body field, so the body-level
@@ -840,7 +907,7 @@ func (p *Proxy) buildCredentialRequestInner(
 			// own routing and conversion, same as the Responses API passthrough.
 			return req, nil
 		}
-		if p.modelManager != nil && p.modelManager.IsPassthroughMessagesForProvider(modelID, cred.EffectiveProviderType()) {
+		if p.modelManager != nil && p.modelManager.IsPassthroughMessagesForProvider(modelID, cred.Name, cred.EffectiveProviderType()) {
 			// Anthropic-wire-compatible provider (Anthropic itself, or CometAPI in its
 			// default Anthropic-protocol mode): the client and the upstream already
 			// speak the same wire format, so skip the Messages->Chat->Messages round
@@ -967,7 +1034,7 @@ func (p *Proxy) buildCredentialRequestInner(
 	}
 
 	switch {
-	case p.modelManager != nil && p.modelManager.IsPassthroughResponsesForProvider(modelID, cred.Type) &&
+	case p.modelManager != nil && p.modelManager.IsPassthroughResponsesForProvider(modelID, cred.Name, cred.Type) &&
 		!p.routerRunsBuiltInTools(modelID, cred, body):
 		// A request that asks for one of the router's own tools must not be
 		// forwarded as it is: the provider refuses a built-in search it does
@@ -982,7 +1049,7 @@ func (p *Proxy) buildCredentialRequestInner(
 		p.logger.DebugContext(r.Context(), "Native Responses API passthrough",
 			"model", modelID, "provider", cred.Type, "streaming", streaming)
 	case responses.HasNativeResponsesForModel(effectiveType, realModelID) &&
-		(p.modelManager == nil || !p.modelManager.HasPassthroughResponsesOverride(modelID)):
+		(p.modelManager == nil || !p.modelManager.HasPassthroughResponsesOverride(modelID, cred.Name)):
 		req.nativeResponses = true
 		p.logger.DebugContext(r.Context(), "Native Responses converter path",
 			"model", modelID, "provider", cred.Type, "streaming", streaming)
@@ -1420,8 +1487,8 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 		// Opt-in only (kafka.raw_bodies.store_raw_body, default false) --
 		// this is the client's own request body, e.g. the prompt, a
 		// materially bigger privacy commitment than the provider's own
-		// error text. Captured once here (post-sanitization, the body that
-		// actually goes on to the provider) and carried on logCtx for
+		// error text. Captured once here after ingress sanitization, before
+		// per-credential conversion and defaults (including service_tier), for
 		// whatever the eventual outcome turns out to be, same pattern as
 		// ErrorBodyRaw/ClientResponseBody on the response side.
 		if p.rawBodyRedactSensitiveFields {
@@ -1575,6 +1642,7 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 		p.logger.DebugContext(r.Context(), "Resolved public model alias", "alias", modelID, "canonical", canonical)
 		body = openai.ReplaceModelInBody(body, modelID, canonical)
 		logCtx.PublicAliasID = modelID
+		logCtx.publicAliasTarget = canonical
 		modelID = canonical
 		logCtx.ModelID = modelID
 	}
@@ -1702,17 +1770,28 @@ func (p *Proxy) selectCredentialForModel(
 
 	errCode := http.StatusTooManyRequests
 	var errorMsg string
+	var errorOrigin ErrorOrigin
+	// Precedence: a rate-limited pool wins over the scope wording. Both
+	// branches mean "no candidate", but a caller whose permitted credentials
+	// are momentarily over their RPM/TPM must be told to come back later
+	// (429, all_credentials_rate_limited), not that its route does not exist
+	// (503). The check order encodes that; a scope restriction is only
+	// reported when the pool is empty for a reason other than capacity.
 	if errors.Is(err, balancer.ErrRateLimitExceeded) || errors.Is(fallbackErr, balancer.ErrRateLimitExceeded) {
 		errorMsg = "Rate limit exceeded"
+		errorOrigin = ErrorOriginAllCredentialsRateLimited
 	} else if logCtx.Scope.HasCredentialRestriction() {
 		errCode = http.StatusServiceUnavailable
 		errorMsg = errNoPermittedCredential.Error()
+		errorOrigin = ErrorOriginNoCredentialsForModel
 	} else {
 		errorMsg = fmt.Sprintf("No credentials available for model %s", modelID)
+		errorOrigin = ErrorOriginNoCredentialsForModel
 	}
 
 	p.logger.ErrorContext(logCtx.Context(), "No credentials available (regular and fallback)",
 		"error_code", errCode,
+		"error_origin", string(errorOrigin),
 		"model", modelID,
 		"primary_error", err,
 		"fallback_error", fallbackErr,
@@ -1722,6 +1801,13 @@ func (p *Proxy) selectCredentialForModel(
 	logCtx.Status = "failure"
 	logCtx.HTTPStatus = errCode
 	logCtx.ErrorMsg = errorMsg
+	// Set before logSpendToLiteLLMDB below: the outcome event is built from
+	// logCtx, so a later assignment would never reach ClickHouse. The two
+	// origins are what lets a dashboard tell a pool/configuration problem
+	// ("no candidate at all") from momentary capacity ("every candidate is
+	// over its RPM/TPM") -- both used to arrive as a bare 429 with an empty
+	// error_origin.
+	logCtx.ErrorOrigin = errorOrigin
 	logCtx.Credential = &config.CredentialConfig{
 		Name: "system",
 		Type: config.ProviderTypeProxy,

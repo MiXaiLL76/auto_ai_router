@@ -15,6 +15,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
+	"github.com/mixaill76/auto_ai_router/internal/scope"
 	"github.com/mixaill76/auto_ai_router/internal/testhelpers"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
@@ -564,6 +565,114 @@ func TestSelectCredentialForModelMarksDirectSpendLogComplete(t *testing.T) {
 	require.Nil(t, credential)
 	require.True(t, logCtx.Logged)
 	require.Len(t, kafka.events, 1)
+	// A model with no candidate at all is a pool/configuration problem, not a
+	// rate limit: the origin is what tells the two apart on the dashboard (the
+	// message alone is a free-text 429 either way).
+	require.Equal(t, ErrorOriginNoCredentialsForModel, logCtx.ErrorOrigin)
+	require.Equal(t, http.StatusTooManyRequests, logCtx.HTTPStatus)
+	rawEvent := prx.buildRawBodyEvent(logCtx, testOutcome(logCtx, "failure"), logCtx.StartTime)
+	require.Equal(t, string(ErrorOriginNoCredentialsForModel), rawEvent.ErrorOrigin)
+}
+
+// TestSelectCredentialForModelErrorOriginAllRateLimited covers the other half
+// of the router-side 429 split: candidates exist but every one of them is
+// momentarily over its RPM/TPM. The client sees the same 429 as the
+// no-candidate case above, so only ErrorOrigin can distinguish "come back in
+// a minute" from "this model has no usable credential at all".
+func TestSelectCredentialForModelErrorOriginAllRateLimited(t *testing.T) {
+	prx := NewTestProxyBuilder().WithCredentials(config.CredentialConfig{
+		Name: "limited", Type: config.ProviderTypeOpenAI, BaseURL: "http://127.0.0.1:1",
+		APIKey: "k", RPM: 1, TPM: 100000,
+	}).Build()
+	kafka := &stubKafkaManager{enabled: true}
+	prx.kafkaLog = kafka
+	setTestModelPrice(prx, "m", &models.ModelPrice{})
+
+	// The first selection consumes the credential's only RPM slot.
+	first := testLogCtx(t)
+	credential, ok := prx.selectCredentialForModel(httptest.NewRecorder(), "m", "", "", nil, first)
+	require.True(t, ok)
+	require.NotNil(t, credential)
+
+	second := testLogCtx(t)
+	credential, ok = prx.selectCredentialForModel(httptest.NewRecorder(), "m", "", "", nil, second)
+	require.False(t, ok)
+	require.Nil(t, credential)
+	require.True(t, second.Logged)
+	require.Equal(t, http.StatusTooManyRequests, second.HTTPStatus)
+	require.Equal(t, ErrorOriginAllCredentialsRateLimited, second.ErrorOrigin)
+	rawEvent := prx.buildRawBodyEvent(second, testOutcome(second, "failure"), second.StartTime)
+	require.Equal(t, string(ErrorOriginAllCredentialsRateLimited), rawEvent.ErrorOrigin)
+}
+
+// TestSelectCredentialForModelErrorOriginScopeRestricted503 covers the other
+// status the no-candidate origin covers: a caller whose scope restricts
+// credentials, and no credential this pool carries is permitted. That is a
+// 503 ("the operator has to change the policy"), not a 429, but the CAUSE is
+// the same as the 429 "No credentials available for model X" -- no candidate
+// exists -- so both must carry no_credentials_for_model. The existing 503
+// test in this package covers a different cause (unavailable pricing) and
+// never reaches this branch.
+func TestSelectCredentialForModelErrorOriginScopeRestricted503(t *testing.T) {
+	prx := NewTestProxyBuilder().WithCredentials(config.CredentialConfig{
+		Name: "visible", Type: config.ProviderTypeOpenAI, BaseURL: "http://127.0.0.1:1",
+		APIKey: "k", RPM: 100, TPM: 100000,
+	}).Build()
+	kafka := &stubKafkaManager{enabled: true}
+	prx.kafkaLog = kafka
+	setTestModelPrice(prx, "m", &models.ModelPrice{})
+
+	logCtx := testLogCtx(t)
+	// A restriction that names a routing id this pool does not carry: the
+	// credential exists but the caller may not see it, so the cascade finds
+	// no candidate at all.
+	logCtx.Scope = scope.PublicContext().RestrictCredentialIDs([]string{"route-01"})
+
+	credential, ok := prx.selectCredentialForModel(httptest.NewRecorder(), "m", "", "", nil, logCtx)
+
+	require.False(t, ok)
+	require.Nil(t, credential)
+	require.Equal(t, http.StatusServiceUnavailable, logCtx.HTTPStatus)
+	require.Equal(t, errNoPermittedCredential.Error(), logCtx.ErrorMsg)
+	require.Equal(t, ErrorOriginNoCredentialsForModel, logCtx.ErrorOrigin)
+	require.True(t, logCtx.Logged)
+
+	rawEvent := prx.buildRawBodyEvent(logCtx, testOutcome(logCtx, "failure"), logCtx.StartTime)
+	require.Equal(t, string(ErrorOriginNoCredentialsForModel), rawEvent.ErrorOrigin)
+}
+
+// TestSelectCredentialForModelRateLimitedBeatsScopeRestriction locks the
+// precedence between the two branches: a caller with a credential
+// restriction whose one permitted credential is momentarily over its RPM/TPM
+// is rate-limited, not misrouted. The 429 is the truthful answer (come back
+// later) and it carries all_credentials_rate_limited, not the pool origin --
+// the two branches are not both applicable and the rate limit is checked
+// first, as it was before this change.
+func TestSelectCredentialForModelRateLimitedBeatsScopeRestriction(t *testing.T) {
+	prx := NewTestProxyBuilder().WithCredentials(config.CredentialConfig{
+		Name: "limited", Type: config.ProviderTypeOpenAI, BaseURL: "http://127.0.0.1:1",
+		APIKey: "k", RPM: 1, TPM: 100000, RoutingID: "route-01",
+	}).Build()
+	kafka := &stubKafkaManager{enabled: true}
+	prx.kafkaLog = kafka
+	setTestModelPrice(prx, "m", &models.ModelPrice{})
+
+	restricted := scope.PublicContext().RestrictCredentialIDs([]string{"route-01"})
+
+	// The first selection consumes the credential's only RPM slot.
+	first := testLogCtx(t)
+	first.Scope = restricted
+	credential, ok := prx.selectCredentialForModel(httptest.NewRecorder(), "m", "", "", nil, first)
+	require.True(t, ok)
+	require.NotNil(t, credential)
+
+	second := testLogCtx(t)
+	second.Scope = restricted
+	credential, ok = prx.selectCredentialForModel(httptest.NewRecorder(), "m", "", "", nil, second)
+	require.False(t, ok)
+	require.Nil(t, credential)
+	require.Equal(t, http.StatusTooManyRequests, second.HTTPStatus)
+	require.Equal(t, ErrorOriginAllCredentialsRateLimited, second.ErrorOrigin)
 }
 
 // TestSelectCredentialForModelLogsZeroCostRowWhenPriceUnavailable guards

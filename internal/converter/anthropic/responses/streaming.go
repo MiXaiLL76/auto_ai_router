@@ -60,7 +60,10 @@ type anthropicStreamAccumulator struct {
 	cacheType string
 
 	// Stream status
-	stopReason         string
+	stopReason string
+	// terminalSeen: the stream reached its end as the provider marks it (a
+	// stop_reason, message_stop or [DONE]). Without it the stream was cut.
+	terminalSeen       bool
 	refusalItem        *responses.OutputItem
 	headerEmitted      bool
 	messageStarted     bool
@@ -102,6 +105,7 @@ func TransformAnthropicStreamToResponses(
 		}
 		data := strings.TrimPrefix(line, "data: ")
 		if data == "[DONE]" {
+			acc.terminalSeen = true
 			break
 		}
 
@@ -125,7 +129,9 @@ func TransformAnthropicStreamToResponses(
 	}
 
 	if onComplete != nil {
-		onComplete(buildAnthropicCompletedResponse(acc))
+		final := buildAnthropicCompletedResponse(acc)
+		final.StreamCut = !acc.terminalSeen
+		onComplete(final)
 	}
 	return nil
 }
@@ -145,11 +151,14 @@ func processAnthropicEvent(w io.Writer, acc *anthropicStreamAccumulator, event *
 	case "message_delta":
 		if event.Delta != nil && event.Delta.StopReason != "" {
 			acc.stopReason = event.Delta.StopReason
+			acc.terminalSeen = true
 			acc.refusalItem = anthropicRefusalItem(event.Delta.StopReason, event.Delta.StopDetails)
 		}
 		if event.Usage != nil {
 			acc.applyDeltaUsage(event.Usage)
 		}
+	case "message_stop":
+		acc.terminalSeen = true
 	case "error":
 		errorType := "api_error"
 		message := "Anthropic stream error"

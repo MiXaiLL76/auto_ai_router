@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"sort"
 	"strings"
 	"testing"
@@ -117,17 +118,32 @@ func TestAttemptTransport_ANewTunnelThenAPooledOne(t *testing.T) {
 	for _, proto := range []string{"HTTP/1.1", "HTTP/2"} {
 		t.Run(proto, func(t *testing.T) {
 			h2 := proto == "HTTP/2"
-			srv := okServer(t, h2)
+			written := make(chan struct{}, 2)
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				select {
+				case <-written:
+					_, _ = io.WriteString(w, "ok")
+				case <-req.Context().Done():
+				}
+			}))
+			srv.EnableHTTP2 = h2
+			srv.StartTLS()
+			defer srv.Close()
 			proxy := newConnectProxy(t)
 			proxy.answer("HTTP/1.1 exit-a, 1.1 nearer-proxy", 0)
 			// the exit took 30 ms of the reply's 50 to connect to the provider
 			proxy.times(`cache;dur=1, connect;desc="tcp";dur=30`, 50*time.Millisecond)
 			transport := tlsBuild(srv.Certificate(), h2)()
 			defer transport.CloseIdleConnections()
-			client := &http.Client{Transport: instrument(transport)}
+			client := &http.Client{Transport: instrument(transport), Timeout: 5 * time.Second}
 
 			recorded := newRecordedTrace(t)
 			ctx := WithProxyURL(WithAttempts(recorded.ctx), "http://"+proxy.listener.Addr().String())
+			// HTTP/2 reads responses concurrently with writing requests. Let
+			// the server reply only after the transport has recorded WroteRequest.
+			ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+				WroteRequest: func(httptrace.WroteRequestInfo) { written <- struct{}{} },
+			})
 			attempts := AttemptsFrom(ctx)
 
 			attempts.Begin("cred-a")

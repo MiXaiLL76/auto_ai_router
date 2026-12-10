@@ -70,6 +70,9 @@ func (t *attemptTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 			if current.reason != "" {
 				attrs = append(attrs, attribute.String("aar.attempt.reason", current.reason))
 			}
+			if tier := ServiceTierFromContext(ctx); tier != "" {
+				attrs = append(attrs, attribute.String("aar.request.service_tier", tier))
+			}
 		}
 		if reused != nil {
 			attrs = append(attrs, attribute.Bool("aar.connection.reused", *reused))

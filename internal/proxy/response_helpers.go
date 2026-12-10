@@ -334,8 +334,8 @@ func streamOptionsRaw(reqBody map[string]goccyjson.RawMessage) map[string]goccyj
 //   - search_parameters: xAI's legacy Live Search, billed per source by xAI
 //     but not priced by the router.
 //
-// Responses background mode is the same kind of parameter; see
-// deleteBackgroundMode.
+// Responses background mode and Anthropic fast mode are the same kind of
+// parameter; see deleteBackgroundMode and deleteSpeedMode.
 var clientControlledBillingParams = []string{"service_tier", "deferred", "search_parameters"}
 
 // isClientControlledBillingFormField reports whether a multipart field name
@@ -349,11 +349,14 @@ func isClientControlledBillingFormField(name string) bool {
 	return false
 }
 
-// deleteClientControlledBillingParams removes clientControlledBillingParams
-// and Responses background mode from one JSON object level, reporting whether
-// anything was removed.
+// deleteClientControlledBillingParams removes clientControlledBillingParams,
+// Responses background mode and Anthropic fast mode from one JSON object
+// level, reporting whether anything was removed.
 func deleteClientControlledBillingParams(object map[string]goccyjson.RawMessage) bool {
 	changed := deleteBackgroundMode(object)
+	if deleteSpeedMode(object) {
+		changed = true
+	}
 	for _, param := range clientControlledBillingParams {
 		if _, exists := object[param]; exists {
 			delete(object, param)
@@ -378,6 +381,21 @@ func deleteBackgroundMode(object map[string]goccyjson.RawMessage) bool {
 	return true
 }
 
+// deleteSpeedMode removes an Anthropic Messages API "speed" from one JSON
+// object level unless it asks for the standard speed, reporting whether it was
+// removed. "fast" (fast mode) is billed by the provider at a premium the router
+// does not price, and any other value may name a premium speed added later;
+// "standard" is the regular rate and stays. Only a string is removed: OpenAI's
+// text-to-speech "speed" is a number, so it cannot be a
+// clientControlledBillingParams entry.
+func deleteSpeedMode(object map[string]goccyjson.RawMessage) bool {
+	if speed, ok := rawJSONString(object["speed"]); !ok || speed == "standard" {
+		return false
+	}
+	delete(object, "speed")
+	return true
+}
+
 // appendServiceTier appends object's service_tier to tiers when it is a
 // non-empty string.
 func appendServiceTier(tiers []string, object map[string]goccyjson.RawMessage) []string {
@@ -387,12 +405,13 @@ func appendServiceTier(tiers []string, object map[string]goccyjson.RawMessage) [
 	return tiers
 }
 
-// stripClientControlledBillingParams removes clientControlledBillingParams
-// and Responses background mode from the two request locations through which
-// clients may set them: the top level and extra_body. It is intentionally not
-// recursive: the same names in metadata, messages, or tool schemas are user
-// data and must be preserved. It returns the service tiers it removed, so they
-// can still be checked against the model they reach (see clientServiceTiers).
+// stripClientControlledBillingParams removes clientControlledBillingParams,
+// Responses background mode and Anthropic fast mode from the two request
+// locations through which clients may set them: the top level and extra_body.
+// It is intentionally not recursive: the same names in metadata, messages, or
+// tool schemas are user data and must be preserved. It returns the service
+// tiers it removed, so they can still be checked against the model they reach
+// (see clientServiceTiers).
 func stripClientControlledBillingParams(reqBody map[string]goccyjson.RawMessage) (bool, []string, error) {
 	serviceTiers := appendServiceTier(nil, reqBody)
 	changed := deleteClientControlledBillingParams(reqBody)
@@ -1099,62 +1118,106 @@ func injectStreamOptions(body []byte) []byte {
 }
 
 func updateStreamRequest(body []byte, forceStream, includeUsage bool) []byte {
+	out, _ := editStreamRequest(body, streamRequestEdit{forceStream: forceStream, includeUsage: includeUsage})
+	return out
+}
+
+func updateStreamRequestLegacy(body []byte, forceStream, includeUsage bool) []byte {
+	out, _ := editStreamRequestLegacy(body, streamRequestEdit{forceStream: forceStream, includeUsage: includeUsage})
+	return out
+}
+
+// streamRequestEdit is a change to the stream switch of a request body.
+type streamRequestEdit struct {
+	forceStream     bool // set "stream": true
+	includeUsage    bool // set stream_options.include_usage
+	continuousUsage bool // set stream_options.continuous_usage_stats (vLLM)
+	replaceOptions  bool // drop the stream_options the client sent first
+}
+
+// optionKeys returns the stream_options keys the edit sets to true.
+func (e streamRequestEdit) optionKeys() []string {
+	var keys []string
+	if e.includeUsage {
+		keys = append(keys, "include_usage")
+	}
+	if e.continuousUsage {
+		keys = append(keys, "continuous_usage_stats")
+	}
+	return keys
+}
+
+// editStreamRequest applies e to body, the one place a request body's stream
+// and stream_options are rewritten. Every other field keeps its bytes (large
+// integers included). ok is false, and body is returned as is, when body is
+// not a JSON object.
+func editStreamRequest(body []byte, e streamRequestEdit) (out []byte, ok bool) {
 	var fields map[string]jsontext.Value
 	if err := jsonv2.Unmarshal(body, &fields); err != nil {
-		return updateStreamRequestLegacy(body, forceStream, includeUsage)
+		return editStreamRequestLegacy(body, e)
 	}
 	if fields == nil {
-		return body
+		return body, false
 	}
-	if forceStream {
+	if e.forceStream {
 		fields["stream"] = jsontext.Value("true")
 	}
-	if includeUsage {
+	if e.replaceOptions {
+		delete(fields, "stream_options")
+	}
+	if keys := e.optionKeys(); len(keys) > 0 {
 		var options map[string]jsontext.Value
 		if raw := fields["stream_options"]; raw.Kind() == '{' {
 			if err := jsonv2.Unmarshal(raw, &options); err != nil {
-				return updateStreamRequestLegacy(body, forceStream, includeUsage)
+				return editStreamRequestLegacy(body, e)
 			}
 		} else {
-			options = make(map[string]jsontext.Value, 1)
+			options = make(map[string]jsontext.Value, len(keys))
 		}
-		options["include_usage"] = jsontext.Value("true")
+		for _, key := range keys {
+			options[key] = jsontext.Value("true")
+		}
 		raw, err := jsonv2.Marshal(options, json.DefaultOptionsV1())
 		if err != nil {
-			return updateStreamRequestLegacy(body, forceStream, includeUsage)
+			return editStreamRequestLegacy(body, e)
 		}
 		fields["stream_options"] = raw
 	}
 	modified, err := jsonv2.Marshal(fields, json.DefaultOptionsV1())
 	if err != nil {
-		return updateStreamRequestLegacy(body, forceStream, includeUsage)
+		return editStreamRequestLegacy(body, e)
 	}
-	return modified
+	return modified, true
 }
 
 // Preserve legacy handling of duplicate keys, invalid UTF-8 and suffixes
 // accepted by the original single-value decoder.
-func updateStreamRequestLegacy(body []byte, forceStream, includeUsage bool) []byte {
+func editStreamRequestLegacy(body []byte, e streamRequestEdit) (out []byte, ok bool) {
 	var fields map[string]any
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
 	if err := dec.Decode(&fields); err != nil || fields == nil {
-		return body
+		return body, false
 	}
-	if forceStream {
+	if e.forceStream {
 		fields["stream"] = true
 	}
-	if includeUsage {
-		options, ok := fields["stream_options"].(map[string]any)
-		if !ok {
-			options = make(map[string]any, 1)
+	if e.replaceOptions {
+		delete(fields, "stream_options")
+	}
+	if keys := e.optionKeys(); len(keys) > 0 {
+		options, isObject := fields["stream_options"].(map[string]any)
+		if !isObject {
+			options = make(map[string]any, len(keys))
 			fields["stream_options"] = options
 		}
-		options["include_usage"] = true
+		for _, key := range keys {
+			options[key] = true
+		}
 	}
 	modified, err := json.Marshal(fields)
 	if err != nil {
-		return body
+		return body, false
 	}
-	return modified
+	return modified, true
 }

@@ -16,12 +16,14 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/fail2ban"
+	"github.com/mixaill76/auto_ai_router/internal/monitoring"
 	"github.com/valkey-io/valkey-go"
 )
 
@@ -39,7 +41,12 @@ type Reader struct {
 
 	mu      sync.RWMutex
 	dead    map[string]int64 // credential -> wildcard ban until (0 = none)
-	applied map[string]bool  // ban keys currently materialized in fail2ban
+	applied map[string]int64 // ban key -> the worker's ban until (Unix seconds)
+	// published and publishedRemaining are the label sets BanActive and
+	// BanRemainingSeconds hold from the previous sync, so the bans that
+	// disappeared can be deleted instead of lingering.
+	published          map[string][]string
+	publishedRemaining map[string][]string
 }
 
 // New creates the reader over the shared valkey client. localTypes are the
@@ -69,7 +76,7 @@ func New(client valkey.Client, cfg config.RedisConfig, f2b *fail2ban.Fail2Ban, l
 		interval:     interval,
 		logger:       logger,
 		dead:         map[string]int64{},
-		applied:      map[string]bool{},
+		applied:      map[string]int64{},
 	}
 }
 
@@ -105,6 +112,12 @@ type banEntry struct {
 	until  int64
 	code   int64
 	reason string
+	// origin is who decided the ban: the health worker's own rules
+	// ("fail2ban") or its whole-account trigger ("multi_model"). The worker
+	// writes it into the ban's hash beside code and reason; empty when the
+	// hash does not carry it (an older worker, or a ban this router made
+	// locally before the external decisions were wired).
+	origin string
 }
 
 // providers returns the set of provider namespaces to scan: the router's
@@ -179,23 +192,16 @@ func (r *Reader) sync(ctx context.Context) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	// Apply bans the local cache does not have yet (never shortens).
-	for key, e := range want {
-		if !r.applied[key] {
-			r.f2b.BanUntil(e.cred, e.model, int(e.code), time.Unix(e.until, 0).UTC(), e.reason)
-		}
-	}
-	// Lift bans that disappeared from the worker's snapshot.
-	for key := range r.applied {
-		if _, keep := want[key]; !keep {
-			cred, model := splitBanKey(key)
-			r.f2b.Unban(cred, model)
-		}
-	}
-	r.applied = make(map[string]bool, len(want))
-	for key := range want {
-		r.applied[key] = true
-	}
+	r.applied = reconcileBans(r.f2b, r.applied, want)
+
+	// Publish the worker's snapshot as gauges, so that a ban can be explained
+	// from the metrics without asking the worker's API. Done under r.mu, after
+	// the cache is consistent, and from `want` rather than from fail2ban: this
+	// is the worker's view, including the code and origin it decided on, which
+	// fail2ban does not carry.
+	publishBanMetrics(r.published, r.publishedRemaining, want, now)
+	r.published = banMetricLabels(want)
+	r.publishedRemaining = remainingMetricLabels(want)
 
 	// Wildcard liveness map for the balancer's account-level check.
 	dead := map[string]int64{}
@@ -205,6 +211,115 @@ func (r *Reader) sync(ctx context.Context) {
 		}
 	}
 	r.dead = dead
+}
+
+// reconcileBans applies the worker's snapshot to fail2ban and lifts the bans
+// the worker no longer reports. applied maps a ban key to the worker's ban
+// until (Unix seconds); the returned map replaces it.
+//
+// A ban is lifted only when the reader set it. BanUntil never shortens, so a
+// local ban that outlives the worker's (a Bedrock daily quota, an admin ban)
+// is one the worker merely observed -- lifting it when the worker's short ban
+// expires would put traffic back on an account that is still exhausted.
+func reconcileBans(f2b *fail2ban.Fail2Ban, applied map[string]int64, want map[string]banEntry) map[string]int64 {
+	// Apply bans the local cache does not have yet (never shortens).
+	for key, e := range want {
+		if _, seen := applied[key]; !seen {
+			f2b.BanUntilFromWorker(e.cred, e.model, int(e.code), time.Unix(e.until, 0).UTC(), e.reason, e.origin)
+		}
+	}
+	for key, workerUntil := range applied {
+		if _, keep := want[key]; keep {
+			continue
+		}
+		cred, model := splitBanKey(key)
+		if f2b.BanOutlives(cred, model, time.Unix(workerUntil, 0).UTC()) {
+			continue
+		}
+		f2b.Unban(cred, model)
+	}
+	next := make(map[string]int64, len(want))
+	for key, e := range want {
+		next[key] = e.until
+	}
+	return next
+}
+
+// banMetricLabels is the set of label combinations BanActive currently holds,
+// so a later sync can delete the ones whose ban is gone.
+func banMetricLabels(want map[string]banEntry) map[string][]string {
+	out := make(map[string][]string, len(want))
+	for key, e := range want {
+		out[key] = banMetricValues(e)
+	}
+	return out
+}
+
+// banMetricValues is one ban as its gauge labels.
+func banMetricValues(e banEntry) []string {
+	return []string{e.cred, e.model, strconv.FormatInt(e.code, 10), e.origin, e.reason}
+}
+
+// publishBanMetrics sets one gauge per live ban and removes the ones that are
+// no longer there. previously is the last published set (label values by ban
+// key, and the same for the remaining-seconds series); a ban that stayed keeps
+// its series, so it is set again rather than deleted and re-created.
+func publishBanMetrics(previously, previouslyRemaining map[string][]string, want map[string]banEntry, now int64) {
+	// Delete by the label VALUES last published, not by whether the ban key
+	// still exists: a ban whose mutable labels changed (origin from
+	// "fail2ban" to "multi_model", a different status_code or reason) is a
+	// different series, and the old one would otherwise linger forever --
+	// the key still exists, so a key-only check never deletes it.
+	for key, values := range previously {
+		if e, still := want[key]; still && sameLabels(values, banMetricValues(e)) {
+			continue
+		}
+		monitoring.BanActive.DeleteLabelValues(values...)
+	}
+	remaining := make(map[string][]string, len(want))
+	for key, e := range want {
+		monitoring.BanActive.WithLabelValues(banMetricValues(e)...).Set(1)
+		values := remainingValues(e)
+		monitoring.BanRemainingSeconds.WithLabelValues(values...).Set(remainingSeconds(e, now))
+		remaining[key] = values
+	}
+	// Same for the countdown: delete the series whose labels no longer match.
+	for key, values := range previouslyRemaining {
+		if e, still := want[key]; still && sameLabels(values, remainingValues(e)) {
+			continue
+		}
+		monitoring.BanRemainingSeconds.DeleteLabelValues(values...)
+	}
+}
+
+// sameLabels reports whether two published label sets are the same series.
+func sameLabels(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// remainingValues is one ban as its remaining-seconds labels.
+func remainingValues(e banEntry) []string {
+	return []string{e.cred, e.model, e.origin}
+}
+
+// remainingSeconds is how long a ban has left, 0 for a permanent one (the
+// worker's own convention: `until` 0 and `remaining_seconds` 0 together).
+func remainingSeconds(e banEntry, now int64) float64 {
+	if e.until <= 0 {
+		return 0
+	}
+	if left := e.until - now; left > 0 {
+		return float64(left)
+	}
+	return 0
 }
 
 // fillDetails reads the ban detail hashes in one pipelined round trip,
@@ -234,6 +349,9 @@ func (r *Reader) fillDetails(ctx context.Context, keys []string, provOf map[stri
 		}
 		if v, ok := fields["reason"]; ok {
 			e.reason = stringFromMsg(v)
+		}
+		if v, ok := fields["origin"]; ok {
+			e.origin = stringFromMsg(v)
 		}
 		want[key] = e
 	}
@@ -266,4 +384,14 @@ func atoiSafe(s string) int64 {
 func stringFromMsg(m valkey.ValkeyMessage) string {
 	bs, _ := m.AsBytes()
 	return string(bs)
+}
+
+// remainingMetricLabels is the set of label combinations BanRemainingSeconds
+// holds, so the series of a lifted ban can be deleted.
+func remainingMetricLabels(want map[string]banEntry) map[string][]string {
+	out := make(map[string][]string, len(want))
+	for key, e := range want {
+		out[key] = remainingValues(e)
+	}
+	return out
 }

@@ -72,8 +72,7 @@ type loopGateRespawn func(restart int, presencePenalty float64) (io.ReadCloser, 
 // loopGateRespawner returns the restart function of one upstream attempt
 // served by cred for modelID: a copy of req (headers, auth, URL) with body
 // changed only in seed and presence_penalty (see loopGateRestartBody), sent
-// with resendToCredential. The clone keeps req's context, and with it the
-// credential's proxy_url (httputil.WithProxyURL). It refuses once the client
+// with resendToCredential, using the credential's proxy_url. It refuses once the client
 // is gone, so a drained stream never starts a generation nobody reads; a
 // restart counts toward the credential's RPM, fail2ban and the attempt error
 // metric like any other request.
@@ -236,6 +235,7 @@ func (p *Proxy) loopGateSettings(ctx context.Context, cred *config.CredentialCon
 // credential and model or the upstream stream is not in format (the format
 // and settings of each attempt are decided where its request is built:
 // logCtx.loopGateFormat, logCtx.loopGateSettings).
+// Use the client context when the observer can restart the upstream attempt.
 func (p *Proxy) newLoopGateObserver(ctx context.Context, logCtx *RequestLogContext, modelID string, statusCode int, format loopgate.Format) *loopGateObserver {
 	if logCtx == nil || format == loopgate.FormatNone || logCtx.loopGateFormat != format ||
 		statusCode < http.StatusOK || statusCode >= http.StatusMultipleChoices {
@@ -401,8 +401,11 @@ func (o *loopGateObserver) maxLine() int {
 // stream's aggregator; an enforced Responses stream once for the detector
 // and its output.
 func (o *loopGateObserver) observeLine(line []byte) {
-	payload, ok := sse.LinePayload(line)
-	if !ok {
+	payload, done := sse.LineData(line)
+	if payload == nil {
+		if done && o.agg != nil {
+			o.agg.sawDone = true
+		}
 		return
 	}
 	switch {

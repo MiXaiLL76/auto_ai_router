@@ -102,6 +102,9 @@ type TestProxyConfig struct {
 	ResponseBodyMultiplier int
 	RequestTimeout         time.Duration
 	ResponseHeaderTimeout  time.Duration
+	FirstTokenTimeout      time.Duration
+	CommitDeadline         time.Duration
+	AttemptReserve         time.Duration
 	Version                string
 	Commit                 string
 	ServiceName            string
@@ -240,6 +243,35 @@ func (b *TestProxyBuilder) WithResponseHeaderTimeout(timeout time.Duration) *Tes
 	return b
 }
 
+// WithFirstTokenTimeout sets the per-attempt first-token budget for streaming
+// responses. Zero (the default) disables it.
+func (b *TestProxyBuilder) WithFirstTokenTimeout(timeout time.Duration) *TestProxyBuilder {
+	b.config.FirstTokenTimeout = timeout
+	return b
+}
+
+// WithCommitDeadline sets the end-to-end (all attempts) budget from request
+// arrival to the first generated token. Zero (the default) disables it.
+func (b *TestProxyBuilder) WithCommitDeadline(timeout time.Duration) *TestProxyBuilder {
+	b.config.CommitDeadline = timeout
+	return b
+}
+
+// WithAttemptReserve sets the minimum commit budget that must remain before
+// another retry attempt is started. Zero (the default) reserves nothing.
+func (b *TestProxyBuilder) WithAttemptReserve(reserve time.Duration) *TestProxyBuilder {
+	b.config.AttemptReserve = reserve
+	return b
+}
+
+// WithModelManager replaces the model manager the proxy resolves per-model
+// settings (loop_gate, reasoning_effort_map, response_header_timeout) through.
+// The default one is empty; use this when a test needs per-model overrides.
+func (b *TestProxyBuilder) WithModelManager(mm *models.Manager) *TestProxyBuilder {
+	b.config.ModelManager = mm
+	return b
+}
+
 // WithSessionSticky enables session-sticky credential routing with the given TTL.
 func (b *TestProxyBuilder) WithSessionSticky(ttl time.Duration) *TestProxyBuilder {
 	b.config.SessionStickyEnabled = true
@@ -337,6 +369,9 @@ func (b *TestProxyBuilder) Build() *Proxy {
 		ResponseBodyMultiplier: b.config.ResponseBodyMultiplier,
 		RequestTimeout:         b.config.RequestTimeout,
 		ResponseHeaderTimeout:  b.config.ResponseHeaderTimeout,
+		FirstTokenTimeout:      b.config.FirstTokenTimeout,
+		CommitDeadline:         b.config.CommitDeadline,
+		AttemptReserve:         b.config.AttemptReserve,
 		Metrics:                b.config.Metrics,
 		MasterKey:              b.config.MasterKey,
 		RateLimiter:            b.config.RateLimiter,
@@ -361,8 +396,7 @@ func (b *TestProxyBuilder) Build() *Proxy {
 		RouterResponseLog:      b.config.RouterResponseLog,
 		RouterResponseRedact:   b.config.RouterResponseRedact,
 	})
-	// No streamingClient collapse needed here (unlike before streamingClients
-	// became a lazily-built per-timeout map): attemptClient already returns
+	// No streamingClient collapse needed here: attemptClient already returns
 	// prx.client itself whenever the effective ResponseHeaderTimeout is <= 0,
 	// which is every credential's default with nothing configured -- exactly
 	// the case most tests mock prx.client.Transport for. A test that wants to
@@ -372,13 +406,13 @@ func (b *TestProxyBuilder) Build() *Proxy {
 
 // streamingClientForTest returns (building it on first use, exactly like a
 // real request would via attemptClient) the *http.Client a streaming attempt
-// for cred would use. Pass nil for cred to get the client a credential with
-// no override of its own resolves to (the server-level default). Tests use
-// this to install a mock Transport on the client an attempt will actually
-// run on, now that it is not a fixed field but one entry in a lazily-built
-// map keyed by the effective timeout.
-func (p *Proxy) streamingClientForTest(cred *config.CredentialConfig) *http.Client {
-	client, _ := p.attemptClient(cred, true)
+// of modelID for cred would use. Pass nil for cred (and "" for modelID) to get
+// the client a credential with no override of its own resolves to (the
+// server-level default). Tests use this to install a mock Transport on the
+// client an attempt will actually run on, now that it is not a fixed field but
+// one entry in a lazily-built map keyed by the effective timeout.
+func (p *Proxy) streamingClientForTest(cred *config.CredentialConfig, modelID string) *http.Client {
+	client, _ := p.attemptClient(cred, modelID, true)
 	return client
 }
 

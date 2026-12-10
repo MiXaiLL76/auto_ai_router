@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"io"
 	"math"
+	"math/big"
 	"strings"
 
 	// goccy/go-json instead of encoding/json: the only json.* use in this file
@@ -331,11 +332,12 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 		// No shouldStripVLLMOnlySamplingParams rule here: providerType is
 		// always ProviderTypeBedrock in this branch, never ProviderTypeOpenAI,
 		// so it would always be a no-op (see that method's doc comment).
-		return openaiconv.RequestRules{
+		body = openaiconv.RequestRules{
 			StripCacheSalt:                c.shouldStripCacheSalt(),
 			StreamOptionsIncludeUsageOnly: c.mode.IsStreaming && c.shouldStripStreamOptionsExtras(),
 			StripOpenRouterOnlyFields:     c.shouldStripOpenRouterOnlyFields(),
-		}.Apply(body), nil
+		}.Apply(body)
+		return openaiconv.ConvertDocumentParts(body)
 	default:
 		// ProviderTypeOpenAI, ProviderTypeProxy, ProviderTypeAIR, and others:
 		// Chat Completions and Responses have different built-in tool contracts.
@@ -374,6 +376,15 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 			// fronting vLLM.
 			StripVLLMOnlySamplingParams: c.shouldStripVLLMOnlySamplingParams(),
 		}.Apply(body)
+
+		// AIR and proxy peers convert document parts for their own providers.
+		if !c.mode.IsResponsesAPI && !c.providerType.IsProxyLike() {
+			var err error
+			body, err = openaiconv.ConvertDocumentParts(body)
+			if err != nil {
+				return nil, err
+			}
+		}
 
 		// A provider that speaks the OpenAI wire protocol but fronts a
 		// Claude model does not read "reasoning_effort": "none" as "no
@@ -817,13 +828,15 @@ type tokenUsageShapeUsage struct {
 // Named (rather than a function-local anonymous struct) so both entry points
 // can share it and so tokenUsageFromShape can take it as a parameter.
 type tokenUsageResponseShape struct {
-	Usage   tokenUsageShapeUsage             `json:"usage"`
-	Choices []extractedChoiceWithAnnotations `json:"choices,omitempty"`
-	Output  []extractedOutputItem            `json:"output,omitempty"`
+	ToolUsage json.RawMessage                  `json:"tool_usage,omitempty"`
+	Usage     tokenUsageShapeUsage             `json:"usage"`
+	Choices   []extractedChoiceWithAnnotations `json:"choices,omitempty"`
+	Output    []extractedOutputItem            `json:"output,omitempty"`
 	// Responses API streaming event format: {"type":"response.completed","response":{"usage":{...}}}
 	Response struct {
-		Usage  *responsesUsageDetails `json:"usage,omitempty"`
-		Output []extractedOutputItem  `json:"output,omitempty"`
+		ToolUsage json.RawMessage        `json:"tool_usage,omitempty"`
+		Usage     *responsesUsageDetails `json:"usage,omitempty"`
+		Output    []extractedOutputItem  `json:"output,omitempty"`
 	} `json:"response,omitempty"`
 	WebSearch json.RawMessage `json:"web_search,omitempty"`
 }
@@ -896,11 +909,20 @@ func tokenUsageFromShape(resp *tokenUsageResponseShape, opts TokenUsageExtractio
 	// Each level's server-side tool usage object is decoded once; the
 	// top-level one wins for the per-tool counters, like the other fields.
 	toolUsage, toolUsageReported := resp.Usage.ServerSideToolUsage()
-	usageRequests := resp.Usage.webSearchRequests(toolUsage)
-	var nestedUsageRequests reportedCount
+	// num_requests reports actual calls; legacy count fields can report only
+	// search intent, so they must not override it (including an explicit zero).
+	searchUsage := webSearchRequestsFromToolUsage(resp.ToolUsage)
+	usageRequests := searchUsage
+	if !usageRequests.reported {
+		usageRequests = resp.Usage.webSearchRequests(toolUsage)
+	}
+	nestedSearchUsage := webSearchRequestsFromToolUsage(resp.Response.ToolUsage)
+	nestedUsageRequests := nestedSearchUsage
 	if nested != nil {
 		nestedToolUsage, nestedToolUsageReported := nested.ServerSideToolUsage()
-		nestedUsageRequests = nested.webSearchRequests(nestedToolUsage)
+		if !nestedUsageRequests.reported {
+			nestedUsageRequests = nested.webSearchRequests(nestedToolUsage)
+		}
 		if !toolUsageReported {
 			toolUsage, toolUsageReported = nestedToolUsage, nestedToolUsageReported
 		}
@@ -937,7 +959,7 @@ func tokenUsageFromShape(resp *tokenUsageResponseShape, opts TokenUsageExtractio
 		nestedDetails = nested
 	}
 	if promptTokens == 0 && completionTokens == 0 && webSearchRequests == 0 &&
-		!toolUsageReported && imageToolGenerations == 0 && imageToolEdits == 0 {
+		!toolUsageReported && !searchUsage.reported && !nestedSearchUsage.reported && imageToolGenerations == 0 && imageToolEdits == 0 {
 		return nil
 	}
 
@@ -994,6 +1016,7 @@ func tokenUsageFromShape(resp *tokenUsageResponseShape, opts TokenUsageExtractio
 	usage.AcceptedPredictionTokens = resp.Usage.CompletionTokensDetails.AcceptedPredictionTokens
 	usage.RejectedPredictionTokens = resp.Usage.CompletionTokensDetails.RejectedPredictionTokens
 	usage.WebSearchRequests = webSearchRequests + routerWebSearchRequests
+	usage.WebSearchRequestsReported = searchUsage.reported || nestedSearchUsage.reported
 	usage.ServerToolUsageReported = toolUsageReported
 	usage.XSearchCalls = toolUsage.XSearchCalls
 	usage.XSearchPosts = toolUsage.XPostsFetched
@@ -1228,6 +1251,37 @@ type extractedOutputItem struct {
 type reportedCount struct {
 	count    int
 	reported bool
+}
+
+// Alibaba Responses reports search executions outside usage. Keep malformed
+// extensions from discarding token usage; a valid zero overrides output items.
+func webSearchRequestsFromToolUsage(raw json.RawMessage) reportedCount {
+	var usage struct {
+		WebSearch struct {
+			NumRequests json.RawMessage `json:"num_requests"`
+		} `json:"web_search"`
+	}
+	if json.Unmarshal(raw, &usage) != nil || len(usage.WebSearch.NumRequests) == 0 {
+		return reportedCount{}
+	}
+	number := bytes.TrimSpace(usage.WebSearch.NumRequests)
+	// Retain every decimal digit and the full int64 range; rounding toward zero
+	// prevents a fractional count from rounding up to an integer.
+	value, _, err := big.ParseFloat(string(number), 10, max(64, uint(len(number))*4), big.ToZero)
+	if err != nil {
+		return reportedCount{}
+	}
+	count, accuracy := value.Int64()
+	if accuracy != big.Exact || count < 0 || count > math.MaxInt {
+		return reportedCount{}
+	}
+	if count == 0 {
+		mantissa, _, _ := strings.Cut(strings.ToLower(string(number)), "e")
+		if strings.ContainsAny(mantissa, "123456789") {
+			return reportedCount{} // Underflow is not an authoritative zero.
+		}
+	}
+	return reportedCount{int(count), true}
 }
 
 func webSearchRequestsFromUsage(values ...int) int {

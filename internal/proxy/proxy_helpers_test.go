@@ -92,8 +92,8 @@ func TestIsClientDisconnectError(t *testing.T) {
 }
 
 func TestRequestLogContextApplyCostMargin(t *testing.T) {
-	tokenInfo := &litellmdb.TokenInfo{CostMarginConfigs: []dbmodels.CostMarginConfig{
-		{"openai": {Percentage: 0.2, FixedAmount: 0.5}},
+	tokenInfo := &litellmdb.TokenInfo{CostMarginLayers: []dbmodels.CostMarginLayer{
+		{Providers: dbmodels.CostMarginConfig{"openai": {Percentage: 0.2, FixedAmount: 0.5}}},
 	}}
 	openai := &config.CredentialConfig{Type: config.ProviderTypeOpenAI}
 	anthropic := &config.CredentialConfig{Type: config.ProviderTypeAnthropic}
@@ -117,6 +117,34 @@ func TestRequestLogContextApplyCostMargin(t *testing.T) {
 			logCtx.applyCostMargin(costs)
 			assert.InDelta(t, tt.wantTotal, costs.TotalCost, 1e-9)
 			assert.InDelta(t, tt.wantMargin, costs.MarginTotalAmount, 1e-9)
+		})
+	}
+}
+
+func TestRequestLogContextApplyCostMargin_ByModel(t *testing.T) {
+	tokenInfo := &litellmdb.TokenInfo{CostMarginLayers: []dbmodels.CostMarginLayer{{
+		Providers: dbmodels.CostMarginConfig{"global": {Percentage: 0.2}},
+		Models:    dbmodels.CostMarginConfig{"m1": {Percentage: 0.05}, "alias-of-m1": {Percentage: 0.1}, "upstream": {Percentage: 0.15}},
+	}}}
+
+	tests := []struct {
+		name                            string
+		requested, modelID, realModelID string
+		wantMargin                      float64
+	}{
+		{"requested model", "m1", "m1", "upstream", 0.05},
+		{"alias with its own entry", "alias-of-m1", "m1", "", 0.1},
+		{"alias without one follows its model", "plain-alias", "m1", "", 0.05},
+		{"other model", "m2", "m2", "", 0.2},
+		{"upstream fallback", "fast", "fast", "upstream", 0.15},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			costs := &converter.TokenCosts{TotalCost: 1}
+			logCtx := &RequestLogContext{TokenInfo: tokenInfo, PublicModelID: tt.requested, ModelID: tt.modelID, RealModelID: tt.realModelID}
+			logCtx.applyCostMargin(costs)
+			assert.InDelta(t, 1+tt.wantMargin, costs.TotalCost, 1e-9)
+			assert.InDelta(t, tt.wantMargin, costs.MarginPercent, 1e-9)
 		})
 	}
 }
@@ -241,7 +269,7 @@ func TestGetClientIP(t *testing.T) {
 
 func TestBuildMetadata(t *testing.T) {
 	t.Run("nil_tokenInfo", func(t *testing.T) {
-		result := buildMetadata("hashed123", nil, "", 0, nil, "", nil, "", 0, 0, "")
+		result := buildMetadata("hashed123", nil, "", 0, nil, "", nil, "", 0, 0, "", "")
 		var m map[string]interface{}
 		err := json.Unmarshal([]byte(result), &m)
 		require.NoError(t, err)
@@ -259,7 +287,7 @@ func TestBuildMetadata(t *testing.T) {
 			UserAlias:      "my-user",
 			TeamAlias:      "my-team",
 		}
-		result := buildMetadata("hashed456", tokenInfo, "", 0, nil, "", nil, "gpt-4o", 0, 0, "")
+		result := buildMetadata("hashed456", tokenInfo, "", 0, nil, "", nil, "gpt-4o", 0, 0, "", "")
 		var m map[string]interface{}
 		err := json.Unmarshal([]byte(result), &m)
 		require.NoError(t, err)
@@ -273,7 +301,8 @@ func TestBuildMetadata(t *testing.T) {
 	})
 
 	t.Run("with_error_info", func(t *testing.T) {
-		result := buildMetadata("hashed789", nil, "rate limit exceeded", http.StatusTooManyRequests, nil, "", nil, "", 0, 0, "")
+		result := buildMetadata("hashed789", nil, "rate limit exceeded", http.StatusTooManyRequests, nil, "", nil, "", 0, 0, "",
+			mapHTTPStatusToErrorClass(http.StatusTooManyRequests))
 		var m map[string]interface{}
 		err := json.Unmarshal([]byte(result), &m)
 		require.NoError(t, err)
@@ -299,7 +328,7 @@ func TestBuildMetadata(t *testing.T) {
 			CacheCreation1hTokens:  8,
 		}
 
-		result := buildMetadata("hashed", nil, "", 0, usage, "", nil, "gpt-4o", 0, 0, "")
+		result := buildMetadata("hashed", nil, "", 0, usage, "", nil, "gpt-4o", 0, 0, "", "")
 		var m map[string]interface{}
 		err := json.Unmarshal([]byte(result), &m)
 		require.NoError(t, err)
@@ -1008,14 +1037,14 @@ func TestRedactRequestBodyForLogging(t *testing.T) {
 // metadata JSON alongside the existing litellm_overhead_time_ms, and stays 0
 // when the request never reached a provider.
 func TestBuildMetadata_UpstreamSendDelay(t *testing.T) {
-	result := buildMetadata("hashed", nil, "", 0, nil, "", nil, "gpt-4o", 42.5, 12.25, "")
+	result := buildMetadata("hashed", nil, "", 0, nil, "", nil, "gpt-4o", 42.5, 12.25, "", "")
 	var m map[string]interface{}
 	err := json.Unmarshal([]byte(result), &m)
 	require.NoError(t, err)
 	assert.Equal(t, float64(42.5), m["litellm_overhead_time_ms"])
 	assert.Equal(t, float64(12.25), m["upstream_send_delay_ms"])
 
-	zero := buildMetadata("hashed", nil, "", 0, nil, "", nil, "gpt-4o", 42.5, 0, "")
+	zero := buildMetadata("hashed", nil, "", 0, nil, "", nil, "gpt-4o", 42.5, 0, "", "")
 	var mz map[string]interface{}
 	err = json.Unmarshal([]byte(zero), &mz)
 	require.NoError(t, err)

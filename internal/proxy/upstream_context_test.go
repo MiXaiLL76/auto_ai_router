@@ -6,6 +6,10 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/config"
 )
 
 // TestUpstreamRequestContext_DrainDisabled verifies that with
@@ -19,7 +23,7 @@ func TestUpstreamRequestContext_DrainDisabled(t *testing.T) {
 	defer cancelReq()
 	r := httptest.NewRequest(http.MethodGet, "/v1/chat/completions", nil).WithContext(reqCtx)
 
-	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r)
+	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r.Context(), nil, "")
 	defer cancelUpstream()
 
 	if upstreamCtx != reqCtx {
@@ -47,7 +51,7 @@ func TestUpstreamRequestContext_DrainEnabled_SurvivesClientAbort(t *testing.T) {
 	reqCtx = context.WithValue(reqCtx, testTraceKey{}, "trace-123")
 	r := httptest.NewRequest(http.MethodGet, "/v1/chat/completions", nil).WithContext(reqCtx)
 
-	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r)
+	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r.Context(), nil, "")
 	defer cancelUpstream()
 
 	if v, _ := upstreamCtx.Value(testTraceKey{}).(string); v != "trace-123" {
@@ -76,7 +80,7 @@ func TestUpstreamRequestContext_DrainEnabled_CancelFuncStopsImmediately(t *testi
 	p := NewTestProxyBuilder().WithDrainUpstreamOnAbort(true).Build()
 
 	r := httptest.NewRequest(http.MethodGet, "/v1/chat/completions", nil)
-	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r)
+	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r.Context(), nil, "")
 
 	cancelUpstream()
 
@@ -88,3 +92,36 @@ func TestUpstreamRequestContext_DrainEnabled_CancelFuncStopsImmediately(t *testi
 }
 
 type testTraceKey struct{}
+
+type contextRecordingTransport struct {
+	http.RoundTripper
+	upstreamCtx context.Context
+}
+
+func (tr *contextRecordingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	tr.upstreamCtx = r.Context()
+	return tr.RoundTripper.RoundTrip(r)
+}
+
+func TestProxyRequest_BufferedResponseCancelsUpstream(t *testing.T) {
+	p := NewTestProxyBuilder().
+		WithSingleCredential("openai", config.ProviderTypeOpenAI, "https://example.com", "key").
+		WithDrainUpstreamOnAbort(true).Build()
+	transport := &contextRecordingTransport{
+		RoundTripper: clientErrorTransport{
+			status: http.StatusOK,
+			body:   `{"id":"c1","object":"chat.completion","model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"Hello"},"finish_reason":"stop"}]}`,
+		},
+	}
+	p.client = &http.Client{Transport: transport}
+	req := forcedStreamRequest("/v1/chat/completions", `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":false}`)
+	ctx, cancel := context.WithCancel(req.Context())
+	defer cancel()
+	w := httptest.NewRecorder()
+
+	p.ProxyRequest(w, req.WithContext(ctx))
+
+	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+	require.NotNil(t, transport.upstreamCtx)
+	require.ErrorIs(t, transport.upstreamCtx.Err(), context.Canceled)
+}

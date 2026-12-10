@@ -64,6 +64,18 @@ curl -X POST http://localhost:8080/v1/messages \
 
 Set `"stream": true` to receive Anthropic-compatible `message_start`, content block, `message_delta`, and `message_stop` SSE events. Both `x-api-key` and `Authorization: Bearer ...` authentication are supported.
 
+### PDF documents
+
+A `document` block with a PDF is converted for the provider of the credential serving the request. The same block is accepted in `/v1/chat/completions` content.
+
+| Provider format                                                        | `source.type: "base64"`          | `source.type: "url"`                                                                                                                                                                       |
+| ---------------------------------------------------------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Anthropic                                                              | `document`                       | `document`                                                                                                                                                                                 |
+| Gemini (Google AI Studio and Vertex AI)                                | `inlineData`                     | `fileData` with `application/pdf`                                                                                                                                                          |
+| OpenAI Chat Completions (OpenAI, Azure, vLLM, Bedrock non-Claude, ...) | `file` part named `document.pdf` | Not supported: Chat Completions has no file URL. The provider answers 400; whether the request moves on to the model's other credentials follows the [retry policy](../advanced/retry.md). |
+
+The model itself must support PDF input. A `document` inside a `tool_result` is not converted, so only the Anthropic format reads it: an OpenAI Chat Completions provider answers 400 (`Invalid value: 'document'`), which the [retry policy](../advanced/retry.md) may repeat on the model's other credentials, and Gemini drops it without an error. Send such a PDF in a user message instead.
+
 ### Classifier refusals
 
 An Anthropic `stop_reason: "refusal"` remains a refusal, including on Bedrock

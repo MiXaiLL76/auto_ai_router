@@ -574,6 +574,7 @@ func TestLoopGate_EnforceRestartsLoopingReasoningInSameStream(t *testing.T) {
 		return writeLoopGateStream(w, r, "c2", loopGateWords(200), loopGateWords(300), "stop")
 	})
 	prx := newLoopGateProxyWithGate(t, url, enforceGate(0, 3))
+	prx.drainUpstreamOnAbort = true
 	tpmBefore := prx.rateLimiter.GetCurrentTPM("lg-cred")
 
 	w := postChat(t, prx, `{"model":"qwen","stream":true,"temperature":0.6,"messages":[{"role":"user","content":"hi"}]}`)
@@ -755,6 +756,7 @@ func TestLoopGate_NonStreamIsStreamedUpstreamAndRestarted(t *testing.T) {
 		return writeLoopGateStream(w, r, "c2", loopGateWords(200), loopGateWords(300), "stop")
 	})
 	prx := newLoopGateProxyWithGate(t, url, forcedGate(0, 3))
+	prx.drainUpstreamOnAbort = true
 
 	w := postChat(t, prx, loopGateNonStreamRequest)
 
@@ -1249,6 +1251,7 @@ func TestLoopGate_ConvertedMessagesStreamIsRestarted(t *testing.T) {
 		return writeLoopGateStream(w, r, "c2", loopGateWords(20), []string{"final", "answer"}, "stop")
 	})
 	prx := newLoopGateProxyWithGate(t, url, enforceGate(0, 3))
+	prx.drainUpstreamOnAbort = true
 
 	w := postLoopGate(t, prx, "/v1/messages", `{"model":"qwen","max_tokens":100000,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
 
@@ -1275,6 +1278,7 @@ func TestLoopGate_ConvertedResponsesStreamIsRestarted(t *testing.T) {
 	})
 	passthrough := false
 	prx := newLoopGateProxyWithModel(t, url, enforceGate(0, 3), config.ModelRPMConfig{PassthroughResponses: &passthrough})
+	prx.drainUpstreamOnAbort = true
 
 	w := postLoopGate(t, prx, "/v1/responses", `{"model":"qwen","input":"hi","stream":true}`)
 

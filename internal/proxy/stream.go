@@ -48,6 +48,16 @@ const streamTTFTDetectionLimit = 64 * 1024
 // stream whose first body event is failure.
 const streamInitialCommitBufferLimit = 64 * 1024
 
+// streamFirstTokenBufferLimit bounds how much of a successful upstream SSE
+// response the first-token peek holds before committing and handing the stream
+// downstream. It is deliberately larger than streamInitialCommitBufferLimit:
+// the commit gate only has to hold one opening frame, while a legitimate
+// Responses/Messages preamble (lifecycle events, echoed config, tool schemas)
+// can exceed 64 KiB before the first generated token. Hitting this cap
+// abandons the rest of the first-token budget -- a bounded-memory trade-off
+// the caller logs, so it is never silent.
+const streamFirstTokenBufferLimit = 256 * 1024
+
 // ttftScanState incrementally scans SSE lines for the first detectable content
 // delta, byte-for-byte equivalent to calling extractCompletionDeltaText on the
 // whole buffer accumulated so far after every Read — but each byte is scanned
@@ -923,7 +933,7 @@ func (p *Proxy) handleTransformedStreaming(
 	// A converter drops SSE comments, so keepalives during a restart go
 	// straight to the client stream: the converter is blocked in its read
 	// between two events, nothing else writes to pw meanwhile.
-	if loopGate := p.newLoopGateObserver(respCtx(resp), logCtx, modelID, resp.StatusCode, loopGateFormatOf(logCtx)); loopGate != nil {
+	if loopGate := p.newLoopGateObserver(logCtx.Context(), logCtx, modelID, resp.StatusCode, loopGateFormatOf(logCtx)); loopGate != nil {
 		defer loopGate.finish()
 		loopGate.keepalive = pw
 		providerReader = loopGate.wrap(resp.Body)
@@ -1081,7 +1091,7 @@ func (p *Proxy) handleStreamingWithTokens(w http.ResponseWriter, resp *http.Resp
 	// and, in enforce mode, ends the stream there. It reads the raw upstream
 	// body, so the closing chunk it adds goes through the same sanitizing and
 	// usage accounting as the upstream chunks. Reports when the handler returns.
-	loopGate := p.newLoopGateObserver(respCtx(resp), logCtx, modelID, resp.StatusCode, loopgate.FormatChat)
+	loopGate := p.newLoopGateObserver(logCtx.Context(), logCtx, modelID, resp.StatusCode, loopgate.FormatChat)
 	if loopGate != nil {
 		defer loopGate.finish()
 		loopGate.normalizeUsage = true // handleProviderStreaming wrapped resp.Body
@@ -1174,10 +1184,10 @@ func (p *Proxy) handleStreamingWithTokens(w http.ResponseWriter, resp *http.Resp
 	if err := p.streamToClient(respCtx(resp), w, clientReader, credName, metricModelID(modelID, logCtx), endpointFromLogContext(logCtx), resp.StatusCode, onChunk, nil, logCtx); err != nil {
 		p.logStreamHandlerError(respCtx(resp), "streamToClient error in handleStreamingWithTokens", err,
 			"credential", credName, "model", modelID, "chunks_received", chunkCount)
-		if p.drainUpstreamOnAbort {
+		if p.effectiveDrainUpstreamOnAbort(logCtx.Credential, modelID) {
 			// Keep reading upstream to capture the real usage chunk.
 			// The provider charges for the full generation regardless of client disconnect.
-			drainCtx, cancel := context.WithTimeout(context.Background(), StreamDrainTimeout)
+			drainCtx, cancel := context.WithTimeout(context.Background(), p.effectiveDrainTimeout(logCtx.Credential, modelID))
 			defer cancel()
 			p.drainUpstream(drainCtx, clientReader, onChunk, credName)
 		}
@@ -1347,7 +1357,7 @@ func (p *Proxy) finalizeStreamingLogParsed(logCtx *RequestLogContext, fallbackCo
 		if usageInfo.CacheCreation12hTokens > 0 {
 			logCtx.TokenUsage.CacheCreation12hTokens = usageInfo.CacheCreation12hTokens
 		}
-		if usageInfo.WebSearchRequests > 0 {
+		if usageInfo.WebSearchRequests > 0 && !logCtx.TokenUsage.WebSearchRequestsReported {
 			logCtx.TokenUsage.WebSearchRequests = usageInfo.WebSearchRequests
 		}
 
@@ -1421,6 +1431,7 @@ func (p *Proxy) finalizeStreamingLogParsed(logCtx *RequestLogContext, fallbackCo
 		logCtx.Status = "failure"
 		logCtx.ErrorMsg = streamErr
 		logCtx.ErrorBodyRaw = extractErrorBodyRaw([]byte(streamErr))
+		logCtx.StreamErrorPayload = streamErr
 		logCtx.ClientResponseBody = logCtx.ErrorBodyRaw
 		p.logUpstreamError(logCtx.Context(), "Provider sent error event in stream", statusCode,
 			logCtx.Credential, logCtx.ModelID, []byte(streamErr),
@@ -1437,7 +1448,7 @@ func (p *Proxy) finalizeStreamingLogParsed(logCtx *RequestLogContext, fallbackCo
 	// stamps CompletionStartTime the moment it does) — a stream that errored before
 	// any content, or wasn't streaming at all, has nothing to report here.
 	if logCtx.Credential != nil && !logCtx.CompletionStartTime.IsZero() {
-		p.metrics.RecordTTFT(logCtx.Credential.Name, endpointFromLogContext(logCtx),
+		p.metrics.RecordTTFT(logCtx.Credential.Name, logCtx.ModelID, endpointFromLogContext(logCtx),
 			logCtx.CompletionStartTime.Sub(logCtx.StartTime))
 	}
 	if err := p.logSpendToLiteLLMDB(logCtx); err != nil {
@@ -1670,6 +1681,145 @@ func peekStreamStartError(resp *http.Response) string {
 	}
 	resp.Body = &replayReadCloser{prefix: gate.Release(), err: readErr, rest: resp.Body}
 	return payload
+}
+
+// peekStreamFirstToken extends peekStreamStartError with a first-token budget.
+// It reads a successful (2xx) streaming response until the first generated
+// token (time-to-first-token) or until budget expires, whichever comes first.
+// The stream-start terminal-error check is kept: a stream whose first event is
+// a retryable error still returns its payload.
+//
+// When budget <= 0 this is exactly peekStreamStartError: it stops at the first
+// complete SSE frame and never waits for content. When budget > 0 it keeps
+// reading past that frame until ttftScanState sees a detectable generated
+// token (content, reasoning, tool call or refusal). On a budget miss it
+// returns timedOut=true with the body already closed through closeBody, and
+// the caller must treat the attempt as failed and retry elsewhere -- no bytes
+// have been forwarded downstream, so a transparent retry is still possible.
+//
+// closeBody is the caller's once-guarded closer, not resp.Body itself: the
+// timer has to close the body to unblock a stalled Read, and passing the same
+// closer the caller uses elsewhere is what keeps a timeout from closing it
+// twice.
+//
+// capHit reports that the peek committed because the buffer cap was reached
+// before a token; the caller logs it, since the remaining budget is then
+// abandoned by design (bounded memory).
+//
+// On any other outcome resp.Body is replaced with a replayReadCloser holding
+// every byte read here, so the normal streaming path forwards the response
+// exactly as received.
+func peekStreamFirstToken(resp *http.Response, budget time.Duration, closeBody func()) (payload string, timedOut bool, capHit bool) {
+	if budget <= 0 {
+		return peekStreamStartError(resp), false, false
+	}
+	var gate streamInitialCommitGate
+	var scan ttftScanState
+	buf := make([]byte, 4096)
+	var readErr error
+	isSSE := false
+	committed := false
+	shapeDecided := false
+	contentSeen := false
+
+	deadline := startStreamReadDeadline(closerFunc(closeBody), budget)
+	for {
+		n, err := resp.Body.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			// Feed every read to the scanner, including bytes that arrive
+			// before isSSE latches. A TCP boundary can split the "data: "
+			// prefix of the first frame across two Reads; scanning only the
+			// post-latch bytes would hand the scanner an unparseable fragment
+			// and hide real content. ttftScanState accumulates raw bytes and
+			// only extracts complete lines, so non-SSE traffic is harmless.
+			if scan.observe(chunk) {
+				contentSeen = true
+			}
+			var ready bool
+			payload, ready = gate.Observe(chunk)
+			if payload != "" {
+				break
+			}
+			if !isSSE && !committed {
+				isSSE = looksLikeEventStream(bytes.TrimSpace(gate.pending))
+			}
+			if ready {
+				committed = true
+			}
+			if isSSE {
+				if committed && !shapeDecided && sseFrameHasData(gate.pending) {
+					shapeDecided = true
+					if !streamTTFTDetectable(gate.pending) {
+						// The stream shape is not one the TTFT scanner
+						// understands (e.g. Gemini's raw candidates[] SSE).
+						// Waiting for a token it can never see would turn every
+						// healthy response into a timeout, so commit as before.
+						break
+					}
+				}
+				if contentSeen {
+					break
+				}
+				// Never hold an unbounded amount of keep-alive-only traffic.
+				// The cap is larger than the commit gate's because a real
+				// preamble can be verbose; hitting it commits (bounded
+				// memory) and reports capHit so the caller can log it.
+				if len(gate.pending) > streamFirstTokenBufferLimit {
+					capHit = true
+					break
+				}
+			} else if committed {
+				// Not an SSE stream (or not parseable as one): there is no
+				// first-token marker to wait for, so commit as before.
+				break
+			}
+		}
+		if err != nil {
+			payload = gate.FinalizeTerminalError()
+			readErr = err
+			break
+		}
+	}
+	deadline.disarm()
+	// A deadline that fired is the budget miss. A read error that is itself a
+	// timeout (a transport-level timeout, not our timer) is treated the same
+	// way: before any content, it means the attempt cannot be served, and
+	// forwarding the broken stream would be worse than retrying another
+	// credential. deadline.fired stays the primary signal because the timer
+	// closes the body, which some readers report as a plain "closed" error.
+	if !contentSeen && payload == "" && (deadline.fired.Load() || isTimeoutError(readErr)) {
+		return "", true, capHit
+	}
+	resp.Body = &replayReadCloser{prefix: gate.Release(), err: readErr, rest: resp.Body}
+	return payload, false, capHit
+}
+
+// sseFrameHasData reports whether the accumulated SSE bytes contain a "data:"
+// line -- a real event rather than a comment/keep-alive frame (": ping",
+// "event: ping", "id: ...", "retry: ..."). The first-token shape is decided
+// only once such a frame arrives, so a leading keep-alive cannot latch the
+// stream as unrecognizable and disable the budget for the whole attempt.
+func sseFrameHasData(b []byte) bool {
+	for _, line := range bytes.Split(b, []byte("\n")) {
+		if bytes.HasPrefix(bytes.TrimSpace(line), []byte("data:")) {
+			return true
+		}
+	}
+	return false
+}
+
+// streamTTFTDetectable reports whether the bytes read so far are in one of the
+// stream shapes ttftScanState can find a first generated token in: OpenAI chat
+// completions ("choices"), Anthropic Messages ("content_block_delta" or the
+// event "type"), and the Responses API (also "type"). A provider whose raw SSE
+// uses another shape -- Gemini/Vertex's candidates[] is the one in this router
+// today -- would never match, so a first-token budget must not be applied to
+// it: every healthy response would look like a timeout.
+func streamTTFTDetectable(b []byte) bool {
+	return bytes.Contains(b, []byte(`"choices"`)) ||
+		bytes.Contains(b, []byte(`"content_block_delta"`)) ||
+		bytes.Contains(b, []byte(`"type"`))
 }
 
 func (p *Proxy) streamToClient(
@@ -2173,7 +2323,7 @@ func (p *Proxy) handlePassthroughResponsesStreaming(
 		providerStreamError   = &proxyStreamErrorCapture{}
 	)
 	providerReader := io.Reader(resp.Body)
-	if loopGate := p.newLoopGateObserver(respCtx(resp), logCtx, modelID, resp.StatusCode, loopgate.FormatResponses); loopGate != nil {
+	if loopGate := p.newLoopGateObserver(logCtx.Context(), logCtx, modelID, resp.StatusCode, loopgate.FormatResponses); loopGate != nil {
 		defer loopGate.finish()
 		providerReader = loopGate.wrap(resp.Body)
 	}
@@ -2283,8 +2433,8 @@ func (p *Proxy) handlePassthroughResponsesStreaming(
 	if err := p.streamToClient(respCtx(resp), w, clientReader, credName, metricModelID(modelID, logCtx), endpointFromLogContext(logCtx), resp.StatusCode, onChunk, nil, logCtx); err != nil {
 		p.logStreamHandlerError(respCtx(resp), "streamToClient error in handlePassthroughResponsesStreaming", err,
 			"credential", credName, "model", modelID, "chunks_received", chunkCount)
-		if p.drainUpstreamOnAbort {
-			drainCtx, cancel := context.WithTimeout(context.Background(), StreamDrainTimeout)
+		if p.effectiveDrainUpstreamOnAbort(logCtx.Credential, modelID) {
+			drainCtx, cancel := context.WithTimeout(context.Background(), p.effectiveDrainTimeout(logCtx.Credential, modelID))
 			defer cancel()
 			p.drainUpstream(drainCtx, clientReader, onChunk, credName)
 		}

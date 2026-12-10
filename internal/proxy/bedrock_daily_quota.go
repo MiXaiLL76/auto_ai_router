@@ -184,8 +184,15 @@ func (t *bedrockDailyQuotaTracker) reset(credential, model string) {
 	t.mu.Unlock()
 }
 
+// recordProviderResponse records the provider's answer to one attempt: the
+// ban signal, the health worker's report and the router's own long-ban
+// bookkeeping for the Bedrock daily token quota.
+//
+// attempt is the number of the attempt the answer came on (see
+// reportHealth): the 429's kind is put on that attempt by that number.
 func (p *Proxy) recordProviderResponse(
 	ctx context.Context,
+	attempt int,
 	credential *config.CredentialConfig,
 	model string,
 	providerModel string,
@@ -201,13 +208,17 @@ func (p *Proxy) recordProviderResponse(
 	if len(body) > 0 && headers != nil {
 		classificationBody = decodeResponseBodyPrefix(body, headers.Get("Content-Encoding"), bedrockDailyQuotaBodyScanLimit)
 	}
+	// Read Retry-After once: the daily-quota branch and the ordinary tail both
+	// report the same header, and duplicating the parse was how the two copies
+	// started to drift.
+	retryAfterHeader := ""
+	if headers != nil {
+		retryAfterHeader = headers.Get("Retry-After")
+	}
+	retryAfterSeconds := httputil.RetryAfterSeconds(retryAfterHeader)
 	if isBedrockDailyTokenQuotaError(credential.Type, statusCode, classificationBody) {
-		retryAfter := ""
-		if headers != nil {
-			retryAfter = headers.Get("Retry-After")
-		}
 		providerKey := bedrockDailyQuotaProviderModelKey(model, providerModel)
-		decision := p.bedrockDailyQuota.nextBan(credential.Name, providerKey, utils.NowUTC(), retryAfter)
+		decision := p.bedrockDailyQuota.nextBan(credential.Name, providerKey, utils.NowUTC(), retryAfterHeader)
 		bannedModels := p.bedrockDailyQuotaBanModels(credential.Name, model, providerKey)
 		for _, bannedModel := range bannedModels {
 			p.balancer.BanUntil(
@@ -230,18 +241,39 @@ func (p *Proxy) recordProviderResponse(
 			"deadline_source", decision.Source,
 			"retry_attempt", decision.Attempt,
 			"ban_until", decision.BanUntil)
+
+		// Report the outcome even though this function's job (the router's own
+		// long ban) is already done. Returning before reportHealth is why the
+		// health worker never saw a Bedrock daily quota through THIS path: it
+		// is the one 429 whose ban duration the worker most needs (a
+		// 30-second retry clears nothing here), and the only event that can
+		// carry the daily_quota kind with the tracker's own decision. The
+		// local ban stays unconditional for now -- it is the only long ban in
+		// place until the worker applies kinds itself, and dropping it early
+		// would turn this into a 30-second loop.
+		//
+		// The gate above only matches a body that also says
+		// "ThrottlingException"; the bare {"message":"Too many tokens per
+		// day..."} production shape does NOT enter this branch. It is still
+		// reported, and still tagged daily_quota, by the general
+		// reportHealth at the bottom of this function -- see
+		// TestRecordProviderResponseReportsBedrockBareDailyQuota. What the
+		// bare shape does not get is the tracker's long local ban; that gap
+		// is pre-existing and separate from the worker contract.
+		//
+		// Publishing here is what lets the worker learn the kind, but it also
+		// puts the pair in the worker's ban window; see the banreader guard in
+		// reconcile, which must not lift this longer local ban when the
+		// worker's short one expires.
+		p.reportHealth(ctx, attempt, credential, model, statusCode, retryAfterSeconds, classificationBody)
 		return true
 	}
 
 	if credential.Type == config.ProviderTypeBedrock && statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices {
 		p.bedrockDailyQuota.reset(credential.Name, bedrockDailyQuotaProviderModelKey(model, providerModel))
 	}
-	p.recordBanSignal(credential, model, statusCode)
-	retryAfter := 0
-	if headers != nil {
-		retryAfter = httputil.RetryAfterSeconds(headers.Get("Retry-After"))
-	}
-	p.reportHealth(string(credential.Type), credential.Name, model, statusCode, retryAfter)
+	p.recordBanSignal(credential, model, statusCode, classificationBody)
+	p.reportHealth(ctx, attempt, credential, model, statusCode, retryAfterSeconds, classificationBody)
 	return false
 }
 

@@ -49,6 +49,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/scope"
 	"github.com/mixaill76/auto_ai_router/internal/security"
 	"github.com/mixaill76/auto_ai_router/internal/toolhttp"
+	"github.com/mixaill76/auto_ai_router/internal/upstreamerror"
 	"github.com/mixaill76/auto_ai_router/internal/utils"
 	"github.com/valkey-io/valkey-go"
 	"go.opentelemetry.io/otel/attribute"
@@ -60,12 +61,13 @@ import (
 // Can be overridden via Config.ResponseBodyMultiplier.
 const DefaultResponseBodyMultiplier = 10
 
-// timeoutAttemptBanDuration is how long a credential is banned (for the model
-// that just missed ResponseHeaderTimeout on a real streaming attempt) after
-// one attempt never got a response at all. Short on purpose: this steers the
-// *next* few requests away from a credential that's currently dead/
-// unreachable, not a punishment on the scale of a real provider error
-// (429/5xx) — see fail2ban's own thresholds for those.
+// timeoutAttemptBanDuration is the default for how long a credential is banned
+// (for the model that just missed ResponseHeaderTimeout on a real streaming
+// attempt) after one attempt never got a response at all. Short on purpose:
+// this steers the *next* few requests away from a credential that's currently
+// dead/unreachable, not a punishment on the scale of a real provider error
+// (429/5xx) — see fail2ban's own thresholds for those. A model or credential
+// can override it with attempt_timeout_ban (a negative value disables the ban).
 //
 // Also used as the retryAfterSeconds hint sent to the health worker via
 // reportHealth — when ban decisions are external (banDecisionsExternal),
@@ -75,6 +77,14 @@ const DefaultResponseBodyMultiplier = 10
 // status code (currently reported as 408) with max_attempts small enough to
 // act on a single occurrence, or the ban effectively never happens anywhere.
 const timeoutAttemptBanDuration = 30 * time.Second
+
+// maxStreamingClients bounds the per-distinct-ResponseHeaderTimeout client
+// cache. Each entry is a full connection pool, and per-model fractional
+// overrides make it easy to create many distinct values; past this many the
+// oldest entry is evicted (its idle connections closed) instead of growing the
+// cache for the life of the process. 64 is far above a realistic number of
+// hand-tuned timeouts per deployment.
+const maxStreamingClients = 64
 
 // attemptTimeoutReason is the marker the router puts in an outcome event's
 // "error" field when the failure was an attempt timeout -- an upstream that
@@ -171,6 +181,7 @@ func (p *Proxy) applyCredentialCompatibilityRouting(
 		requestWithPath(r, prepared.proxyPath),
 		modelID,
 		cred.Name,
+		cred,
 		http.StatusBadRequest,
 		RetryReasonServerErr,
 		prepared.proxyBody,
@@ -454,16 +465,30 @@ type RequestLogContext struct {
 	// request's usage after the streaming log has written its figures, so the
 	// loop's steps are billed (the log reads the last chunk's usage, which
 	// carries only the last step's).
-	DeepSeekToolUsage  *converter.TokenUsage
-	PublicModelID      string      // Client-facing model before alias resolution
-	CanonicalModelID   string      // Organization canonical public model after scoped admission
-	ModelID            string      // Model alias name (what client requested)
-	PublicAliasID      string      // Client-requested name when it was a public model alias (LiteLLM model_group_alias); ModelID then holds its target
-	RealModelID        string      // Real model name sent to provider (for price lookup; equals ModelID if no alias)
-	Status             string      // "success" or "failure"
-	HTTPStatus         int         // HTTP response status code
-	ErrorMsg           string      // Error message (added to metadata on failure)
-	ErrorBodyRaw       string      // Untruncated upstream provider error body, captured BEFORE any client-facing masking (maskedUpstreamErrorBody/clientResponseBodyForCredential) is applied. Only ever set on failure paths. Feeds kafkalog.RawBodyEvent.ResponseBody, not SpendEvent.
+	DeepSeekToolUsage *converter.TokenUsage
+	PublicModelID     string // Client-facing model before alias resolution
+	CanonicalModelID  string // Organization canonical public model after scoped admission
+	ModelID           string // Model alias name (what client requested)
+	PublicAliasID     string // Client-requested name when it was a public model alias (LiteLLM model_group_alias); ModelID then holds its target
+	publicAliasTarget string // Intermediate public alias target for model margins
+	RealModelID       string // Real model name sent to provider (for price lookup; equals ModelID if no alias)
+	Status            string // "success" or "failure"
+	HTTPStatus        int    // HTTP response status code
+	ErrorMsg          string // Error message (added to metadata on failure)
+	ErrorBodyRaw      string // Upstream provider error body, captured BEFORE any client-facing masking (maskedUpstreamErrorBody/clientResponseBodyForCredential) is applied, and bounded to maxErrorBodyRawBytes for the log. Only ever set on failure paths. Feeds kafkalog.RawBodyEvent.ResponseBody, not SpendEvent. The CLASSIFIER must not read this: the bound can cut a large event mid-string and leave JSON that no longer parses (see StreamErrorPayload).
+	// StreamErrorPayload is the provider's terminal stream-error event exactly
+	// as it arrived, UNBOUNDED -- the copy the classifier reads.
+	//
+	// ErrorBodyRaw truncates at maxErrorBodyRawBytes, and that truncation cut
+	// a provider's error event mid-string: the event echoed a tool schema back
+	// (17 KB and up) and the surviving JSON no longer parsed, so the status fell
+	// to the bare 502 catch-all even though the provider's own code said
+	// rate_limit_exceeded. Keeping the untruncated copy for classification
+	// leaves the bound a log concern and stops it from deciding a status.
+	//
+	// Never published: it lives only between the capture and the classification
+	// in the same attempt.
+	StreamErrorPayload string      // The untruncated terminal stream-error event; see above
 	ClientResponseBody string      // What the client actually received for this failure, AFTER masking (identical to ErrorBodyRaw when nothing was masked, e.g. mid-stream errors detected after the response already committed -- see markProxyProviderStreamError's clientSaw param). Feeds kafkalog.RawBodyEvent.ClientResponseBody.
 	ErrorOrigin        ErrorOrigin // Which code path produced this failure (see ErrorOrigin's doc comment) -- a fixed, filterable tag distinct from ErrorMsg's free text. Empty when the cause is already self-evident from HTTPStatus/ErrorBodyRaw alone. Feeds kafkalog SpendEvent.ErrorOrigin/RawBodyEvent.ErrorOrigin and LiteLLM_SpendLogs.metadata.error_information.error_origin.
 	RequestBodyRaw     string      // Untruncated client request body, captured only when kafka.raw_bodies.store_raw_body is enabled (see readRequestBodyAndSelectModel). Feeds kafkalog.RawBodyEvent.RequestBody. Empty whenever the toggle is off, so it never holds prompt content by default.
@@ -544,7 +569,22 @@ type RequestLogContext struct {
 	ReasoningSource       string
 	ThinkingMode          string
 	RequestEndpoint       string
-	Logged                bool   // True if already logged (prevents duplicate logging)
+	// Logged is a ROUTING flag its callers consult: several paths check
+	// "!logCtx.Logged" to decide whether to attempt a log, and several set it
+	// around their call (some before, some after). It is not a guarantee --
+	// nothing in logSpendToLiteLLMDB reads it.
+	Logged bool
+	// spendRowWritten is the INVARIANT: the write-once guard inside
+	// logSpendToLiteLLMDB itself, set only once the request is known to be
+	// loggable. Per-request deduplication is this flag's job, not Logged's --
+	// the two are related only in that a caller that saw Logged set usually
+	// does not call at all.
+	spendRowWritten bool
+	// spendErrorClass is the failure class resolved once by
+	// logSpendToLiteLLMDB and shared with the OTel span, so the telemetry
+	// attribute and the spend row describe the failure identically.
+	spendErrorClass       string
+	spendErrorClassSet    bool
 	IsResponsesAPI        bool   // True if this is a Responses API request (converted to Chat Completions)
 	IsSystemOne           bool   // True for a /v1/systemone request (native System One API, see systemone.go)
 	RequestCompleted      bool   // True only after the response was fully and successfully delivered
@@ -603,6 +643,7 @@ type RequestLogContext struct {
 	// on the same price row instead of independently re-querying the price
 	// registry, which could observe two different registry generations if a
 	// reload lands between the two calls.
+	billingPrices        *models.BillingPrices
 	billingPriceResolved bool
 	billingPriceModelID  string
 	billingPrice         *models.ModelPrice
@@ -668,6 +709,9 @@ type Config struct {
 	MaxIdleConnsPerHost          int
 	IdleConnTimeout              time.Duration
 	ResponseHeaderTimeout        time.Duration // Per-attempt budget for connect+response-headers only; only applied when an attempt is sent upstream with "stream": true (default: 4s)
+	FirstTokenTimeout            time.Duration // Per-attempt budget for the first generated token on a streaming response (default: 0, off)
+	CommitDeadline               time.Duration // Wall-clock budget from request arrival to the first generated token, summed across every retry attempt (default: 0, off)
+	AttemptReserve               time.Duration // Minimum commit budget that must remain before another retry attempt starts (default: 0, no reserve)
 	HTTP2IdlePingTimeout         time.Duration // See httputil.HTTPClientConfig.HTTP2IdlePingTimeout (default: 15s)
 	HTTP2PingTimeout             time.Duration // See httputil.HTTPClientConfig.HTTP2PingTimeout (default: 10s)
 	MaxConnectionLifetime        time.Duration // See httputil.HTTPClientConfig.MaxConnectionLifetime (default: 0, connections are kept while reused)
@@ -744,13 +788,34 @@ type Config struct {
 	ServerWriteTimeout time.Duration               // http.Server WriteTimeout; restored after vision describe calls
 }
 
+// accountEventReporter is the part of *accountevents.Publisher the proxy
+// uses: one method, so a test can observe exactly what the health worker is
+// told without a broker, and nothing else in the proxy can reach into the
+// publisher. *accountevents.Publisher satisfies it.
+type accountEventReporter interface {
+	Report(credential, provider, model string, statusCode int, retryAfterSeconds int, reason string, providerStatusCode int, throttleKind string)
+}
+
+// accountEventReporterFrom returns a nil interface when the publisher is
+// disabled. Assigning a nil *accountevents.Publisher straight into the
+// interface field would produce a NON-nil interface holding a nil pointer,
+// which makes reportHealth's `p.events == nil` fast path dead: every error
+// would then run the body classification even though the feature is off.
+func accountEventReporterFrom(publisher *accountevents.Publisher) accountEventReporter {
+	if publisher == nil {
+		return nil
+	}
+	return publisher
+}
+
 type Proxy struct {
 	balancer *balancer.RoundRobin
 	client   *http.Client
 	// streamingClients holds one *http.Client per distinct positive
 	// ResponseHeaderTimeout actually in effect (the server-level default
-	// and/or individual credentials' own overrides -- see
-	// config.CredentialConfig.ResponseHeaderTimeout), keyed by that
+	// and/or individual credentials'/models' own overrides -- see
+	// config.CredentialConfig.ResponseHeaderTimeout and
+	// config.ModelRPMConfig.ResponseHeaderTimeout), keyed by that
 	// time.Duration. Built lazily by attemptClient: credentials can arrive
 	// after New() (DB-sourced, balancer.UpdateDBCredentials), so there is no
 	// fixed set to pre-build from at startup. Shared across every credential
@@ -761,14 +826,14 @@ type Proxy struct {
 	// value actually configured" is exactly what caused the 2026-11-06
 	// gpt-6-luna incident.
 	//
-	// The map's size is bounded today only by how many distinct values an
-	// operator actually writes into static config -- DB-sourced credentials
-	// (balancer.UpdateDBCredentials) never carry their own
-	// ResponseHeaderTimeout, so they always resolve to the one server-level
-	// default. If that ever changes, a distinct value per DB-sourced
-	// credential would need capping or deduplicating before it reaches here,
-	// since each one still buys a full connection pool (MaxIdleConns).
-	streamingClients sync.Map
+	// A plain map behind a mutex, not a sync.Map: the key is a
+	// time.Duration, so a sync.Map would box it into an interface on every
+	// lookup. The map is capped at maxStreamingClients and evicts the oldest
+	// entry (closing its idle connections) past that, so per-model
+	// fractional overrides cannot grow it for the life of the process.
+	streamingClientsMu   sync.Mutex
+	streamingClients     map[time.Duration]*http.Client
+	streamingClientOrder []time.Duration // insertion order for eviction
 	// streamingClientBaseCfg is httpClientCfg's settings minus
 	// ResponseHeaderTimeout -- the template attemptClient clones and sets
 	// ResponseHeaderTimeout on when it needs to build a new entry in
@@ -778,7 +843,19 @@ type Proxy struct {
 	// server-level default): a credential without its own override falls
 	// back to this. <= 0 means off, same convention as the per-credential
 	// field.
-	globalResponseHeaderTimeout  time.Duration
+	globalResponseHeaderTimeout time.Duration
+	// globalFirstTokenTimeout mirrors Config.FirstTokenTimeout (the server-level
+	// default): a credential without its own override falls back to this. <= 0
+	// means off, same convention as the per-credential field.
+	globalFirstTokenTimeout time.Duration
+	// globalCommitDeadline mirrors Config.CommitDeadline (the server-level
+	// default): the wall-clock budget from request arrival to the first
+	// generated token, summed across every retry attempt. <= 0 means off.
+	globalCommitDeadline time.Duration
+	// globalAttemptReserve mirrors Config.AttemptReserve (the server-level
+	// default): the minimum commit budget that must remain before another retry
+	// attempt is started. Only meaningful with a positive commit deadline.
+	globalAttemptReserve         time.Duration
 	logger                       *slog.Logger
 	maxBodySizeMB                int
 	maxResponseBodySize          int64 // Pre-computed max response body size in bytes
@@ -799,7 +876,7 @@ type Proxy struct {
 	rawBodyStoreOnlyErrors       bool                           // Mirrors KafkaRawBodiesConfig.StoreOnlyErrors
 	rawBodyRedactSensitiveFields bool                           // Mirrors KafkaRawBodiesConfig.RedactSensitiveFields
 	healthChecker                HealthChecker                  // Cached DB health status (optional)
-	events                       *accountevents.Publisher       // Account outcome events publisher (kafka; nil when disabled)
+	events                       accountEventReporter           // Account outcome events publisher (kafka; nil when disabled)
 	banDecisionsExternal         bool                           // external ban source wired (see recordBanSignal)
 	priceRegistry                *models.ModelPriceRegistry     // Model pricing information (optional)
 	organizationPolicies         *models.OrganizationPolicyRegistry
@@ -835,6 +912,7 @@ type Proxy struct {
 	stickyAutoCacheCtrl              bool                // Auto-inject Anthropic cache_control when session is active
 	stickyPromptHash                 bool                // Bind cache_control requests without a session marker by prompt prefix hash
 	drainUpstreamOnAbort             bool                // Keep reading upstream after client disconnect to get real usage chunk
+	drainTimeout                     time.Duration       // How long a drain may keep reading upstream after a client disconnect; resolved per model/credential, StreamDrainTimeout when unset
 	forceStreamForTTFT               bool                // Force stream:true upstream for non-streaming chat requests and reassemble the response back to non-stream JSON (TTFT on every request)
 	tiktokenEnabled                  bool                // Local tiktoken-based prompt/completion token fallback estimation
 	strictAllTeamModelsACL           bool
@@ -954,7 +1032,7 @@ func New(cfg *Config) *Proxy {
 		routerResponsesEnabled:           cfg.RouterResponseLog != nil && cfg.RouterResponseLog.IsEnabled(),
 		routerResponsesRedact:            cfg.RouterResponseRedact,
 		healthChecker:                    cfg.HealthChecker,
-		events:                           cfg.Events,
+		events:                           accountEventReporterFrom(cfg.Events),
 		banDecisionsExternal:             cfg.BanDecisionsExternal,
 		priceRegistry:                    cfg.PriceRegistry,
 		organizationPolicies:             cfg.OrganizationPolicies,
@@ -992,7 +1070,11 @@ func New(cfg *Config) *Proxy {
 		responseCompat:                   responseCompat,
 		client:                           client,
 		streamingClientBaseCfg:           streamingClientBaseCfg,
+		streamingClients:                 make(map[time.Duration]*http.Client),
 		globalResponseHeaderTimeout:      cfg.ResponseHeaderTimeout,
+		globalFirstTokenTimeout:          cfg.FirstTokenTimeout,
+		globalCommitDeadline:             cfg.CommitDeadline,
+		globalAttemptReserve:             cfg.AttemptReserve,
 		version:                          cfg.Version,
 		commit:                           cfg.Commit,
 		serviceName:                      cfg.ServiceName,
@@ -1056,55 +1138,328 @@ func New(cfg *Config) *Proxy {
 	return p
 }
 
-// effectiveResponseHeaderTimeout resolves the ResponseHeaderTimeout budget
-// that applies to cred: its own override (config.CredentialConfig.
-// ResponseHeaderTimeout), if that is anything other than zero, otherwise the
-// server-level default (server.response_header_timeout). The two zero-ish
-// inputs are never conflated: a cred left unset (0) always inherits the
-// server default, including a positive one, while a cred explicitly set
-// negative always disables the budget for itself, including when the server
-// default is positive. See attemptClient for the one place this distinction
-// stops mattering.
-func (p *Proxy) effectiveResponseHeaderTimeout(cred *config.CredentialConfig) time.Duration {
-	if cred != nil && cred.ResponseHeaderTimeout != 0 {
-		return cred.ResponseHeaderTimeout
+// resolveDurationOverride implements the shared three-level chain for the
+// layered duration overrides: the model's value wins when it is not zero, then
+// the credential's, then the default. Zero always means "inherit the next
+// level"; a negative value is a real override (opt-out) and is returned as-is,
+// so callers must treat <= 0 on the result as "feature off".
+func resolveDurationOverride(modelValue, credentialValue, fallback time.Duration) time.Duration {
+	if modelValue != 0 {
+		return modelValue
 	}
-	return p.globalResponseHeaderTimeout
+	if credentialValue != 0 {
+		return credentialValue
+	}
+	return fallback
 }
 
-// attemptClient returns the *http.Client to send cred's attempt on, and
-// whether the attempt-timeout ban applies to it. useFastHeaderClient must
+// effectiveResponseHeaderTimeout resolves the ResponseHeaderTimeout budget
+// that applies to a model served by cred. The chain is model -> credential ->
+// server default; see resolveDurationOverride for the zero/negative rules.
+func (p *Proxy) effectiveResponseHeaderTimeout(cred *config.CredentialConfig, modelID string) time.Duration {
+	var credentialValue time.Duration
+	credentialName := ""
+	if cred != nil {
+		credentialName = cred.Name
+		credentialValue = cred.ResponseHeaderTimeout
+	}
+	var modelValue time.Duration
+	if p.modelManager != nil && modelID != "" {
+		modelValue = p.modelManager.GetResponseHeaderTimeout(modelID, credentialName)
+	}
+	return resolveDurationOverride(modelValue, credentialValue, p.globalResponseHeaderTimeout)
+}
+
+// effectiveFirstTokenTimeout resolves the first-token budget that applies to a
+// streaming attempt of a model served by cred. The chain is model -> credential
+// -> server default; see resolveDurationOverride for the zero/negative rules.
+// A result <= 0 means the feature is off for this attempt.
+func (p *Proxy) effectiveFirstTokenTimeout(cred *config.CredentialConfig, modelID string) time.Duration {
+	var credentialValue time.Duration
+	credentialName := ""
+	if cred != nil {
+		credentialName = cred.Name
+		credentialValue = cred.FirstTokenTimeout
+	}
+	var modelValue time.Duration
+	if p.modelManager != nil && modelID != "" {
+		modelValue = p.modelManager.GetFirstTokenTimeout(modelID, credentialName)
+	}
+	return resolveDurationOverride(modelValue, credentialValue, p.globalFirstTokenTimeout)
+}
+
+// effectiveDrainUpstreamOnAbort resolves whether this attempt should keep
+// reading the upstream response after the client disconnects. The chain is
+// model -> credential -> server default, the same shape as the timeout
+// overrides above; each level carries a Set flag because a bool has no "unset".
+// The server default covers every credential, which is why the narrower levels
+// exist: holding every aborted upstream open is only right for a provider that
+// keeps generating (and billing) after its client leaves.
+func (p *Proxy) effectiveDrainUpstreamOnAbort(cred *config.CredentialConfig, modelID string) bool {
+	credentialName := ""
+	var credentialValue bool
+	credentialSet := false
+	if cred != nil {
+		credentialName = cred.Name
+		credentialValue = cred.DrainUpstreamOnAbort
+		credentialSet = cred.DrainUpstreamOnAbortSet
+	}
+	if p.modelManager != nil && modelID != "" {
+		if modelValue, ok := p.modelManager.GetDrainUpstreamOnAbort(modelID, credentialName); ok {
+			return modelValue
+		}
+	}
+	if credentialSet {
+		return credentialValue
+	}
+	return p.drainUpstreamOnAbort
+}
+
+// effectiveDrainTimeout resolves how long a drain may keep reading the upstream
+// after the client disconnects, for a model served by cred. The chain is
+// model -> credential -> server default, the same shape as the other overrides;
+// a non-positive result at every level falls back to StreamDrainTimeout.
+//
+// The budget has to outlast the provider's generation tail, not the client's
+// patience: a client that aborts at 300s while the model needs 430s to finish
+// leaves 130s of generation to wait out, and the 60s default would give up
+// long before the usage chunk lands.
+func (p *Proxy) effectiveDrainTimeout(cred *config.CredentialConfig, modelID string) time.Duration {
+	var credentialValue time.Duration
+	credentialName := ""
+	if cred != nil {
+		credentialName = cred.Name
+		credentialValue = cred.DrainTimeout
+	}
+	var modelValue time.Duration
+	if p.modelManager != nil && modelID != "" {
+		modelValue = p.modelManager.GetDrainTimeout(modelID, credentialName)
+	}
+	if resolved := resolveDurationOverride(modelValue, credentialValue, p.drainTimeout); resolved > 0 {
+		return resolved
+	}
+	return StreamDrainTimeout
+}
+
+// effectiveCommitDeadline resolves the commit_deadline budget that applies to
+// a request for a model served by cred: the wall-clock budget from request
+// arrival to the first generated token, summed across every retry attempt. The
+// chain is model -> credential -> server default; see resolveDurationOverride
+// for the zero/negative rules. A result <= 0 means the feature is off. Unlike
+// effectiveFirstTokenTimeout this budget is NOT reset per attempt -- it is the
+// outer bound the retry loop must fit every attempt inside.
+func (p *Proxy) effectiveCommitDeadline(cred *config.CredentialConfig, modelID string) time.Duration {
+	var credentialValue time.Duration
+	credentialName := ""
+	if cred != nil {
+		credentialName = cred.Name
+		credentialValue = cred.CommitDeadline
+	}
+	var modelValue time.Duration
+	if p.modelManager != nil && modelID != "" {
+		modelValue = p.modelManager.GetCommitDeadline(modelID, credentialName)
+	}
+	return resolveDurationOverride(modelValue, credentialValue, p.globalCommitDeadline)
+}
+
+// effectiveAttemptReserve resolves the attempt_reserve that applies to a
+// request for a model served by cred: the minimum commit budget that must
+// remain before another retry attempt is started. The chain is model ->
+// credential -> server default; see resolveDurationOverride for the
+// zero/negative rules. A result <= 0 reserves nothing. Only meaningful with a
+// positive effectiveCommitDeadline.
+func (p *Proxy) effectiveAttemptReserve(cred *config.CredentialConfig, modelID string) time.Duration {
+	var credentialValue time.Duration
+	credentialName := ""
+	if cred != nil {
+		credentialName = cred.Name
+		credentialValue = cred.AttemptReserve
+	}
+	var modelValue time.Duration
+	if p.modelManager != nil && modelID != "" {
+		modelValue = p.modelManager.GetAttemptReserve(modelID, credentialName)
+	}
+	return resolveDurationOverride(modelValue, credentialValue, p.globalAttemptReserve)
+}
+
+// commitDeadlineInstant returns the absolute moment a request that started at
+// start must reach its commit point (first generated token for a stream, the
+// complete buffered response otherwise) under the model's commit_deadline.
+// ok is false when no commit_deadline is configured for this model/credential.
+func (p *Proxy) commitDeadlineInstant(start time.Time, cred *config.CredentialConfig, modelID string) (deadline time.Time, ok bool) {
+	budget := p.effectiveCommitDeadline(cred, modelID)
+	if budget <= 0 {
+		return time.Time{}, false
+	}
+	return start.Add(budget), true
+}
+
+// commitStopAt is the single rule every retry cascade uses to decide whether
+// the commit_deadline leaves room to start another attempt. It takes the
+// already-resolved remaining budget and attempt_reserve so the callers that
+// also log those values resolve them only once (see bug about repeated
+// re-resolution on the hot retry path).
+//
+// While another attempt could still follow (lastAttempt=false) the cascade
+// must keep attempt_reserve of budget back for it, so it stops when
+// remaining <= reserve. On the last allowed attempt there is no future attempt
+// whose budget must be protected -- attemptPeekBudget likewise skips the
+// reserve then -- so it only stops when the budget is genuinely gone
+// (remaining <= 0). A reserve <= 0 reserves nothing (an inherited opt-out).
+func commitStopAt(remaining, reserve time.Duration, lastAttempt bool) bool {
+	if lastAttempt {
+		return remaining <= 0
+	}
+	return remaining <= reserve
+}
+
+// commitCascadeExhausted reports whether the commit_deadline leaves no room to
+// start another attempt. It resolves the current credential's budget and
+// reserve and applies commitStopAt, so the proxy-like dispatch loop, the
+// simulated non-stream retry loop and the post-peek reclassification all use
+// the exact same exhaustion definition as the main retry loop (previously those
+// paths only checked remaining <= 0 and silently ignored attempt_reserve).
+// active is false when no commit_deadline is configured for this model/cred.
+func (p *Proxy) commitCascadeExhausted(start time.Time, cred *config.CredentialConfig, modelID string, lastAttempt bool) (exhausted, active bool) {
+	remaining, active := p.commitBudgetRemaining(start, cred, modelID)
+	if !active {
+		return false, false
+	}
+	var reserve time.Duration
+	if !lastAttempt {
+		reserve = p.effectiveAttemptReserve(cred, modelID)
+	}
+	return commitStopAt(remaining, reserve, lastAttempt), true
+}
+
+// commitBudgetRemaining reports how much of the model's commit_deadline budget
+// is left, measured from the moment the client's request arrived (start), not
+// from the current attempt's send -- the whole point of commit_deadline is to
+// bound the sum over every retry attempt, so pre-send time on earlier attempts
+// must count against it. active is false when no commit_deadline is configured
+// for this model/credential (the feature is off). A negative remaining means
+// the budget is already exhausted.
+func (p *Proxy) commitBudgetRemaining(start time.Time, cred *config.CredentialConfig, modelID string) (remaining time.Duration, active bool) {
+	deadline := p.effectiveCommitDeadline(cred, modelID)
+	if deadline <= 0 {
+		return 0, false
+	}
+	return deadline - time.Since(start), true
+}
+
+// attemptPeekBudget computes the first-token peek budget for one streaming
+// attempt under the model's commit_deadline. It never lets the attempt run past
+// the commit deadline: with T the commit budget, e the time already spent and r
+// the attempt_reserve, the attempt is capped at T-e-r while another attempt
+// could still follow (so a miss leaves r for it), or T-e on the last attempt.
+// A configured first_token_timeout still applies when it is smaller. ok is
+// false only when the budget is genuinely exhausted (T-e <= 0), in which case
+// the caller must stop rather than send another attempt.
+//
+// The reserve is a *lower bound on what must remain to start another attempt*,
+// never a reason to abort an attempt that can still run: subtracting it is
+// clamped so it can never drive the budget to zero or negative (a reserve >=
+// the commit budget, possible when the two are configured at different levels,
+// used to abort a healthy first attempt solely from reserve arithmetic). A
+// negative reserve (an explicit opt-out inherited from a higher level) reserves
+// nothing.
+//
+// When no commit_deadline is configured the caller's per-attempt
+// first_token_timeout is returned unchanged.
+func (p *Proxy) attemptPeekBudget(start time.Time, cred *config.CredentialConfig, modelID string, firstTokenBudget time.Duration, lastAttempt bool) (budget time.Duration, ok bool) {
+	remaining, active := p.commitBudgetRemaining(start, cred, modelID)
+	if !active {
+		return firstTokenBudget, true
+	}
+	if remaining <= 0 {
+		return 0, false
+	}
+	peekCap := remaining
+	if !lastAttempt {
+		if reserve := p.effectiveAttemptReserve(cred, modelID); reserve > 0 && reserve < remaining {
+			peekCap = remaining - reserve
+		}
+	}
+	if firstTokenBudget > 0 && firstTokenBudget < peekCap {
+		return firstTokenBudget, true
+	}
+	return peekCap, true
+}
+
+// effectiveAttemptTimeoutBan resolves how long the credential is banned for a
+// model after an attempt-timeout miss (see timeoutAttemptBanDuration). The chain
+// is model -> credential -> built-in 30s default; see resolveDurationOverride
+// for the zero/negative rules. A negative result disables the ban (the attempt
+// is still retried on the next credential).
+func (p *Proxy) effectiveAttemptTimeoutBan(cred *config.CredentialConfig, modelID string) time.Duration {
+	var credentialValue time.Duration
+	credentialName := ""
+	if cred != nil {
+		credentialName = cred.Name
+		credentialValue = cred.AttemptTimeoutBan
+	}
+	var modelValue time.Duration
+	if p.modelManager != nil && modelID != "" {
+		modelValue = p.modelManager.GetAttemptTimeoutBan(modelID, credentialName)
+	}
+	return resolveDurationOverride(modelValue, credentialValue, timeoutAttemptBanDuration)
+}
+
+// attemptClient returns the *http.Client to send cred's attempt of modelID on,
+// and whether the attempt-timeout ban applies to it. useFastHeaderClient must
 // already reflect that this specific attempt is sent upstream with
-// "stream": true (see its own doc comment at the call site) -- a credential
-// whose own override or the server default is positive still gets the plain
-// client when that is not the case (image generation, embeddings,
+// "stream": true (see its own doc comment at the call site) -- a model or
+// credential whose override (or the server default) is positive still gets
+// the plain client when that is not the case (image generation, embeddings,
 // non-streaming Responses API: see the client field's doc comment for why).
-func (p *Proxy) attemptClient(cred *config.CredentialConfig, useFastHeaderClient bool) (client *http.Client, timeoutEnabled bool) {
+func (p *Proxy) attemptClient(cred *config.CredentialConfig, modelID string, useFastHeaderClient bool) (client *http.Client, timeoutEnabled bool) {
 	if !useFastHeaderClient {
 		return p.client, false
 	}
-	timeout := p.effectiveResponseHeaderTimeout(cred)
+	timeout := p.effectiveResponseHeaderTimeout(cred, modelID)
 	if timeout <= 0 {
-		// <= 0 collapses two different sources back into one outcome: cred
-		// never had a budget to begin with (its own override and the server
-		// default both zero), or cred explicitly opted out of a positive
-		// server default (a negative override). effectiveResponseHeaderTimeout
-		// tells those apart; past this point there is nothing left to tell
-		// apart -- neither case has a budget to enforce or a ban to apply.
+		// <= 0 collapses two different sources back into one outcome: the
+		// model/credential never had a budget to begin with (every level is
+		// zero), or an explicitly negative level opted out of a positive one
+		// above it. effectiveResponseHeaderTimeout tells those apart; past
+		// this point there is nothing left to tell apart -- neither case has a
+		// budget to enforce or a ban to apply.
 		return p.client, false
 	}
-	if v, ok := p.streamingClients.Load(timeout); ok {
-		return v.(*http.Client), true
+	p.streamingClientsMu.Lock()
+	if v, ok := p.streamingClients[timeout]; ok {
+		p.streamingClientsMu.Unlock()
+		return v, true
 	}
+	p.streamingClientsMu.Unlock()
+
 	cfg := p.streamingClientBaseCfg
 	cfg.ResponseHeaderTimeout = timeout
 	built := httputil.NewHTTPClient(&cfg)
-	// LoadOrStore, not Store: two goroutines racing to build the same new
-	// timeout's client both succeed, but only one's result survives -- the
-	// loser's client is simply unused and garbage-collected, never a leak
-	// (no background goroutines, no open connections yet).
-	actual, _ := p.streamingClients.LoadOrStore(timeout, built)
-	return actual.(*http.Client), true
+
+	p.streamingClientsMu.Lock()
+	defer p.streamingClientsMu.Unlock()
+	// A concurrent caller may have built the same timeout first: keep its
+	// client so all callers share one pool, and drop ours (it has no
+	// connections yet).
+	if v, ok := p.streamingClients[timeout]; ok {
+		built.CloseIdleConnections()
+		return v, true
+	}
+	if p.streamingClients == nil {
+		p.streamingClients = make(map[time.Duration]*http.Client)
+	}
+	for len(p.streamingClients) >= maxStreamingClients && len(p.streamingClientOrder) > 0 {
+		oldest := p.streamingClientOrder[0]
+		p.streamingClientOrder = p.streamingClientOrder[1:]
+		if evicted, ok := p.streamingClients[oldest]; ok {
+			delete(p.streamingClients, oldest)
+			evicted.CloseIdleConnections()
+		}
+	}
+	p.streamingClients[timeout] = built
+	p.streamingClientOrder = append(p.streamingClientOrder, timeout)
+	return built, true
 }
 
 // Start launches background workers owned by Proxy.
@@ -1238,8 +1593,7 @@ type ProxyResponse struct {
 }
 
 // cancelOnCloseBody wraps an upstream response body so the context that
-// governs its lifetime is only canceled once the caller is actually done
-// reading — i.e. on Close(), not on the return from executeProxyRequest.
+// governs its lifetime is canceled when the caller closes the body.
 type cancelOnCloseBody struct {
 	io.ReadCloser
 	cancel context.CancelFunc
@@ -1252,30 +1606,30 @@ func (b *cancelOnCloseBody) Close() error {
 }
 
 // upstreamRequestContext returns the context to use for the outbound provider
-// call, derived from the incoming request r.
+// call, derived from the incoming request's context.
 //
-// When drainUpstreamOnAbort is false (the default), it returns r.Context()
+// When drainUpstreamOnAbort is false (the default), it returns the client context
 // unchanged: a client disconnect cancels the upstream call immediately, same
 // as always — no extra spend, no phantom token counting.
 //
-// When drainUpstreamOnAbort is true, the returned context keeps r.Context()'s
+// When drainUpstreamOnAbort is true, the returned context keeps the client's
 // values (so OTEL span/trace propagation still works) but detaches
 // cancellation: a client disconnect no longer tears down the upstream
 // connection outright, giving streamToClient's abort path a real chance to
 // drain the response, capture actual usage, and return the TCP connection to
 // the pool. The detached call is still bounded — it gets canceled
-// StreamDrainTimeout after the client goes away, and always via the returned
-// cancel func once the request finishes normally.
-func (p *Proxy) upstreamRequestContext(r *http.Request) (context.Context, context.CancelFunc) {
-	if !p.drainUpstreamOnAbort {
-		return r.Context(), func() {}
+// after the configured drain timeout once the client goes away, and by the
+// returned cancel func once the upstream attempt finishes normally.
+func (p *Proxy) upstreamRequestContext(clientCtx context.Context, cred *config.CredentialConfig, modelID string) (context.Context, context.CancelFunc) {
+	if !p.effectiveDrainUpstreamOnAbort(cred, modelID) {
+		return clientCtx, func() {}
 	}
 
-	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
+	ctx, cancel := context.WithCancel(context.WithoutCancel(clientCtx))
 	go func() {
 		select {
-		case <-r.Context().Done():
-			timer := time.NewTimer(StreamDrainTimeout)
+		case <-clientCtx.Done():
+			timer := time.NewTimer(p.effectiveDrainTimeout(cred, modelID))
 			defer timer.Stop()
 			select {
 			case <-timer.C:
@@ -1338,7 +1692,7 @@ func (p *Proxy) executeProxyRequest(
 	// non-streaming body read), but a streaming caller drains — and closes —
 	// the body well after this function returns, so canceling here would tear
 	// down the connection before a single chunk is read.
-	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r)
+	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r.Context(), cred, modelID)
 	cancelOwned := true
 	defer func() {
 		if cancelOwned {
@@ -1391,9 +1745,7 @@ func (p *Proxy) executeProxyRequest(
 		// Transport failure on one credential — the caller retries with another
 		// credential or fallback, so this is WARN; the final outcome (success or
 		// exhausted attempts) is logged at the appropriate level by the caller.
-		statusCode := http.StatusBadGateway
 		if isTimeoutError(err) {
-			statusCode = http.StatusRequestTimeout
 			p.logger.WarnContext(r.Context(), "Proxy request timeout",
 				"credential", cred.Name,
 				"model", modelID,
@@ -1408,24 +1760,28 @@ func (p *Proxy) executeProxyRequest(
 				"url", security.RedactURLForLog(targetURL),
 			)
 		}
-		// Proxy/AIR credentials are dynamic relays — don't record them in fail2ban.
-		// Their 429/5xx reflect downstream capacity, not a permanent credential failure.
-		if !cred.IsProxyLike() {
-			p.recordBanSignal(cred, modelID, statusCode)
-			p.reportHealth(string(cred.Type), cred.Name, modelID, statusCode, 0)
-		}
+		// Proxy/AIR credentials are dynamic relays -- their 429/5xx reflect
+		// downstream capacity, not a permanent credential failure, so they are
+		// deliberately not recorded in fail2ban or reported to the health
+		// worker. This function only runs for a proxy-like credential: the
+		// dispatcher enters the proxy branch on cred.IsProxyLike(), and the
+		// fallback balancer selects with allowOnlyProxy=true. The old
+		// `if !cred.IsProxyLike()` guard here was therefore unreachable, and a
+		// 429 on this path was never classified (it could not be, without
+		// buffering the body).
+		//
 		// Per-attempt failure — tracked separately from the client-facing
 		// RequestsTotal/RequestDuration metrics, which the caller records exactly
 		// once per client request at the final outcome (see ProxyRequest/TryFallbackProxy).
 		p.metrics.RecordCredentialAttemptError(cred.Name)
 		return nil, err
 	}
-	// Proxy/AIR credentials are dynamic relays — don't record them in fail2ban.
-	if !cred.IsProxyLike() {
-		p.recordBanSignal(cred, modelID, resp.StatusCode)
-		p.reportHealth(string(cred.Type), cred.Name, modelID, resp.StatusCode,
-			httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")))
-	}
+	// Proxy/AIR credentials are dynamic relays -- their status is not recorded
+	// in fail2ban or reported to the health worker (see the transport-error
+	// branch above). The old guard here tested !IsProxyLike() inside a function
+	// only reached for proxy-like credentials, so it never ran; and the body
+	// is handed to the caller for streaming, so classifying it here would have
+	// meant buffering the stream.
 	if resp.StatusCode != http.StatusOK {
 		p.metrics.RecordCredentialAttemptError(cred.Name)
 	}
@@ -1663,6 +2019,11 @@ type credentialSendOutcome struct {
 	loopGateForced   *loopGateForcedStream
 	fanOutInputFault bool
 	fannedOut        bool
+	// attempt is the number of the attempt this outcome belongs to: the one
+	// Begin gave it when it was sent. The outcome is reported for that
+	// attempt, and the 429's kind is put on it by that number (see
+	// reportHealth), so the outcome and the attempt cannot drift apart.
+	attempt int
 }
 
 // sendToCredential builds and sends the actual upstream request for cred --
@@ -1951,8 +2312,11 @@ func (p *Proxy) sendToCredential(
 				"credential", cred.Name, "provider", string(cred.Type),
 				"model", modelID, "error", tokenErr)
 			// Token error is retryable (different credential may have valid token)
-			p.recordBanSignal(cred, modelID, http.StatusInternalServerError)
-			p.reportHealth(string(cred.Type), cred.Name, modelID, http.StatusInternalServerError, 0)
+			p.recordBanSignal(cred, modelID, http.StatusInternalServerError, nil)
+			// No attempt was begun for this credential (the token is fetched
+			// before the request is built), so the outcome belongs to no
+			// attempt: 0 says so, and no kind is put on one.
+			p.reportHealth(r.Context(), 0, cred, modelID, http.StatusInternalServerError, 0, nil)
 			// Per-attempt failure only — the client-facing RequestsTotal/RequestDuration
 			// metrics are recorded exactly once at the final outcome below.
 			p.metrics.RecordCredentialAttemptError(cred.Name)
@@ -1960,8 +2324,23 @@ func (p *Proxy) sendToCredential(
 		}
 	}
 
-	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r)
-	defer cancelUpstream()
+	upstreamCtx, cancelUpstream := p.upstreamRequestContext(r.Context(), cred, modelID)
+	cancelOwned := true
+	defer func() {
+		if cancelOwned {
+			cancelUpstream()
+		}
+	}()
+	// Record only the tier, from the final outgoing body, on this attempt's span.
+	// Do not retain prompts or replace the ingress-only RequestBodyRaw snapshot.
+	if p.modelManager != nil && p.modelManager.GetServiceTier(modelID, cred.Name) != "" {
+		var outgoing struct {
+			ServiceTier string `json:"service_tier"`
+		}
+		if json.Unmarshal(requestBody, &outgoing) == nil {
+			upstreamCtx = httputil.WithServiceTier(upstreamCtx, outgoing.ServiceTier)
+		}
+	}
 	proxyReq, reqErr := http.NewRequestWithContext(httputil.WithProxyURL(upstreamCtx, cred.ProxyURL), r.Method, targetURL, bytes.NewReader(requestBody)) //nolint:gosec // G704: targetURL's host comes from the matched credential's base URL, not the incoming request
 	if reqErr != nil {
 		// Fatal: request creation error
@@ -2060,24 +2439,43 @@ func (p *Proxy) sendToCredential(
 	fannedOut := false
 	attemptedCreds[cred.Name] = true
 	p.stampFirstUpstreamSend(logCtx)
-	httputil.AttemptsFrom(proxyReq.Context()).Begin(cred.Name)
+	// The attempt's number is what its outcome is reported for: the
+	// transport writes the round trip to that number, and the 429's kind
+	// lands on it by the same number (see reportHealth).
+	attemptNumber := httputil.AttemptsFrom(proxyReq.Context()).Begin(cred.Name)
 	// useFastHeaderClient: true only when this attempt's body actually carries
 	// "stream": true to the provider — the client asked for it, or
-	// force_stream_for_ttft injected it (forcedChatNonStream/forcedNativeNonStream).
+	// force_stream_for_ttft injected it (forcedChatNonStream/forcedNativeNonStream/
+	// forcedPassthroughNonStream), or the loop gate's force_stream did.
 	// A provider that sees stream:true sends response headers almost
 	// immediately regardless of how long the generation itself takes, which is
 	// what makes a short ResponseHeaderTimeout safe here. Image/embeddings
 	// endpoints never emit early headers regardless of what we send upstream
 	// (there's no streaming API for them here), so they're excluded even if
 	// something upstream of this call mistakenly set the streaming flags.
-	useFastHeaderClient := (streaming || prepared.forcedChatNonStream || prepared.forcedNativeNonStream) &&
+	useFastHeaderClient := (streaming || prepared.forcedChatNonStream || prepared.forcedNativeNonStream ||
+		prepared.forcedPassthroughNonStream || loopGateForced != nil) &&
 		!logCtx.IsImageGeneration && !isImageEdit && !isEmbeddings
 	// sendClient/responseHeaderTimeoutEnabled: per-credential, not a single
 	// fleet-wide choice -- see attemptClient and config.CredentialConfig.
 	// ResponseHeaderTimeout's own doc comments for why (a 20-30x spread in
 	// normal time-to-first-token between credentials is common here, so one
 	// value is never safe for all of them at once).
-	sendClient, responseHeaderTimeoutEnabled := p.attemptClient(cred, useFastHeaderClient)
+	sendClient, responseHeaderTimeoutEnabled := p.attemptClient(cred, modelID, useFastHeaderClient)
+	// A buffered (non-streaming) client sees nothing until its whole response
+	// has been read, so the model's commit_deadline bounds this attempt end to
+	// end: the absolute deadline is start+commit_deadline, measured from
+	// request arrival so every earlier attempt counts against it. A streaming
+	// client is bounded to its first token by attemptPeekBudget instead and
+	// must NOT be cut after commit, so it gets no context deadline here.
+	var commitCancel context.CancelFunc
+	if !streaming && !isEmbeddings && !logCtx.IsImageGeneration && !isImageEdit {
+		if deadline, ok := p.commitDeadlineInstant(start, cred, modelID); ok {
+			ctx, cancel := context.WithDeadline(proxyReq.Context(), deadline)
+			proxyReq = proxyReq.WithContext(ctx)
+			commitCancel = cancel
+		}
+	}
 	if fanOut := embeddingFanOutBodies(conv); len(fanOut) > 1 {
 		// Vertex AI embedContent takes one content per call: one call per
 		// input, each within cred's rate limits, answered as a single
@@ -2095,6 +2493,9 @@ func (p *Proxy) sendToCredential(
 		resp, doErr = sendClient.Do(proxyReq) //nolint:gosec,bodyclose // G704: same targetURL as the request built above, host isn't attacker-controlled; resp.Body is closed by sendToCredential's caller (closeBody), once returned here via credentialSendOutcome
 	}
 	if doErr != nil {
+		if commitCancel != nil {
+			commitCancel()
+		}
 		if isClientCanceledTransportError(r, doErr) {
 			// The client is already gone -- trying another credential
 			// would just fail the same way against a dead context, and
@@ -2163,24 +2564,56 @@ func (p *Proxy) sendToCredential(
 				// way, so the health worker learns about this outcome
 				// regardless (its own error_code_rules decide whether/how
 				// long to ban on it).
-				if !p.banDecisionsExternal {
-					p.balancer.BanUntil(cred.Name, modelID, statusCode,
-						time.Now().Add(timeoutAttemptBanDuration), "attempt_timeout")
+				// The duration is per model/credential: attempt_timeout_ban
+				// lets an operator ban a slow model's credential longer (or
+				// shorter) than the 30s default, and a negative value keeps it
+				// in rotation entirely. With external ban decisions the same
+				// value only travels as the retry-after hint; the health
+				// worker's rules remain authoritative.
+				banDuration := p.effectiveAttemptTimeoutBan(cred, modelID)
+				if banDuration > 0 {
+					// retry-after travels on the wire as whole seconds, so
+					// round up once and use the same rounded value for the
+					// local ban as well: the duration actually applied and
+					// the hint the health worker sees must not disagree for
+					// a fractional attempt_timeout_ban (2.5s -> 3s in both
+					// places).
+					banSeconds := int((banDuration + time.Second - 1) / time.Second)
+					if !p.banDecisionsExternal {
+						p.balancer.BanUntil(cred.Name, modelID, statusCode,
+							time.Now().Add(time.Duration(banSeconds)*time.Second), "attempt_timeout")
+					}
+					retryAfterSeconds = banSeconds
 				}
-				retryAfterSeconds = int(timeoutAttemptBanDuration.Seconds())
+				// On opt-out (banDuration <= 0) the event is still sent with
+				// the attempt_timeout marker: the health worker's rules stay
+				// authoritative and may still ban on it. retryAfterSeconds
+				// stays 0, which the event wire format encodes as an absent
+				// field (omitempty) -- "no hint supplied", not "ban 0s".
 				reason = attemptTimeoutReason
 			}
 		} else {
 			p.logger.WarnContext(r.Context(), "Upstream request failed, will retry",
 				"credential", cred.Name, "model", modelID, "error", upstreamErrorForLog(doErr, targetURL), "url", security.RedactURLForLog(targetURL))
 		}
-		p.recordBanSignal(cred, modelID, statusCode)
-		p.reportHealth(string(cred.Type), cred.Name, modelID, statusCode, retryAfterSeconds, reason)
+		p.recordBanSignal(cred, modelID, statusCode, nil)
+		p.reportHealth(r.Context(), attemptNumber, cred, modelID, statusCode, retryAfterSeconds, nil, reason)
 		// Per-attempt failure only — the client-facing RequestsTotal/RequestDuration
 		// metrics are recorded exactly once at the final outcome below.
 		p.metrics.RecordCredentialAttemptError(cred.Name)
 		return credentialSendOutcome{}, false, false, true, RetryReasonNetErr, doErr
 	}
+	if commitCancel != nil {
+		// The attempt answered inside its commit budget: cancel the deadline
+		// once the body is closed, so an early finish does not leave the timer
+		// armed for the rest of the window.
+		resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: commitCancel}
+	}
+
+	// The caller reads the body after this function returns. Keep the upstream
+	// context alive until that body is closed.
+	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancelUpstream}
+	cancelOwned = false
 
 	return credentialSendOutcome{
 		resp:             resp,
@@ -2192,6 +2625,7 @@ func (p *Proxy) sendToCredential(
 		loopGateForced:   loopGateForced,
 		fanOutInputFault: fanOutInputFault,
 		fannedOut:        fannedOut,
+		attempt:          attemptNumber,
 	}, false, false, false, "", nil
 }
 
@@ -2437,6 +2871,25 @@ dispatch:
 
 		for attempt := retryStart; attempt <= p.maxProviderRetries; attempt++ {
 			if attempt > retryStart {
+				// The commit_deadline bounds the whole cascade, including this
+				// proxy-like leg: once what is left cannot fit another attempt
+				// (respecting attempt_reserve, exactly like the main loop), stop
+				// rather than start a doomed one. A proxy-like attempt cannot be
+				// capped mid-flight (it may itself stream), so the only safe
+				// enforcement here is to decline to start another.
+				lastAttempt := attempt >= p.maxProviderRetries
+				if exhausted, active := p.commitCascadeExhausted(start, cred, modelID, lastAttempt); active && exhausted {
+					shouldRetry = false
+					budget := p.effectiveCommitDeadline(cred, modelID)
+					lastProxyErr = fmt.Errorf("commit_deadline %s exhausted before another proxy attempt: %w",
+						budget, context.DeadlineExceeded)
+					p.metrics.RecordLatencyDeadlineMiss(cred.Name, modelID, "commit")
+					p.logger.WarnContext(r.Context(), "Commit deadline exhausted before another proxy attempt, stopping cascade",
+						"credential", cred.Name, "model", modelID,
+						"commit_deadline", budget,
+						"attempt", attempt+1, "request_id", logCtx.RequestID)
+					break
+				}
 				nextCred, nextReq, ok, _, prepFault := p.nextCrossTypeRetryCredential(r, prepared, logCtx, cred, triedCreds, attemptedCreds, attempt, true)
 				if prepFault != nil {
 					// The request itself is at fault: no other credential can
@@ -2527,7 +2980,7 @@ dispatch:
 			p.logger.InfoContext(r.Context(), "All retry credentials exhausted, attempting fallback proxy",
 				"credential", cred.Name, "model", modelID,
 				"last_status", fallbackStatus, "reason", retryReason)
-			success, fallbackReason := p.TryFallbackProxy(w, r, modelID, cred.Name, fallbackStatus, retryReason, proxyBody, start, logCtx)
+			success, fallbackReason := p.TryFallbackProxy(w, r, modelID, cred.Name, cred, fallbackStatus, retryReason, proxyBody, start, logCtx)
 			if success {
 				return
 			}
@@ -2661,7 +3114,8 @@ dispatch:
 					body = nil
 				}
 				masked := maskedUpstreamErrorBody(proxyResp.StatusCode, logCtx.RequestID, body)
-				p.logUpstreamError(r.Context(), "Proxy request completed with error status (streaming)", proxyResp.StatusCode, cred, modelID, body,
+				p.logUpstreamErrorWithRetryAfter(r.Context(), "Proxy request completed with error status (streaming)", proxyResp.StatusCode, cred, modelID, body,
+					httputil.RetryAfterSeconds(proxyResp.Headers.Get("Retry-After")),
 					"url", security.RedactURLForLog(cred.BaseURL),
 					"request_id", logCtx.RequestID)
 				w.Header().Set("Content-Type", "application/json")
@@ -2871,7 +3325,8 @@ dispatch:
 				// Final error returned to the client — single unified ERROR record.
 				// For streaming responses the body was forwarded to the client and is
 				// not available here (response_body is omitted).
-				p.logUpstreamError(r.Context(), "Proxy request completed with error status", proxyResp.StatusCode, cred, modelID, proxyResp.Body,
+				p.logUpstreamErrorWithRetryAfter(r.Context(), "Proxy request completed with error status", proxyResp.StatusCode, cred, modelID, proxyResp.Body,
+					httputil.RetryAfterSeconds(proxyResp.Headers.Get("Retry-After")),
 					"url", cred.BaseURL,
 					"streaming", proxyResp.IsStreaming,
 					"actual_credential", logCtx.ActualCredentialName,
@@ -2915,6 +3370,12 @@ dispatch:
 
 	// Track embeddings requests (once, before retry loop)
 	isEmbeddings := strings.Contains(r.URL.Path, "/embeddings")
+	// commitDeadlineApplies: the commit_deadline bounds the client-visible time
+	// to the commit point -- the first generated token for a stream, or the
+	// complete buffered response for a plain stream:false request. It does not
+	// apply to embeddings or image requests, whose latency is not a chat TTFT
+	// and whose generation can legitimately take far longer.
+	commitDeadlineApplies := !isEmbeddings && !logCtx.IsImageGeneration && !isImageEdit
 
 	var (
 		resp            *http.Response
@@ -2927,6 +3388,11 @@ dispatch:
 		shouldRetry     bool
 		retryReason     RetryReason
 		transportErr    error
+		// commitDeadlineExceeded records that the model's commit_deadline ran
+		// out before any credential produced a first token. The miss is
+		// reported as the timeout it is (408), never as a fabricated empty
+		// success.
+		commitDeadlineExceeded bool
 		// rateLimitExhausted: the credential cascade ran out because every
 		// candidate was rate-limited (RPM/TPM saturated), not because there
 		// was no candidate. It only matters when no response was obtained at
@@ -2942,7 +3408,7 @@ dispatch:
 		// normally once the window rolls over -- so the client gets a 429
 		// with a Retry-After instead of a 502 that blames the provider for
 		// being broken.
-		providerRateLimited bool
+		providerRateLimitedCred *config.CredentialConfig
 		// providerRequestRejected: an attempt got a 4xx from the provider
 		// that describes the REQUEST rather than the credential -- a bad
 		// prompt, a content-policy refusal, an unknown model. It matters for
@@ -2959,12 +3425,17 @@ dispatch:
 		// is masked for the client like any other provider error.
 		providerRequestRejected     int
 		providerRequestRejectedBody []byte
+		providerRequestRejectedCred *config.CredentialConfig
 		// Replies of a fanned-out embeddings request kept across attempts, so
 		// a retry only re-sends the inputs that did not get one.
 		embedFanOutReplies embedContentFanOutReplies
 		// fannedOut: this attempt sent an embeddings fan-out, which consumes
 		// the tokens of its replies on the credentials that served them.
 		fannedOut bool
+		// attemptNumber is the number of the attempt the loop is on: the
+		// attempt the response came on. Every report of that attempt is made
+		// for it, and the 429's kind is put on it by this number.
+		attemptNumber int
 	)
 	// A failure that ends the request anywhere below still bills the replies
 	// a fan-out kept (the final error response bills them itself before it
@@ -2977,6 +3448,41 @@ dispatch:
 
 	for attempt := retryStart; attempt <= p.maxProviderRetries; attempt++ {
 		if attempt > retryStart {
+			// The commit_deadline bounds the whole cascade, not one attempt:
+			// once what is left of it can no longer fit another attempt (less
+			// than attempt_reserve), stop retrying and report the miss rather
+			// than spending the last of the budget on a doomed attempt. On the
+			// last allowed attempt there is no future attempt to protect, so
+			// the reserve is not held back and a still-positive budget is used
+			// (matching attemptPeekBudget's lastAttempt handling) -- the router
+			// must not give up on a request it is itself willing to let run.
+			if commitDeadlineApplies {
+				if budget := p.effectiveCommitDeadline(cred, modelID); budget > 0 {
+					remaining := budget - time.Since(start)
+					lastAttempt := attempt >= p.maxProviderRetries
+					reserve := time.Duration(0)
+					if !lastAttempt {
+						reserve = p.effectiveAttemptReserve(cred, modelID)
+					}
+					if commitStopAt(remaining, reserve, lastAttempt) {
+						commitDeadlineExceeded = true
+						shouldRetry = false
+						if closeBody != nil {
+							closeBody()
+							closeBody = nil
+						}
+						transportErr = fmt.Errorf("commit_deadline %s exceeded before another attempt: %w",
+							budget, context.DeadlineExceeded)
+						p.metrics.RecordLatencyDeadlineMiss(cred.Name, modelID, "commit")
+						p.logger.WarnContext(r.Context(), "Commit deadline exhausted before another attempt, stopping cascade",
+							"credential", cred.Name, "model", modelID,
+							"commit_deadline", budget,
+							"remaining", remaining, "attempt_reserve", reserve,
+							"attempt", attempt+1, "request_id", logCtx.RequestID)
+						break
+					}
+				}
+			}
 			// Check for next credential BEFORE resetting resp/responseBody.
 			// If no credential is available, break while preserving the last HTTP response
 			// (e.g. a 429 from the provider) so the caller returns it instead of 502.
@@ -3066,6 +3572,9 @@ dispatch:
 		fanOutInputFault := sendOutcome.fanOutInputFault
 		fannedOut = sendOutcome.fannedOut
 		loopGateForced := sendOutcome.loopGateForced
+		// The attempt this outcome belongs to. Every report below is about
+		// this attempt, and the 429's kind is put on it by this number.
+		attemptNumber = sendOutcome.attempt
 		if loopGateForced != nil {
 			resp = p.collectLoopGateStream(r.Context(), logCtx, resp, loopGateForced)
 		}
@@ -3118,10 +3627,143 @@ dispatch:
 		// instead of relaying it.
 		if isStreamingResp && cred.Type != config.ProviderTypeBedrock &&
 			resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
-			currentCloseBody := closeBody // capture for timer closure
-			peekTimer := time.AfterFunc(p.requestTimeout, func() { currentCloseBody() })
-			payload := peekStreamStartError(resp)
-			peekTimer.Stop()
+			// A first-token budget is enforced before anything is forwarded:
+			// the peek below holds the stream until the first generated token
+			// (or the budget) instead of committing at the first SSE frame.
+			// That keeps a transparent retry possible for a provider that sends
+			// headers quickly and then stalls -- the case response_header_timeout
+			// cannot see. With no budget configured this is the previous
+			// first-frame-only peek.
+			firstTokenBudget := p.effectiveFirstTokenTimeout(cred, modelID)
+			// The budget starts only after the response headers, while
+			// request_timeout is the attempt's outer bound; a model/credential
+			// combination (or a request_timeout lowered below the model's
+			// value) must not let the peek outlive it.
+			if p.requestTimeout > 0 && firstTokenBudget > p.requestTimeout {
+				firstTokenBudget = p.requestTimeout
+			}
+			// Cap this attempt at what is left of the model's commit_deadline,
+			// which is measured from request arrival (start) and therefore
+			// counts pre-send time and every earlier attempt. budgetOK=false
+			// means the budget is already exhausted: do not wait on this
+			// attempt at all, stop the cascade and degrade.
+			peekBudget, budgetOK := firstTokenBudget, true
+			if commitDeadlineApplies {
+				peekBudget, budgetOK = p.attemptPeekBudget(start, cred, modelID, firstTokenBudget, attempt >= p.maxProviderRetries)
+			}
+			if !budgetOK {
+				closeBody()
+				closeBody = nil
+				resp = nil
+				isStreamingResp = false
+				commitDeadlineExceeded = true
+				shouldRetry = false
+				budget := p.effectiveCommitDeadline(cred, modelID)
+				transportErr = fmt.Errorf("commit_deadline %s exhausted before the first token: %w",
+					budget, context.DeadlineExceeded)
+				p.metrics.RecordLatencyDeadlineMiss(cred.Name, modelID, "commit")
+				p.logger.WarnContext(r.Context(), "Commit deadline exhausted before the first token, stopping cascade",
+					"credential", cred.Name, "model", modelID,
+					"commit_deadline", budget,
+					"attempt", attempt+1, "request_id", logCtx.RequestID)
+				break
+			}
+			var payload string
+			firstTokenTimedOut := false
+			if peekBudget > 0 {
+				// The timer closes the body through the same once-guarded
+				// closer the rest of this attempt uses, so a budget miss does
+				// not close it a second time here.
+				currentCloseBody := closeBody
+				var firstTokenCapHit bool
+				payload, firstTokenTimedOut, firstTokenCapHit = peekStreamFirstToken(resp, peekBudget, currentCloseBody)
+				if firstTokenCapHit {
+					p.logger.WarnContext(r.Context(), "First-token peek reached its buffer cap, forwarding without the rest of the budget",
+						"credential", cred.Name, "model", modelID,
+						"first_token_timeout", peekBudget,
+						"buffer_limit", streamFirstTokenBufferLimit,
+						"attempt", attempt+1, "request_id", logCtx.RequestID)
+				}
+			} else {
+				currentCloseBody := closeBody // capture for timer closure
+				peekDeadline := startStreamReadDeadline(closerFunc(currentCloseBody), p.requestTimeout)
+				payload = peekStreamStartError(resp)
+				peekDeadline.disarm()
+			}
+			if firstTokenTimedOut {
+				// No generated token arrived within the budget. Nothing reached
+				// the client (the peek holds the stream), so this is normally
+				// retried on the next credential and banned for this model
+				// exactly like a response_header_timeout miss. resp is cleared
+				// so a cascade that runs out reports the transport-timeout
+				// outcome instead of trying to read the closed body.
+				closeBody()
+				closeBody = nil
+				resp = nil
+				isStreamingResp = false
+				transportErr = fmt.Errorf("upstream first token exceeded first_token_timeout %s: %w", firstTokenBudget, context.DeadlineExceeded)
+				shouldRetry = true
+				retryReason = RetryReasonNetErr
+				// Resolve the commit budget once; it used to be re-derived in
+				// the reclassification below and again in the log line.
+				commitBudget := p.effectiveCommitDeadline(cred, modelID)
+				// commitMiss: the peek was cut short by the router's own
+				// end-to-end commit_deadline, not by this credential being
+				// unusually slow. It applies the same reserve- and last-attempt-
+				// aware rule as the pre-attempt gate, so the same budget state
+				// is classified identically on both paths (the pre-gate used
+				// remaining <= reserve while this path used remaining <= 0).
+				commitMiss := false
+				if commitDeadlineApplies && commitBudget > 0 {
+					remaining := commitBudget - time.Since(start)
+					lastAttempt := attempt >= p.maxProviderRetries
+					reserve := time.Duration(0)
+					if !lastAttempt {
+						reserve = p.effectiveAttemptReserve(cred, modelID)
+					}
+					if commitStopAt(remaining, reserve, lastAttempt) {
+						commitDeadlineExceeded = true
+						commitMiss = true
+						// On the last attempt there is no next iteration whose
+						// pre-attempt check would record the miss, so record
+						// it here; otherwise that check counts it exactly once.
+						if lastAttempt {
+							p.metrics.RecordLatencyDeadlineMiss(cred.Name, modelID, "commit")
+						}
+					}
+				}
+				// A commit-deadline miss is the router's shared budget running
+				// out on this credential's turn -- possibly after earlier,
+				// unrelated credentials already consumed it -- not evidence
+				// that THIS credential is slow. Banning or health-penalizing it
+				// would degrade a healthy credential for a cross-credential
+				// budget problem, so those signals are recorded only for a
+				// genuine per-credential first-token timeout.
+				if !commitMiss {
+					timeoutStatus := http.StatusRequestTimeout
+					p.metrics.RecordCredentialAttemptError(cred.Name)
+					retryAfterSeconds := 0
+					if banDuration := p.effectiveAttemptTimeoutBan(cred, modelID); banDuration > 0 {
+						banSeconds := int((banDuration + time.Second - 1) / time.Second)
+						if !p.banDecisionsExternal {
+							p.balancer.BanUntil(cred.Name, modelID, timeoutStatus,
+								time.Now().Add(time.Duration(banSeconds)*time.Second), attemptTimeoutReason)
+						}
+						retryAfterSeconds = banSeconds
+					}
+					p.recordBanSignal(cred, modelID, timeoutStatus, nil)
+					p.reportHealth(r.Context(), attemptNumber, cred, modelID, timeoutStatus, retryAfterSeconds, nil, attemptTimeoutReason)
+				}
+				p.logger.WarnContext(r.Context(), "Upstream first token exceeded budget, will retry",
+					"credential", cred.Name, "model", modelID,
+					"first_token_timeout", firstTokenBudget,
+					"peek_budget", peekBudget,
+					"commit_deadline", commitBudget,
+					"commit_miss", commitMiss,
+					"attempt", attempt+1, "max_attempts", p.maxProviderRetries+1,
+					"request_id", logCtx.RequestID)
+				continue
+			}
 			if payload != "" {
 				status := statusCodeFromProviderStreamError(payload)
 				if retry, reason := ShouldRetryWithFallback(status, []byte(payload)); retry {
@@ -3133,7 +3775,7 @@ dispatch:
 					responseBody = []byte(payload)
 					// Status was 200, so the per-attempt error check above didn't count it.
 					p.metrics.RecordCredentialAttemptError(cred.Name)
-					p.recordProviderResponse(r.Context(), cred, modelID, realModelID, status, resp.Header, responseBody)
+					p.recordProviderResponse(r.Context(), attemptNumber, cred, modelID, realModelID, status, resp.Header, responseBody)
 					shouldRetry, retryReason = true, reason
 					retryLogArgs := []any{
 						"error_code", status, "credential", cred.Name,
@@ -3156,7 +3798,7 @@ dispatch:
 			if continuation != nil {
 				resp.Body = continuation.stream(resp.Body)
 			}
-			p.recordProviderResponse(r.Context(), cred, modelID, realModelID, resp.StatusCode, resp.Header, nil)
+			p.recordProviderResponse(r.Context(), attemptNumber, cred, modelID, realModelID, resp.StatusCode, resp.Header, nil)
 			// Cannot retry streaming responses
 			logCtx.TargetURL = targetURL
 			break
@@ -3164,15 +3806,16 @@ dispatch:
 
 		// Read response body (non-streaming)
 		currentCloseBody := closeBody // capture for timer closure
-		bodyReadTimer := time.AfterFunc(p.requestTimeout, func() { currentCloseBody() })
+		bodyReadDeadline := startStreamReadDeadline(closerFunc(currentCloseBody), p.requestTimeout)
 		var readErr error
 		responseBody, readErr = p.readLimitedResponseBody(resp.Body)
-		bodyReadTimer.Stop()
+		bodyReadDeadline.disarm()
+		// Release the upstream body before the buffered response replaces it.
+		closeBody()
 		if readErr != nil {
-			closeBody()
-			p.recordBanSignal(cred, modelID, resp.StatusCode)
-			p.reportHealth(string(cred.Type), cred.Name, modelID, resp.StatusCode,
-				httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")))
+			p.recordBanSignal(cred, modelID, resp.StatusCode, nil)
+			p.reportHealth(r.Context(), attemptNumber, cred, modelID, resp.StatusCode,
+				httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")), nil)
 			// This attempt genuinely failed (got a response, then lost the body).
 			// Only record here if the earlier `resp.StatusCode != http.StatusOK`
 			// check didn't already count it — status 200 with a failed body read
@@ -3207,7 +3850,7 @@ dispatch:
 		// request could not be served even if a later attempt fails on the
 		// transport and leaves no response to relay (see providerRateLimited).
 		if resp.StatusCode == http.StatusTooManyRequests {
-			providerRateLimited = true
+			providerRateLimitedCred = cred
 		}
 		// The same for a status that describes the REQUEST (a bad prompt, a
 		// content-policy refusal, a model that does not exist): it stays the
@@ -3225,9 +3868,10 @@ dispatch:
 		if isRequestScopedStatus(resp.StatusCode) {
 			providerRequestRejected = resp.StatusCode
 			providerRequestRejectedBody = responseBody
+			providerRequestRejectedCred = cred
 		}
 
-		p.recordProviderResponse(r.Context(), cred, modelID, realModelID, resp.StatusCode, resp.Header, responseBody)
+		p.recordProviderResponse(r.Context(), attemptNumber, cred, modelID, realModelID, resp.StatusCode, resp.Header, responseBody)
 		if loopGateForced == nil && !streaming && resp.StatusCode == http.StatusOK {
 			p.observeLoopGateBody(r.Context(), logCtx, modelID, responseBody)
 		}
@@ -3261,8 +3905,12 @@ dispatch:
 		p.logger.WarnContext(r.Context(), "Provider returned retryable error, will retry", retryLogArgs...)
 	}
 
-	// After retry loop: try proxy fallback as last resort
-	if shouldRetry && !isStreamingResp {
+	// After retry loop: try proxy fallback as last resort -- unless the
+	// model's commit_deadline already ran out, in which case a further
+	// upstream call (with no budget left to bound it) would only push the
+	// answer further past the deadline. The miss is reported as a timeout
+	// below instead.
+	if shouldRetry && !isStreamingResp && !commitDeadlineExceeded {
 		fallbackStatus := 0
 		if resp == nil && priorRetryResp != nil {
 			fallbackStatus = priorRetryResp.StatusCode
@@ -3282,7 +3930,7 @@ dispatch:
 			"credential", cred.Name, "model", modelID,
 			"last_status", fallbackStatus, "reason", retryReason)
 		fallbackReq := requestWithPath(r, prepared.proxyPath)
-		success, fallbackReason := p.TryFallbackProxy(w, fallbackReq, modelID, cred.Name, fallbackStatus, retryReason, proxyBody, start, logCtx)
+		success, fallbackReason := p.TryFallbackProxy(w, fallbackReq, modelID, cred.Name, cred, fallbackStatus, retryReason, proxyBody, start, logCtx)
 		if success {
 			if closeBody != nil {
 				closeBody()
@@ -3316,7 +3964,13 @@ dispatch:
 			logCtx.ErrorMsg = extractErrorMessage(priorRetryResp.Body)
 			logCtx.ErrorBodyRaw = extractErrorBodyRaw(priorRetryResp.Body)
 			logCtx.TargetURL = cred.BaseURL
-			p.logUpstreamError(r.Context(), "Earlier retry response returned after a later transport error", priorRetryResp.StatusCode, cred, modelID, priorRetryResp.Body,
+			// Retry-After from the same restored response: when it was first
+			// received, recordProviderResponse already reported this 429 to the
+			// worker and the attempt's history with this header's value, so the
+			// ERROR line must read the same header -- otherwise one request's log
+			// says "unknown" while its event and attempt say "daily_quota".
+			p.logUpstreamErrorWithRetryAfter(r.Context(), "Earlier retry response returned after a later transport error", priorRetryResp.StatusCode, cred, modelID, priorRetryResp.Body,
+				httputil.RetryAfterSeconds(priorRetryResp.Headers.Get("Retry-After")),
 				"url", cred.BaseURL, "request_id", logCtx.RequestID)
 			p.metrics.RecordRequest(cred.Name, r.URL.Path, modelID, priorRetryResp.StatusCode, time.Since(start))
 			return
@@ -3342,7 +3996,7 @@ dispatch:
 		// window rolls over. Answering 502 here would blame the provider for
 		// being broken and leave the client without the Retry-After it needs
 		// to back off instead of hammering the pool.
-		providerRateLimit := providerRateLimited
+		providerRateLimit := providerRateLimitedCred != nil
 		switch {
 		case clientCanceled:
 			// The client left before any credential attempt produced a
@@ -3359,6 +4013,7 @@ dispatch:
 			errorMsg = "Credential rate limits ran out before every embeddings input was sent"
 			errorOrigin = ErrorOriginFanOutRateLimited
 		case providerRateLimit:
+			applyCredentialResponseHeaders(w, providerRateLimitedCred)
 			statusCode = http.StatusTooManyRequests
 			statusMessage = "Rate limit exceeded"
 			errorMsg = "All provider attempts were rate limited"
@@ -3448,7 +4103,8 @@ dispatch:
 				// classification does, so a content-policy refusal arrives as
 				// the content-policy message and not as a bare "Bad Request".
 				clientBody, _, _ := clientResponseBodyForCredential(
-					statusCode, providerRequestRejectedBody, cred, modelID, logCtx.RequestID)
+					statusCode, providerRequestRejectedBody, providerRequestRejectedCred, modelID, logCtx.RequestID)
+				applyCredentialResponseHeaders(w, providerRequestRejectedCred)
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(clientBody)))
 				w.WriteHeader(statusCode)
@@ -3458,11 +4114,6 @@ dispatch:
 			WriteErrorBadGateway(w, statusMessage)
 		}
 		return
-	}
-
-	// Ensure response body is closed at function exit
-	if closeBody != nil {
-		defer closeBody()
 	}
 
 	if isStreamingResp {
@@ -3490,36 +4141,29 @@ dispatch:
 		}()
 	}
 
-	// === Process final response ===
-	var finalResponseBody []byte
-	outgoingAudioUsageContract := audioUsageContractUnknown
-
 	if isStreamingResp {
 		// force_stream_for_ttft: the client asked for a non-streaming response,
 		// but applyForceStream sent "stream": true upstream. Consume the SSE,
 		// measure TTFT from the first content delta and reassemble the response
 		// into the non-stream JSON the client expects.
-		if p.forceStreamForTTFT && !streaming && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && p.simulatedNonStreamSupported(prepared) {
-			p.handleSimulatedNonStream(w, r, resp, prepared, cred, modelID, realModelID, logCtx, saveResponseFn, targetURL, body,
-				streaming, isEmbeddings, isImageEdit, start, triedCreds, attemptedCreds)
+		chatResponse := p.forceStreamForTTFT && !streaming && !prepared.nativeResponses && !prepared.passthroughResponses
+		if (chatResponse || prepared.forcedNativeNonStream || prepared.forcedPassthroughNonStream) && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+			// The simulated handler owns the initial response and any retries.
+			p.handleSimulatedNonStream(w, r, resp, prepared, cred, provResponses, modelID, realModelID, logCtx, saveResponseFn, targetURL, body,
+				streaming, isEmbeddings, isImageEdit, start, triedCreds, attemptedCreds, attemptNumber)
 			return
 		}
-		if prepared.forcedNativeNonStream && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && provResponses != nil {
-			// Native Responses (Anthropic, Vertex) forced to stream: consume the
-			// provider SSE, fold it back into the single Responses JSON the
-			// client asked for, and record TTFT on the way.
-			p.handleSimulatedNativeNonStream(w, r, resp, prepared, cred, provResponses, modelID, realModelID, logCtx, saveResponseFn, targetURL, body,
-				streaming, isEmbeddings, isImageEdit, start, triedCreds, attemptedCreds)
-			return
-		}
-		if prepared.forcedPassthroughNonStream && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
-			// Codex/OpenAI passthrough Responses forced to stream: the upstream
-			// SSE is already Responses-shaped, so the terminal response.completed
-			// event is written back as non-stream JSON, with TTFT recorded.
-			p.handleSimulatedPassthroughNonStream(w, r, resp, prepared, cred, modelID, realModelID, logCtx, saveResponseFn, targetURL, body,
-				streaming, isEmbeddings, isImageEdit, start, triedCreds, attemptedCreds)
-			return
-		}
+	}
+
+	if closeBody != nil {
+		defer closeBody()
+	}
+
+	// === Process final response ===
+	var finalResponseBody []byte
+	outgoingAudioUsageContract := audioUsageContractUnknown
+
+	if isStreamingResp {
 		p.logger.DebugContext(r.Context(), "Response is streaming", "credential", cred.Name)
 	} else {
 		var preparedResponse bool
@@ -3601,7 +4245,8 @@ func (p *Proxy) writeDirectStreamingResponse(
 	if resp.StatusCode >= 400 {
 		// Error status on a streaming response — the body is forwarded to the
 		// client as a stream and is not available here for logging.
-		p.logUpstreamError(r.Context(), "Upstream returned error status on streaming response", resp.StatusCode, cred, modelID, nil,
+		p.logUpstreamErrorWithRetryAfter(r.Context(), "Upstream returned error status on streaming response", resp.StatusCode, cred, modelID, nil,
+			httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")),
 			"url", security.RedactURLForLog(targetURL),
 			"request_id", logCtx.RequestID)
 		body := maskedUpstreamErrorBody(resp.StatusCode, logCtx.RequestID)
@@ -4288,7 +4933,8 @@ func (p *Proxy) prepareDirectBufferedResponse(
 		logCtx.ClientResponseBody = extractErrorBodyRaw(clientBody)
 		// Final error returned to the client — single unified ERROR record
 		// with everything needed for debugging.
-		p.logUpstreamError(r.Context(), "Upstream request completed with error status", resp.StatusCode, cred, modelID, rawErrorBody,
+		p.logUpstreamErrorWithRetryAfter(r.Context(), "Upstream request completed with error status", resp.StatusCode, cred, modelID, rawErrorBody,
+			httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")),
 			"url", security.RedactURLForLog(targetURL),
 			"request_id", logCtx.RequestID)
 		p.billKeptEmbedFanOutReplies(r.Context(), logCtx, embedFanOutReplies)
@@ -4631,9 +5277,18 @@ func (p *Proxy) HandleGetResponse(w http.ResponseWriter, r *http.Request) {
 // even with a kafka publisher running, the router keeps its own bans as a
 // fail-safe — a misconfigured or temporarily unavailable Redis must never
 // leave the balancer without any ban decisions at all.
-func (p *Proxy) recordBanSignal(cred *config.CredentialConfig, modelID string, statusCode int) {
+//
+// The status is judged the same way the health worker judges it (see
+// statusForHealthWorker): a content-policy refusal the provider worded as a
+// 403 is the request's own fault, and the local fail2ban must not ban a
+// working credential for it either. The local counters are a fail-safe, not a
+// second, different policy.
+func (p *Proxy) recordBanSignal(cred *config.CredentialConfig, modelID string, statusCode int, body []byte) {
 	if p.banDecisionsExternal {
 		return
+	}
+	if mapped, ok := statusForHealthWorker(statusCode, body); ok {
+		statusCode = mapped
 	}
 	p.balancer.RecordResponse(cred.Name, modelID, statusCode)
 }
@@ -4645,16 +5300,127 @@ func (p *Proxy) recordBanSignal(cred *config.CredentialConfig, modelID string, s
 // none); the health worker reads it to tell an attempt timeout apart from
 // the other 408s, so it can ban on the first one instead of waiting for the
 // soft-failure threshold. See attemptTimeoutReason.
-func (p *Proxy) reportHealth(provider, credential, model string, statusCode int, retryAfterSeconds int, reason ...string) {
+//
+// The status the health worker receives is the one the CLIENT was answered
+// with, not the one the provider used: a provider that refuses content often
+// answers 403 (Azure answers content_filter with a 403), which is the same
+// status it uses for a revoked key -- and the health worker, reading only the
+// status, bans the credential for a refusal every credential would make
+// identically. The client was already told the truth ("The prompt was blocked
+// by the provider's content policy", a 400); the worker is told the same thing.
+//
+// The provider's body is needed to tell the two apart, so the callers that
+// have one pass it. A caller without one reports the provider's status
+// unchanged -- which is the status it would have reported before.
+//
+// ctx is the request's own context: the 429's kind also belongs to the
+// attempt that carried the 429, and the attempts live there (the spend row
+// keeps one row an attempt).
+//
+// attempt is the number of that attempt -- the number Begin gave it when it
+// was sent (0 when the outcome belongs to no attempt: a credential that
+// failed before its request was sent). The kind is put on the attempt by
+// that number, so the outcome and the attempt it is reported for cannot
+// drift apart: the caller knows which attempt it is reporting, and the
+// attempt's own status is not consulted (a provider that hides a rate limit
+// in the body of a 200 is a 429 the router read out of the body, and the
+// attempt's status stays the 200 the provider answered).
+func (p *Proxy) reportHealth(ctx context.Context, attempt int, cred *config.CredentialConfig, model string, statusCode int, retryAfterSeconds int, body []byte, reason ...string) {
+	provider, credential := "", ""
+	if cred != nil {
+		provider, credential = string(cred.Type), cred.Name
+	}
+	// The 429 subtype, read here rather than at the caller: every provider
+	// 429 that reaches the worker goes through this function, and the body is
+	// already in hand (the same decoded copy the ban signal reads). A
+	// caller-side tag would have to be repeated at eight call sites and would
+	// drift the first time one of them was added.
+	//
+	// Recorded on the metric even when the event publisher is off: the kind is
+	// what makes a 429 storm diagnosable, and a router with kafka disabled
+	// still needs it in metrics. A content-policy refusal (a 403 the worker is
+	// told to read as 400) is not counted here -- only the raw 429 is.
+	throttleKind := ""
+	if statusCode == http.StatusTooManyRequests {
+		// The Retry-After header is the second signal: a body the vocabulary
+		// does not cover (an HTML gateway page, a provider-specific JSON) still
+		// states when the provider comes back through that header, and without
+		// it such a 429 reaches the worker as "unknown" -- its ordinary
+		// 30-second policy -- even when the provider said "12 hours". A body
+		// that named a kind keeps it: the provider's own words beat a header a
+		// gateway may have set mechanically.
+		//
+		// The detail carries the same promoted kind, so the attempt's history
+		// and the event agree, and it masks the provider's own message for the
+		// credentials whose bodies may echo one back (shouldMaskUpstreamErrors):
+		// that message is published to the spend event and a durable ClickHouse
+		// column, the same sinks the log masks.
+		detail := upstreamerror.ClassifyThrottleDetailWithRetryAfter(
+			statusCode, body, int64(retryAfterSeconds), shouldMaskUpstreamErrors(cred))
+		throttleKind = detail.Kind.String()
+		monitoring.ThrottleKindTotal.WithLabelValues(throttleKind, credential, model).Inc()
+		// The same kind on the attempt the 429 came on, beside the provider's
+		// own code and message: the spend row keeps one row an attempt, and
+		// the attempt is what tells a per-minute window from a daily quota in
+		// the history -- the status alone cannot, and both look the same in
+		// air.attempts. The code and message matter for the recovered 429s:
+		// their body is never saved, so this is the only record of what the
+		// provider said.
+		httputil.AttemptsFrom(ctx).Throttle(attempt, throttleKind, detail.Code, detail.Message)
+	}
 	if p.events == nil {
 		return
 	}
 	if provider == "" {
 		provider = "unknown"
 	}
+	providerStatus := statusCode
+	if mapped, ok := statusForHealthWorker(statusCode, body); ok {
+		statusCode = mapped
+	}
 	marker := ""
 	if len(reason) > 0 {
 		marker = reason[0]
 	}
-	p.events.Report(credential, provider, model, statusCode, retryAfterSeconds, marker)
+	p.events.Report(credential, provider, model, statusCode, retryAfterSeconds, marker, providerStatus, throttleKind)
+}
+
+// statusForHealthWorker maps a provider's status onto the one the health
+// worker should judge the credential by.
+//
+// A content-policy refusal is the request's own fault: every credential in the
+// pool refuses the same content, so the credential is alive and must not be
+// banned for it. The provider may say so with any status -- Azure answers
+// content_filter with a 403 -- and that status is the same one it uses for a
+// revoked key, which IS the credential's fault. The body tells the two apart.
+//
+// The mapped status is the 400 the client is answered with, and the health
+// worker counts a code outside its dead and soft-fail lists towards nothing:
+// a request's own fault costs the account nothing.
+//
+// A credential-scoped block (the session behind this one credential was
+// blocked) is NOT a refusal -- a different credential answers the same request
+// fine -- so it keeps the provider's status and stays bannable.
+func statusForHealthWorker(statusCode int, body []byte) (int, bool) {
+	if len(body) == 0 {
+		return 0, false
+	}
+	// Any status may carry a refusal: the provider's own status is not
+	// evidence either way -- Azure answers content_filter with a 403, an
+	// aggregator forwards the upstream provider's numeric code verbatim, and a
+	// provider that states the failure in its own message may answer 500. The
+	// BODY is what says what happened, so the status is not a gate here.
+	//
+	// Two statuses are left alone. A 401 is the provider refusing the
+	// credential itself ("invalid subscription key"): a refusal must not
+	// unban it, because the ban is the right answer there. A 429 is the
+	// account's own rate limit, which the worker bans the account for on
+	// purpose.
+	if statusCode == http.StatusUnauthorized || statusCode == http.StatusTooManyRequests {
+		return 0, false
+	}
+	if !upstreamerror.IsContentPolicyRefusal(body) {
+		return 0, false
+	}
+	return http.StatusBadRequest, true
 }

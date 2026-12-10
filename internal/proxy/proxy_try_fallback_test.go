@@ -69,6 +69,7 @@ func TestTryFallbackProxy_NoFallback(t *testing.T) {
 		req,
 		"gpt-4",                    // modelID
 		"primary",                  // originalCredName
+		nil,                        // commitCred
 		http.StatusTooManyRequests, // originalStatus
 		RetryReasonRateLimit,       // originalReason
 		bodyBytes,                  // request body to retry
@@ -157,6 +158,7 @@ func TestTryFallbackProxy_SameCredential(t *testing.T) {
 		req,
 		"gpt-4",                    // modelID
 		"primary",                  // originalCredName (same as fallback that will be returned)
+		nil,                        // commitCred
 		http.StatusTooManyRequests, // originalStatus
 		RetryReasonRateLimit,       // originalReason
 		bodyBytes,                  // request body to retry

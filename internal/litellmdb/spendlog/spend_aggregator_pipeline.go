@@ -81,6 +81,14 @@ var spendRoutes = []spendRoute{
 	// value LiteLLM writes; without a row here its spend would skip the daily
 	// aggregation (unknown path -> empty call_type).
 	{"asystemone", "/systemone", "/systemone"},
+	// Yandex Search (/v1/search/yandex) is AIR's own passthrough with no
+	// LiteLLM counterpart, so its call_type is the operation's own name rather
+	// than a value LiteLLM writes. Without a row here its paid spend would skip
+	// the daily aggregation (unknown call_type -> SkipDaily): the raw row and
+	// the cumulative counters would still be written, but the Usage page, which
+	// reads the Daily* tables rather than SpendLogs, would never show the
+	// search requests at all.
+	{"search/yandex", "/search/yandex", "/search/yandex"},
 	{"atext_completion", "/completions", "/completions"},
 }
 

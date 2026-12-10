@@ -20,6 +20,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/spendlog"
 	"github.com/mixaill76/auto_ai_router/internal/logger"
 	"github.com/mixaill76/auto_ai_router/internal/security"
+	"github.com/mixaill76/auto_ai_router/internal/upstreamerror"
 	"github.com/mixaill76/auto_ai_router/internal/utils"
 )
 
@@ -31,12 +32,32 @@ import (
 // error_code, credential (+provider), model, response_body.
 // extra accepts additional context pairs (request_id, url, error, ...).
 func (p *Proxy) logUpstreamError(ctx context.Context, msg string, errorCode int, cred *config.CredentialConfig, modelID string, responseBody []byte, extra ...any) {
-	args := make([]any, 0, 10+len(extra))
+	p.logUpstreamErrorWithRetryAfter(ctx, msg, errorCode, cred, modelID, responseBody, 0, extra...)
+}
+
+// logUpstreamErrorWithRetryAfter is logUpstreamError for a caller that still
+// has the upstream's Retry-After: the 429's kind is read with it, so the ERROR
+// line names the same kind the worker received. Without the header the log
+// would say "unknown" for a body that only an HTML gateway page explains, while
+// the event carries the kind the header stated -- the two records of one request
+// disagreeing is exactly what makes a 429 storm hard to read.
+func (p *Proxy) logUpstreamErrorWithRetryAfter(ctx context.Context, msg string, errorCode int, cred *config.CredentialConfig, modelID string, responseBody []byte, retryAfterSeconds int, extra ...any) {
+	args := make([]any, 0, 12+len(extra))
 	args = append(args, "error_code", errorCode)
 	if cred != nil {
 		args = append(args, "credential", cred.Name, "provider", string(cred.Type))
 	}
 	args = append(args, "model", modelID)
+	// The 429 subtype, on the ERROR line itself: this is the one level that
+	// survives the production logging_level: error, so a per-request record
+	// of the kind has to ride along here rather than on a Warn/Info line.
+	// The metric (reportHealth) answers "how many of each kind"; this answers
+	// "which kind did THIS request end on", with the credential and model
+	// already on the same line.
+	if errorCode == http.StatusTooManyRequests {
+		kind := upstreamerror.ClassifyThrottleWithRetryAfter(errorCode, responseBody, int64(retryAfterSeconds))
+		args = append(args, "throttle_kind", kind.String())
+	}
 	if len(responseBody) > 0 {
 		args = appendResponseBodyForLogs(args, cred, string(responseBody))
 	}
@@ -66,8 +87,14 @@ func appendResponseBodyForLogs(args []any, cred *config.CredentialConfig, body s
 // diagnostics when there was no provider body; classify provider failures from
 // the body using the allowlisted classifier so reflected free text never reaches this sink.
 func errorMessageForLog(logCtx *RequestLogContext) string {
-	if logCtx.ErrorBodyRaw != "" {
-		return classifiedErrorMessage(logCtx.HTTPStatus, []byte(logCtx.ErrorBodyRaw))
+	// The classifier reads the UNTRUNCATED copy -- the same one the status came
+	// from. ErrorBodyRaw is bounded for the log, and that bound cuts a large
+	// provider event mid-string, leaving JSON that does not parse; classifying
+	// the truncated copy logged a generic-but-status-appropriate message while
+	// the client's status came from the full body, so the two disagreed and the
+	// specific detail (a param, a sub-code) was lost.
+	if payload := streamErrorPayloadForClassification(logCtx); payload != "" {
+		return classifiedErrorMessage(logCtx.HTTPStatus, []byte(payload))
 	}
 	return logCtx.ErrorMsg
 }
@@ -232,6 +259,45 @@ func litellmCallType(path string) string {
 	return spendlog.LiteLLMCallTypeForPath(path)
 }
 
+// isUnstartedClientAbort reports whether this request ended because the client
+// left before the provider produced any usage, so the prompt-token count is a
+// local estimate rather than provider-reported consumption.
+//
+// Three conditions together, each narrowing the rule:
+//   - the client aborted (499): a completed request has real numbers;
+//   - the provider never reported usage: a 499 after the provider answered has
+//     a genuine usage object, and those tokens really were consumed;
+//   - nothing was produced on the output side: a stream that delivered an answer
+//     was served from that input, so the input stays billable even without a
+//     usage object.
+//
+// The output check covers every output-side counter, not just text completion:
+// audio, generated images, reasoning and billed web-search calls all mean the
+// provider did work whose input must be paid for. Checking completion alone
+// would exempt an aborted audio or image stream that produced less text than
+// the accumulator could see.
+func isUnstartedClientAbort(logCtx *RequestLogContext) bool {
+	if logCtx == nil || logCtx.TokenUsage == nil {
+		return false
+	}
+	if logCtx.HTTPStatus != StatusClientClosedRequest {
+		return false
+	}
+	if logCtx.UsageSource == "provider" {
+		return false
+	}
+	usage := logCtx.TokenUsage
+	if usage.CompletionTokens > 0 ||
+		usage.AudioOutputTokens > 0 ||
+		usage.OutputImageTokens > 0 ||
+		usage.ReasoningTokens > 0 ||
+		usage.WebSearchRequests > 0 ||
+		usage.ImageCount > 0 {
+		return false
+	}
+	return usage.PromptTokens > 0
+}
+
 // logSpendToLiteLLMDB logs request to LiteLLM_SpendLogs table and, if enabled,
 // publishes an expanded copy of the same event to Kafka for ClickHouse
 // analytics (internal/kafkalog). The two write-paths are independent: either
@@ -256,11 +322,45 @@ func (p *Proxy) logSpendToLiteLLMDB(logCtx *RequestLogContext) error {
 		return nil
 	}
 
+	// Write once, from inside -- but only after the request is known to be
+	// loggable at all. The guard used to be set before these checks, so a call
+	// with no credential would set it and return, and a later legitimate call
+	// for the same request would find it set and write nothing: a request
+	// silently missing from the spend log, with no error anywhere. No caller
+	// passes a credential-less request today, which is exactly why the ordering
+	// has to be right before one does.
+	//
+	// The callers also arrange "exactly once" themselves, by setting Logged
+	// around the call (some before, some after). That makes it a property of
+	// their discipline rather than of this function: a second call used to reach
+	// the sinks again, and no duplicate row appeared only because request_id is
+	// the table's primary key and the insert is collision-safe -- the database
+	// was doing the deduplication this guard now does in memory. The Kafka
+	// events have no such key and stayed exposed to a repeat.
+	if logCtx.spendRowWritten {
+		return nil
+	}
+	logCtx.spendRowWritten = true
+
 	// Marks entry into the logging path itself, used below to compute the
 	// Kafka event's overhead_ms as the cost of this function (cost lookup +
 	// metadata/event building), distinct from duration_ms (full request
 	// lifetime) — see logSpendToKafka call below.
 	spendLogFnStart := time.Now()
+
+	// Capture the outcome -- status and the class derived from it -- exactly
+	// once, before any sink runs. Every sink below describes the same logical
+	// request and takes this value, so they cannot disagree; each used to read
+	// logCtx.HTTPStatus for itself, which made agreement a property of the
+	// current call graph rather than of the code. Because the class travels with
+	// the status it came from, the row is self-describing: re-deriving the class
+	// from the http_status it records always returns the class it records.
+	outcome := logCtx.newSpendOutcome()
+	// Publish it for the OTel span (annotateRequestSpan), which runs after this
+	// and used to derive the same class a fifth time. One derivation per
+	// request, one value everywhere it is reported.
+	logCtx.spendErrorClass = outcome.errorClass
+	logCtx.spendErrorClassSet = true
 
 	// Fallback to request ID if session ID not provided
 	if logCtx.SessionID == "" {
@@ -334,6 +434,30 @@ func (p *Proxy) logSpendToLiteLLMDB(logCtx *RequestLogContext) error {
 	logCtx.applyWebSearchUsageDefaults(status)
 	logCtx.TokenUsage.Normalize()
 
+	// A request the provider never started answering must not be billed for its
+	// input. When a client disconnects before the provider sends a single token,
+	// no usage object exists, so the prompt-token count is a local tokenizer
+	// estimate of the request body — and because nothing reports a cache split,
+	// the whole estimate is charged at the uncached input rate. On DeepSeek that
+	// is ~21x the cache-read rate, while its successful traffic runs at 91-97%
+	// cache hits: the estimate alone inflated one key by ~1.2k USD in October.
+	//
+	// The condition is deliberately narrow, so real consumption stays billed:
+	// the request ended as a client abort (499) AND the provider never reported
+	// any usage (UsageSource is not "provider") AND the whole usage is the
+	// prompt-side estimate with no completion. A 499 that already carries
+	// provider-reported usage — the provider did answer, then the client left —
+	// keeps its numbers.
+	if isUnstartedClientAbort(logCtx) {
+		p.logger.DebugContext(logCtx.Context(), "Not billing input for a request the provider never started",
+			"request_id", logCtx.RequestID,
+			"estimated_prompt_tokens", logCtx.TokenUsage.PromptTokens,
+			"model", logCtx.ModelID,
+		)
+		logCtx.TokenUsage.PromptTokens = 0
+		logCtx.TokenUsage.Normalize()
+	}
+
 	// What the router ANSWERED, published to its own topic (see
 	// KafkaRouterResponsesConfig). Unlike the raw bodies above, this is not
 	// failures-only and not an error-debugging aid: it is the answer the
@@ -351,7 +475,7 @@ func (p *Proxy) logSpendToLiteLLMDB(logCtx *RequestLogContext) error {
 	// was produced -- see captureRouterResponse -- so nothing here has to
 	// parse it again.
 	if p.routerResponsesEnabled && !logCtx.IsProxyRequest && logCtx.RouterResponseBody != "" {
-		p.logRouterResponseToKafka(logCtx, status, utils.NowUTC())
+		p.logRouterResponseToKafka(logCtx, outcome, utils.NowUTC())
 	}
 
 	logSpendCtx := logCtx.Context()
@@ -426,7 +550,7 @@ func (p *Proxy) logSpendToLiteLLMDB(logCtx *RequestLogContext) error {
 		// be a small, separate figure from duration_ms.
 		kafkaOverheadMs := float64(time.Since(spendLogFnStart).Microseconds()) / 1000.0
 		if err := p.logSpendToKafka(logCtx, credName, modelIDFormatted, hashedToken,
-			userID, teamID, organizationID, endUser, apiBase, status,
+			userID, teamID, organizationID, endUser, apiBase, outcome,
 			cost, tokenCosts, kafkaOverheadMs, endTime); err != nil {
 			if errors.Is(err, kafkalog.ErrQueueFull) {
 				kafkaFallbackReason = "queue_full"
@@ -444,7 +568,7 @@ func (p *Proxy) logSpendToLiteLLMDB(logCtx *RequestLogContext) error {
 	// buildRawBodyEvent) -- otherwise a success row would carry nothing
 	// but identifying fields.
 	if rawBodyLogEnabled && !logCtx.IsProxyRequest && (status == "failure" || !p.rawBodyStoreOnlyErrors) {
-		p.logRawBodyToKafka(logCtx, status, endTime)
+		p.logRawBodyToKafka(logCtx, outcome, endTime)
 	}
 
 	// Build metadata with usage, cost breakdown, requester IP, and optional error
@@ -454,7 +578,7 @@ func (p *Proxy) logSpendToLiteLLMDB(logCtx *RequestLogContext) error {
 	if !logCtx.UpstreamSendTime.IsZero() {
 		upstreamSendDelayMs = float64(logCtx.UpstreamSendTime.Sub(logCtx.StartTime).Microseconds()) / 1000.0
 	}
-	metadata := buildMetadata(hashedToken, logCtx.TokenInfo, errorMessageForLog(logCtx), logCtx.HTTPStatus, logCtx.TokenUsage, requesterIP, tokenCosts, logCtx.ModelID, overheadMs, upstreamSendDelayMs, kafkaFallbackReason)
+	metadata := buildMetadata(hashedToken, logCtx.TokenInfo, errorMessageForLog(logCtx), outcome.httpStatus, logCtx.TokenUsage, requesterIP, tokenCosts, logCtx.ModelID, overheadMs, upstreamSendDelayMs, kafkaFallbackReason, outcome.errorClass)
 	metadata = addAIRSpendMetadata(metadata, logCtx.EventID, logCtx.ClientResponseID, logCtx.IsProxyRequest, logCtx.ModelID, logCtx.PublicModelID, logCtx.billingPriceModelID)
 	metadata = addRequestSpendMetadata(metadata, logCtx)
 	metadata = addOrganizationPolicySpendMetadata(metadata, logCtx)

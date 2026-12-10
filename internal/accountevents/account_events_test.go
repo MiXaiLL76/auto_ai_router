@@ -36,9 +36,9 @@ func TestPublisherConstructAndReportWithoutBroker(t *testing.T) {
 	require.NoError(t, err, "kafka client construction must not fail without a broker")
 
 	for i := 0; i < 3; i++ {
-		p.Report("cred-1", "openai", "gpt-4o", 429, 45, "status 429")
+		p.Report("cred-1", "openai", "gpt-4o", 429, 45, "status 429", 429, "per_minute")
 	}
-	p.Report("cred-2", "openai", "gpt-4o", 200, 0, "")
+	p.Report("cred-2", "openai", "gpt-4o", 200, 0, "", 200, "")
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -59,6 +59,7 @@ func TestEventJSONContract(t *testing.T) {
 		StatusCode:        429,
 		RetryAfterSeconds: 45,
 		Error:             "status 429",
+		ThrottleKind:      "per_minute",
 		EventID:           "ev-1",
 		Timestamp:         1700000000,
 	}
@@ -68,9 +69,46 @@ func TestEventJSONContract(t *testing.T) {
 	var decoded map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal(raw, &decoded))
 	for _, k := range []string{"credential", "provider", "model", "status_code",
-		"retry_after_seconds", "error", "event_id", "timestamp"} {
+		"retry_after_seconds", "error", "throttle_kind", "event_id", "timestamp"} {
 		_, ok := decoded[k]
 		assert.True(t, ok, "event field %q must be present", k)
 	}
 	assert.Equal(t, "429", string(decoded["status_code"]))
+	assert.Equal(t, `"per_minute"`, string(decoded["throttle_kind"]))
+}
+
+// ThrottleKind rides as an optional key: a worker that does not know it keeps
+// decoding the event exactly as before, and an event without a kind (every
+// non-429) must not grow the key at all -- an empty string would be one more
+// case for the worker to distinguish from "absent".
+func TestNewEventThrottleKind(t *testing.T) {
+	withKind := NewEvent("cred", "bedrock", "claude", 429, 0, "", 429, "daily_quota")
+	assert.Equal(t, "daily_quota", withKind.ThrottleKind)
+	assert.NotEmpty(t, withKind.EventID)
+	raw, err := json.Marshal(withKind)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `"throttle_kind":"daily_quota"`)
+
+	without := NewEvent("cred", "openai", "gpt-4o", 200, 0, "", 200, "")
+	raw, err = json.Marshal(without)
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "throttle_kind")
+}
+
+// A zero retry_after is "no hint supplied", not "ban for 0 seconds": omitempty
+// keeps the key out of the wire format entirely. This is what lets an
+// attempt_timeout event still be reported when attempt_timeout_ban opted the
+// credential out locally, without the health worker reading a zero-length ban
+// into it.
+func TestNewEventRetryAfterOmittedWhenZero(t *testing.T) {
+	optedOut := NewEvent("cred", "openai", "gpt-4o", 408, 0, "attempt_timeout", 408, "")
+	raw, err := json.Marshal(optedOut)
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), `"retry_after_seconds"`)
+	assert.Contains(t, string(raw), `"error":"attempt_timeout"`)
+
+	withHint := NewEvent("cred", "openai", "gpt-4o", 408, 3, "attempt_timeout", 408, "")
+	raw, err = json.Marshal(withHint)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `"retry_after_seconds":3`)
 }

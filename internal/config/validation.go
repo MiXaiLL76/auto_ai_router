@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/scope"
 )
@@ -148,6 +149,24 @@ func (s *ServerConfig) validate() error {
 	if s.RequestTimeout < 0 && s.RequestTimeout != -1 {
 		return fmt.Errorf("invalid request_timeout: %v", s.RequestTimeout)
 	}
+	if err := validateDurationOverride("server.response_header_timeout", s.ResponseHeaderTimeout); err != nil {
+		return err
+	}
+	if err := validateAttemptBudget("server.response_header_timeout", s.ResponseHeaderTimeout, s.RequestTimeout); err != nil {
+		return err
+	}
+	if err := validateDurationOverride("server.first_token_timeout", s.FirstTokenTimeout); err != nil {
+		return err
+	}
+	if err := validateAttemptBudget("server.first_token_timeout", s.FirstTokenTimeout, s.RequestTimeout); err != nil {
+		return err
+	}
+	if err := validateAttemptBudgetSum("server", s.ResponseHeaderTimeout, s.FirstTokenTimeout, s.RequestTimeout); err != nil {
+		return err
+	}
+	if err := validateLatencyBudget("server", s.CommitDeadline, s.AttemptReserve, s.RequestTimeout); err != nil {
+		return err
+	}
 
 	// A non-positive interval would make the ticker panic; fall back to the default.
 	if s.ModelPricesSyncInterval <= 0 {
@@ -259,6 +278,27 @@ func (c *Config) validateCredentials() error {
 		if err := cred.validate(i); err != nil {
 			return err
 		}
+		if err := validateDurationOverride("credential "+cred.Name+" response_header_timeout", cred.ResponseHeaderTimeout); err != nil {
+			return err
+		}
+		if err := validateAttemptBudget("credential "+cred.Name+" response_header_timeout", cred.ResponseHeaderTimeout, c.Server.RequestTimeout); err != nil {
+			return err
+		}
+		if err := validateDurationOverride("credential "+cred.Name+" attempt_timeout_ban", cred.AttemptTimeoutBan); err != nil {
+			return err
+		}
+		if err := validateDurationOverride("credential "+cred.Name+" first_token_timeout", cred.FirstTokenTimeout); err != nil {
+			return err
+		}
+		if err := validateAttemptBudget("credential "+cred.Name+" first_token_timeout", cred.FirstTokenTimeout, c.Server.RequestTimeout); err != nil {
+			return err
+		}
+		if err := validateAttemptBudgetSum("credential "+cred.Name, cred.ResponseHeaderTimeout, cred.FirstTokenTimeout, c.Server.RequestTimeout); err != nil {
+			return err
+		}
+		if err := validateLatencyBudget("credential "+cred.Name, cred.CommitDeadline, cred.AttemptReserve, c.Server.RequestTimeout); err != nil {
+			return err
+		}
 		if cred.RoutingID != "" {
 			if previous, ok := routingIDs[cred.RoutingID]; ok {
 				return fmt.Errorf("credential %s: routing_id is already assigned to credential %s", cred.Name, previous)
@@ -308,6 +348,9 @@ func (cred *CredentialConfig) validate(i int) error {
 		return fmt.Errorf("credential %s: system_one needs an OpenAI-wire credential (openai, vllm), got: %s", cred.Name, cred.Type)
 	}
 	if err := validateCredentialRequestHeaders(cred.Name, cred.Type, cred.RequestHeaders); err != nil {
+		return err
+	}
+	if err := validateCredentialResponseHeaders(cred.Name, cred.Type, cred.ResponseHeaders); err != nil {
 		return err
 	}
 	if err := cred.validateProviderSettings(); err != nil {
@@ -397,9 +440,40 @@ func (cred *CredentialConfig) validateLimits() error {
 }
 
 func (c *Config) validateModels() error {
+	if err := c.validateServiceTiers(); err != nil {
+		return err
+	}
 	for _, model := range c.Models {
 		if model.Weight < 0 {
 			return fmt.Errorf("model %s: invalid weight: %d (must be 0 for default or positive number)", model.Name, model.Weight)
+		}
+		label := "model " + model.Name
+		if model.Credential != "" {
+			label += " on credential " + model.Credential
+		}
+		if err := validateDurationOverride(label+" response_header_timeout", model.ResponseHeaderTimeout); err != nil {
+			return err
+		}
+		if err := validateAttemptBudget(label+" response_header_timeout", model.ResponseHeaderTimeout, c.Server.RequestTimeout); err != nil {
+			return err
+		}
+		if err := validateDurationOverride(label+" attempt_timeout_ban", model.AttemptTimeoutBan); err != nil {
+			return err
+		}
+		if err := validateDurationOverride(label+" first_token_timeout", model.FirstTokenTimeout); err != nil {
+			return err
+		}
+		if err := validateAttemptBudget(label+" first_token_timeout", model.FirstTokenTimeout, c.Server.RequestTimeout); err != nil {
+			return err
+		}
+		if err := validateAttemptBudgetSum(label, model.ResponseHeaderTimeout, model.FirstTokenTimeout, c.Server.RequestTimeout); err != nil {
+			return err
+		}
+		if err := validateLatencyBudget(label, model.CommitDeadline, model.AttemptReserve, c.Server.RequestTimeout); err != nil {
+			return err
+		}
+		if err := c.validateEffectiveLatencyBudget(label, model); err != nil {
+			return err
 		}
 	}
 
@@ -431,6 +505,114 @@ func (c *Config) validateModels() error {
 				}
 			}
 		}
+	}
+	return nil
+}
+
+// validateDurationOverride enforces the shared sentinel convention for the
+// layered duration overrides: 0 inherits the next level, DurationOptOut (-1s)
+// explicitly disables the override, and any other negative value is a typo
+// (e.g. -999999s) that would otherwise pass silently. This is deliberately
+// narrower than request_timeout's -1 = unlimited convention: here a negative
+// value means "off", not "unbounded".
+func validateDurationOverride(field string, value time.Duration) error {
+	if value < 0 && value != DurationOptOut {
+		return fmt.Errorf("%s: %v is invalid (use 0 to inherit or -1s to disable)", field, value)
+	}
+	return nil
+}
+
+// validateAttemptBudget rejects a positive per-attempt budget (response
+// headers or first token) that can never fire because the enclosing request
+// timeout expires first. A request timeout <= 0 means unlimited (or the -1
+// sentinel), so there is nothing to compare against.
+func validateAttemptBudget(field string, value, requestTimeout time.Duration) error {
+	if value > 0 && requestTimeout > 0 && value > requestTimeout {
+		return fmt.Errorf("%s: %v exceeds request_timeout %v, so it can never fire", field, value, requestTimeout)
+	}
+	return nil
+}
+
+// validateAttemptBudgetSum rejects a response-header budget and a first-token
+// budget that cannot both fit inside request_timeout. They run sequentially
+// within one attempt (headers first, then the wait for the first token), so
+// their sum is the attempt's worst case; a sum above request_timeout means one
+// of them can never fire in a configuration that uses both. A negative value
+// is an explicit opt-out and a non-positive request_timeout means unlimited,
+// so both are skipped.
+func validateAttemptBudgetSum(field string, headerBudget, firstTokenBudget, requestTimeout time.Duration) error {
+	if headerBudget <= 0 || firstTokenBudget <= 0 || requestTimeout <= 0 {
+		return nil
+	}
+	if headerBudget+firstTokenBudget > requestTimeout {
+		return fmt.Errorf("%s: response_header_timeout %v + first_token_timeout %v exceeds request_timeout %v, so one of them can never fire", field, headerBudget, firstTokenBudget, requestTimeout)
+	}
+	return nil
+}
+
+// validateLatencyBudget checks the cross-field rules of a model's commit
+// latency budget: commit_deadline and attempt_reserve. Each is a positive
+// opt-in budget (negative other than the -1s opt-out is rejected), and
+// commit_deadline must fit inside request_timeout or it could never fire.
+// attempt_reserve may be set at one level while the commit_deadline it reserves
+// from is inherited from another, so the two cannot always be compared here --
+// an reserve with no effective commit_deadline is a no-op at enforcement. But
+// when both are set at the same level, reserve must be strictly below commit:
+// a reserve >= commit would leave a first attempt no budget at all.
+func validateLatencyBudget(field string, commit, reserve, requestTimeout time.Duration) error {
+	if err := validateDurationOverride(field+" commit_deadline", commit); err != nil {
+		return err
+	}
+	if err := validateDurationOverride(field+" attempt_reserve", reserve); err != nil {
+		return err
+	}
+	if err := validateAttemptBudget(field+" commit_deadline", commit, requestTimeout); err != nil {
+		return err
+	}
+	if commit > 0 && reserve >= commit {
+		return fmt.Errorf("%s attempt_reserve %v must be less than commit_deadline %v, or no attempt could run", field, reserve, commit)
+	}
+	return nil
+}
+
+// resolveLayeredDuration mirrors the runtime resolveDurationOverride used by
+// the proxy: the first non-zero value wins along model -> credential -> server.
+// A DurationOptOut (-1s) is non-zero and therefore an explicit opt-out, exactly
+// as at runtime.
+func resolveLayeredDuration(modelValue, credentialValue, fallback time.Duration) time.Duration {
+	if modelValue != 0 {
+		return modelValue
+	}
+	if credentialValue != 0 {
+		return credentialValue
+	}
+	return fallback
+}
+
+// validateEffectiveLatencyBudget compares attempt_reserve with commit_deadline
+// AFTER resolving both across config levels (model -> credential -> server).
+// validateLatencyBudget only catches a reserve >= commit conflict when both are
+// set at the same level; a model-level attempt_reserve with an inherited
+// credential- or server-level commit_deadline slips through and, at runtime,
+// leaves the reserve gate no room to ever start a retry (silently disabling
+// multi-attempt fallback). Resolving the layered values here turns that silent
+// misconfiguration into a startup error. Either value <= 0 means "not active"
+// (no commit budget, or nothing reserved), so nothing is compared.
+func (c *Config) validateEffectiveLatencyBudget(label string, model ModelRPMConfig) error {
+	var credentialCommit, credentialReserve time.Duration
+	if model.Credential != "" {
+		for i := range c.Credentials {
+			if c.Credentials[i].Name == model.Credential {
+				credentialCommit = c.Credentials[i].CommitDeadline
+				credentialReserve = c.Credentials[i].AttemptReserve
+				break
+			}
+		}
+	}
+	effectiveCommit := resolveLayeredDuration(model.CommitDeadline, credentialCommit, c.Server.CommitDeadline)
+	effectiveReserve := resolveLayeredDuration(model.AttemptReserve, credentialReserve, c.Server.AttemptReserve)
+	if effectiveCommit > 0 && effectiveReserve > 0 && effectiveReserve >= effectiveCommit {
+		return fmt.Errorf("%s attempt_reserve %v must be less than commit_deadline %v after applying model/credential/server overrides, or no attempt could run", label, effectiveReserve, effectiveCommit)
 	}
 	return nil
 }

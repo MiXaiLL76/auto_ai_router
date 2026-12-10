@@ -304,7 +304,7 @@ func TestBuildKafkaSpendEvent_VideoInputFields(t *testing.T) {
 	logCtx.TokenUsage = &converter.TokenUsage{PromptTokens: 700, ImageTokens: 40, VideoInputTokens: 660}
 
 	event := prx.buildKafkaSpendEvent(logCtx, "cred", "cred:gemini-embedding-2", "hash",
-		"", "", "", "", "aiplatform.googleapis.com", "success", 0.0103,
+		"", "", "", "", "aiplatform.googleapis.com", testOutcome(logCtx, "success"), 0.0103,
 		&converter.TokenCosts{ImageCost: 0.0000234, VideoInputCost: 0.010296, TotalCost: 0.0103}, 0, logCtx.StartTime)
 
 	assert.Equal(t, 40, event.ImageTokens)

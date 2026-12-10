@@ -36,6 +36,9 @@ func spendAttempts(list []httputil.Attempt) []kafkalog.Attempt {
 			UpstreamRequestID: at.UpstreamRequestID,
 			ErrorType:         at.ErrorType,
 			ErrorMessage:      at.ErrorMessage,
+			ThrottleKind:      at.ThrottleKind,
+			ThrottleCode:      at.ThrottleCode,
+			ThrottleMessage:   at.ThrottleMessage,
 			StartTime:         at.Began.UTC(),
 			DurationMs:        at.Duration.Milliseconds(),
 			TTFBMs:            milliseconds(at.TTFB),
@@ -66,14 +69,15 @@ func traceID(ctx context.Context) string {
 func (p *Proxy) logSpendToKafka(
 	logCtx *RequestLogContext,
 	credName, modelIDFormatted, hashedToken string,
-	userID, teamID, organizationID, endUser, apiBase, status string,
+	userID, teamID, organizationID, endUser, apiBase string,
+	outcome spendOutcome,
 	cost float64,
 	tokenCosts *converter.TokenCosts,
 	overheadMs float64,
 	endTime time.Time,
 ) error {
 	event := p.buildKafkaSpendEvent(logCtx, credName, modelIDFormatted, hashedToken,
-		userID, teamID, organizationID, endUser, apiBase, status,
+		userID, teamID, organizationID, endUser, apiBase, outcome,
 		cost, tokenCosts, overheadMs, endTime)
 
 	if err := p.kafkaLog.LogSpend(event); err != nil {
@@ -86,6 +90,43 @@ func (p *Proxy) logSpendToKafka(
 	return nil
 }
 
+// spendOutcome is a request's outcome as the spend log records it, captured
+// once and then handed to every sink that describes that request.
+//
+// It exists because status and class have to be decided together: error_class
+// is a pure function of the status, so a sink that reads one and a separately
+// passed other can disagree with the row it is describing even when each value
+// on its own is "correct". Binding them in one value makes that impossible to
+// express -- a sink cannot take the class without the status it was derived
+// from, or vice versa. It also replaces the two loose parameters (status,
+// errorClass) that were threaded through five signatures.
+type spendOutcome struct {
+	// status is the canonical success/failure string the spend row records.
+	status string
+	// httpStatus is the status that same row records; it is the input
+	// errorClass was derived from.
+	httpStatus int
+	// errorClass is meaningful only for a failure.
+	errorClass string
+}
+
+// isFailure reports whether this outcome is a failure.
+func (o spendOutcome) isFailure() bool { return o.status == "failure" }
+
+// newSpendOutcome captures the request's outcome as the spend log sees it.
+//
+// The status is read from the same logCtx field the sinks used to read
+// themselves, but here it is read once: callers and sinks share this value
+// instead of each reaching back into mutable request state at their own moment.
+func (logCtx *RequestLogContext) newSpendOutcome() spendOutcome {
+	status := logCtx.finalStatus()
+	outcome := spendOutcome{status: status, httpStatus: logCtx.HTTPStatus}
+	if status == "failure" {
+		outcome.errorClass = mapHTTPStatusToErrorClass(outcome.httpStatus)
+	}
+	return outcome
+}
+
 // buildKafkaSpendEvent maps a RequestLogContext plus the values already
 // computed by logSpendToLiteLLMDB (cost, tokenCosts, end time, ...) onto the
 // flat kafkalog.SpendEvent schema. Credential/server metadata is broken out
@@ -94,7 +135,8 @@ func (p *Proxy) logSpendToKafka(
 func (p *Proxy) buildKafkaSpendEvent(
 	logCtx *RequestLogContext,
 	_, modelIDFormatted, hashedToken string,
-	userID, teamID, organizationID, endUser, apiBase, status string,
+	userID, teamID, organizationID, endUser, apiBase string,
+	outcome spendOutcome,
 	cost float64,
 	tokenCosts *converter.TokenCosts,
 	overheadMs float64,
@@ -170,8 +212,8 @@ func (p *Proxy) buildKafkaSpendEvent(
 
 		CallType:     litellmCallType(logCtx.Request.URL.Path),
 		APIBase:      apiBase,
-		Status:       status,
-		HTTPStatus:   logCtx.HTTPStatus,
+		Status:       outcome.status,
+		HTTPStatus:   outcome.httpStatus,
 		ErrorMessage: errorMessageForLog(logCtx),
 
 		Model:      logCtx.ModelID,
@@ -286,8 +328,10 @@ func (p *Proxy) buildKafkaSpendEvent(
 		event.ProviderReportedCost = &providerCost
 	}
 
-	if status == "failure" {
-		event.ErrorClass = mapHTTPStatusToErrorClass(logCtx.HTTPStatus)
+	// Both values come from the captured outcome, so this event cannot report a
+	// status its class was not derived from.
+	if outcome.isFailure() {
+		event.ErrorClass = outcome.errorClass
 	}
 
 	return event
@@ -299,8 +343,8 @@ func (p *Proxy) buildKafkaSpendEvent(
 // affects request processing, failures are logged and swallowed rather than
 // surfaced to the caller -- unlike the spend event, there's no Postgres row
 // to flag a fallback reason on for this one, it's purely supplementary.
-func (p *Proxy) logRawBodyToKafka(logCtx *RequestLogContext, status string, endTime time.Time) {
-	event := p.buildRawBodyEvent(logCtx, status, endTime)
+func (p *Proxy) logRawBodyToKafka(logCtx *RequestLogContext, outcome spendOutcome, endTime time.Time) {
+	event := p.buildRawBodyEvent(logCtx, outcome, endTime)
 	if err := p.rawBodyLog.LogRawBody(event); err != nil {
 		p.logger.WarnContext(logCtx.Context(), "Failed to queue Kafka raw-body event",
 			"error", err,
@@ -311,8 +355,8 @@ func (p *Proxy) logRawBodyToKafka(logCtx *RequestLogContext, status string, endT
 
 // logRouterResponseToKafka publishes what the router answered to the
 // client, on its own topic.
-func (p *Proxy) logRouterResponseToKafka(logCtx *RequestLogContext, status string, endTime time.Time) {
-	event := p.buildRouterResponseEvent(logCtx, status, endTime)
+func (p *Proxy) logRouterResponseToKafka(logCtx *RequestLogContext, outcome spendOutcome, endTime time.Time) {
+	event := p.buildRouterResponseEvent(logCtx, outcome, endTime)
 	if err := p.routerResponseLog.LogRouterResponse(event); err != nil {
 		p.logger.WarnContext(logCtx.Context(), "Failed to queue Kafka router-response event",
 			"error", err,
@@ -327,14 +371,14 @@ func (p *Proxy) logRouterResponseToKafka(logCtx *RequestLogContext, status strin
 // The body was already captured -- and masked -- when the response was
 // produced (see captureRouterResponse), so this only carries it over: it
 // is not re-read from the response, which is gone by now.
-func (p *Proxy) buildRouterResponseEvent(logCtx *RequestLogContext, status string, endTime time.Time) *kafkalog.RouterResponseEvent {
+func (p *Proxy) buildRouterResponseEvent(logCtx *RequestLogContext, outcome spendOutcome, endTime time.Time) *kafkalog.RouterResponseEvent {
 	event := &kafkalog.RouterResponseEvent{
 		RequestID:      logCtx.spendRequestID(),
 		ServerRouterID: p.routerID,
 		StartTime:      logCtx.StartTime,
 		EndTime:        endTime,
-		HTTPStatus:     logCtx.HTTPStatus,
-		Status:         status,
+		HTTPStatus:     outcome.httpStatus,
+		Status:         outcome.status,
 		ResponseBody:   logCtx.RouterResponseBody,
 		IsStreaming:    logCtx.RouterResponseIsStreaming,
 	}
@@ -347,8 +391,11 @@ func (p *Proxy) buildRouterResponseEvent(logCtx *RequestLogContext, status strin
 	if logCtx.RealModelID != "" {
 		event.RealModel = logCtx.RealModelID
 	}
-	if status == "failure" {
-		event.ErrorClass = mapHTTPStatusToErrorClass(logCtx.HTTPStatus)
+	if outcome.isFailure() {
+		// Same captured outcome the spend row and the spend event carry -- see
+		// buildKafkaSpendEvent. This is a fourth sink describing the same
+		// request, so it takes the same value for the same reason.
+		event.ErrorClass = outcome.errorClass
 		event.ErrorOrigin = string(logCtx.ErrorOrigin)
 	}
 	return event
@@ -368,13 +415,13 @@ func (p *Proxy) buildRouterResponseEvent(logCtx *RequestLogContext, status strin
 // populated and the row being published -- same bug this function's
 // original "don't trust a 2xx HTTPStatus" comment was trying to avoid, just
 // missed the case where a 2xx HTTPStatus and a genuine failure coexist.
-func (p *Proxy) buildRawBodyEvent(logCtx *RequestLogContext, status string, endTime time.Time) *kafkalog.RawBodyEvent {
+func (p *Proxy) buildRawBodyEvent(logCtx *RequestLogContext, outcome spendOutcome, endTime time.Time) *kafkalog.RawBodyEvent {
 	event := &kafkalog.RawBodyEvent{
 		RequestID:          logCtx.spendRequestID(),
 		ServerRouterID:     p.routerID,
 		StartTime:          logCtx.StartTime,
 		EndTime:            endTime,
-		HTTPStatus:         logCtx.HTTPStatus,
+		HTTPStatus:         outcome.httpStatus,
 		ResponseBody:       logCtx.ErrorBodyRaw,
 		ClientResponseBody: logCtx.ClientResponseBody,
 	}
@@ -422,8 +469,10 @@ func (p *Proxy) buildRawBodyEvent(logCtx *RequestLogContext, status string, endT
 		event.ResponseBody = security.RedactBodyForLog(event.ResponseBody)
 		event.ClientResponseBody = security.RedactBodyForLog(event.ClientResponseBody)
 	}
-	if status == "failure" {
-		event.ErrorClass = mapHTTPStatusToErrorClass(logCtx.HTTPStatus)
+	if outcome.isFailure() {
+		// Same captured outcome the spend row and the spend event carry -- see
+		// buildKafkaSpendEvent.
+		event.ErrorClass = outcome.errorClass
 		event.ErrorOrigin = string(logCtx.ErrorOrigin)
 	}
 	if p.rawBodyStoreRawBody {

@@ -173,22 +173,28 @@ Each credential defines a connection to an LLM provider. See [Providers](../prov
 
 Common fields for all credentials:
 
-| Field              | Type   | Description                                                                                                                      |
-| ------------------ | ------ | -------------------------------------------------------------------------------------------------------------------------------- |
-| `name`             | string | Unique credential identifier                                                                                                     |
-| `type`             | string | Provider type: `openai`, `anthropic`, `cometapi`, `vertex-ai`, `gemini`, `bedrock`, `vllm`, `proxy`                              |
-| `proxy_url`        | string | Optional outbound proxy URL for this credential (HTTP, HTTPS, SOCKS5)                                                            |
-| `request_headers`  | map    | Optional fixed headers for upstream requests of direct providers ([details](#fixed-upstream-request-headers))                    |
-| `rpm`              | int    | Requests per minute limit (-1 = unlimited); a Vertex AI embeddings request counts each of its upstream calls                     |
-| `tpm`              | int    | Tokens per minute limit (-1 = unlimited)                                                                                         |
-| `is_fallback`      | bool   | Use as fallback when primary credentials are exhausted                                                                           |
-| `reasoning_only`   | bool   | Route only requests that explicitly enable reasoning/thinking                                                                    |
-| `system_one`       | bool   | Serve only the native System One API, `POST /v1/systemone` ([details](#system-one-credentials))                                  |
-| `scopes`           | list   | Optional client scopes allowed to use and see this credential                                                                    |
-| `denied_scopes`    | list   | Optional client scopes that must not use or see this credential                                                                  |
-| `forbidden_scopes` | list   | Alias for `denied_scopes`                                                                                                        |
-| `openai_proto`     | bool   | `cometapi` only: use CometAPI's OpenAI-compatible wire protocol ([details](../providers/cometapi.md#openai-protocol-mode))       |
-| `google_proto`     | bool   | `cometapi` only: use CometAPI's Google GenAI-compatible wire protocol ([details](../providers/cometapi.md#google-protocol-mode)) |
+| Field                     | Type     | Description                                                                                                                                                                                                                          |
+| ------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `name`                    | string   | Unique credential identifier                                                                                                                                                                                                         |
+| `type`                    | string   | Provider type: `openai`, `anthropic`, `cometapi`, `vertex-ai`, `gemini`, `bedrock`, `vllm`, `proxy`                                                                                                                                  |
+| `proxy_url`               | string   | Optional outbound proxy URL for this credential (HTTP, HTTPS, SOCKS5)                                                                                                                                                                |
+| `request_headers`         | map      | Optional fixed headers for upstream requests of direct providers ([details](#fixed-upstream-request-headers))                                                                                                                        |
+| `response_headers`        | map      | Optional public headers returned to the caller ([details](#fixed-response-headers))                                                                                                                                                  |
+| `response_header_timeout` | duration | Optional cap on waiting for this provider's response headers on one streaming attempt ([details](#response-header-timeout)); fractional values such as `2.5s` are accepted; must not exceed `request_timeout`                        |
+| `attempt_timeout_ban`     | duration | Optional ban duration after a `response_header_timeout` miss (default `30s`; `-1s` disables the **local** ban -- with external ban decisions the health worker still decides on its own rules) ([details](#response-header-timeout)) |
+| `first_token_timeout`     | duration | Optional cap on time-to-first-token for streaming attempts ([details](#first-token-timeout)); `0` inherits, `-1s` opts out, must not exceed `request_timeout`                                                                        |
+| `commit_deadline`         | duration | Optional end-to-end budget from request arrival to the commit point, summed across every attempt ([details](#latency-deadline-commit)); `0` inherits, `-1s` opts out, must not exceed `request_timeout`                              |
+| `attempt_reserve`         | duration | Optional minimum `commit_deadline` that must remain before another retry attempt is started ([details](#latency-deadline-commit)); only meaningful with `commit_deadline`                                                            |
+| `rpm`                     | int      | Requests per minute limit (-1 = unlimited); a Vertex AI embeddings request counts each of its upstream calls                                                                                                                         |
+| `tpm`                     | int      | Tokens per minute limit (-1 = unlimited)                                                                                                                                                                                             |
+| `is_fallback`             | bool     | Use as fallback when primary credentials are exhausted                                                                                                                                                                               |
+| `reasoning_only`          | bool     | Route only requests that explicitly enable reasoning/thinking                                                                                                                                                                        |
+| `system_one`              | bool     | Serve only the native System One API, `POST /v1/systemone` ([details](#system-one-credentials))                                                                                                                                      |
+| `scopes`                  | list     | Optional client scopes allowed to use and see this credential                                                                                                                                                                        |
+| `denied_scopes`           | list     | Optional client scopes that must not use or see this credential                                                                                                                                                                      |
+| `forbidden_scopes`        | list     | Alias for `denied_scopes`                                                                                                                                                                                                            |
+| `openai_proto`            | bool     | `cometapi` only: use CometAPI's OpenAI-compatible wire protocol ([details](../providers/cometapi.md#openai-protocol-mode))                                                                                                           |
+| `google_proto`            | bool     | `cometapi` only: use CometAPI's Google GenAI-compatible wire protocol ([details](../providers/cometapi.md#google-protocol-mode))                                                                                                     |
 
 ### Outbound proxy per credential
 
@@ -235,6 +241,8 @@ credentials:
       User-Agent: "auto-ai-router/1.0"      # replaces the client's User-Agent
       X-Provider-Token: os.environ/NOVITA_TOKEN
       X-Client-Hint: ""                     # empty: never send this header
+    response_headers:
+      X-Serving-Pool: shared                # AIR returns this literal value to the caller
 ```
 
 - The configured value replaces every value the client sent under the same name
@@ -258,6 +266,266 @@ credentials:
   `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Upgrade`),
   and the `Air-*` and `Sec-WebSocket-*` families. Invalid header names and values
   with control characters (CR, LF, NUL, ...) are rejected too.
+
+### Fixed response headers
+
+Set public labels on a direct provider credential to return them in AIR's HTTP
+response, including SSE and final upstream HTTP errors. After a retry, the
+credential that supplied the returned response determines the labels.
+
+```yaml
+credentials:
+  - name: inference-west
+    type: vllm
+    base_url: http://vllm-west:8000/v1
+    response_headers:
+      X-Serving-Pool: europe
+      X-Workload: interactive
+```
+
+AIR resolves `os.environ/VAR` when loading the configuration. If the variable is unset, empty, or contains only whitespace, AIR skips that label. Other values are literal strings. Each configured field replaces any provider values
+under the same name, including in allowlist and LiteLLM compatibility modes.
+Use public values because callers can read them. AIR validates names and values
+and reserves transport, body framing and router-managed headers.
+
+### Response header timeout
+
+`response_header_timeout` caps how long AIR waits for a provider's response
+headers on one upstream attempt. It covers connect + sending the request +
+waiting for headers; reading the body/stream is governed by `request_timeout`.
+It is enforced only on attempts actually sent upstream with `"stream": true`
+(a client streaming request, or `server.force_stream_for_ttft` injecting it).
+
+The value can be set at two levels, with a fixed precedence:
+
+1. `models[].response_header_timeout` — this model only;
+2. `credentials[].response_header_timeout` — every model of the credential;
+3. `server.response_header_timeout` — the fleet default.
+
+`0`/omitted inherits the next level. A negative value (e.g. `-1s`) opts that
+model or credential out even when the level above it is positive. Both a Go
+duration (`2.5s`, `900ms`) and a bare number of seconds (`2.5`, `8`) are
+accepted, so fractional budgets do not require a unit.
+
+```yaml
+credentials:
+  - name: alibaba-dashscope
+    type: openai
+    base_url: https://example-provider.invalid
+    api_key: os.environ/PROVIDER_KEY
+    rpm: 120
+    response_header_timeout: 8s      # default for every model on this credential
+    attempt_timeout_ban: 30s         # default ban after a miss (this is the built-in default)
+
+models:
+  - name: deepseek-flash
+    credential: alibaba-dashscope
+    rpm: 120
+    response_header_timeout: 2.5s    # this model only; wins over the credential's 8s
+    attempt_timeout_ban: 90s         # ban this pair for 90s after a miss
+  - name: qwen-max
+    credential: alibaba-dashscope
+    rpm: 120
+    response_header_timeout: -1s     # this model gets no header budget at all
+  - name: cheap-batch
+    credential: alibaba-dashscope
+    rpm: 120
+    response_header_timeout: 5s
+    attempt_timeout_ban: -1s         # retry on timeout, never ban locally (worker may still decide)
+```
+
+When the budget fires, AIR retries the request on the next credential. By default
+the credential that missed it is then banned for that model for `30s`; set
+`attempt_timeout_ban` on the model or the credential to change that duration,
+or to `-1s` to keep it in rotation (the retry still happens). `-1s` is the only
+accepted negative value; any other negative value is rejected at startup. The
+resolution order is the same: model -> credential -> built-in `30s`. It accepts
+a Go duration or a bare number of seconds, including fractions (`45`, `2.5`).
+Because retry-after is reported in whole seconds, a fractional ban is rounded up
+(`2.5s` -> `3s`) and the same rounded value is applied locally and sent as the
+hint, so the two never disagree.
+
+`response_header_timeout` must not exceed `request_timeout` (server-level); a
+larger budget can never fire because the request context expires first, so it is
+rejected at startup instead of silently doing nothing.
+
+**Sentinel values differ by field:** `response_header_timeout` and `attempt_timeout_ban` use `0` = inherit the next level and `-1s` = off (and only `-1s`). This is intentionally different from `rpm`/`tpm` and server `request_timeout`, where `-1` means "unlimited". A negative value on these timeout fields never means "unlimited".
+
+If every attempt fails, the client receives `408`. Set the value above the
+provider's normal time-to-first-token distribution: a budget below its p99 turns
+ordinary slow requests into retries and can keep a credential banned most of the
+time. Note that providers which send headers only together with the first token
+(many OpenAI-compatible gateways) effectively get a time-to-first-token cap,
+while providers that send headers immediately are only protected against a
+stall in the header phase.
+
+When `account_events` makes the health worker the ban decision-maker, the
+configured duration is sent as the retry-after hint; the worker's own
+`error_code_rules` (keyed on the `attempt_timeout` marker and the `408` status)
+remain authoritative, so mirror the value there too if you rely on it. In that
+mode `attempt_timeout_ban: -1s` only suppresses a **local** ban: the event is
+still sent with the `attempt_timeout` marker (and no retry-after hint), and the
+worker can still ban on its own rules. To keep a credential out of the worker's
+ban list too, change its `error_code_rules`, not this field.
+
+### First-token timeout
+
+`response_header_timeout` stops at the response headers. Some providers answer
+them in a few hundred milliseconds and then stall for several seconds before
+the first generated token -- exactly the requests that blow a client-facing
+latency SLA while the header budget never fires. `first_token_timeout` covers
+that gap: it caps how long a streaming attempt may go without producing its
+first generated token (content, reasoning, tool call or refusal).
+
+It is enforced on the main streaming attempt path, including a non-streaming
+chat request that `server.force_stream_for_ttft` sends upstream as a stream.
+The router holds the stream until the first token (nothing has been forwarded
+downstream yet), so when the budget fires it can transparently retry the
+request on the next credential. When every credential misses, the client
+receives `408`.
+
+The budget is enforced for the SSE stream shapes the router can recognize as a
+token stream: OpenAI Chat Completions (`choices[].delta`), Anthropic Messages
+(`content_block_delta` / a `tool_use` `content_block_start`) and the Responses
+API (`response.*.delta` / a `tool` `response.output_item.added`). A stream
+whose first real data frame matches none of them (for example Gemini/Vertex's
+raw `candidates[]` SSE) is committed immediately, because waiting for a token
+the scanner can never see would turn every healthy response into a timeout.
+
+**Coverage limits.** The budget does not apply on three paths, and configuring
+it on a model that only uses one of them has no effect:
+
+- **Bedrock credentials** -- excluded along with the pre-existing
+  `response_header_timeout` peek;
+- **the loop-gate generation-restart path** (`resendToCredential`) -- the
+  restarted stream does not pass through the peek;
+- **the native Responses WebSocket transport** -- it has its own read loop.
+
+**Bounded buffering.** The router holds at most 256 KiB of a successful stream
+while waiting for the first token. If a content-free preamble (lifecycle
+events, echoed request config, tool schemas) reaches that cap before a token,
+the router commits and forwards the stream without waiting out the rest of the
+budget, and logs a warning (`First-token peek reached its buffer cap ...`) so
+the abandoned budget is visible. This keeps memory bounded for a stream that
+never produces a token; raise the cap only if a provider's legitimate preamble
+regularly exceeds it.
+
+The value follows the same three-level chain as `response_header_timeout`:
+
+1. `models[].first_token_timeout` -- this model only;
+2. `credentials[].first_token_timeout` -- every model of the credential;
+3. `server.first_token_timeout` -- the fleet default.
+
+`0`/omitted inherits the next level; `-1s` opts that model or credential out
+even when the level above it is positive (any other negative value is rejected
+at startup). A Go duration (`5s`, `900ms`) or a bare number of seconds (`5`,
+`2.5`) is accepted. Like `response_header_timeout`, a positive value must not
+exceed `request_timeout`; a larger budget can never fire and is rejected at
+startup.
+
+Because the header budget and the first-token budget run sequentially within
+one attempt, their sum must also fit inside `request_timeout`:
+`response_header_timeout + first_token_timeout <= request_timeout`. A
+configuration that passes each field's individual check but exceeds the sum is
+rejected at startup, since one of the two could never fire.
+
+A miss is retried with the next credential and uses the same
+`attempt_timeout_ban` duration and `attempt_timeout` health marker as a
+`response_header_timeout` miss: the credential is banned for this model for
+`30s` by default, and `attempt_timeout_ban` (model or credential) changes or
+disables that local ban. Pick the budget above the provider's own
+time-to-first-token p99, not a borrowed value: a budget below it turns ordinary
+slow requests into retries.
+
+**Shared health marker.** The two budgets currently report the same
+`attempt_timeout` marker, so a health worker cannot tell a header-phase stall
+from a first-token stall in the event stream. Splitting the marker is a
+follow-up that also needs a matching rule in `llm-router-org/health-service`
+(its `attempt_timeout` rule is a single config block). Until then, a
+`first_token_timeout` miss is distinguishable only in the router's own logs,
+not in the ban-decision events.
+
+```yaml
+server:
+  first_token_timeout: 8s           # fleet default; unset/0 = off
+
+credentials:
+  - name: alibaba-dashscope
+    type: openai
+    base_url: https://example-provider.invalid
+    api_key: os.environ/PROVIDER_KEY
+    rpm: 120
+    first_token_timeout: 6s         # every model on this credential
+
+models:
+  - name: deepseek-flash
+    credential: alibaba-dashscope
+    rpm: 120
+    first_token_timeout: 5s         # this model only; wins over the credential's 6s
+  - name: batch-model
+    credential: alibaba-dashscope
+    rpm: 120
+    first_token_timeout: -1s        # this model gets no first-token budget
+```
+
+### Latency deadline (commit)
+
+`first_token_timeout` is a **per-attempt** budget: every retry gets a fresh
+one, so a request that cascades over several slow credentials can still take
+`attempts × budget`. The latency deadline adds an **end-to-end** SLA per model,
+measured from the moment the request arrives:
+
+| Field             | Window                         | What it bounds                                                                       |
+| ----------------- | ------------------------------ | ------------------------------------------------------------------------------------ |
+| `commit_deadline` | request arrival → commit point | Total time the client waits for the answer to commit, **summed over every attempt**. |
+| `attempt_reserve` | —                              | Minimum `commit_deadline` left before another attempt is started.                    |
+
+The commit point is the first generated token for a streamed answer. For a
+plain `stream: false` request the client sees nothing until the whole buffered
+response is read, so the same budget bounds that attempt end to end.
+
+The commit budget is measured from request arrival (the moment the proxy
+receives the request), not from the attempt's send, so pre-send time and every
+earlier attempt count against it. This is what makes it an end-to-end bound
+rather than another per-attempt timeout.
+
+**Cascade stop.** With `commit_deadline: T` and `attempt_reserve: R`, an
+attempt is capped at `T − elapsed − R` while another attempt could follow, so a
+miss leaves `R` for it; the last attempt is capped at `T − elapsed`. When less
+than `R` remains, the router stops retrying instead of spending the last of the
+budget on a doomed attempt. The reserve is never a reason to abort a first
+attempt that can still run: subtracting it is clamped so it cannot drive the
+budget to zero. `attempt_reserve` without an effective `commit_deadline` is a
+no-op, and when both are set at the same level `attempt_reserve` must be
+strictly below `commit_deadline`.
+
+**On a miss** the request is reported as the timeout it is (`408` for a
+direct provider, `502`/`504` for a proxy-like chain). The router never
+fabricates an empty success: an SLA-bound client that asked for a deadline sees
+an honest error when no credential could answer in time.
+
+**Chain and parsing.** Both fields follow the same three-level chain as the
+other timeout fields (`models[]` → `credentials[]` → `server`). Durations accept
+a Go duration (`1.2s`) or bare seconds (`1.2`). `0`/omitted inherits; `-1s` is
+an explicit opt-out; any other negative value is rejected. A positive
+`commit_deadline` must not exceed `request_timeout`.
+
+```yaml
+server:
+  commit_deadline: 3s       # fleet default
+  attempt_reserve: 1s
+
+models:
+  - name: deepseek-flash
+    credential: alibaba-dashscope
+    rpm: 120
+    commit_deadline: 1.2s   # tighter SLA for this model, wall-clock from arrival
+    attempt_reserve: 0.4s
+```
+
+`commit_deadline` applies to chat completions (streamed or buffered). It is
+not applied to embeddings or image requests, whose latency is not a chat
+time-to-first-token and whose generation can legitimately take far longer.
 
 ### Scoped credential visibility
 
@@ -385,7 +653,17 @@ models:
 
 By default, all models are available through all credentials. Use the `models` section to restrict which credentials serve which models.
 
+A model entry bound to a credential can set `service_tier` (for example, `priority`) for an OpenAI-compatible Chat Completions or Responses upstream. The tier applies only to that model and credential. Messages requests converted to Chat Completions use the configured tier as well. The router removes service tiers supplied by clients.
+
+The config rejects tiers on unsupported credential types, with `passthrough_messages: true`, or on models known not to support that tier. Unknown credential names are rejected unless DB credential discovery is enabled; discovered routes are checked again when preparing each attempt. A route without a configured tier does not inherit one from another credential. On vLLM, the configured tier overrides the deployment's DB default; without it, existing DB defaults still apply. The upstream must support the configured value.
+
+`service_tier` does not select a billing price. Give separately priced tiers distinct aliases and explicit price rows in the applicable tariff. Before enabling a paid tier, verify both the client charge and the provider's actual tier/charge.
+
+For configured tiers, the outgoing HTTP attempt's trace records `aar.request.service_tier` from the final payload, separately for retries. This is the requested tier, not confirmation that the provider served or billed it. `raw_bodies.request_body` is the sanitized ingress snapshot, before per-credential conversion and defaults; it is not the final upstream body.
+
 A model entry can also set `reasoning_effort_map`, which rewrites the client's reasoning effort into a value the model accepts (e.g. `{minimal: low, high: medium, default: low}`). See [Reasoning effort mapping](../advanced/retry.md#reasoning-effort-mapping).
+
+A model entry can set `response_header_timeout` to override the value inherited from its credential (and from the server default) for this one model, and `attempt_timeout_ban` to control how long the credential is banned for this model after a miss. `0` inherits the next level; `-1s` is the only accepted opt-out (any other negative value is rejected at startup), and a fractional ban is rounded up to whole seconds. Fractional timeouts such as `2.5s` (or `2.5`) are accepted; see [Response header timeout](#response-header-timeout). The same three-level override applies to `first_token_timeout`, which caps time-to-first-token rather than time-to-headers; see [First-token timeout](#first-token-timeout).
 
 By default, models can also be declared directly inside a credential via the `models:` field — they are automatically extracted and added to the global models list with the credential name pre-filled.
 

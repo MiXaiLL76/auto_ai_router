@@ -98,7 +98,7 @@ func (p *Proxy) admitOrganizationModel(
 		return nil, "", "", false
 	}
 
-	candidates := []string{resolution.PublicModelID, resolution.CanonicalModelID, resolution.ModelID}
+	candidates := modelNameCandidates(resolution.PublicModelID, resolution.CanonicalModelID, resolution.ModelID)
 	if !p.isAnyModelAllowedForToken(logCtx.TokenInfo, candidates) {
 		logCtx.Status = "failure"
 		logCtx.HTTPStatus = http.StatusForbidden
@@ -132,10 +132,10 @@ func (p *Proxy) admitOrganizationModel(
 	}
 	logCtx.RealModelID = resolution.RealModelID
 	logCtx.PriceModelID = resolution.PriceModelID
-	logCtx.ModelPrice = resolution.ModelPrice
+	logCtx.ModelPrice = p.requestBillingPrices(logCtx).Apply(resolution.PriceModelID, resolution.ModelPrice)
 	logCtx.billingPriceResolved = true
 	logCtx.billingPriceModelID = resolution.PriceModelID
-	logCtx.billingPrice = resolution.ModelPrice
+	logCtx.billingPrice = logCtx.ModelPrice
 
 	return body, resolution.ModelID, resolution.RealModelID, true
 }
@@ -155,11 +155,7 @@ func (p *Proxy) IsOrganizationModelAllowedForToken(
 	if err != nil {
 		return false
 	}
-	return p.isAnyModelAllowedForToken(tokenInfo, []string{
-		resolution.PublicModelID,
-		resolution.CanonicalModelID,
-		resolution.ModelID,
-	})
+	return p.isAnyModelAllowedForToken(tokenInfo, modelNameCandidates(resolution.PublicModelID, resolution.CanonicalModelID, resolution.ModelID))
 }
 
 func (p *Proxy) resolveRetryBillingPrice(
@@ -171,7 +167,11 @@ func (p *Proxy) resolveRetryBillingPrice(
 	if logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing() {
 		return logCtx.PriceModelID, logCtx.ModelPrice
 	}
-	return lookupBillingModelPrice(p.priceRegistry, publicModelID, modelID, realModelID)
+	id, price := p.requestBillingPrices(logCtx).Lookup(publicModelID, modelID, realModelID)
+	if price == nil {
+		return modelID, nil
+	}
+	return id, price
 }
 
 func replaceModelInBodyPreserveContentType(body []byte, contentType, oldModel, newModel string) []byte {
@@ -182,6 +182,10 @@ func replaceModelInBodyPreserveContentType(body []byte, contentType, oldModel, n
 		return replaced
 	}
 	return body
+}
+
+func modelNameCandidates(publicModelID, canonicalModelID, modelID string) []string {
+	return []string{publicModelID, canonicalModelID, modelID}
 }
 
 func (p *Proxy) isAnyModelAllowedForToken(tokenInfo *dbmodels.TokenInfo, candidates []string) bool {

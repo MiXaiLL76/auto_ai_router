@@ -16,6 +16,17 @@ import (
 
 // resolveEnvString resolves environment variable if value is in format "os.environ/VAR_NAME"
 func resolveEnvString(value string) string {
+	return ResolveEnvString(value)
+}
+
+// ResolveEnvString resolves an "os.environ/VAR_NAME" reference to the variable's value, or returns the value as it
+// is when it names no variable. An empty result for a reference means the variable is unset (a warning is logged).
+//
+// Exported for the sources that carry values as data rather than as YAML: a LiteLLM credential row's `api_key` may be
+// such a reference (the catalog keeps keys in Vault and names them, never storing a value), and that path had no
+// resolver at all - it sent the literal string "os.environ/…" to the provider as the bearer. Both entry points must
+// resolve a reference the same way.
+func ResolveEnvString(value string) string {
 	const prefix = "os.environ/"
 	if strings.HasPrefix(value, prefix) {
 		envVar := strings.TrimPrefix(value, prefix)
@@ -64,6 +75,29 @@ func parseField[T any](tempValue string, defaultValue T, parser parseFunc[T], fi
 		return defaultValue, fmt.Errorf("invalid %s: %w", fieldPath, err)
 	}
 	return parsed, nil
+}
+
+// ParseDurationOrSeconds parses a timeout value written either as a Go duration ("2.5s", "900ms", "-1s") or as a
+// bare number of seconds ("2.5", "8"). Exported for a source that carries budgets as data rather than YAML: a LiteLLM
+// catalog row's `air_*` budgets are the same strings this file reads, and must parse to the same durations.
+func ParseDurationOrSeconds(value string) (time.Duration, error) {
+	return parseDurationOrSeconds(value)
+}
+
+// parseDurationOrSeconds parses a timeout value written either as a Go
+// duration ("2.5s", "900ms", "-1s") or as a bare number of seconds ("2.5",
+// "8"). Fractional values are the reason this is not just time.ParseDuration:
+// a budget like 2.5s sits exactly where operators want it, and writing "2.5"
+// should mean the same thing as "2.5s".
+func parseDurationOrSeconds(value string) (time.Duration, error) {
+	if d, err := time.ParseDuration(value); err == nil {
+		return d, nil
+	}
+	seconds, err := strconv.ParseFloat(value, 64)
+	if err != nil {
+		return 0, fmt.Errorf("expected a duration such as 2.5s or 900ms, or a number of seconds such as 2.5: %q", value)
+	}
+	return time.Duration(seconds * float64(time.Second)), nil
 }
 
 // parseTimeOfDay parses a 24-hour "HH:MM" or "HH:MM:SS" time of day into

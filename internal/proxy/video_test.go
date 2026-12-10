@@ -14,6 +14,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/ratelimit"
 	"github.com/mixaill76/auto_ai_router/internal/testhelpers"
 	"github.com/mixaill76/auto_ai_router/internal/video"
 	"github.com/stretchr/testify/require"
@@ -57,7 +58,7 @@ func TestVideoPrincipalResolverUsesOrganizationPolicyPrice(t *testing.T) {
 	request := httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
 	request.Header.Set("Authorization", "Bearer video-key")
 	response := httptest.NewRecorder()
-	principal, err := NewVideoPrincipalResolver(prx).ResolvePrincipal(response, request, "runway/gen4_turbo")
+	principal, err := NewVideoPrincipalResolver(prx, nil).ResolvePrincipal(response, request, "runway/gen4_turbo")
 	require.NoError(t, err)
 	require.Equal(t, "org-1", principal.OrganizationID)
 	require.Equal(t, "video-key-hash", principal.APIKeyHash)
@@ -65,10 +66,26 @@ func TestVideoPrincipalResolverUsesOrganizationPolicyPrice(t *testing.T) {
 	require.Equal(t, "0.07", principal.RatePerSecond)
 	require.Equal(t, "USD", principal.Currency)
 
+	t.Run("team override sets the video rate", func(t *testing.T) {
+		originalRegistry := prx.priceRegistry
+		prx.priceRegistry = routermodels.NewModelPriceRegistry()
+		t.Cleanup(func() { prx.priceRegistry = originalRegistry })
+		_, err := prx.priceRegistry.LoadPriceDocument(writeProxyPolicyPrices(t, `{
+			"$overrides":{"teams":{"team-1":{"runway/gen4_turbo":{"output_cost_per_video_per_second":0.02}}}}
+		}`))
+		require.NoError(t, err)
+
+		request := httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+		request.Header.Set("Authorization", "Bearer video-key")
+		principal, err := NewVideoPrincipalResolver(prx, nil).ResolvePrincipal(httptest.NewRecorder(), request, "runway/gen4_turbo")
+		require.NoError(t, err)
+		require.Equal(t, "0.02", principal.RatePerSecond)
+	})
+
 	t.Run("credential restriction blocks creation and keeps existing jobs accessible", func(t *testing.T) {
 		db.tokens["video-key"].TeamMetadata = map[string]interface{}{"allowed_cred": []string{"route-01"}}
 		t.Cleanup(func() { db.tokens["video-key"].TeamMetadata = nil })
-		resolver := NewVideoPrincipalResolver(prx)
+		resolver := NewVideoPrincipalResolver(prx, nil)
 		request := httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
 		request.Header.Set("Authorization", "Bearer video-key")
 		response := httptest.NewRecorder()
@@ -88,63 +105,59 @@ func TestVideoPrincipalResolverUsesOrganizationPolicyPrice(t *testing.T) {
 		}
 	})
 
-	limit := 10.0
-	db.tokens["video-key"].MaxBudget = &limit
-	limitedRequest := httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
-	limitedRequest.Header.Set("Authorization", "Bearer video-key")
-	limitedResponse := httptest.NewRecorder()
-	_, err = NewVideoPrincipalResolver(prx).ResolvePrincipal(limitedResponse, limitedRequest, "runway/gen4_turbo")
-	require.Error(t, err)
-	require.Equal(t, http.StatusServiceUnavailable, limitedResponse.Code)
+	prx.keyRateLimitsEnabled = true
+	prx.keyRateLimiter = ratelimit.New()
+	limit := int64(1)
+	db.tokens["video-key"].RPMLimit = &limit
+	// A repeat of an existing Idempotency-Key gets its job back and does not
+	// count against RPM; any other create does.
+	resolver := NewVideoPrincipalResolver(prx, videoKnownKeys{"org-1/known": true})
+	for _, step := range []struct {
+		idem string
+		want int
+	}{{"", http.StatusOK}, {"known", http.StatusOK}, {"new", http.StatusTooManyRequests}} {
+		request := httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+		request.Header.Set("Authorization", "Bearer video-key")
+		request.Header.Set("Idempotency-Key", step.idem)
+		response := httptest.NewRecorder()
+		_, err = resolver.ResolvePrincipal(response, request, "runway/gen4_turbo")
+		require.Equal(t, step.want, response.Code, "idempotency key %q", step.idem)
+		require.Equal(t, step.want == http.StatusOK, err == nil)
+	}
 }
 
-func TestVideoAdmissionApplicableLimits(t *testing.T) {
-	budget := 10.0
-	rate := int64(10)
-	for _, test := range []struct {
-		name string
-		set  func(*dbmodels.TokenInfo)
-	}{
-		{"key budget", func(info *dbmodels.TokenInfo) { info.MaxBudget = &budget }},
-		{"key rpm", func(info *dbmodels.TokenInfo) { info.RPMLimit = &rate }},
-		{"key tpm", func(info *dbmodels.TokenInfo) { info.TPMLimit = &rate }},
-		{"team budget", func(info *dbmodels.TokenInfo) { info.TeamMaxBudget = &budget }},
-		{"team rpm", func(info *dbmodels.TokenInfo) { info.TeamRPMLimit = &rate }},
-		{"team tpm", func(info *dbmodels.TokenInfo) { info.TeamTPMLimit = &rate }},
-		{"organization budget", func(info *dbmodels.TokenInfo) { info.OrgMaxBudget = &budget }},
-		{"organization rpm", func(info *dbmodels.TokenInfo) { info.OrgRPMLimit = &rate }},
-		{"organization tpm", func(info *dbmodels.TokenInfo) { info.OrgTPMLimit = &rate }},
-		{"team member budget", func(info *dbmodels.TokenInfo) { info.TeamMemberMaxBudget = &budget }},
-		{"team member rpm", func(info *dbmodels.TokenInfo) { info.TeamMemberRPMLimit = &rate }},
-		{"team member tpm", func(info *dbmodels.TokenInfo) { info.TeamMemberTPMLimit = &rate }},
-		{"organization member budget", func(info *dbmodels.TokenInfo) { info.OrgMemberMaxBudget = &budget }},
-		{"organization member rpm", func(info *dbmodels.TokenInfo) { info.OrgMemberRPMLimit = &rate }},
-		{"organization member tpm", func(info *dbmodels.TokenInfo) { info.OrgMemberTPMLimit = &rate }},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			info := &dbmodels.TokenInfo{Token: "key", TeamID: "team", UserID: "user", OrganizationID: "org"}
-			test.set(info)
-			require.True(t, videoAdmissionHasUnsupportedLimits(info))
-		})
+type videoKnownKeys map[string]bool
+
+func (k videoKnownKeys) HasIdempotencyKey(_ context.Context, org, idem string) (bool, error) {
+	return k[org+"/"+idem], nil
+}
+
+func TestVideoRateLimitedAppliesRPMOnly(t *testing.T) {
+	prx := NewTestProxyBuilder().Build()
+	prx.keyRateLimitsEnabled = true
+	prx.keyRateLimiter = ratelimit.New()
+	one, tokens := int64(1), int64(1)
+	info := &dbmodels.TokenInfo{Token: "key", TeamID: "team", TeamRPMLimit: &one, TPMLimit: &tokens}
+	require.False(t, prx.videoRateLimited(t.Context(), info), "the first request fits, TPM is ignored")
+	require.True(t, prx.videoRateLimited(t.Context(), info), "the team RPM is spent")
+	require.False(t, prx.videoRateLimited(t.Context(), &dbmodels.TokenInfo{Token: "other", TPMLimit: &tokens}))
+
+	prx.keyRateLimitsEnabled = false
+	require.False(t, prx.videoRateLimited(t.Context(), info), "disabled key rate limits admit")
+}
+
+func TestVideoBudgetExceededCountsHoldsPerLevel(t *testing.T) {
+	keyBudget, teamBudget := 1.0, 10.0
+	info := &dbmodels.TokenInfo{
+		Token: "key", TeamID: "team", UserID: "user",
+		MaxBudget: &keyBudget, Spend: 0.3,
+		TeamMaxBudget: &teamBudget, TeamSpend: &keyBudget,
 	}
-	for _, test := range []struct {
-		name string
-		set  func(*dbmodels.TokenInfo)
-	}{
-		{"budget", func(info *dbmodels.TokenInfo) { info.UserMaxBudget = &budget }},
-		{"rpm", func(info *dbmodels.TokenInfo) { info.UserRPMLimit = &rate }},
-		{"tpm", func(info *dbmodels.TokenInfo) { info.UserTPMLimit = &rate }},
-	} {
-		t.Run("personal user "+test.name, func(t *testing.T) {
-			info := &dbmodels.TokenInfo{Token: "key", UserID: "user"}
-			test.set(info)
-			require.True(t, videoAdmissionHasUnsupportedLimits(info))
-			info.TeamID = "team"
-			require.False(t, videoAdmissionHasUnsupportedLimits(info))
-		})
-	}
-	require.False(t, videoAdmissionHasUnsupportedLimits(nil))
-	require.False(t, videoAdmissionHasUnsupportedLimits(&dbmodels.TokenInfo{}))
+	levels := budgetLevels(info)
+	require.False(t, videoBudgetExceeded(levels, videoHolds{key: 0.35}, 0.35))
+	require.True(t, videoBudgetExceeded(levels, videoHolds{key: 0.36}, 0.35), "key holds exceed the key budget")
+	require.True(t, videoBudgetExceeded(levels, videoHolds{team: 8.7}, 0.35), "team holds exceed the team budget")
+	require.False(t, videoBudgetExceeded(levels, videoHolds{user: 100, org: 100}, 0.35), "levels without a budget ignore holds")
 }
 
 func (c *videoSpendCommitter) CommitSpend(_ context.Context, entry *dbmodels.SpendLogEntry) (litellmdb.SpendCommitResult, error) {
@@ -154,7 +167,7 @@ func (c *videoSpendCommitter) CommitSpend(_ context.Context, entry *dbmodels.Spe
 
 func TestVideoBillingUsesStableSpendIdentityAndOrganizationProfile(t *testing.T) {
 	committer := new(videoSpendCommitter)
-	billing := NewVideoBilling(committer)
+	billing := NewVideoBilling(committer, nil, nil)
 	job := &video.Job{
 		ID:           "vid-stable",
 		CreatedAt:    time.Date(2026, 9, 16, 12, 0, 0, 0, time.UTC),
@@ -193,4 +206,75 @@ func TestVideoBillingUsesStableSpendIdentityAndOrganizationProfile(t *testing.T)
 		require.Equal(t, float64(5), metadata["video_duration_seconds"])
 		require.Equal(t, "cloud-ru-usd-2026-07-15-r8", metadata["organization_price_profile_id"])
 	}
+}
+
+// A user or team key without an organization owns its jobs and is priced
+// from model_prices_link with its team's overrides. A key of an organization
+// without a video policy still gets 404.
+func TestVideoPrincipalResolverPricesKeysWithoutOrganization(t *testing.T) {
+	manager := routermodels.New(testhelpers.NewTestLogger(), 100, nil)
+	manager.SetExternalModelIDs([]string{"runway/gen4_turbo"})
+	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{
+		"user-key": {Token: "user-key-hash", UserID: "user-1"},
+		"team-key": {Token: "team-key-hash", UserID: "user-1", TeamID: "team-1", CostMarginLayers: []dbmodels.CostMarginLayer{{
+			Providers: dbmodels.CostMarginConfig{"runway": {Percentage: 0.2, FixedAmount: 0.01}},
+		}}},
+		"global-key": {Token: "global-key-hash", UserID: "user-2", CostMarginLayers: []dbmodels.CostMarginLayer{{
+			Providers: dbmodels.CostMarginConfig{"global": {Percentage: 0.1}},
+		}}},
+		"dangling-key": {Token: "dangling-key-hash", TeamID: "team-deleted", TeamDangling: true},
+		"org-key":      {Token: "org-key-hash", TeamID: "team-2", TeamOrganizationID: "org-without-policy"},
+	}}
+	builder := NewTestProxyBuilder().WithMasterKey("master-key")
+	builder.config.ModelManager = manager
+	prx := builder.Build()
+	prx.LiteLLMDB = db
+	prx.priceRegistry = routermodels.NewModelPriceRegistry()
+	_, err := prx.priceRegistry.LoadPriceDocument(writeProxyPolicyPrices(t, `{
+		"runway/gen4_turbo":{"output_cost_per_video_per_second":0.05},
+		"$overrides":{"teams":{"team-1":{"runway/gen4_turbo":{"output_cost_per_video_per_second":0.04}}}}
+	}`))
+	require.NoError(t, err)
+	resolve := func(key, model string) (video.Principal, int, error) {
+		request := httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+		request.Header.Set("Authorization", "Bearer "+key)
+		response := httptest.NewRecorder()
+		principal, err := NewVideoPrincipalResolver(prx, nil).ResolvePrincipal(response, request, model)
+		return principal, response.Code, err
+	}
+
+	principal, _, err := resolve("user-key", "runway/gen4_turbo")
+	require.NoError(t, err)
+	require.Equal(t, "key:user-key-hash", principal.Scope())
+	require.Empty(t, principal.OrganizationID)
+	require.Equal(t, "0.05", principal.RatePerSecond)
+
+	principal, _, err = resolve("team-key", "runway/gen4_turbo")
+	require.NoError(t, err)
+	require.Equal(t, "key:team-key-hash", principal.Scope())
+	require.Equal(t, "team-1", principal.TeamID)
+	require.Equal(t, "0.04", principal.RatePerSecond)
+	require.Equal(t, "0.2", principal.MarginPercent)
+	require.Equal(t, "0.01", principal.MarginFixedAmount)
+
+	principal, _, err = resolve("global-key", "runway/gen4_turbo")
+	require.NoError(t, err)
+	require.Equal(t, "0.1", principal.MarginPercent)
+
+	_, code, err := resolve("dangling-key", "runway/gen4_turbo")
+	require.Error(t, err)
+	require.Equal(t, http.StatusForbidden, code)
+
+	// The master key has no budget row to hold against.
+	_, code, err = resolve("master-key", "runway/gen4_turbo")
+	require.Error(t, err)
+	require.Equal(t, http.StatusNotFound, code)
+
+	_, code, err = resolve("user-key", "runway/unknown")
+	require.Error(t, err)
+	require.Equal(t, http.StatusNotFound, code)
+
+	_, code, err = resolve("org-key", "runway/gen4_turbo")
+	require.Error(t, err)
+	require.Equal(t, http.StatusNotFound, code)
 }

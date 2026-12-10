@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+
+	"github.com/mixaill76/auto_ai_router/internal/security"
 )
 
 type callIDContextKey struct{}
@@ -329,15 +331,27 @@ func SanitizeRequestBodyForLog(body []byte, maxFieldLength int) string {
 func sanitizePayloadForLog(value interface{}) interface{} {
 	switch v := value.(type) {
 	case map[string]interface{}:
-		isBase64Source := false
-		if typ, _ := v["type"].(string); typ == "base64" {
-			isBase64Source = true
-		}
+		typ, _ := v["type"].(string)
+		isBase64Source := typ == "base64"
 		out := make(map[string]interface{}, len(v))
 		for key, item := range v {
 			lowerKey := strings.ToLower(key)
 			if lowerKey == "file_data" || lowerKey == "data" && isBase64Source {
 				out[key] = redactPayloadString(item)
+				continue
+			}
+			// Native URL sources and provider file links may be signed.
+			if link, ok := item.(string); ok && (lowerKey == "fileuri" || lowerKey == "file_uri" || lowerKey == "file_url" || lowerKey == "url" && typ == "url") {
+				out[key] = security.RedactURLQueryForLog(link)
+				continue
+			}
+			// Gemini's inline media: {"inlineData": {"mimeType": ..., "data": ...}}.
+			if blob, ok := item.(map[string]interface{}); ok && (lowerKey == "inlinedata" || lowerKey == "inline_data") {
+				redacted := sanitizePayloadForLog(blob).(map[string]interface{})
+				if data, ok := redacted["data"]; ok {
+					redacted["data"] = redactPayloadString(data)
+				}
+				out[key] = redacted
 				continue
 			}
 			out[key] = sanitizePayloadForLog(item)

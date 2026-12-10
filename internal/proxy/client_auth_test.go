@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/converter"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	aimodels "github.com/mixaill76/auto_ai_router/internal/models"
@@ -430,6 +431,37 @@ func TestAcceptedModelAliasPreservesRestrictedTokenRouting(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 	assert.Equal(t, "backend-chat", providerModel)
+}
+
+func TestAcceptedModelAliasUsesTargetForCostMarginAndKeepsSpendMetadata(t *testing.T) {
+	prx := newClientAuthTestProxy(t, nil, "http://example.invalid", config.ProviderTypeOpenAI, "provider-key")
+	prx.modelManager.SetClientModelIDs([]string{"public/chat"})
+	prx.modelManager.SetAcceptedModelAliases(map[string]string{"legacy-chat": "public/chat"})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+		`{"model":"legacy-chat","messages":[{"role":"user","content":"hello"}]}`,
+	))
+	req.Header.Set("Content-Type", "application/json")
+	logCtx := &RequestLogContext{
+		Request: req,
+		TokenInfo: &dbmodels.TokenInfo{CostMarginLayers: []dbmodels.CostMarginLayer{{
+			Providers: dbmodels.CostMarginConfig{"global": {Percentage: 0.2}},
+			Models:    dbmodels.CostMarginConfig{"public/chat": {Percentage: 0.1}},
+		}}},
+	}
+
+	_, _, _, _, ok := prx.readRequestBodyAndSelectModel(httptest.NewRecorder(), req, logCtx)
+	require.True(t, ok)
+	assert.Equal(t, "legacy-chat", logCtx.PublicModelID)
+	assert.Equal(t, "legacy-chat", logCtx.CanonicalModelID)
+	logCtx.OrganizationPolicy = &aimodels.OrganizationPolicy{}
+	metadata := addOrganizationPolicySpendMetadata("{}", logCtx)
+	assert.Contains(t, metadata, `"canonical_model_name":"legacy-chat"`)
+	assert.Equal(t, "backend-chat", logCtx.ModelID)
+
+	logCtx.Credential = &config.CredentialConfig{Type: config.ProviderTypeOpenAI}
+	costs := &converter.TokenCosts{TotalCost: 1}
+	logCtx.applyCostMargin(costs)
+	assert.InDelta(t, 1.1, costs.TotalCost, 1e-9, "the canonical model's margin, not global")
 }
 
 func TestExplicitClientModelSurfacePreservesRestrictedACLPrecedenceForUnknownModel(t *testing.T) {

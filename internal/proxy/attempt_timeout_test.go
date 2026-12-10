@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/testhelpers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -79,7 +81,7 @@ func TestAttemptTimeout_HeaderTimeout_Bans(t *testing.T) {
 		WithResponseHeaderTimeout(4 * time.Second).
 		Build()
 	prx.client.Transport = erroringTransport{err: headerTimeoutError()}
-	prx.streamingClientForTest(nil).Transport = erroringTransport{err: headerTimeoutError()}
+	prx.streamingClientForTest(nil, "").Transport = erroringTransport{err: headerTimeoutError()}
 
 	w := httptest.NewRecorder()
 	prx.ProxyRequest(w, streamingChatRequest("gpt-4"))
@@ -102,7 +104,7 @@ func TestAttemptTimeout_FeatureDisabled_NoBan(t *testing.T) {
 		Build()
 	// No WithResponseHeaderTimeout: the feature is off, as it is by default.
 	prx.client.Transport = erroringTransport{err: headerTimeoutError()}
-	prx.streamingClientForTest(nil).Transport = erroringTransport{err: headerTimeoutError()}
+	prx.streamingClientForTest(nil, "").Transport = erroringTransport{err: headerTimeoutError()}
 
 	w := httptest.NewRecorder()
 	prx.ProxyRequest(w, streamingChatRequest("gpt-4"))
@@ -125,7 +127,7 @@ func TestAttemptTimeout_HTTP2ConnectionLost_DoesNotBan(t *testing.T) {
 		WithResponseHeaderTimeout(4 * time.Second).
 		Build()
 	prx.client.Transport = erroringTransport{err: http2LostError()}
-	prx.streamingClientForTest(nil).Transport = erroringTransport{err: http2LostError()}
+	prx.streamingClientForTest(nil, "").Transport = erroringTransport{err: http2LostError()}
 
 	w := httptest.NewRecorder()
 	prx.ProxyRequest(w, streamingChatRequest("gpt-4"))
@@ -150,7 +152,7 @@ func TestAttemptTimeout_DialTimeout_DoesNotBan(t *testing.T) {
 		Err: &netTimeoutError{msg: "dial tcp 10.255.255.1:443: i/o timeout"},
 	}
 	prx.client.Transport = erroringTransport{err: dialErr}
-	prx.streamingClientForTest(nil).Transport = erroringTransport{err: dialErr}
+	prx.streamingClientForTest(nil, "").Transport = erroringTransport{err: dialErr}
 
 	w := httptest.NewRecorder()
 	prx.ProxyRequest(w, streamingChatRequest("gpt-4"))
@@ -171,7 +173,7 @@ func TestAttemptTimeout_NonStreaming_HeaderTimeout_DoesNotBan(t *testing.T) {
 		WithResponseHeaderTimeout(4 * time.Second).
 		Build()
 	prx.client.Transport = erroringTransport{err: headerTimeoutError()}
-	prx.streamingClientForTest(nil).Transport = erroringTransport{err: headerTimeoutError()}
+	prx.streamingClientForTest(nil, "").Transport = erroringTransport{err: headerTimeoutError()}
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations",
 		strings.NewReader(`{"model":"gpt-image-1","prompt":"a cat","n":1}`))
@@ -234,7 +236,7 @@ func TestAttemptTimeout_RealSlowProvider_Bans(t *testing.T) {
 // not a look-alike copy.
 func TestAttemptClient_SharesClientWhenDisabled(t *testing.T) {
 	prx := NewTestProxyBuilder().Build()
-	client, enabled := prx.attemptClient(nil, true)
+	client, enabled := prx.attemptClient(nil, "", true)
 	assert.Same(t, prx.client, client,
 		"with no response_header_timeout configured, attemptClient must return the exact same *http.Client as p.client -- a separate pool here silently cuts real idle-connection capacity for no benefit")
 	assert.False(t, enabled, "the attempt-timeout ban must not be enabled when no budget is configured")
@@ -247,7 +249,7 @@ func TestAttemptClient_SharesClientWhenDisabled(t *testing.T) {
 // collapsed to the same object as p.client.
 func TestAttemptClient_DistinctWhenEnabled(t *testing.T) {
 	prx := NewTestProxyBuilder().WithResponseHeaderTimeout(4 * time.Second).Build()
-	client, enabled := prx.attemptClient(nil, true)
+	client, enabled := prx.attemptClient(nil, "", true)
 	assert.NotSame(t, prx.client, client,
 		"with a response_header_timeout configured, attemptClient needs a distinct Transport to carry it")
 	assert.True(t, enabled, "the attempt-timeout ban must be enabled once a budget is configured")
@@ -263,7 +265,7 @@ func TestAttemptClient_CredentialOverride_IndependentOfServerDefault(t *testing.
 	prx := NewTestProxyBuilder().Build() // server default: off (0)
 	cred := &config.CredentialConfig{Name: "opted-in", ResponseHeaderTimeout: 4 * time.Second}
 
-	client, enabled := prx.attemptClient(cred, true)
+	client, enabled := prx.attemptClient(cred, "", true)
 
 	assert.NotSame(t, prx.client, client,
 		"a credential's own override must get its own Transport even though the server default is off")
@@ -279,7 +281,7 @@ func TestAttemptClient_CredentialOptOut_OverridesServerDefault(t *testing.T) {
 	prx := NewTestProxyBuilder().WithResponseHeaderTimeout(4 * time.Second).Build()
 	cred := &config.CredentialConfig{Name: "opted-out", ResponseHeaderTimeout: -1 * time.Second}
 
-	client, enabled := prx.attemptClient(cred, true)
+	client, enabled := prx.attemptClient(cred, "", true)
 
 	assert.Same(t, prx.client, client,
 		"a negative override must opt this credential out even while the server default is positive")
@@ -297,9 +299,9 @@ func TestAttemptClient_DistinctCredentials_GetDistinctPools(t *testing.T) {
 	fast := &config.CredentialConfig{Name: "fast", ResponseHeaderTimeout: 2 * time.Second}
 	slow := &config.CredentialConfig{Name: "slow", ResponseHeaderTimeout: 6 * time.Second}
 
-	fastClient, fastEnabled := prx.attemptClient(fast, true)
-	slowClient, slowEnabled := prx.attemptClient(slow, true)
-	fastClientAgain, _ := prx.attemptClient(fast, true)
+	fastClient, fastEnabled := prx.attemptClient(fast, "", true)
+	slowClient, slowEnabled := prx.attemptClient(slow, "", true)
+	fastClientAgain, _ := prx.attemptClient(fast, "", true)
 
 	assert.True(t, fastEnabled)
 	assert.True(t, slowEnabled)
@@ -308,6 +310,30 @@ func TestAttemptClient_DistinctCredentials_GetDistinctPools(t *testing.T) {
 	assert.NotSame(t, prx.client, slowClient)
 	assert.Same(t, fastClient, fastClientAgain,
 		"the same timeout value must reuse its cached client, not build a new pool on every attempt")
+}
+
+// TestAttemptClient_CacheIsBounded keeps per-model fractional timeouts from
+// growing a connection pool per distinct value for the life of the process:
+// past maxStreamingClients the oldest entry is evicted, and the eviction order
+// stays in sync with the map.
+func TestAttemptClient_CacheIsBounded(t *testing.T) {
+	prx := NewTestProxyBuilder().Build()
+	for i := 0; i < maxStreamingClients+5; i++ {
+		cred := &config.CredentialConfig{
+			Name:                  "c",
+			ResponseHeaderTimeout: time.Duration(i+1) * time.Millisecond,
+		}
+		client, enabled := prx.attemptClient(cred, "", true)
+		require.NotNil(t, client)
+		require.True(t, enabled)
+	}
+
+	prx.streamingClientsMu.Lock()
+	defer prx.streamingClientsMu.Unlock()
+	assert.LessOrEqual(t, len(prx.streamingClients), maxStreamingClients,
+		"the client cache must not grow past its cap")
+	assert.Len(t, prx.streamingClientOrder, len(prx.streamingClients),
+		"every cached client must have exactly one eviction-order entry")
 }
 
 // TestAttemptTimeout_PerCredentialOverride_OnlyOverriddenCredentialBans is
@@ -357,4 +383,350 @@ func TestAttemptTimeout_PerCredentialOverride_OnlyOverriddenCredentialBans(t *te
 		"fast-budget has its own response_header_timeout -- a provider that never sends headers must ban it")
 	assert.False(t, prx.balancer.IsBanned("plain-cred", "gpt-4"),
 		"plain-cred has no override and the server default is off -- it must fall back to request_timeout (Client.Timeout, a different error entirely) and never be banned")
+}
+
+// TestAttemptClient_ModelOverride_WinsOverCredential pins the resolution order
+// model -> credential -> server: a per-model value must win over the serving
+// credential's own value, a model without an entry must inherit the
+// credential's value, and the model's own client must be distinct from the
+// plain one.
+func TestAttemptClient_ModelOverride_WinsOverCredential(t *testing.T) {
+	logger := testhelpers.NewTestLogger()
+	manager := models.New(logger, 50, []config.ModelRPMConfig{
+		{Name: "deepseek-flash", Credential: "ali", ResponseHeaderTimeout: 2500 * time.Millisecond},
+	})
+	prx := NewTestProxyBuilder().WithModelManager(manager).Build()
+	cred := &config.CredentialConfig{Name: "ali", ResponseHeaderTimeout: 4 * time.Second}
+
+	assert.Equal(t, 2500*time.Millisecond, prx.effectiveResponseHeaderTimeout(cred, "deepseek-flash"),
+		"the per-model value must win over the credential's own 4s")
+	assert.Equal(t, 4*time.Second, prx.effectiveResponseHeaderTimeout(cred, "some-other-model"),
+		"a model without its own entry must inherit the credential's value")
+
+	client, enabled := prx.attemptClient(cred, "deepseek-flash", true)
+	assert.True(t, enabled)
+	assert.NotSame(t, prx.client, client,
+		"a per-model budget needs its own Transport, keyed by the effective timeout")
+}
+
+// TestAttemptClient_ModelOptOut_OverridesCredentialAndServer is the negative
+// case of the same chain: a model explicitly opting out must get the plain
+// client even while both its credential and the server default are positive.
+func TestAttemptClient_ModelOptOut_OverridesCredentialAndServer(t *testing.T) {
+	logger := testhelpers.NewTestLogger()
+	manager := models.New(logger, 50, []config.ModelRPMConfig{
+		{Name: "no-budget", Credential: "ali", ResponseHeaderTimeout: -time.Second},
+	})
+	prx := NewTestProxyBuilder().
+		WithModelManager(manager).
+		WithResponseHeaderTimeout(4 * time.Second).
+		Build()
+	cred := &config.CredentialConfig{Name: "ali", ResponseHeaderTimeout: 4 * time.Second}
+
+	assert.Equal(t, -time.Second, prx.effectiveResponseHeaderTimeout(cred, "no-budget"))
+
+	client, enabled := prx.attemptClient(cred, "no-budget", true)
+	assert.Same(t, prx.client, client,
+		"a negative per-model value must opt this model out even when credential and server are positive")
+	assert.False(t, enabled)
+}
+
+// TestAttemptTimeout_ModelOverride_EndToEnd is the end-to-end proof that the
+// model alias reaches attemptClient on the real request path: a credential with
+// no budget of its own, and one model with a short per-model budget, against a
+// provider that never sends headers. The request must give up on the model's
+// budget (not the credential's request_timeout) and ban the credential for
+// that model only.
+func TestAttemptTimeout_ModelOverride_EndToEnd(t *testing.T) {
+	silent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(10 * time.Second):
+		}
+	}))
+	defer silent.Close()
+
+	logger := testhelpers.NewTestLogger()
+	cred := config.CredentialConfig{
+		Name: "ali", Type: config.ProviderTypeOpenAI, BaseURL: silent.URL, APIKey: "test-key",
+		RPM: 100, TPM: 10000,
+	}
+	manager := models.New(logger, 50, []config.ModelRPMConfig{
+		{Name: "deepseek-flash", Credential: "ali", ResponseHeaderTimeout: 300 * time.Millisecond},
+	})
+	manager.LoadModelsFromConfig([]config.CredentialConfig{cred})
+	prx := NewTestProxyBuilder().
+		WithModelManager(manager).
+		WithCredentials(cred).
+		WithRequestTimeout(5 * time.Second).
+		Build()
+
+	w := httptest.NewRecorder()
+	start := time.Now()
+	prx.ProxyRequest(w, streamingChatRequest("deepseek-flash"))
+	elapsed := time.Since(start)
+
+	require.Equal(t, http.StatusRequestTimeout, w.Code, "body: %s", w.Body.String())
+	assert.Less(t, elapsed, 3*time.Second,
+		"the per-model budget must fire, not the credential's 5s request_timeout")
+	assert.True(t, prx.balancer.IsBanned("ali", "deepseek-flash"),
+		"the per-model response_header_timeout must ban the credential for that model")
+}
+
+// TestEffectiveAttemptTimeoutBan_Precedence covers model -> credential ->
+// built-in 30s for the ban duration after a response_header_timeout miss.
+func TestEffectiveAttemptTimeoutBan_Precedence(t *testing.T) {
+	logger := testhelpers.NewTestLogger()
+	manager := models.New(logger, 50, []config.ModelRPMConfig{
+		{Name: "deepseek-flash", Credential: "ali", AttemptTimeoutBan: 45 * time.Second},
+	})
+	prx := NewTestProxyBuilder().WithModelManager(manager).Build()
+	cred := &config.CredentialConfig{Name: "ali", AttemptTimeoutBan: 2 * time.Minute}
+
+	assert.Equal(t, 45*time.Second, prx.effectiveAttemptTimeoutBan(cred, "deepseek-flash"),
+		"the per-model ban duration must win over the credential's 2m")
+	assert.Equal(t, 2*time.Minute, prx.effectiveAttemptTimeoutBan(cred, "some-other-model"),
+		"a model without its own entry must inherit the credential's value")
+	assert.Equal(t, timeoutAttemptBanDuration, prx.effectiveAttemptTimeoutBan(nil, "some-other-model"),
+		"with nothing configured the built-in 30s default applies")
+}
+
+// TestAttemptTimeout_ModelBanDuration_EndToEnd proves the configured ban
+// duration actually reaches the balancer on the real request path.
+func TestAttemptTimeout_ModelBanDuration_EndToEnd(t *testing.T) {
+	silent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(10 * time.Second):
+		}
+	}))
+	defer silent.Close()
+
+	logger := testhelpers.NewTestLogger()
+	cred := config.CredentialConfig{
+		Name: "ali", Type: config.ProviderTypeOpenAI, BaseURL: silent.URL, APIKey: "test-key",
+		RPM: 100, TPM: 10000,
+	}
+	manager := models.New(logger, 50, []config.ModelRPMConfig{
+		{
+			Name: "deepseek-flash", Credential: "ali",
+			ResponseHeaderTimeout: 300 * time.Millisecond,
+			AttemptTimeoutBan:     5 * time.Second,
+		},
+	})
+	manager.LoadModelsFromConfig([]config.CredentialConfig{cred})
+	prx := NewTestProxyBuilder().
+		WithModelManager(manager).
+		WithCredentials(cred).
+		WithRequestTimeout(5 * time.Second).
+		Build()
+
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, streamingChatRequest("deepseek-flash"))
+	require.Equal(t, http.StatusRequestTimeout, w.Code, "body: %s", w.Body.String())
+
+	bans := prx.balancer.GetActiveBans()
+	var found bool
+	for _, ban := range bans {
+		if ban.Credential == "ali" && ban.Model == "deepseek-flash" {
+			found = true
+			assert.InDelta(t, 5.0, ban.BanDuration.Seconds(), 0.5,
+				"the ban must use the model's attempt_timeout_ban (5s), not the 30s default")
+		}
+	}
+	assert.True(t, found, "the credential must be banned for the model")
+}
+
+// TestAttemptTimeout_ModelBanDuration_RoundedConsistently pins the two places
+// a fractional attempt_timeout_ban is used: the local fail2ban ban and the
+// retry_after hint sent to the health worker. Both must use the same
+// ceiling-rounded whole-second duration (2.5s -> 3s), so the ban actually
+// applied cannot be shorter than the hint.
+func TestAttemptTimeout_ModelBanDuration_RoundedConsistently(t *testing.T) {
+	silent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(10 * time.Second):
+		}
+	}))
+	defer silent.Close()
+
+	logger := testhelpers.NewTestLogger()
+	cred := config.CredentialConfig{
+		Name: "ali", Type: config.ProviderTypeOpenAI, BaseURL: silent.URL, APIKey: "test-key",
+		RPM: 100, TPM: 10000,
+	}
+	manager := models.New(logger, 50, []config.ModelRPMConfig{
+		{
+			Name: "deepseek-flash", Credential: "ali",
+			ResponseHeaderTimeout: 300 * time.Millisecond,
+			AttemptTimeoutBan:     2500 * time.Millisecond,
+		},
+	})
+	manager.LoadModelsFromConfig([]config.CredentialConfig{cred})
+	prx := NewTestProxyBuilder().
+		WithModelManager(manager).
+		WithCredentials(cred).
+		WithRequestTimeout(5 * time.Second).
+		Build()
+
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, streamingChatRequest("deepseek-flash"))
+	require.Equal(t, http.StatusRequestTimeout, w.Code, "body: %s", w.Body.String())
+
+	bans := prx.balancer.GetActiveBans()
+	var found bool
+	for _, ban := range bans {
+		if ban.Credential == "ali" && ban.Model == "deepseek-flash" {
+			found = true
+			assert.InDelta(t, 3.0, ban.BanDuration.Seconds(), 0.01,
+				"a 2.5s ban must be rounded up to 3s, the same value sent as retry_after")
+		}
+	}
+	assert.True(t, found, "the credential must be banned for the model")
+}
+
+// TestAttemptTimeout_RetryAfterHint_Rounded pins the external-ban path: with
+// local decisions disabled, the event carries the same ceiling-rounded
+// duration (2.5s -> 3) that a local ban would have used.
+func TestAttemptTimeout_RetryAfterHint_Rounded(t *testing.T) {
+	silent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(10 * time.Second):
+		}
+	}))
+	defer silent.Close()
+
+	logger := testhelpers.NewTestLogger()
+	cred := config.CredentialConfig{
+		Name: "ali", Type: config.ProviderTypeOpenAI, BaseURL: silent.URL, APIKey: "test-key",
+		RPM: 100, TPM: 10000,
+	}
+	manager := models.New(logger, 50, []config.ModelRPMConfig{
+		{
+			Name: "deepseek-flash", Credential: "ali",
+			ResponseHeaderTimeout: 300 * time.Millisecond,
+			AttemptTimeoutBan:     2500 * time.Millisecond,
+		},
+	})
+	manager.LoadModelsFromConfig([]config.CredentialConfig{cred})
+	prx := NewTestProxyBuilder().
+		WithModelManager(manager).
+		WithCredentials(cred).
+		WithRequestTimeout(5 * time.Second).
+		Build()
+	events := &fakeAccountEvents{}
+	prx.events = events
+	prx.banDecisionsExternal = true
+
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, streamingChatRequest("deepseek-flash"))
+	require.Equal(t, http.StatusRequestTimeout, w.Code, "body: %s", w.Body.String())
+
+	var hints []int
+	for _, ev := range events.reported {
+		if ev.reason == attemptTimeoutReason {
+			hints = append(hints, ev.retryAfterSeconds)
+			assert.Equal(t, http.StatusRequestTimeout, ev.statusCode)
+		}
+	}
+	require.NotEmpty(t, hints, "every attempt timeout must be reported to the health worker")
+	for _, hint := range hints {
+		assert.Equal(t, 3, hint, "the retry_after hint must be the ceiling of 2.5s")
+	}
+	assert.False(t, prx.balancer.IsBanned("ali", "deepseek-flash"),
+		"with external ban decisions the replica must not add a local ban")
+}
+
+// TestAttemptTimeout_DisabledBan_SendsNoRetryAfterHint covers the opt-out
+// path for external ban decisions: the attempt_timeout marker is still sent
+// (the worker's rules remain authoritative), but retryAfterSeconds is 0, which
+// the event wire format encodes as an absent field -- "no hint supplied", not
+// "ban for 0 seconds".
+func TestAttemptTimeout_DisabledBan_SendsNoRetryAfterHint(t *testing.T) {
+	silent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(10 * time.Second):
+		}
+	}))
+	defer silent.Close()
+
+	logger := testhelpers.NewTestLogger()
+	cred := config.CredentialConfig{
+		Name: "ali", Type: config.ProviderTypeOpenAI, BaseURL: silent.URL, APIKey: "test-key",
+		RPM: 100, TPM: 10000,
+	}
+	manager := models.New(logger, 50, []config.ModelRPMConfig{
+		{
+			Name: "deepseek-flash", Credential: "ali",
+			ResponseHeaderTimeout: 300 * time.Millisecond,
+			AttemptTimeoutBan:     -time.Second,
+		},
+	})
+	manager.LoadModelsFromConfig([]config.CredentialConfig{cred})
+	prx := NewTestProxyBuilder().
+		WithModelManager(manager).
+		WithCredentials(cred).
+		WithRequestTimeout(5 * time.Second).
+		Build()
+	events := &fakeAccountEvents{}
+	prx.events = events
+	prx.banDecisionsExternal = true
+
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, streamingChatRequest("deepseek-flash"))
+	require.Equal(t, http.StatusRequestTimeout, w.Code, "body: %s", w.Body.String())
+
+	var found bool
+	for _, ev := range events.reported {
+		if ev.reason != attemptTimeoutReason {
+			continue
+		}
+		found = true
+		assert.Equal(t, 0, ev.retryAfterSeconds,
+			"an opted-out ban must send no retry_after hint, not a zero-length ban")
+	}
+	assert.True(t, found, "the attempt timeout must still be reported, the worker may ban on its own rules")
+	assert.False(t, prx.balancer.IsBanned("ali", "deepseek-flash"))
+}
+
+// TestAttemptTimeout_ModelBanDisabled keeps the credential in rotation when the
+// model opts out with a negative attempt_timeout_ban, even though the response
+// header budget still fires and still retries.
+func TestAttemptTimeout_ModelBanDisabled(t *testing.T) {
+	silent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(10 * time.Second):
+		}
+	}))
+	defer silent.Close()
+
+	logger := testhelpers.NewTestLogger()
+	cred := config.CredentialConfig{
+		Name: "ali", Type: config.ProviderTypeOpenAI, BaseURL: silent.URL, APIKey: "test-key",
+		RPM: 100, TPM: 10000,
+	}
+	manager := models.New(logger, 50, []config.ModelRPMConfig{
+		{
+			Name: "deepseek-flash", Credential: "ali",
+			ResponseHeaderTimeout: 300 * time.Millisecond,
+			AttemptTimeoutBan:     -time.Second,
+		},
+	})
+	manager.LoadModelsFromConfig([]config.CredentialConfig{cred})
+	prx := NewTestProxyBuilder().
+		WithModelManager(manager).
+		WithCredentials(cred).
+		WithRequestTimeout(5 * time.Second).
+		Build()
+
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, streamingChatRequest("deepseek-flash"))
+
+	require.Equal(t, http.StatusRequestTimeout, w.Code, "body: %s", w.Body.String())
+	assert.False(t, prx.balancer.IsBanned("ali", "deepseek-flash"),
+		"a negative attempt_timeout_ban must leave the credential in rotation")
 }

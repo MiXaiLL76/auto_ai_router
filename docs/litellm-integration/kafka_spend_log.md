@@ -111,9 +111,10 @@ Each element of `attempts` is one upstream attempt of the request:
 | --------------------- | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `credential`          | string          | Credential the attempt was sent to                                                                                                                                                |
 | `exit`                | string, omitted | Exit it left through, as `exit` above                                                                                                                                             |
-| `kind`                | string          | `first`, `retry` (the next credential after a failure) or `fallback`                                                                                                              |
+| `kind`                | string          | `first`, `retry` (another attempt on the same credential -- a resend -- or the next credential after a failure) or `fallback`                                                     |
 | `retry_reason`        | string, omitted | Why the router went on to another attempt after this one: `rate_limit`, `server_error`, `auth_error`, `payment_error`, `network_error` or `empty_stream`. Omitted when it did not |
 | `http_status`         | uint            | Status of the provider's response, 0 without one. A 200 whose body or stream carried an error stays 200: `retry_reason` says what it was taken for                                |
+| `throttle_kind`       | string, omitted | The kind of the 429 this attempt carried: `burst`, `per_minute`, `quota_allocation`, `daily_quota`, `billing_cap`, `capacity` or `unknown`. It may stand on a 200                 |
 | `upstream_request_id` | string, omitted | The provider's id of the request, from its response headers                                                                                                                       |
 | `error_type`          | string, omitted | Type of the error that left the attempt without a response, as its span's `error.type`                                                                                            |
 | `error_message`       | string, omitted | That error's text. What a provider's error body said is not here: it is on the attempt's span (`aar.error.message`)                                                               |
@@ -122,6 +123,10 @@ Each element of `attempts` is one upstream attempt of the request:
 | `ttfb_ms`             | uint, nullable  | Its request written to the first byte of the response                                                                                                                             |
 | `conn_reused`         | bool, nullable  | Whether it was sent on a pooled connection                                                                                                                                        |
 | `is_final`            | bool            | `true` on the attempt the request ended on, the one the event's own fields describe (`credential_name`, `exit`, `ttfb_ms`): the last one sent to the serving credential           |
+
+A resend is an attempt of its own: the loop gate's restart of a looping generation and the Gemini long-decode follow-up each get their own row, with their own status and their own `throttle_kind`. They continue the same credential, so their row carries no `retry_reason` -- the router did not go on to another credential after it -- and its `kind` is `retry`.
+
+`throttle_kind` may stand on an attempt whose `http_status` is 200: a provider that hides a rate limit in the body of a 200 (a stream that opens with an error event) is a 429 the router read out of the body, and the attempt's own status stays the 200 the provider answered. The kind is the fact "a 429, of this kind, was classified for this attempt"; the status is what the provider answered.
 
 ## ClickHouse schema
 
@@ -148,6 +153,7 @@ The init DDL runs only for an empty ClickHouse data directory. Before deploying 
 09. [`clickhouse/migrations/010_upstream_path.sql`](../../clickhouse/migrations/010_upstream_path.sql) — `retry_ms`, `conn_wait_ms`, `ttfb_ms` (how the time after `upstream_send_ms` divided), `conn_reused` (whether the request had its connection opened), `upstream_attempts` and `exit` (how many times the request was sent upstream, and the exit it left through), `exit_rtt_ms` and `exit_connect_ms` (the two legs of the way through that exit). Without it ClickHouse drops the eight keys from every event; nothing else changes.
 10. [`clickhouse/migrations/011_attempts.sql`](../../clickhouse/migrations/011_attempts.sql) — `air.attempts`, a row for every upstream attempt of a request, from the event's `attempts`. It adds a Kafka table and a view of its own and leaves `air.spend_logs_kafka` as it is. Without it ClickHouse drops the key from every event; nothing else changes.
 11. [`clickhouse/migrations/012_air_event_id.sql`](../../clickhouse/migrations/012_air_event_id.sql) — stores `air_event_id` for spend and attempt rows and adds the deduplicated read views. Apply it before deploying AIR with the new field. With the reference Kafka settings, the old schema continues ingesting but drops the ID. Applying the migration later only captures IDs from messages consumed after the schema upgrade.
+12. [`clickhouse/migrations/013_throttle_kind.sql`](../../clickhouse/migrations/013_throttle_kind.sql) — `throttle_kind` on the attempt rows: what a 429 was about (`burst`, `per_minute`, `quota_allocation`, `daily_quota`, `billing_cap`, `capacity`, `unknown`). The attempt's row keeps the provider's status, not its free text, so without this column the history says "429" and a per-minute window, a daily quota and an exhausted budget — three opposite reactions — look the same. The column is the kind of the 429 the attempt carried, so it may stand on an attempt whose `http_status` is 200 (a provider that hides a rate limit in the body of a 200). It adds a column and rebuilds the attempts view; the Kafka table is left as it is (it reads the attempts as text and the view parses them). The view's tuple reads the list by name, so a router that already writes the kind loses no attempt, and a router that does not write it yet leaves the column empty.
 
 Every migration is safe to re-run on its own — but only forward, never out of order. Each one rebuilds `air.spend_logs_kafka` from *its own* column set alone, so re-running an earlier migration after a later one has already been applied narrows the Kafka table back down, below what the later migration added. `air.spend_logs` (the `MergeTree` table) only ever gets `ADD COLUMN`, so it keeps every column regardless — the two tables then disagree on column count, and every message the Kafka table hands to the materialized view fails with `NUMBER_OF_COLUMNS_DOESNT_MATCH` until the later migration(s) are re-applied to rebuild it with the full set again.
 
@@ -241,21 +247,46 @@ It is a separate path from both of the ones above, for two reasons. The **volume
 
 The body is the response **after** the router's own transformations — model alias resolution, the Responses/Chat shape conversion, the cost injection — so the row shows what the client received, not what the provider said. For a streamed request the captured body is the reassembled (non-stream) shape the router produced for it; `is_streaming` records that the client had asked for a stream, so nobody reads the row as a byte-exact transcript.
 
-| Field              | Type              | Description                                                          |
-| ------------------ | ----------------- | -------------------------------------------------------------------- |
-| `request_id`       | string            | The request's id — joins to the spend log and to the raw-bodies row  |
-| `server_router_id` | string            | Which router served it (a chained request has one row per hop)       |
-| `start_time`       | datetime          | When the request started                                             |
-| `end_time`         | datetime          | When it finished                                                     |
-| `http_status`      | number            | The status the client received                                       |
-| `status`           | string            | `success` or `failure` — the same canonical value the spend log uses |
-| `error_class`      | string, omitempty | The failure's class, for a failed request                            |
-| `error_origin`     | string, omitempty | Which code path produced the failure                                 |
-| `model`            | string, omitempty | The client-facing model name                                         |
-| `real_model`       | string, omitempty | The provider-side model name                                         |
-| `credential`       | string, omitempty | The credential that served it                                        |
-| `is_streaming`     | bool              | Whether the client asked for a stream                                |
-| `response_body`    | string, omitempty | The body the client received, masked (see below)                     |
+| Field              | Type              | Description                                                                     |
+| ------------------ | ----------------- | ------------------------------------------------------------------------------- |
+| `request_id`       | string            | The request's id — joins to the spend log and to the raw-bodies row             |
+| `server_router_id` | string            | Which router served it (a chained request has one row per hop)                  |
+| `start_time`       | datetime          | When the request started                                                        |
+| `end_time`         | datetime          | When it finished                                                                |
+| `http_status`      | number            | The status the client received                                                  |
+| `status`           | string            | `success` or `failure` — the same canonical value the spend log uses            |
+| `error_class`      | string, omitempty | The failure's class, for a failed request (see [Error classes](#error-classes)) |
+| `error_origin`     | string, omitempty | Which code path produced the failure                                            |
+| `model`            | string, omitempty | The client-facing model name                                                    |
+| `real_model`       | string, omitempty | The provider-side model name                                                    |
+| `credential`       | string, omitempty | The credential that served it                                                   |
+| `is_streaming`     | bool              | Whether the client asked for a stream                                           |
+| `response_body`    | string, omitempty | The body the client received, masked (see below)                                |
+
+### Error classes
+
+`error_class` is derived from the status recorded in the same row, by a pure function: no response body, no attempt history, no request state. Re-deriving it from a stored `http_status` therefore always returns the value that was stored, and every sink describing one request (the Postgres row and all three Kafka topics) carries the same class, computed once.
+
+| status        | `error_class`              |
+| ------------- | -------------------------- |
+| 400           | `BadRequestError`          |
+| 401           | `AuthenticationError`      |
+| 402           | `InsufficientQuotaError`   |
+| 403           | `PermissionDeniedError`    |
+| 404           | `NotFoundError`            |
+| 408, 504      | `Timeout`                  |
+| 422           | `UnprocessableEntityError` |
+| 429           | `RateLimitError`           |
+| 499           | `ClientDisconnected`       |
+| 500, 501      | `InternalServerError`      |
+| 502, 505      | `APIConnectionError`       |
+| 503, 507, 529 | `ServiceUnavailableError`  |
+| other 4xx     | `BadRequestError`          |
+| other 5xx     | `APIConnectionError`       |
+
+408 and 504 share a class deliberately: they are the same failure seen from the two ends of the connection, and a chained request must not classify it differently depending on which router observed it. 504 previously shared `APIConnectionError` with 502, which made a timeout indistinguishable from a broken connection in analytics.
+
+The class always describes the request's final outcome, which is the status the client received — not an earlier retry attempt. To see the individual attempts, use the `air.attempts` table rather than trying to recover them from `error_class`.
 
 ### Redaction
 

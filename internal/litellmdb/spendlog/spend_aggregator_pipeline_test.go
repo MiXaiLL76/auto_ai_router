@@ -122,6 +122,31 @@ func TestSystemOneCallTypeUsesSystemOneDailyEndpoint(t *testing.T) {
 	assert.Equal(t, "/systemone", dailyEndpoint("asystemone"))
 }
 
+// The Usage page reads the Daily* tables, not SpendLogs, so a paid row that
+// skips the daily aggregation is invisible there while still being billed.
+// Yandex Search has no LiteLLM counterpart to inherit a call_type from, and
+// before this row existed every search request took exactly that path.
+func TestYandexSearchSpendReachesDailyAggregation(t *testing.T) {
+	assert.Equal(t, "search/yandex", LiteLLMCallTypeForPath("/v1/search/yandex"))
+	assert.Equal(t, "/search/yandex", dailyEndpoint("search/yandex"))
+
+	entry := atomicTestEntry("req-yandex")
+	entry.CallType = "search/yandex"
+	entry.Model = "yandex-search"
+	entry.CustomLLMProvider = "yandex_search"
+
+	logger := newAtomicTestLogger()
+	records, err := buildSpendLogRecords(
+		[]insertedSpendEntry{{entry: entry, requestID: entry.RequestID}}, logger.logger, "test", nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	assert.False(t, records[0].SkipDaily,
+		"a paid yandex search row must reach the daily aggregation, or it never shows on the Usage page")
+	assert.Equal(t, "/search/yandex", records[0].Endpoint)
+	assert.InDelta(t, entry.Spend, records[0].Spend, 0.000001)
+}
+
 func TestBuildSpendLogRecordsExtractsCacheTokensFromMetadata(t *testing.T) {
 	entry := atomicTestEntry("req-cache")
 	entry.Metadata = `{"usage_object":{

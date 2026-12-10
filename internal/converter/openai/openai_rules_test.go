@@ -1105,6 +1105,39 @@ func TestStripCacheSalt_NoFieldPresent(t *testing.T) {
 	assert.True(t, &body[0] == &result[0], "expected the exact same underlying array to be returned")
 }
 
+// TestStripCacheSalt_RemovesLiteLLMProvider verifies the router's own
+// litellm_provider tag is not relayed upstream: a strict OpenAI-compatible
+// deployment rejects it with "Unrecognized request argument supplied:
+// litellm_provider".
+func TestStripCacheSalt_RemovesLiteLLMProvider(t *testing.T) {
+	body := makeBody(t, map[string]any{
+		"model":            "gpt-5.4",
+		"litellm_provider": "azure",
+		"messages":         []any{},
+	})
+	result := bodyToMap(t, StripCacheSalt(body))
+	_, present := result["litellm_provider"]
+	assert.False(t, present, "litellm_provider should have been stripped")
+	assert.Equal(t, "gpt-5.4", result["model"])
+}
+
+// TestStripCacheSalt_RemovesBoth verifies a body carrying both router-only
+// fields loses both in one pass.
+func TestStripCacheSalt_RemovesBoth(t *testing.T) {
+	body := makeBody(t, map[string]any{
+		"model":            "gpt-5.4",
+		"cache_salt":       "salt",
+		"litellm_provider": "azure",
+		"temperature":      0.3,
+	})
+	result := bodyToMap(t, StripCacheSalt(body))
+	_, hasSalt := result["cache_salt"]
+	_, hasProvider := result["litellm_provider"]
+	assert.False(t, hasSalt, "cache_salt should have been stripped")
+	assert.False(t, hasProvider, "litellm_provider should have been stripped")
+	assert.Equal(t, 0.3, result["temperature"], "a real parameter must survive")
+}
+
 func TestStripCacheSalt_InvalidJSON(t *testing.T) {
 	body := []byte(`{"cache_salt": not valid json`)
 	result := StripCacheSalt(body)
@@ -1230,6 +1263,10 @@ func TestIsReasoningModel(t *testing.T) {
 
 func TestSupportsReasoningEffortNone(t *testing.T) {
 	tests := map[string]bool{
+		"qwen4-35b-a3b":         true,
+		"qwen/qwen4-35b-a3b":    true,
+		"qwen4-max":             true,
+		"qwen3-32b":             false,
 		"gpt-6-sol":             true,
 		"openai/gpt-6-luna":     true,
 		"gpt-6-astra":           false,

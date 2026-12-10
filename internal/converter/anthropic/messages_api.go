@@ -149,6 +149,8 @@ func MessagesToChat(body []byte) ([]byte, MessagesAdapterMetadata, error) {
 			if configuredEffort != "" && (thinking["type"] == "adaptive" || thinking["type"] == "enabled") {
 				chat["reasoning_effort"] = configuredEffort
 			}
+		} else if thinking["type"] == "disabled" && openai.SupportsReasoningEffortNone(model) {
+			chat["reasoning_effort"] = "none"
 		} else if effort := thinkingToReasoningEffort(thinking); effort != "" {
 			if configuredEffort != "" && thinking["type"] == "adaptive" {
 				effort = configuredEffort

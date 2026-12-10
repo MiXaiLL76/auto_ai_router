@@ -1,6 +1,7 @@
 package fail2ban
 
 import (
+	"github.com/prometheus/client_golang/prometheus"
 	"sort"
 	"sync"
 	"testing"
@@ -693,6 +694,34 @@ func TestRemainingBan_NoActiveBan_ReturnsFalse(t *testing.T) {
 	assert.False(t, ok)
 }
 
+// BanOutlives is the banreader's check for "is this ban longer than the one
+// the worker set?". A longer local ban must not be reported as outlived, or
+// the reader lifts it when the worker's short ban expires.
+func TestBanOutlives(t *testing.T) {
+	f2b := New(1, 0, []int{429})
+	now := time.Now().UTC()
+
+	assert.False(t, f2b.BanOutlives("cred1", "model-a", now), "no ban outlives anything")
+
+	// A ban equal to the worker's is the worker's: not outlived.
+	f2b.BanUntil("cred1", "model-a", 429, now.Add(30*time.Second), "banned by health worker")
+	assert.False(t, f2b.BanOutlives("cred1", "model-a", now.Add(30*time.Second)),
+		"an equal deadline is not a longer ban")
+	assert.True(t, f2b.BanOutlives("cred1", "model-a", now.Add(10*time.Second)),
+		"a ban that ends later than t outlives t")
+
+	// A longer local ban outlives the worker's short one.
+	f2b.BanUntil("cred1", "model-a", 429, now.Add(6*time.Hour), "bedrock_daily_token_quota_exhausted")
+	assert.True(t, f2b.BanOutlives("cred1", "model-a", now.Add(30*time.Second)),
+		"a longer local ban must not be lifted with the worker's")
+
+	// A permanent ban outlives every t.
+	f2b = New(1, 0, []int{401})
+	f2b.RecordResponse("cred2", "model-b", 401)
+	assert.True(t, f2b.BanOutlives("cred2", "model-b", now.Add(1000*time.Hour)),
+		"a permanent ban outlives every deadline")
+}
+
 func TestDefaultBanDuration_ReturnsConfiguredRuleDuration_WithNoPriorFailures(t *testing.T) {
 	f2b := NewWithRules(3, 0, []int{429}, []ErrorCodeRule{
 		{Code: 429, MaxAttempts: 3, BanDuration: 30 * time.Second},
@@ -867,4 +896,78 @@ func TestSetCredentialOverrides_ReplacesPreviousOverrides(t *testing.T) {
 	f2b.RecordResponse("cometapi-pool-1", "claude-haiku-4-5", 400)
 	f2b.RecordResponse("cometapi-pool-1", "claude-haiku-4-5", 400)
 	assert.False(t, f2b.IsBanned("cometapi-pool-1", "claude-haiku-4-5"))
+}
+
+// The histogram the dashboard panel is built on must actually receive
+// observations: a HistogramVec whose WithLabelValues is never called has no
+// child series at all, so the metric would not even appear in /metrics.
+func TestBanDurationIsObserved(t *testing.T) {
+	const cred, model = "obs-duration", "gpt-6.1-sol"
+	before := histogramSampleCount(cred, model, OriginFail2Ban)
+
+	f2b := New(3, 0, []int{429})
+	f2b.BanUntil(cred, model, 429, time.Now().UTC().Add(90*time.Second), "status 429")
+
+	after := histogramSampleCount(cred, model, OriginFail2Ban)
+	assert.Equal(t, before+1, after, "a ban must be observed in the duration histogram")
+
+	sum := histogramSum(cred, model, OriginFail2Ban)
+	assert.Greater(t, sum, float64(0), "the observed duration must be positive")
+}
+
+// A permanent ban has no finite duration; observing it as some large number
+// would flatten every real ban in the same histogram.
+func TestPermanentBanIsNotObserved(t *testing.T) {
+	const cred, model = "obs-permanent", "gpt-6.1-sol"
+	before := histogramSampleCount(cred, model, OriginAdmin)
+
+	f2b := New(3, 0, []int{429})
+	f2b.AdminBan(cred, model, 0, "test")
+
+	assert.Equal(t, before, histogramSampleCount(cred, model, OriginAdmin),
+		"a permanent ban must not be observed as a duration")
+}
+
+func histogramSampleCount(cred, model, origin string) uint64 {
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		return 0
+	}
+	for _, family := range families {
+		if family.GetName() != "auto_ai_router_ban_duration_seconds" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			m := map[string]string{}
+			for _, pair := range metric.GetLabel() {
+				m[pair.GetName()] = pair.GetValue()
+			}
+			if m["credential"] == cred && m["model"] == model && m["origin"] == origin {
+				return metric.GetHistogram().GetSampleCount()
+			}
+		}
+	}
+	return 0
+}
+
+func histogramSum(cred, model, origin string) float64 {
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		return 0
+	}
+	for _, family := range families {
+		if family.GetName() != "auto_ai_router_ban_duration_seconds" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			m := map[string]string{}
+			for _, pair := range metric.GetLabel() {
+				m[pair.GetName()] = pair.GetValue()
+			}
+			if m["credential"] == cred && m["model"] == model && m["origin"] == origin {
+				return metric.GetHistogram().GetSampleSum()
+			}
+		}
+	}
+	return 0
 }

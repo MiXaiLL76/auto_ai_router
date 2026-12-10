@@ -37,18 +37,55 @@ var (
 // Event is one upstream outcome for the health worker. Keyed by credential
 // so the worker sees all events of one account in one partition.
 type Event struct {
-	Credential        string `json:"credential"`
-	Provider          string `json:"provider,omitempty"`
-	Model             string `json:"model,omitempty"`
-	StatusCode        int64  `json:"status_code"`
-	RetryAfterSeconds int64  `json:"retry_after_seconds,omitempty"`
-	Error             string `json:"error,omitempty"`
-	EventID           string `json:"event_id,omitempty"`
-	Timestamp         int64  `json:"timestamp"`
+	Credential string `json:"credential"`
+	Provider   string `json:"provider,omitempty"`
+	Model      string `json:"model,omitempty"`
+	StatusCode int64  `json:"status_code"`
+	// ProviderStatusCode is the status the provider itself answered with,
+	// when it differs from StatusCode. A content-policy refusal the provider
+	// worded as a 403 is reported as a 400 (the request's own fault, which the
+	// health worker counts towards nothing), and this keeps the original
+	// beside it -- so an operator reading the topic can still tell a refusal
+	// from a request the provider refused for another reason.
+	ProviderStatusCode int64  `json:"provider_status_code,omitempty"`
+	RetryAfterSeconds  int64  `json:"retry_after_seconds,omitempty"`
+	Error              string `json:"error,omitempty"`
+	// ThrottleKind is the subtype of a 429, when the router could tell it
+	// from the provider's body (upstreamerror.ThrottleKind: burst,
+	// per_minute, quota_allocation, daily_quota, billing_cap, capacity,
+	// unknown). Empty for every non-429; a 429 whose body the router could
+	// not read is reported as "unknown", the same value ClassifyThrottle
+	// returns for an empty body -- a consumer must treat "unknown" and an
+	// absent field the same way, as "no information", and fall back to its
+	// status-only policy. It is a string on the wire on purpose: an older
+	// worker that does not know the field ignores it (encoding/json drops
+	// unknown members), and a newer one can match new values without a router
+	// release.
+	ThrottleKind string `json:"throttle_kind,omitempty"`
+	EventID      string `json:"event_id,omitempty"`
+	Timestamp    int64  `json:"timestamp"`
 }
 
 // Key implements kafkalog.Keyed (partitioning by credential).
 func (e *Event) Key() []byte { return []byte(e.Credential) }
+
+// NewEvent builds one outcome event. It is separate from Report so the wire
+// format (the JSON keys the health worker decodes) can be built and asserted
+// without a broker, and so every field is set in one place.
+func NewEvent(credential, provider, model string, statusCode, retryAfterSeconds int, reason string, providerStatusCode int, throttleKind string) *Event {
+	return &Event{
+		Credential:         credential,
+		Provider:           provider,
+		Model:              model,
+		StatusCode:         int64(statusCode),
+		ProviderStatusCode: int64(providerStatusCode),
+		RetryAfterSeconds:  int64(retryAfterSeconds),
+		Error:              reason,
+		ThrottleKind:       throttleKind,
+		EventID:            newEventID(),
+		Timestamp:          time.Now().UTC().Unix(),
+	}
+}
 
 // Publisher wraps the kafkalog producer for account events.
 type Publisher struct {
@@ -85,20 +122,16 @@ func New(cfg *config.AccountEventsConfig, kafkaCfg *config.KafkaConfig, log *slo
 // Report queues one outcome event (fires every upstream outcome, including
 // successes: the worker needs them to reset attempt counters). eventID
 // enables at-least-once deduplication in the worker.
-func (p *Publisher) Report(credential, provider, model string, statusCode int, retryAfterSeconds int, reason string) {
+//
+// providerStatusCode is the status the provider itself answered with, when it
+// differs from statusCode (the caller reclassified it) -- see Event.
+// throttleKind is the 429 subtype the router read out of the provider's body
+// ("" for every other status) -- see Event.
+func (p *Publisher) Report(credential, provider, model string, statusCode int, retryAfterSeconds int, reason string, providerStatusCode int, throttleKind string) {
 	if p == nil {
 		return
 	}
-	ev := &Event{
-		Credential:        credential,
-		Provider:          provider,
-		Model:             model,
-		StatusCode:        int64(statusCode),
-		RetryAfterSeconds: int64(retryAfterSeconds),
-		Error:             reason,
-		EventID:           newEventID(),
-		Timestamp:         time.Now().UTC().Unix(),
-	}
+	ev := NewEvent(credential, provider, model, statusCode, retryAfterSeconds, reason, providerStatusCode, throttleKind)
 	if err := p.logger.Log(ev); err != nil {
 		EventsDropped.Inc()
 		return

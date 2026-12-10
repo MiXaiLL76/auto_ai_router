@@ -65,7 +65,7 @@ func (h *Handler) get(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	j, err := h.service.Get(r.Context(), p.OrganizationID, r.PathValue("id"))
+	j, err := h.service.Get(r.Context(), p.Scope(), r.PathValue("id"))
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
@@ -77,7 +77,7 @@ func (h *Handler) cancel(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	j, err := h.service.Cancel(r.Context(), p.OrganizationID, r.PathValue("id"))
+	j, err := h.service.Cancel(r.Context(), p.Scope(), r.PathValue("id"))
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
@@ -89,7 +89,7 @@ func (h *Handler) content(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	o, err := h.service.Content(r.Context(), p.OrganizationID, r.PathValue("id"))
+	o, err := h.service.Content(r.Context(), p.Scope(), r.PathValue("id"))
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
@@ -140,7 +140,7 @@ func (h *Handler) createUpload(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, err)
 		return
 	}
-	u, err := h.service.CreateUpload(r.Context(), p.OrganizationID, req)
+	u, err := h.service.CreateUpload(r.Context(), p.Scope(), req)
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
@@ -152,7 +152,7 @@ func (h *Handler) putUpload(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	u, err := h.service.store.GetUpload(r.Context(), p.OrganizationID, r.PathValue("id"))
+	u, err := h.service.store.GetUpload(r.Context(), p.Scope(), r.PathValue("id"))
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
@@ -161,7 +161,7 @@ func (h *Handler) putUpload(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, ErrAuthentication)
 		return
 	}
-	if err = h.service.PutUpload(r.Context(), p.OrganizationID, u.ID, r.Header.Get("Content-Type"), r.Body); err != nil {
+	if err = h.service.PutUpload(r.Context(), p.Scope(), u.ID, r.Header.Get("Content-Type"), r.Body); err != nil {
 		writeDomainError(w, r, err)
 		return
 	}
@@ -172,7 +172,7 @@ func (h *Handler) completeUpload(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	u, err := h.service.CompleteUpload(r.Context(), p.OrganizationID, r.PathValue("id"))
+	u, err := h.service.CompleteUpload(r.Context(), p.Scope(), r.PathValue("id"))
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
@@ -184,7 +184,7 @@ func (h *Handler) resolve(w http.ResponseWriter, r *http.Request) (Principal, er
 	if err != nil {
 		return Principal{}, err
 	}
-	if p.OrganizationID == "" {
+	if p.Scope() == "" {
 		writeDomainError(w, r, ErrAuthentication)
 		return Principal{}, ErrAuthentication
 	}
