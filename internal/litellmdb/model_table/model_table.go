@@ -746,6 +746,10 @@ func applyAirModelParams(cfg *config.ModelRPMConfig, params *queries.GenericLite
 	if params.AirSupportsVision != nil {
 		cfg.SupportsVision = params.AirSupportsVision
 	}
+	if params.AirDrainOnAbort != nil {
+		cfg.DrainUpstreamOnAbort = *params.AirDrainOnAbort
+		cfg.DrainUpstreamOnAbortSet = true
+	}
 	for _, d := range []struct {
 		src *string
 		dst *time.Duration

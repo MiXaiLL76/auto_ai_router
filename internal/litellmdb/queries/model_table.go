@@ -145,6 +145,10 @@ type GenericLiteLLMParams struct {
 	AirAttemptReserve        *string `json:"air_attempt_reserve,omitempty"`
 	AirDrainTimeout          *string `json:"air_drain_timeout,omitempty"`
 	AirAttemptTimeoutBan     *string `json:"air_attempt_timeout_ban,omitempty"`
+	// AirDrainOnAbort mirrors CredentialLiteLLMInfo's own air_drain_upstream_on_abort (the catalog's
+	// CatalogCredentialModel carries it per model, like infra's own Model type does); absent means inherit
+	// the credential's/server's setting, so this is a pointer too.
+	AirDrainOnAbort *bool `json:"air_drain_upstream_on_abort,omitempty"`
 	// Tri-state in the router (nil = auto-detect), so pointers.
 	AirPassthroughResponses *bool             `json:"air_passthrough_responses,omitempty"`
 	AirPassthroughMessages  *bool             `json:"air_passthrough_messages,omitempty"`

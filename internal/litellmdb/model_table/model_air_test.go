@@ -30,6 +30,7 @@ func TestApplyAirModelParams(t *testing.T) {
 		AirPassthroughMessages:   &yes,
 		AirWebSocketResponses:    &yes,
 		AirSupportsVision:        &no,
+		AirDrainOnAbort:          &yes,
 		AirReasoningEffortMap:    map[string]string{"high": "medium", "default": "low"},
 	})
 
@@ -52,6 +53,8 @@ func TestApplyAirModelParams(t *testing.T) {
 	if assert.NotNil(t, cfg.SupportsVision) {
 		assert.False(t, *cfg.SupportsVision)
 	}
+	assert.True(t, cfg.DrainUpstreamOnAbort)
+	assert.True(t, cfg.DrainUpstreamOnAbortSet)
 	if assert.NotNil(t, cfg.ReasoningEffortMap) {
 		got, _ := cfg.ReasoningEffortMap.Resolve("high")
 		assert.Equal(t, "medium", got)
@@ -66,5 +69,6 @@ func TestApplyAirModelParamsLeavesAbsentAtDefaults(t *testing.T) {
 	assert.Zero(t, cfg.ServiceTier)
 	assert.Nil(t, cfg.PassthroughResponses)
 	assert.Zero(t, cfg.ResponseHeaderTimeout)
+	assert.False(t, cfg.DrainUpstreamOnAbortSet)
 	assert.Nil(t, cfg.ReasoningEffortMap)
 }
