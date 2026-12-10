@@ -3,7 +3,7 @@ package openai
 import (
 	"unicode/utf8"
 
-	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+	json "github.com/mixaill76/auto_ai_router/internal/jsonscan"
 )
 
 // The request rules of this package are applied in runs: a destination that
@@ -44,8 +44,8 @@ func (r RequestRules) Apply(body []byte) []byte {
 	if r == (RequestRules{}) {
 		return body
 	}
-	obj, ok := jsonscan.ParseObject(body)
-	if !ok || obj.Top().EscapedASCII() || obj.Top().HasInvalidNames() {
+	var obj json.ObjectView
+	if err := json.Unmarshal(body, &obj); err != nil || obj.Fields == nil || obj.Top().EscapedASCII() || obj.Top().HasInvalidNames() {
 		// Not a JSON object: every rule leaves such a body alone, each in its
 		// own way. Or some string in it is written with an escaped ASCII
 		// character: the rules' own "is my field in these bytes" checks then
@@ -96,7 +96,11 @@ func (r RequestRules) Apply(body []byte) []byte {
 	if !reencoded && !obj.Changed() {
 		return body
 	}
-	return obj.Encode()
+	out, err := json.Marshal(&obj)
+	if err != nil {
+		return r.applyOneByOne(body)
+	}
+	return out
 }
 
 // applyOneByOne applies the same rules through their own entry points, one
@@ -139,8 +143,8 @@ type ClientParamRules struct {
 
 // Apply applies the rules to body.
 func (r ClientParamRules) Apply(body []byte) []byte {
-	obj, ok := jsonscan.ParseObject(body)
-	if !ok || obj.Top().EscapedASCII() || obj.Top().HasInvalidNames() {
+	var obj json.ObjectView
+	if err := json.Unmarshal(body, &obj); err != nil || obj.Fields == nil || obj.Top().EscapedASCII() || obj.Top().HasInvalidNames() {
 		return r.applyOneByOne(body) // see RequestRules.Apply
 	}
 	fields := obj.Fields
@@ -157,7 +161,11 @@ func (r ClientParamRules) Apply(body []byte) []byte {
 	if (!r.Chat || !IsReasoningModel(r.ModelID)) && !obj.Changed() {
 		return body
 	}
-	return obj.Encode()
+	out, err := json.Marshal(&obj)
+	if err != nil {
+		return r.applyOneByOne(body)
+	}
+	return out
 }
 
 // applyOneByOne applies the same rules through their own entry points, one

@@ -464,15 +464,19 @@ func ParseObject(body []byte) (*Object, bool) {
 	if !ok {
 		return nil, false
 	}
+	return objectFromTop(top), true
+}
+
+func objectFromTop(top *Top) *Object {
 	fields := make(map[string]json.RawMessage, len(top.entries)+2)
 	for _, e := range top.entries {
-		fields[e.name] = body[e.start:e.end:e.end]
+		fields[e.name] = top.body[e.start:e.end:e.end]
 	}
 	original := make(map[string]json.RawMessage, len(fields))
 	for name, raw := range fields {
 		original[name] = raw
 	}
-	return &Object{Fields: fields, top: top, original: original}, true
+	return &Object{Fields: fields, top: top, original: original}
 }
 
 // Top returns the scan the object was opened from.
@@ -521,7 +525,10 @@ func sameBytes(a, b []byte) bool {
 // different layout: json.Marshal also sorts the members, compacts them and
 // re-escapes their strings.
 func (o *Object) Encode() []byte {
-	edits := o.edits()
+	return o.encode(o.edits())
+}
+
+func (o *Object) encode(edits []Edit) []byte {
 	if len(edits) == 0 && !o.top.HasDuplicates() && !o.top.HasInvalidNames() {
 		return o.top.body
 	}
