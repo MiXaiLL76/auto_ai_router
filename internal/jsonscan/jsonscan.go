@@ -468,7 +468,15 @@ func (o *Object) Top() *Top { return o.top }
 
 // Changed reports whether Fields differs from the body the object was opened
 // from.
-func (o *Object) Changed() bool { return len(o.edits()) > 0 }
+func (o *Object) Changed() bool {
+	if o == nil {
+		return false
+	}
+	if o.top == nil {
+		return o.Fields != nil
+	}
+	return o.Fields == nil || len(o.edits()) > 0
+}
 
 func (o *Object) edits() []Edit {
 	var edits []Edit
@@ -478,7 +486,7 @@ func (o *Object) edits() []Edit {
 		case !kept:
 			edits = append(edits, Edit{Name: e.name})
 		case !sameBytes(raw, o.original[e.name]):
-			edits = append(edits, Edit{Name: e.name, Raw: raw})
+			edits = append(edits, Edit{Name: e.name, Raw: rawFieldValue(raw)})
 		}
 	}
 	var added []string
@@ -489,9 +497,18 @@ func (o *Object) edits() []Edit {
 	}
 	slices.Sort(added)
 	for _, name := range added {
-		edits = append(edits, Edit{Name: name, Raw: o.Fields[name]})
+		edits = append(edits, Edit{Name: name, Raw: rawFieldValue(o.Fields[name])})
 	}
 	return edits
+}
+
+// A present nil RawMessage encodes as null. Only deleting the map entry
+// produces a removal edit.
+func rawFieldValue(raw json.RawMessage) []byte {
+	if raw == nil {
+		return []byte("null")
+	}
+	return raw
 }
 
 func sameBytes(a, b []byte) bool {
@@ -507,9 +524,11 @@ func sameBytes(a, b []byte) bool {
 //
 // The result is the same JSON value json.Marshal(Fields) encodes, in a
 // different layout: json.Marshal also sorts the members, compacts them and
-// re-escapes their strings.
+// re-escapes their strings. Encode returns nil for invalid field values.
+// Call MarshalJSON for the encoding error.
 func (o *Object) Encode() []byte {
-	return o.encode(o.edits())
+	body, _ := o.MarshalJSON()
+	return body
 }
 
 func (o *Object) encode(edits []Edit) []byte {

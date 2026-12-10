@@ -65,6 +65,8 @@ func assertRuleRunsMatchOneByOne(t testing.TB, body []byte) {
 }
 
 var ruleRunBodies = []string{
+	`{"model":"gpt-4o","messages":[],"litellm_provider":"azure"}`,
+	`{"model":"gpt-4o","messages":[],"litellm_provider":"azure","cache_salt":"s"}`,
 	`{"model":"gpt-5","input":"hi","tools":[],"tool_choice":"auto","parallel_tool_calls":true,"reasoning":{"effort":"low"},"temperature":0.2,"top_p":1,"top_logprobs":2,"include":["message.output_text.logprobs","reasoning.encrypted_content"]}`,
 	`{"model":"gpt-5","input":"hi","include":["message.output_text.logprobs"],"temperature":1,"reasoning":{"effort":"none"}}`,
 	`{"model":"gpt-5.2","input":"hi","include":"notalist","temperature":1,"reasoning":"x"}`,

@@ -67,7 +67,9 @@ func (r RequestRules) Apply(body []byte) []byte {
 		forceWebSearchResultsFields(fields, true)
 	}
 	if r.StripCacheSalt {
-		delete(fields, "cache_salt")
+		for _, name := range cacheSaltFields {
+			delete(fields, name)
+		}
 	}
 	// reencoded: a rule that, on its own, writes the body out again even when
 	// it changed nothing in it. That is observable only on a body with

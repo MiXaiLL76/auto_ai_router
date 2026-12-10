@@ -62,8 +62,8 @@ func (o *Object) MarshalJSON() ([]byte, error) {
 	}
 	edits := o.edits()
 	for _, edit := range edits {
-		if raw, present := o.Fields[edit.Name]; present && !json.Valid(raw) {
-			// encoding/json handles nil RawMessages and reports invalid values.
+		if edit.Raw != nil && !json.Valid(edit.Raw) {
+			// Use encoding/json's error for invalid values.
 			return json.Marshal(o.Fields)
 		}
 	}

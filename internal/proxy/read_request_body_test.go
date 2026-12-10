@@ -69,7 +69,7 @@ func TestReadRequestBodyDoesNotTrustHugeContentLength(t *testing.T) {
 }
 
 func TestReadRequestBodyAllocatesOnce(t *testing.T) {
-	payload := strings.Repeat("x", 1<<20)
+	payload := strings.Repeat("x", maxPresizedRequestBody)
 	allocs := testing.AllocsPerRun(20, func() {
 		body, err := readRequestBody(strings.NewReader(payload), int64(len(payload)), 35<<20)
 		if err != nil || len(body) != len(payload) {

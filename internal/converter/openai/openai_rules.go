@@ -778,6 +778,8 @@ func StripResponseFormat(body []byte) []byte {
 	})
 }
 
+var cacheSaltFields = []string{"cache_salt", "litellm_provider"}
+
 // StripCacheSalt removes the LiteLLM/router-only fields a client may send
 // from a JSON request body: cache_salt and litellm_provider.
 //
@@ -800,7 +802,7 @@ func StripCacheSalt(body []byte) []byte {
 		return body
 	}
 	return UpdateJSONField(body, ModelParamsMapping{
-		KeysToRemove: []string{"cache_salt", "litellm_provider"},
+		KeysToRemove: cacheSaltFields,
 	})
 }
 

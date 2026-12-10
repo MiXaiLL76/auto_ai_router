@@ -132,10 +132,10 @@ type requestRule struct {
 
 var requestRules = []requestRule{
 	{"StripCacheSalt", StripCacheSalt, func(b []byte) []byte {
-		if !bytes.Contains(b, []byte(`"cache_salt"`)) {
+		if !bytes.Contains(b, []byte(`"cache_salt"`)) && !bytes.Contains(b, []byte(`"litellm_provider"`)) {
 			return b
 		}
-		return legacyUpdateJSONField(b, ModelParamsMapping{KeysToRemove: []string{"cache_salt"}})
+		return legacyUpdateJSONField(b, ModelParamsMapping{KeysToRemove: []string{"cache_salt", "litellm_provider"}})
 	}},
 	{"StripStreamOptions", StripStreamOptions, func(b []byte) []byte {
 		if !bytes.Contains(b, []byte(`"stream_options"`)) {

@@ -1411,13 +1411,13 @@ func (logCtx *RequestLogContext) scanBody(body []byte) *jsonscan.Top {
 // maxPresizedRequestBody caps how much memory readRequestBody reserves on the
 // strength of a Content-Length header alone, before any of the body has
 // arrived. Above it the buffer grows as the bytes come in, as io.ReadAll does.
-const maxPresizedRequestBody = 8 << 20
+const maxPresizedRequestBody = 256 << 10
 
 // readRequestBody reads at most limit bytes of body, like
 // io.ReadAll(io.LimitReader(body, limit)), into a buffer sized from the
 // declared Content-Length. io.ReadAll starts at 512 bytes and grows by
 // reallocating and copying, which for a 1 MB body allocates about 2.4x the
-// body; a buffer of the right size is allocated once. contentLength <= 0
+// body; a known length up to the cap can be allocated once. contentLength <= 0
 // (unknown, chunked) reads exactly as before.
 func readRequestBody(body io.Reader, contentLength, limit int64) ([]byte, error) {
 	src := io.LimitReader(body, limit)
