@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -24,8 +25,9 @@ func TestProxyRequest_WebSearchUsageExtensionsBilling(t *testing.T) {
 		`{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"ok","annotations":[]}]}` +
 		`]`
 
-	tests := []struct {
+	type testCase struct {
 		name          string
+		model         string
 		path          string
 		request       string
 		contentType   string
@@ -34,7 +36,8 @@ func TestProxyRequest_WebSearchUsageExtensionsBilling(t *testing.T) {
 		wantInBody    []string
 		wantPrompt    int
 		wantCompleted int
-	}{
+	}
+	tests := []testCase{
 		{
 			name:        "responses x_tools and x_details with one output item",
 			path:        "/v1/responses",
@@ -122,8 +125,90 @@ func TestProxyRequest_WebSearchUsageExtensionsBilling(t *testing.T) {
 		},
 	}
 
+	// Alibaba's native Responses API reports the count outside usage.
+	// A single output item can represent several searches; zero is explicit.
+	for _, stream := range []bool{false, true} {
+		for _, tc := range []struct {
+			count        string
+			intent, want int
+		}{
+			{"0", 0, 0}, {"3", 0, 3},
+			{"0", 3, 0}, {"1", 3, 1}, // actual requests win over search intent
+			{"0.0", 3, 0}, {"5.0", 3, 5}, {"3e0", 0, 3},
+			{"1.5", 3, 3}, {"9223372036854775808.0", 3, 3},
+			{"null", 3, 3}, {`"bad"`, 3, 3}, // invalid counters keep the existing fallback
+		} {
+			counter := fmt.Sprintf(`"tool_usage":{"web_search":{"num_requests":%s}}`, tc.count)
+			usageExtra := ""
+			if tc.intent > 0 {
+				usageExtra = fmt.Sprintf(`,"x_tools":{"web_search":{"count":%d}}`, tc.intent)
+			}
+			response := `{"id":"resp_ali","object":"response","status":"completed","model":"search-model","output":` + completedOutput + `,"usage":{"input_tokens":10,"output_tokens":4,"total_tokens":14` + usageExtra + `},` + counter + `}`
+			contentType := "application/json"
+			if stream {
+				contentType = "text/event-stream"
+				response = "event: response.completed\ndata: " + `{"type":"response.completed","response":` + response + "}\n\n"
+			}
+			canonicalCounter := compactJSONFragments(t, "{"+counter+"}")
+			tests = append(tests, testCase{
+				name:        fmt.Sprintf("responses tool_usage stream=%t count=%s intent=%d", stream, tc.count, tc.intent),
+				path:        "/v1/responses",
+				request:     fmt.Sprintf(`{"model":"search-model","input":"news?","stream":%t,"tools":[{"type":"web_search"}]}`, stream),
+				contentType: contentType, response: response, wantRequests: tc.want,
+				wantInBody: []string{canonicalCounter[1 : len(canonicalCounter)-1]}, wantPrompt: 10, wantCompleted: 4,
+			})
+		}
+	}
+
+	// Synthetic shapes from the Kimi acceptance report; no captured customer content.
+	// Several action.queries still belong to one search item, not several billed calls.
+	for _, model := range []string{"kimi-k3.1-pro", "kimi-k3.1-pro-prime", "kimi-k3"} {
+		for _, stream := range []bool{false, true} {
+			for _, status := range []string{"completed", "incomplete"} {
+				for _, tc := range []struct {
+					toolUsage string
+					want      int
+				}{
+					{`{"web_search":{"num_requests":0}}`, 0},
+					{`{"web_search":{"num_requests":1}}`, 1},
+					{`{"web_search":{"num_requests":3}}`, 3},
+					{`{}`, 2}, {`{"other_tool":{}}`, 2},
+				} {
+					output := `[{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","queries":["a","b","c"]}},{"type":"web_search_call","id":"ws_2","status":"completed","action":{"type":"search","queries":["d","e"]}}]`
+					usageExtra := ""
+					if model == "kimi-k3" {
+						usageExtra = `,"x_tools":{"web_search":{"count":2}}`
+					}
+					incomplete := ""
+					if status == "incomplete" {
+						incomplete = `,"incomplete_details":{"reason":"max_output_tokens"}`
+					}
+					response := fmt.Sprintf(`{"id":"resp_kimi","object":"response","model":%q,"status":%q,"output":%s,"usage":{"input_tokens":10,"output_tokens":4,"total_tokens":14,"input_tokens_details":{"cached_tokens":8},"output_tokens_details":{"reasoning_tokens":2}%s},"tool_usage":%s%s}`, model, status, output, usageExtra, tc.toolUsage, incomplete)
+					contentType := "application/json"
+					if stream {
+						contentType = "text/event-stream"
+						early := ""
+						for _, event := range []string{"response.created", "response.in_progress"} {
+							early += fmt.Sprintf("event: %s\ndata: {\"type\":%q,\"response\":{\"id\":\"resp_kimi\",\"object\":\"response\",\"model\":%q,\"status\":\"in_progress\",\"output\":[],\"usage\":null,\"tool_usage\":{}}}\n\n", event, event, model)
+						}
+						response = early + fmt.Sprintf("event: response.%s\ndata: {\"type\":\"response.%s\",\"response\":%s}\n\n", status, status, response)
+					}
+					tests = append(tests, testCase{
+						name: fmt.Sprintf("%s stream=%t %s %s", model, stream, status, tc.toolUsage), model: model,
+						path: "/v1/responses", request: fmt.Sprintf(`{"model":%q,"input":"news?","stream":%t,"tools":[{"type":"web_search"}]}`, model, stream),
+						contentType: contentType, response: response, wantRequests: tc.want,
+						wantInBody: []string{`"tool_usage":` + tc.toolUsage, `"status":"` + status + `"`}, wantPrompt: 10, wantCompleted: 4,
+					})
+				}
+			}
+		}
+	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			model := tt.model
+			if model == "" {
+				model = "search-model"
+			}
 			upstream := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				require.Equal(t, tt.path, r.URL.Path)
 				w.Header().Set("Content-Type", tt.contentType)
@@ -146,7 +231,7 @@ func TestProxyRequest_WebSearchUsageExtensionsBilling(t *testing.T) {
 			prx.LiteLLMDB = dbStub
 			registry := pricing.NewModelPriceRegistry()
 			registry.Update(map[string]*pricing.ModelPrice{
-				"search-model": {
+				model: {
 					InputCostPerToken:    1,
 					OutputCostPerToken:   2,
 					WebSearchBillingUnit: "per_query",
@@ -179,6 +264,10 @@ func TestProxyRequest_WebSearchUsageExtensionsBilling(t *testing.T) {
 
 			metadata := decodeMetadata(t, entry.Metadata)
 			usageObject := metadata["usage_object"].(map[string]interface{})
+			if tt.model != "" {
+				assert.Equal(t, float64(8), usageObject["prompt_tokens_details"].(map[string]interface{})["cached_tokens"])
+				assert.Equal(t, float64(2), usageObject["completion_tokens_details"].(map[string]interface{})["reasoning_tokens"])
+			}
 			serverToolUse := usageObject["server_tool_use"].(map[string]interface{})
 			assert.Equal(t, float64(tt.wantRequests), serverToolUse["web_search_requests"])
 

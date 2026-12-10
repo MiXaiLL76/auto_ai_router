@@ -14,6 +14,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestMessagesToChat_DisabledThinkingEffort(t *testing.T) {
+	for _, model := range []string{"qwen4-35b-a3b", "qwen/qwen4-max", "gpt-6-sol", "gpt-5", "qwen3-32b", "claude-opus-5-5"} {
+		t.Run(model, func(t *testing.T) {
+			chat, _, err := MessagesToChat([]byte(`{"model":"` + model + `","max_tokens":128,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"OK"}]}`))
+			require.NoError(t, err)
+			var body map[string]interface{}
+			require.NoError(t, json.Unmarshal(chat, &body))
+			switch model {
+			case "gpt-5", "qwen3-32b", "claude-opus-5-5":
+				assert.NotContains(t, body, "reasoning_effort")
+			default:
+				assert.Equal(t, "none", body["reasoning_effort"])
+			}
+			if model == "claude-opus-5-5" {
+				assert.Equal(t, map[string]interface{}{"type": "disabled"}, body["thinking"])
+			}
+		})
+	}
+}
+
 func TestMessagesToChat_ToolResultCacheControlRoundTrip(t *testing.T) {
 	body := []byte(`{
 		"model":"claude-opus-5-5","max_tokens":1024,

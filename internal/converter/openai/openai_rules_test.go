@@ -1263,6 +1263,10 @@ func TestIsReasoningModel(t *testing.T) {
 
 func TestSupportsReasoningEffortNone(t *testing.T) {
 	tests := map[string]bool{
+		"qwen4-35b-a3b":         true,
+		"qwen/qwen4-35b-a3b":    true,
+		"qwen4-max":             true,
+		"qwen3-32b":             false,
 		"gpt-6-sol":             true,
 		"openai/gpt-6-luna":     true,
 		"gpt-6-astra":           false,
