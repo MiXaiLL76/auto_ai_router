@@ -684,7 +684,7 @@ func applyAirCredentialInfo(cfg *config.CredentialConfig, info *queries.Credenti
 		cfg.RequestHeaders = info.AirRequestHeaders
 	}
 	for _, d := range []struct {
-		src   *string
+		src   *queries.DurationField
 		dst   *time.Duration
 		field string
 	}{
@@ -695,13 +695,14 @@ func applyAirCredentialInfo(cfg *config.CredentialConfig, info *queries.Credenti
 		{info.AirDrainTimeout, &cfg.DrainTimeout, "drain_timeout"},
 		{info.AirAttemptTimeoutBan, &cfg.AttemptTimeoutBan, "attempt_timeout_ban"},
 	} {
-		// A time a snapshot or a person wrote as a duration string; a value that does not parse is left unset rather
-		// than failing the whole catalog load (unlike the catalog snapshot, a DB row here never fails the router - it
-		// is one deployment among many, and the rest must still serve).
+		// A time a snapshot or a person wrote as a duration string or a bare number of seconds (DurationField
+		// accepts both); a value that does not parse is left unset rather than failing the whole catalog load
+		// (unlike the catalog snapshot, a DB row here never fails the router - it is one deployment among
+		// many, and the rest must still serve).
 		if d.src == nil || *d.src == "" {
 			continue
 		}
-		if parsed, err := config.ParseDurationOrSeconds(*d.src); err == nil {
+		if parsed, err := config.ParseDurationOrSeconds(string(*d.src)); err == nil {
 			*d.dst = parsed
 		}
 	}
@@ -751,7 +752,7 @@ func applyAirModelParams(cfg *config.ModelRPMConfig, params *queries.GenericLite
 		cfg.DrainUpstreamOnAbortSet = true
 	}
 	for _, d := range []struct {
-		src *string
+		src *queries.DurationField
 		dst *time.Duration
 	}{
 		{params.AirResponseHeaderTimeout, &cfg.ResponseHeaderTimeout},
@@ -764,7 +765,7 @@ func applyAirModelParams(cfg *config.ModelRPMConfig, params *queries.GenericLite
 		if d.src == nil || *d.src == "" {
 			continue
 		}
-		if parsed, err := config.ParseDurationOrSeconds(*d.src); err == nil {
+		if parsed, err := config.ParseDurationOrSeconds(string(*d.src)); err == nil {
 			*d.dst = parsed
 		}
 	}

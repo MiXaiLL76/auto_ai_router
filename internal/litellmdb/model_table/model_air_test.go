@@ -13,7 +13,8 @@ import (
 func TestApplyAirModelParams(t *testing.T) {
 	weight := 70
 	tier := "priority"
-	header, first, commit, reserve, drain, ban := "2.5s", "5s", "30s", "1s", "450s", "30s"
+	header, first, commit, reserve, drain, ban := queries.DurationField("2.5s"), queries.DurationField("5s"),
+		queries.DurationField("30s"), queries.DurationField("1s"), queries.DurationField("450s"), queries.DurationField("30s")
 	yes, no := true, false
 
 	cfg := config.ModelRPMConfig{}

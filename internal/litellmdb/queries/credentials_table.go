@@ -45,13 +45,16 @@ type CredentialLiteLLMInfo struct {
 	// AirCredentialsFile is a Vertex service account's path, as config.yaml's `credentials_file` states it (the
 	// router reads the file, it does not hold the JSON). LiteLLM's `vertex_credentials` is the JSON inline; a
 	// catalog that keeps the key in a mounted file uses this instead, so a Vertex route is identical to infra's.
-	AirCredentialsFile   *string           `json:"air_credentials_file,omitempty"`
-	AirResponseHeader    *string           `json:"air_response_header_timeout,omitempty"`
-	AirFirstTokenTimeout *string           `json:"air_first_token_timeout,omitempty"`
-	AirCommitDeadline    *string           `json:"air_commit_deadline,omitempty"`
-	AirAttemptReserve    *string           `json:"air_attempt_reserve,omitempty"`
-	AirDrainTimeout      *string           `json:"air_drain_timeout,omitempty"`
-	AirAttemptTimeoutBan *string           `json:"air_attempt_timeout_ban,omitempty"`
+	AirCredentialsFile *string `json:"air_credentials_file,omitempty"`
+	// Budgets: DurationField, not *string - see its own doc (queries.DurationField). A row that holds the
+	// bare number of seconds parses the same as the quoted string, and any other shape leaves the field
+	// unset rather than failing the row.
+	AirResponseHeader    *DurationField    `json:"air_response_header_timeout,omitempty"`
+	AirFirstTokenTimeout *DurationField    `json:"air_first_token_timeout,omitempty"`
+	AirCommitDeadline    *DurationField    `json:"air_commit_deadline,omitempty"`
+	AirAttemptReserve    *DurationField    `json:"air_attempt_reserve,omitempty"`
+	AirDrainTimeout      *DurationField    `json:"air_drain_timeout,omitempty"`
+	AirAttemptTimeoutBan *DurationField    `json:"air_attempt_timeout_ban,omitempty"`
 	AirDrainOnAbort      *bool             `json:"air_drain_upstream_on_abort,omitempty"`
 	AirRequestHeaders    map[string]string `json:"air_request_headers,omitempty"`
 	// AirProxyURL is the credential's egress exit, a router-level field with no LiteLLM column. It lives here, on

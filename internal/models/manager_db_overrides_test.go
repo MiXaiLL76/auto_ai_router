@@ -96,5 +96,47 @@ func TestUpdateDBModelsLeavesAbsentOverridesUnset(t *testing.T) {
 	assert.Zero(t, manager.GetDrainTimeout("plain", "ms"))
 	_, set := manager.GetDrainUpstreamOnAbort("plain", "ms")
 	assert.False(t, set, "an absent flag is not a statement, so the credential's value must apply")
-	assert.False(t, manager.HasPassthroughResponsesOverride("plain"))
+	assert.False(t, manager.HasPassthroughResponsesOverride("plain", "ms"))
+}
+
+// Code review (2026-12-10): two credentials under one alias with different passthrough_responses /
+// passthrough_messages must each keep their own answer, not whichever row a sync happened to read last
+// (the SQL carries no ORDER BY, so "last one wins" used to depend on an unspecified read order).
+func TestUpdateDBModelsScopesPassthroughOverridesPerCredential(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	manager := New(logger, 50, nil)
+	creds := []config.CredentialConfig{{Name: "openai-native", Type: config.ProviderTypeOpenAI}, {Name: "proxy-a"}}
+
+	yes, no := true, false
+	manager.UpdateDBModels([]config.ModelRPMConfig{
+		{Name: "gpt-5", Credential: "openai-native", PassthroughResponses: &yes, PassthroughMessages: &no},
+		{Name: "gpt-5", Credential: "proxy-a", PassthroughResponses: &no, PassthroughMessages: &yes},
+	}, creds, creds)
+
+	assert.True(t, manager.IsPassthroughResponsesForProvider("gpt-5", "openai-native", config.ProviderTypeOpenAI),
+		"openai-native's own true must not be lost")
+	assert.False(t, manager.IsPassthroughResponsesForProvider("gpt-5", "proxy-a", config.ProviderTypeOpenAI),
+		"proxy-a's own false must not be overridden by openai-native's true under the same alias")
+	assert.False(t, manager.IsPassthroughMessagesForProvider("gpt-5", "openai-native", config.ProviderTypeOpenAI))
+	assert.True(t, manager.IsPassthroughMessagesForProvider("gpt-5", "proxy-a", config.ProviderTypeOpenAI))
+
+	// A credential the alias also serves but that stated no override of its own falls back to the
+	// provider default/auto-detect, not to either of the other two credentials' explicit values.
+	assert.False(t, manager.HasPassthroughResponsesOverride("gpt-5", "a-third-credential"))
+}
+
+// A row's explicit override still applies when credential is passed as "" by a caller that has not
+// picked one yet (IsPassthroughResponses itself, never credential-aware) - it reads the credential-less
+// entry alone, the same as before credential scoping existed.
+func TestUpdateDBModelsCredentiallessPassthroughStillWorks(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	manager := New(logger, 50, nil)
+	creds := []config.CredentialConfig{{Name: "c"}}
+
+	yes := true
+	manager.UpdateDBModels([]config.ModelRPMConfig{{Name: "m", PassthroughResponses: &yes}}, creds, creds)
+
+	assert.True(t, manager.IsPassthroughResponses("m"))
+	assert.True(t, manager.IsPassthroughResponsesForProvider("m", "any-credential-at-all", config.ProviderTypeOpenAI),
+		"a credential-less override still applies to every credential of the alias")
 }
