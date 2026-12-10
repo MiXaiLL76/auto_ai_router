@@ -483,9 +483,13 @@ type Manager struct {
 	staticModelLimits               map[string][]ModelLimits     // immutable snapshot of limits from config.yaml (never modified after New())
 	staticModelRealNames            map[string]string            // immutable snapshot of global real names from config.yaml
 	staticModelRealNamesPerCred     map[string]map[string]string // immutable snapshot of per-credential real names: credential -> alias -> real name
-	modelWebSocketResponses         map[string]bool
-	modelPassthroughResponses       map[string]*bool           // model name -> explicit passthrough_responses override (nil = auto)
-	modelPassthroughMessages        map[string]*bool           // model name -> explicit passthrough_messages override (nil = provider default)
+	// websocket_responses has no credential at its one read site (proxy_websocket.go decides whether to go
+	// native before a credential is picked for the request), so it stays a plain per-alias map: true if any
+	// credential of the alias ever states it, by design (see applyModelOverrides below), not a per-credential
+	// lookup like the two below it.
+	modelWebSocketResponses   map[string]bool
+	modelPassthroughResponses credScoped[*bool] // alias -> credential ("" = every credential) -> explicit passthrough_responses override (nil = auto)
+	modelPassthroughMessages  credScoped[*bool] // alias -> credential ("" = every credential) -> explicit passthrough_messages override (nil = provider default)
 	modelResponsesOnly              map[string]bool            // model name -> true if only /v1/responses is accepted upstream (responses_only: true), for entries with no specific credential
 	modelResponsesOnlyPerCred       map[string]map[string]bool // credential -> model name -> true (for credential-specific responses_only entries -- the same alias can be served by another credential that doesn't need it)
 	staticModelResponsesOnly        map[string]bool            // immutable snapshot of modelResponsesOnly from config.yaml (never modified after New())
@@ -503,8 +507,8 @@ type Manager struct {
 	staticModelCommitDeadlines        credScoped[time.Duration]
 	staticModelAttemptReserves        credScoped[time.Duration]
 	staticModelLoopGates              credScoped[*config.LoopGateOverride]
-	staticModelPassthroughResponses   map[string]*bool
-	staticModelPassthroughMessages    map[string]*bool
+	staticModelPassthroughResponses   credScoped[*bool]
+	staticModelPassthroughMessages    credScoped[*bool]
 	staticModelWebSocketResponses     map[string]bool
 	dynamicModelWeights               map[string]map[string]int                          // model ID -> credential -> weight learned from upstream /health
 	dynamicModelPriorities            map[string]map[string]int                          // model ID -> credential -> priority learned from upstream /health (scalar; MIN of live tiers when tiers exist)
@@ -561,9 +565,10 @@ type modelOverrides struct {
 	drainTimeouts          credScoped[time.Duration]
 	commitDeadlines        credScoped[time.Duration]
 	attemptReserves        credScoped[time.Duration]
-	passthroughResponses   map[string]*bool
-	passthroughMessages    map[string]*bool
-	webSocketResponses     map[string]bool
+	passthroughResponses   credScoped[*bool]
+	passthroughMessages    credScoped[*bool]
+	// Not credScoped - see modelWebSocketResponses's own comment on the Manager struct.
+	webSocketResponses map[string]bool
 }
 
 // applyModelOverrides records what one model states, keyed by its alias and credential. A field
@@ -599,13 +604,21 @@ func applyModelOverrides(o modelOverrides, model config.ModelRPMConfig) {
 	if model.AttemptReserve != 0 {
 		o.attemptReserves.set(model.Name, model.Credential, model.AttemptReserve)
 	}
-	// Explicit passthrough overrides are pointers: nil means "let the provider/auto-detect decide".
+	// Explicit passthrough overrides are pointers: nil means "let the provider/auto-detect decide". Scoped
+	// per credential like the durations above - two credentials sharing an alias may disagree (one wire
+	// protocol passes a Responses/Messages body through as-is, another on the same alias needs the usual
+	// conversion), and a plain model-name map used to let whichever row a sync happened to read last (the
+	// SQL carries no ORDER BY) decide for both.
 	if model.PassthroughResponses != nil {
-		o.passthroughResponses[model.Name] = model.PassthroughResponses
+		o.passthroughResponses.set(model.Name, model.Credential, model.PassthroughResponses)
 	}
 	if model.PassthroughMessages != nil {
-		o.passthroughMessages[model.Name] = model.PassthroughMessages
+		o.passthroughMessages.set(model.Name, model.Credential, model.PassthroughMessages)
 	}
+	// Not credential-scoped - see modelWebSocketResponses's own comment: true if any credential of the
+	// alias ever states it, since the one call site (proxy_websocket.go) decides before a credential is
+	// chosen. The write is one-directional (never cleared back to false) so the result stays the same
+	// regardless of the rows' read order, the one part of this that an undefined SQL order could affect.
 	if model.WebSocketResponses {
 		o.webSocketResponses[model.Name] = true
 	}
@@ -624,14 +637,8 @@ func copyOverrides[V any](src credScoped[V]) credScoped[V] {
 	return out
 }
 
-// copyBoolPointers copies a model -> *bool map (the passthrough overrides), keeping each pointer.
-func copyBoolPointers(src map[string]*bool) map[string]*bool {
-	out := make(map[string]*bool, len(src))
-	for k, v := range src {
-		out[k] = v
-	}
-	return out
-}
+// websocket's own snapshot copy stays maps.Clone(m.modelWebSocketResponses) at its two call sites below -
+// a plain map[string]bool needs no deep copy helper.
 
 // New creates a new model manager
 func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelRPMConfig) *Manager {
@@ -666,8 +673,8 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 		modelAttemptReserves:              make(credScoped[time.Duration]),
 		staticVisionSupport:               collectVisionSupport(staticModels),
 		modelWebSocketResponses:           make(map[string]bool),
-		modelPassthroughResponses:         make(map[string]*bool),
-		modelPassthroughMessages:          make(map[string]*bool),
+		modelPassthroughResponses:         make(credScoped[*bool]),
+		modelPassthroughMessages:          make(credScoped[*bool]),
 		modelResponsesOnly:                make(map[string]bool),
 		modelResponsesOnlyPerCred:         make(map[string]map[string]bool),
 		staticModelResponsesOnly:          make(map[string]bool),
@@ -681,8 +688,8 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 		staticModelCommitDeadlines:        make(credScoped[time.Duration]),
 		staticModelAttemptReserves:        make(credScoped[time.Duration]),
 		staticModelLoopGates:              make(credScoped[*config.LoopGateOverride]),
-		staticModelPassthroughResponses:   make(map[string]*bool),
-		staticModelPassthroughMessages:    make(map[string]*bool),
+		staticModelPassthroughResponses:   make(credScoped[*bool]),
+		staticModelPassthroughMessages:    make(credScoped[*bool]),
 		staticModelWebSocketResponses:     make(map[string]bool),
 		staticModelResponsesOnlyPerCred:   make(map[string]map[string]bool),
 		dynamicModelWeights:               make(map[string]map[string]int),
@@ -802,8 +809,8 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 	m.staticModelCommitDeadlines = copyOverrides(m.modelCommitDeadlines)
 	m.staticModelAttemptReserves = copyOverrides(m.modelAttemptReserves)
 	m.staticModelLoopGates = copyOverrides(m.modelLoopGates)
-	m.staticModelPassthroughResponses = copyBoolPointers(m.modelPassthroughResponses)
-	m.staticModelPassthroughMessages = copyBoolPointers(m.modelPassthroughMessages)
+	m.staticModelPassthroughResponses = copyOverrides(m.modelPassthroughResponses)
+	m.staticModelPassthroughMessages = copyOverrides(m.modelPassthroughMessages)
 	m.staticModelWebSocketResponses = maps.Clone(m.modelWebSocketResponses)
 
 	return m
@@ -1121,23 +1128,27 @@ func (m *Manager) IsWebSocketResponses(modelID string) bool {
 func (m *Manager) IsPassthroughResponses(modelID string) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if v, ok := m.modelPassthroughResponses[modelID]; ok && v != nil {
+	if v := m.modelPassthroughResponses.get(modelID, ""); v != nil {
 		return *v
 	}
 	return isNativeResponsesModel(modelID)
 }
 
-// IsPassthroughResponsesForProvider reports whether Responses API requests for modelID
-// on the given provider should use the native /v1/responses passthrough.
+// IsPassthroughResponsesForProvider reports whether Responses API requests for modelID on the given
+// credential (and its provider) should use the native /v1/responses passthrough.
 //
 // Priority:
-//  1. Explicit config override (passthrough_responses: true/false in models[])
+//  1. Explicit config override, scoped to credential first then the credential-less entry
+//     (passthrough_responses: true/false in models[]) - two credentials sharing an alias may answer this
+//     differently (one speaks OpenAI's Responses wire natively, another on the same alias needs the usual
+//     conversion), so credential wins over a plain model-name lookup the same way
+//     IsResponsesOnlyForCredential's does.
 //  2. Provider default (openai=true, others=false)
 //  3. Auto-detect by model name prefix
-func (m *Manager) IsPassthroughResponsesForProvider(modelID string, providerType config.ProviderType) bool {
+func (m *Manager) IsPassthroughResponsesForProvider(modelID, credential string, providerType config.ProviderType) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if v, ok := m.modelPassthroughResponses[modelID]; ok && v != nil {
+	if v := m.modelPassthroughResponses.get(modelID, credential); v != nil {
 		return *v
 	}
 	if def, ok := providerPassthroughDefaults[providerType]; ok {
@@ -1146,11 +1157,13 @@ func (m *Manager) IsPassthroughResponsesForProvider(modelID string, providerType
 	return isNativeResponsesModel(modelID)
 }
 
-func (m *Manager) HasPassthroughResponsesOverride(modelID string) bool {
+// HasPassthroughResponsesOverride reports whether modelID has an explicit passthrough_responses override
+// on credential (or a credential-less one for every credential of the alias) - see
+// IsPassthroughResponsesForProvider's own comment on the scoping.
+func (m *Manager) HasPassthroughResponsesOverride(modelID, credential string) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	value, ok := m.modelPassthroughResponses[modelID]
-	return ok && value != nil
+	return m.modelPassthroughResponses.get(modelID, credential) != nil
 }
 
 // IsResponsesOnlyForCredential reports whether modelID's upstream only
@@ -1191,14 +1204,17 @@ func (m *Manager) IsResponsesOnlyForCredential(modelID, credential string) bool 
 //
 // Bedrock, Vertex AI and Gemini never pass through: their converters can't send a native
 // Messages body nor read their answer as one, so an override can't turn it on for them.
-func (m *Manager) IsPassthroughMessagesForProvider(modelID string, providerType config.ProviderType) bool {
+//
+// The override is scoped to credential first, then the credential-less entry - the same reasoning as
+// IsPassthroughResponsesForProvider: two credentials sharing an alias may need different wire handling.
+func (m *Manager) IsPassthroughMessagesForProvider(modelID, credential string, providerType config.ProviderType) bool {
 	switch providerType {
 	case config.ProviderTypeBedrock, config.ProviderTypeVertexAI, config.ProviderTypeGemini:
 		return false
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if v, ok := m.modelPassthroughMessages[modelID]; ok && v != nil {
+	if v := m.modelPassthroughMessages.get(modelID, credential); v != nil {
 		return *v
 	}
 	switch providerType {
@@ -1902,8 +1918,8 @@ func (m *Manager) UpdateDBModels(dbModels []config.ModelRPMConfig, staticCreds [
 		drainTimeouts:          copyOverrides(m.staticModelDrainTimeouts),
 		commitDeadlines:        copyOverrides(m.staticModelCommitDeadlines),
 		attemptReserves:        copyOverrides(m.staticModelAttemptReserves),
-		passthroughResponses:   copyBoolPointers(m.staticModelPassthroughResponses),
-		passthroughMessages:    copyBoolPointers(m.staticModelPassthroughMessages),
+		passthroughResponses:   copyOverrides(m.staticModelPassthroughResponses),
+		passthroughMessages:    copyOverrides(m.staticModelPassthroughMessages),
 		webSocketResponses:     maps.Clone(m.staticModelWebSocketResponses),
 	}
 	for _, dm := range dbModels {

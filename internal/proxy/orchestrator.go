@@ -895,7 +895,7 @@ func (p *Proxy) buildCredentialRequestInner(
 			// own routing and conversion, same as the Responses API passthrough.
 			return req, nil
 		}
-		if p.modelManager != nil && p.modelManager.IsPassthroughMessagesForProvider(modelID, cred.EffectiveProviderType()) {
+		if p.modelManager != nil && p.modelManager.IsPassthroughMessagesForProvider(modelID, cred.Name, cred.EffectiveProviderType()) {
 			// Anthropic-wire-compatible provider (Anthropic itself, or CometAPI in its
 			// default Anthropic-protocol mode): the client and the upstream already
 			// speak the same wire format, so skip the Messages->Chat->Messages round
@@ -1022,7 +1022,7 @@ func (p *Proxy) buildCredentialRequestInner(
 	}
 
 	switch {
-	case p.modelManager != nil && p.modelManager.IsPassthroughResponsesForProvider(modelID, cred.Type) &&
+	case p.modelManager != nil && p.modelManager.IsPassthroughResponsesForProvider(modelID, cred.Name, cred.Type) &&
 		!p.routerRunsBuiltInTools(modelID, cred, body):
 		// A request that asks for one of the router's own tools must not be
 		// forwarded as it is: the provider refuses a built-in search it does
@@ -1037,7 +1037,7 @@ func (p *Proxy) buildCredentialRequestInner(
 		p.logger.DebugContext(r.Context(), "Native Responses API passthrough",
 			"model", modelID, "provider", cred.Type, "streaming", streaming)
 	case responses.HasNativeResponsesForModel(effectiveType, realModelID) &&
-		(p.modelManager == nil || !p.modelManager.HasPassthroughResponsesOverride(modelID)):
+		(p.modelManager == nil || !p.modelManager.HasPassthroughResponsesOverride(modelID, cred.Name)):
 		req.nativeResponses = true
 		p.logger.DebugContext(r.Context(), "Native Responses converter path",
 			"model", modelID, "provider", cred.Type, "streaming", streaming)
