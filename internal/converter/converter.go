@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"io"
 	"math"
+	"math/big"
 	"strings"
 
 	// goccy/go-json instead of encoding/json: the only json.* use in this file
@@ -1274,13 +1275,30 @@ type reportedCount struct {
 func webSearchRequestsFromToolUsage(raw json.RawMessage) reportedCount {
 	var usage struct {
 		WebSearch struct {
-			NumRequests *int `json:"num_requests"`
+			NumRequests json.RawMessage `json:"num_requests"`
 		} `json:"web_search"`
 	}
-	if json.Unmarshal(raw, &usage) != nil || usage.WebSearch.NumRequests == nil || *usage.WebSearch.NumRequests < 0 {
+	if json.Unmarshal(raw, &usage) != nil || len(usage.WebSearch.NumRequests) == 0 {
 		return reportedCount{}
 	}
-	return reportedCount{*usage.WebSearch.NumRequests, true}
+	number := bytes.TrimSpace(usage.WebSearch.NumRequests)
+	// Retain every decimal digit and the full int64 range; rounding toward zero
+	// prevents a fractional count from rounding up to an integer.
+	value, _, err := big.ParseFloat(string(number), 10, max(64, uint(len(number))*4), big.ToZero)
+	if err != nil {
+		return reportedCount{}
+	}
+	count, accuracy := value.Int64()
+	if accuracy != big.Exact || count < 0 || count > math.MaxInt {
+		return reportedCount{}
+	}
+	if count == 0 {
+		mantissa, _, _ := strings.Cut(strings.ToLower(string(number)), "e")
+		if strings.ContainsAny(mantissa, "123456789") {
+			return reportedCount{} // Underflow is not an authoritative zero.
+		}
+	}
+	return reportedCount{int(count), true}
 }
 
 func webSearchRequestsFromUsage(values ...int) int {

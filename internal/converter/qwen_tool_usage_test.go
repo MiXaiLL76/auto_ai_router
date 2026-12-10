@@ -2,6 +2,7 @@ package converter
 
 import (
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -15,6 +16,28 @@ func TestExtractTokenUsage_ResponsesToolUsage(t *testing.T) {
 	}{
 		{"multiple requests", `{"web_search":{"num_requests":3}}`, 3},
 		{"authoritative zero", `{"web_search":{"num_requests":0}}`, 0},
+		{"decimal count", `{"web_search":{"num_requests":3.0}}`, 3},
+		{"decimal zero", `{"web_search":{"num_requests":0.0}}`, 0},
+		{"exponent count", `{"web_search":{"num_requests":3e0}}`, 3},
+		{"negative exponent integer", `{"web_search":{"num_requests":30e-1}}`, 3},
+		{"exponent zero", `{"web_search":{"num_requests":0e0}}`, 0},
+		{"fractional count", `{"web_search":{"num_requests":1.5}}`, 1},
+		{"negative decimal", `{"web_search":{"num_requests":-1.0}}`, 1},
+		{"numeric string", `{"web_search":{"num_requests":"3"}}`, 1},
+		{"boolean count", `{"web_search":{"num_requests":true}}`, 1},
+		{"overflow count", `{"web_search":{"num_requests":9223372036854775808.0}}`, 1},
+		{"huge exponent", `{"web_search":{"num_requests":1e1000}}`, 1},
+		{"rounded fraction", `{"web_search":{"num_requests":3.0000000000000001}}`, 1},
+		{"tiny positive fraction", `{"web_search":{"num_requests":1e-1000}}`, 1},
+		{"underflow", `{"web_search":{"num_requests":1e-1000000000}}`, 1},
+		{"zero with extreme exponent", `{"web_search":{"num_requests":0.0e-1000000000}}`, 0},
+		{"tiny negative fraction", `{"web_search":{"num_requests":-1e-1000}}`, 1},
+		{"negative zero", `{"web_search":{"num_requests":-0.0}}`, 0},
+		{"spaced number", `{"web_search":{"num_requests": 3.0 }}`, 3},
+		{"large exponent", `{"web_search":{"num_requests":3e8}}`, 300000000},
+		{"maximum integer", fmt.Sprintf(`{"web_search":{"num_requests":%d}}`, math.MaxInt), math.MaxInt},
+		{"maximum decimal", fmt.Sprintf(`{"web_search":{"num_requests":%d.0}}`, math.MaxInt), math.MaxInt},
+		{"maximum plus fraction", fmt.Sprintf(`{"web_search":{"num_requests":%d.1}}`, math.MaxInt), 1},
 		{"missing count", `{"web_search":{}}`, 1},
 		{"null count", `{"web_search":{"num_requests":null}}`, 1},
 		{"negative count", `{"web_search":{"num_requests":-1}}`, 1},

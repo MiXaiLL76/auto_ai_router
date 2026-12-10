@@ -134,6 +134,8 @@ func TestProxyRequest_WebSearchUsageExtensionsBilling(t *testing.T) {
 		}{
 			{"0", 0, 0}, {"3", 0, 3},
 			{"0", 3, 0}, {"1", 3, 1}, // actual requests win over search intent
+			{"0.0", 3, 0}, {"5.0", 3, 5}, {"3e0", 0, 3},
+			{"1.5", 3, 3}, {"9223372036854775808.0", 3, 3},
 			{"null", 3, 3}, {`"bad"`, 3, 3}, // invalid counters keep the existing fallback
 		} {
 			counter := fmt.Sprintf(`"tool_usage":{"web_search":{"num_requests":%s}}`, tc.count)
@@ -147,12 +149,13 @@ func TestProxyRequest_WebSearchUsageExtensionsBilling(t *testing.T) {
 				contentType = "text/event-stream"
 				response = "event: response.completed\ndata: " + `{"type":"response.completed","response":` + response + "}\n\n"
 			}
+			canonicalCounter := compactJSONFragments(t, "{"+counter+"}")
 			tests = append(tests, testCase{
 				name:        fmt.Sprintf("responses tool_usage stream=%t count=%s intent=%d", stream, tc.count, tc.intent),
 				path:        "/v1/responses",
 				request:     fmt.Sprintf(`{"model":"search-model","input":"news?","stream":%t,"tools":[{"type":"web_search"}]}`, stream),
 				contentType: contentType, response: response, wantRequests: tc.want,
-				wantInBody: []string{counter}, wantPrompt: 10, wantCompleted: 4,
+				wantInBody: []string{canonicalCounter[1 : len(canonicalCounter)-1]}, wantPrompt: 10, wantCompleted: 4,
 			})
 		}
 	}
