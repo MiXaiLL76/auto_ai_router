@@ -238,15 +238,15 @@ func (t *Top) Range(fn func(name string, raw []byte)) {
 
 // HasDuplicates reports whether a top-level name occurs more than once.
 func (t *Top) HasDuplicates() bool {
-	if t == nil {
+	if t == nil || len(t.entries) < 2 {
 		return false
 	}
-	for i := range t.entries {
-		for j := i + 1; j < len(t.entries); j++ {
-			if t.entries[i].name == t.entries[j].name {
-				return true
-			}
+	seen := make(map[string]struct{}, len(t.entries))
+	for _, entry := range t.entries {
+		if _, ok := seen[entry.name]; ok {
+			return true
 		}
+		seen[entry.name] = struct{}{}
 	}
 	return false
 }
@@ -283,56 +283,40 @@ func (t *Top) RewriteTop(edits ...Edit) *Top {
 		return nil
 	}
 	size := len(t.body) + 2
+	lastEdit := make(map[string][]byte, len(edits))
 	for _, e := range edits {
 		size += len(e.Name) + len(e.Raw) + 8
+		lastEdit[e.Name] = e.Raw
 	}
 	out := make([]byte, 0, size)
 	out = append(out, '{')
 	entries := make([]entry, 0, len(t.entries)+len(edits))
-	applied := make([]bool, len(edits))
+	lastPosition := make(map[string]int, len(t.entries))
 	for i, entry := range t.entries {
-		last := true
-		for _, later := range t.entries[i+1:] {
-			if later.name == entry.name {
-				last = false
-				break
-			}
-		}
-		if !last {
+		lastPosition[entry.name] = i
+	}
+	for i, entry := range t.entries {
+		if lastPosition[entry.name] != i {
 			continue
 		}
 		raw := t.body[entry.start:entry.end]
-		removed := false
-		// The last edit of a name is the one that counts.
-		for j := len(edits) - 1; j >= 0; j-- {
-			if edits[j].Name != entry.name {
-				continue
-			}
-			for k := 0; k <= j; k++ {
-				if edits[k].Name == entry.name {
-					applied[k] = true
-				}
-			}
-			raw, removed = edits[j].Raw, edits[j].Raw == nil
-			break
+		if edited, ok := lastEdit[entry.name]; ok {
+			raw = edited
+			delete(lastEdit, entry.name)
 		}
-		if removed {
+		if raw == nil {
 			continue
 		}
 		out, entries = appendMember(out, entries, entry.name, raw)
 	}
-	for j, e := range edits {
-		if applied[j] || e.Raw == nil {
+	for _, e := range edits {
+		// An added name takes the position of its first non-delete edit,
+		// with the value (or deletion) from its last edit.
+		if e.Raw == nil {
 			continue
 		}
-		// A name added more than once: the last value wins, at the first position.
-		raw := e.Raw
-		for k := j + 1; k < len(edits); k++ {
-			if edits[k].Name == e.Name {
-				applied[k] = true
-				raw = edits[k].Raw
-			}
-		}
+		raw := lastEdit[e.Name]
+		delete(lastEdit, e.Name)
 		if raw == nil {
 			continue
 		}

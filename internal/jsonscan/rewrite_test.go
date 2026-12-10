@@ -2,6 +2,7 @@ package jsonscan
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -92,6 +93,55 @@ func TestRewriteCopiesUntouchedMembersVerbatim(t *testing.T) {
 	}
 	if string(doc) != `{ "model" : "m" , "messages" : [ { "content" : "a b <tag>" , "n" : 1.50 } ] , "stream" : true }` {
 		t.Fatal("Rewrite must not modify the scanned body")
+	}
+}
+
+func TestRewritePreservesLastMemberAndEditOrder(t *testing.T) {
+	top := scanTopMust(t, realEscapes(`{"a":1,"b":2,"%u0061":3,"c":4}`)[0])
+	got := top.RewriteTop(
+		Edit{Name: "new"},
+		Edit{Name: "other", Raw: []byte("5")},
+		Edit{Name: "new", Raw: []byte("6")},
+		Edit{Name: "a"},
+		Edit{Name: "a", Raw: []byte("7")},
+		Edit{Name: "other", Raw: []byte("8")},
+		Edit{Name: "c"},
+	)
+	if want := `{"b":2,"a":7,"other":8,"new":6}`; string(got.Bytes()) != want || got.HasDuplicates() {
+		t.Fatalf("got %s, want %s without duplicate fields", got.Bytes(), want)
+	}
+}
+
+func BenchmarkWideObject(b *testing.B) {
+	for _, fields := range []int{1_000, 4_000, 16_000} {
+		var body strings.Builder
+		body.WriteByte('{')
+		for i := range fields {
+			if i != 0 {
+				body.WriteByte(',')
+			}
+			fmt.Fprintf(&body, `"field_%05d":0`, i)
+		}
+		body.WriteByte('}')
+		top, ok := ScanTop([]byte(body.String()))
+		if !ok {
+			b.Fatal("failed to scan benchmark object")
+		}
+		b.Run(fmt.Sprintf("RewriteTop/%d", fields), func(b *testing.B) {
+			edit := Edit{Name: "stream_options", Raw: []byte(`{"include_usage":true}`)}
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = top.RewriteTop(edit)
+			}
+		})
+		b.Run(fmt.Sprintf("HasDuplicates/%d", fields), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if top.HasDuplicates() {
+					b.Fatal("unexpected duplicate fields")
+				}
+			}
+		})
 	}
 }
 
