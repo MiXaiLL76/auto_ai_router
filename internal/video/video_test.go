@@ -558,3 +558,36 @@ func TestCreateAnswers402OnlyAfterSavingTheRefusal(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, StateReserving, job.State)
 }
+
+// A key without an organization owns its jobs: another key cannot see them.
+func TestKeyWithoutOrganizationOwnsItsJobs(t *testing.T) {
+	repo := NewMemoryStore()
+	service, err := NewService(ServiceConfig{Store: repo, Objects: NewMemoryObjectStore(), Billing: new(testBilling)})
+	require.NoError(t, err)
+	owner := Principal{APIKeyHash: "key-a", RatePerSecond: "0.05", Currency: "USD"}
+	job, _, err := service.Create(t.Context(), owner, "own", CreateRequest{Model: "runway/gen4.5", Prompt: "test", DurationSeconds: 2, AspectRatio: "16:9"})
+	require.NoError(t, err)
+	require.Equal(t, "0.10", job.QuotedAmount)
+
+	_, err = service.Get(t.Context(), owner.Scope(), job.ID)
+	require.NoError(t, err)
+	other := Principal{APIKeyHash: "key-b"}
+	_, err = service.Get(t.Context(), other.Scope(), job.ID)
+	require.ErrorIs(t, err, ErrNotFound)
+
+	// An organization principal still needs its price profile.
+	_, _, err = service.Create(t.Context(), Principal{OrganizationID: "org", RatePerSecond: "0.05", Currency: "USD"}, "org", CreateRequest{Model: "runway/gen4.5", Prompt: "test", DurationSeconds: 2, AspectRatio: "16:9"})
+	require.ErrorIs(t, err, ErrAuthentication)
+}
+
+// The cost margin multiplies the base amount and adds its fixed amount.
+func TestQuoteAppliesCostMargin(t *testing.T) {
+	amount, err := quote(Principal{RatePerSecond: "0.05", MarginPercent: "0.2", MarginFixedAmount: "0.01"}, 2)
+	require.NoError(t, err)
+	require.Equal(t, "0.130", amount)
+	amount, err = quote(Principal{RatePerSecond: "0.05"}, 2)
+	require.NoError(t, err)
+	require.Equal(t, "0.10", amount)
+	_, err = quote(Principal{RatePerSecond: "0.05", MarginPercent: "x"}, 2)
+	require.ErrorIs(t, err, ErrInvalid)
+}

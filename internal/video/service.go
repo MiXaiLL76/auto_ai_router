@@ -61,7 +61,7 @@ func (s *Service) Create(ctx context.Context, p Principal, idem string, request 
 	sum := sha256.Sum256(raw)
 	hash := hex.EncodeToString(sum[:])
 	if strings.HasPrefix(req.InputImageID, "upl_") {
-		upload, getErr := s.store.GetUpload(ctx, p.OrganizationID, req.InputImageID)
+		upload, getErr := s.store.GetUpload(ctx, p.Scope(), req.InputImageID)
 		if getErr != nil || upload.State != "completed" || upload.Purpose != "video_input_image" {
 			return nil, false, ErrInvalid
 		}
@@ -86,7 +86,7 @@ func (s *Service) Create(ctx context.Context, p Principal, idem string, request 
 	}
 	if errors.Is(err, ErrStateChanged) {
 		// Report the job's current state: a concurrent cancel may have moved it on.
-		if current, getErr := s.store.GetJob(ctx, p.OrganizationID, job.ID); getErr == nil {
+		if current, getErr := s.store.GetJob(ctx, p.Scope(), job.ID); getErr == nil {
 			return current, false, nil
 		}
 	}
@@ -106,7 +106,7 @@ func (s *Service) Create(ctx context.Context, p Principal, idem string, request 
 		return activated, false, nil
 	}
 	if errors.Is(err, ErrStateChanged) {
-		current, getErr := s.store.GetJob(ctx, p.OrganizationID, job.ID)
+		current, getErr := s.store.GetJob(ctx, p.Scope(), job.ID)
 		if getErr == nil && current.RequestHash == hash {
 			return current, true, nil
 		}
@@ -169,19 +169,46 @@ func (s *Service) CompleteUpload(ctx context.Context, org, id string) (*Upload, 
 }
 
 func validCreatePrincipal(p Principal) error {
-	if strings.TrimSpace(p.OrganizationID) == "" || strings.TrimSpace(p.PriceProfileID) == "" || strings.TrimSpace(p.PriceProfileSHA256) == "" || strings.TrimSpace(p.RatePerSecond) == "" || strings.TrimSpace(p.Currency) == "" {
+	if strings.TrimSpace(p.Scope()) == "" || strings.TrimSpace(p.RatePerSecond) == "" || strings.TrimSpace(p.Currency) == "" {
 		return ErrAuthentication
 	}
-	_, err := quote(p.RatePerSecond, 1)
+	// An organization is priced from its tariff profile; a key without one from model_prices_link.
+	if p.OrganizationID != "" && (strings.TrimSpace(p.PriceProfileID) == "" || strings.TrimSpace(p.PriceProfileSHA256) == "") {
+		return ErrAuthentication
+	}
+	_, err := quote(p, 1)
 	return err
 }
-func quote(rate string, seconds int) (string, error) {
-	r, ok := new(big.Rat).SetString(strings.TrimSpace(rate))
-	if !ok || r.Sign() < 0 {
+
+// quote is rate × seconds × (1 + margin percent) + margin fixed amount, exact
+// to the decimal places its parts need.
+func quote(p Principal, seconds int) (string, error) {
+	amount, ok := new(big.Rat).SetString(strings.TrimSpace(p.RatePerSecond))
+	if !ok || amount.Sign() < 0 {
 		return "", ErrInvalid
 	}
-	r.Mul(r, big.NewRat(int64(seconds), 1))
-	return r.FloatString(decimalPlaces(rate)), nil
+	amount.Mul(amount, big.NewRat(int64(seconds), 1))
+	places := decimalPlaces(p.RatePerSecond)
+	if p.MarginPercent != "" {
+		percent, ok := new(big.Rat).SetString(p.MarginPercent)
+		if !ok {
+			return "", ErrInvalid
+		}
+		amount.Mul(amount, percent.Add(percent, big.NewRat(1, 1)))
+		places += decimalPlaces(p.MarginPercent)
+	}
+	if p.MarginFixedAmount != "" {
+		fixed, ok := new(big.Rat).SetString(p.MarginFixedAmount)
+		if !ok {
+			return "", ErrInvalid
+		}
+		amount.Add(amount, fixed)
+		places = max(places, decimalPlaces(p.MarginFixedAmount))
+	}
+	if amount.Sign() < 0 {
+		return "", ErrInvalid
+	}
+	return amount.FloatString(places), nil
 }
 func decimalPlaces(v string) int {
 	if i := strings.IndexByte(v, '.'); i >= 0 {

@@ -207,3 +207,74 @@ func TestVideoBillingUsesStableSpendIdentityAndOrganizationProfile(t *testing.T)
 		require.Equal(t, "cloud-ru-usd-2026-07-15-r8", metadata["organization_price_profile_id"])
 	}
 }
+
+// A user or team key without an organization owns its jobs and is priced
+// from model_prices_link with its team's overrides. A key of an organization
+// without a video policy still gets 404.
+func TestVideoPrincipalResolverPricesKeysWithoutOrganization(t *testing.T) {
+	manager := routermodels.New(testhelpers.NewTestLogger(), 100, nil)
+	manager.SetExternalModelIDs([]string{"runway/gen4_turbo"})
+	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{
+		"user-key": {Token: "user-key-hash", UserID: "user-1"},
+		"team-key": {Token: "team-key-hash", UserID: "user-1", TeamID: "team-1", CostMarginLayers: []dbmodels.CostMarginLayer{{
+			Providers: dbmodels.CostMarginConfig{"runway": {Percentage: 0.2, FixedAmount: 0.01}},
+		}}},
+		"global-key": {Token: "global-key-hash", UserID: "user-2", CostMarginLayers: []dbmodels.CostMarginLayer{{
+			Providers: dbmodels.CostMarginConfig{"global": {Percentage: 0.1}},
+		}}},
+		"dangling-key": {Token: "dangling-key-hash", TeamID: "team-deleted", TeamDangling: true},
+		"org-key":      {Token: "org-key-hash", TeamID: "team-2", TeamOrganizationID: "org-without-policy"},
+	}}
+	builder := NewTestProxyBuilder().WithMasterKey("master-key")
+	builder.config.ModelManager = manager
+	prx := builder.Build()
+	prx.LiteLLMDB = db
+	prx.priceRegistry = routermodels.NewModelPriceRegistry()
+	_, err := prx.priceRegistry.LoadPriceDocument(writeProxyPolicyPrices(t, `{
+		"runway/gen4_turbo":{"output_cost_per_video_per_second":0.05},
+		"$overrides":{"teams":{"team-1":{"runway/gen4_turbo":{"output_cost_per_video_per_second":0.04}}}}
+	}`))
+	require.NoError(t, err)
+	resolve := func(key, model string) (video.Principal, int, error) {
+		request := httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+		request.Header.Set("Authorization", "Bearer "+key)
+		response := httptest.NewRecorder()
+		principal, err := NewVideoPrincipalResolver(prx, nil).ResolvePrincipal(response, request, model)
+		return principal, response.Code, err
+	}
+
+	principal, _, err := resolve("user-key", "runway/gen4_turbo")
+	require.NoError(t, err)
+	require.Equal(t, "key:user-key-hash", principal.Scope())
+	require.Empty(t, principal.OrganizationID)
+	require.Equal(t, "0.05", principal.RatePerSecond)
+
+	principal, _, err = resolve("team-key", "runway/gen4_turbo")
+	require.NoError(t, err)
+	require.Equal(t, "key:team-key-hash", principal.Scope())
+	require.Equal(t, "team-1", principal.TeamID)
+	require.Equal(t, "0.04", principal.RatePerSecond)
+	require.Equal(t, "0.2", principal.MarginPercent)
+	require.Equal(t, "0.01", principal.MarginFixedAmount)
+
+	principal, _, err = resolve("global-key", "runway/gen4_turbo")
+	require.NoError(t, err)
+	require.Equal(t, "0.1", principal.MarginPercent)
+
+	_, code, err := resolve("dangling-key", "runway/gen4_turbo")
+	require.Error(t, err)
+	require.Equal(t, http.StatusForbidden, code)
+
+	// The master key has no budget row to hold against.
+	_, code, err = resolve("master-key", "runway/gen4_turbo")
+	require.Error(t, err)
+	require.Equal(t, http.StatusNotFound, code)
+
+	_, code, err = resolve("user-key", "runway/unknown")
+	require.Error(t, err)
+	require.Equal(t, http.StatusNotFound, code)
+
+	_, code, err = resolve("org-key", "runway/gen4_turbo")
+	require.Error(t, err)
+	require.Equal(t, http.StatusNotFound, code)
+}

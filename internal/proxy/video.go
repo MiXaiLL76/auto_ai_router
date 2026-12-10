@@ -14,6 +14,8 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/auth"
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
+	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/scope"
 	"github.com/mixaill76/auto_ai_router/internal/video"
 )
 
@@ -22,6 +24,9 @@ import (
 type VideoIdempotencyKeys interface {
 	HasIdempotencyKey(ctx context.Context, org, idem string) (bool, error)
 }
+
+// videoProvider names the provider of every video job in spend logs and cost margins.
+const videoProvider = "runway"
 
 type VideoPrincipalResolver struct {
 	proxy *Proxy
@@ -43,25 +48,36 @@ func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *ht
 	if !ok {
 		return video.Principal{}, errors.New("video authentication failed")
 	}
+	// The master key has no verification-token row to hold a budget against.
+	if tokenInfo.IsMasterKey {
+		WriteErrorNotFound(w, "Video is not enabled for this key")
+		return video.Principal{}, errors.New("video master key")
+	}
 	policy, dangling := r.proxy.OrganizationPolicyForTokenInfo(tokenInfo)
-	if dangling {
+	// A deleted team loses its price overrides, so its jobs could not be
+	// priced and billed under the same team.
+	if dangling || tokenInfo.TeamDangling {
 		WriteErrorForbidden(w, "Forbidden")
 		return video.Principal{}, errors.New("video organization unavailable")
 	}
-	if policy == nil {
+	// A key without an organization owns its jobs and is priced from
+	// model_prices_link; an organization needs its own video policy.
+	if policy == nil && (tokenInfo.DirectOrganizationID != "" || tokenInfo.TeamOrganizationID != "") {
 		WriteErrorNotFound(w, "Video is not enabled for this organization")
 		return video.Principal{}, errors.New("video organization policy missing")
 	}
 
 	principal := video.Principal{
-		OrganizationID:     policy.OrganizationID,
-		APIKeyHash:         tokenInfo.Token,
-		UserID:             tokenInfo.UserID,
-		TeamID:             tokenInfo.TeamID,
-		BillingTeamID:      tokenInfo.TeamID,
-		PriceProfileID:     policy.PriceProfileID,
-		PriceProfileSHA256: policy.ProfileSHA256,
-		Currency:           "USD",
+		APIKeyHash:    tokenInfo.Token,
+		UserID:        tokenInfo.UserID,
+		TeamID:        tokenInfo.TeamID,
+		BillingTeamID: tokenInfo.TeamID,
+		Currency:      "USD",
+	}
+	if policy != nil {
+		principal.OrganizationID = policy.OrganizationID
+		principal.PriceProfileID = policy.PriceProfileID
+		principal.PriceProfileSHA256 = policy.ProfileSHA256
 	}
 	if model == "" {
 		return principal, nil
@@ -73,32 +89,59 @@ func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *ht
 		return video.Principal{}, errNoPermittedCredential
 	}
 
-	resolution, err := r.proxy.modelManager.ResolveOrganizationModelScoped(policy, model, visibility)
+	price, err := r.videoPrice(w, tokenInfo, policy, visibility, model)
 	if err != nil {
-		WriteErrorNotFound(w, "Model "+model+" not found")
 		return video.Principal{}, err
 	}
-	if !r.proxy.IsOrganizationModelAllowedForToken(tokenInfo, policy, model) {
-		WriteErrorForbidden(w, "Model not allowed")
-		return video.Principal{}, errors.New("video model not allowed")
-	}
-	if resolution.ModelPrice == nil || resolution.ModelPrice.OutputCostPerVideoPerSecond <= 0 {
+	if price == nil || price.OutputCostPerVideoPerSecond <= 0 {
 		WriteErrorServiceUnavailable(w, "Model pricing unavailable")
 		return video.Principal{}, errors.New("video model price unavailable")
 	}
-	prices := r.proxy.requestBillingPrices(&RequestLogContext{TokenInfo: tokenInfo})
-	price := prices.Apply(resolution.PriceModelID, resolution.ModelPrice)
 	principal.RatePerSecond = strconv.FormatFloat(price.OutputCostPerVideoPerSecond, 'f', -1, 64)
-	limited := tokenInfo
-	if limited.OrganizationID != policy.OrganizationID {
-		limited = tokenInfo.Clone()
-		limited.OrganizationID = policy.OrganizationID
+	// The key hierarchy's cost margin applies as it does to text requests.
+	if margin, ok := tokenInfo.CostMargin(videoProvider, model); ok {
+		principal.MarginPercent = strconv.FormatFloat(margin.Percentage, 'f', -1, 64)
+		principal.MarginFixedAmount = strconv.FormatFloat(margin.FixedAmount, 'f', -1, 64)
 	}
-	if !r.isRepeat(req, policy.OrganizationID) && r.proxy.videoRateLimited(req.Context(), limited) {
+	limited := tokenInfo
+	if limited.OrganizationID != principal.OrganizationID {
+		limited = tokenInfo.Clone()
+		limited.OrganizationID = principal.OrganizationID
+	}
+	if !r.isRepeat(req, principal.Scope()) && r.proxy.videoRateLimited(req.Context(), limited) {
 		WriteErrorRateLimit(w, "Rate limit exceeded")
 		return video.Principal{}, errors.New("video rate limit exceeded")
 	}
 	return principal, nil
+}
+
+// videoPrice resolves the model the key may use and its price: from the
+// organization policy when there is one, from model_prices_link otherwise.
+// The price overrides of the key's team and key apply in both cases.
+func (r *VideoPrincipalResolver) videoPrice(w http.ResponseWriter, info *dbmodels.TokenInfo, policy *routermodels.OrganizationPolicy, visibility scope.Context, model string) (*routermodels.ModelPrice, error) {
+	prices := r.proxy.requestBillingPrices(&RequestLogContext{TokenInfo: info})
+	if policy != nil {
+		resolution, err := r.proxy.modelManager.ResolveOrganizationModelScoped(policy, model, visibility)
+		if err != nil {
+			WriteErrorNotFound(w, "Model "+model+" not found")
+			return nil, err
+		}
+		if !r.proxy.IsOrganizationModelAllowedForToken(info, policy, model) {
+			WriteErrorForbidden(w, "Model not allowed")
+			return nil, errors.New("video model not allowed")
+		}
+		return prices.Apply(resolution.PriceModelID, resolution.ModelPrice), nil
+	}
+	if !r.proxy.modelManager.IsClientModelIDRoutable(model) {
+		WriteErrorNotFound(w, "Model "+model+" not found")
+		return nil, errors.New("video model not found")
+	}
+	if !r.proxy.IsModelAllowedForToken(info, model) {
+		WriteErrorForbidden(w, "Model not allowed")
+		return nil, errors.New("video model not allowed")
+	}
+	_, price := prices.Lookup(model)
+	return price, nil
 }
 
 // isRepeat reports a create whose Idempotency-Key already has a job. It
@@ -158,6 +201,7 @@ func NewVideoBilling(committer litellmdb.SpendCommitter, db VideoTxBeginner, tok
 
 // videoHoldsQuery sums the amounts other jobs hold, per budget level of the
 // key. User-level holds include the user's team jobs, which only overcounts.
+// An empty user, team or organization is NULL, so it matches no other job.
 const videoHoldsQuery = `
 SELECT
   COALESCE(SUM(amount) FILTER (WHERE principal->>'api_key_hash' = $2), 0)::float8,
@@ -171,8 +215,8 @@ FROM (
   FROM air_video_jobs
   WHERE reservation_id <> '' AND id <> $1
     AND state NOT IN ('completed','failed','cancelled','submission_unknown')
-    AND (principal->>'api_key_hash' = $2 OR principal->>'user_id' = $3
-      OR principal->>'team_id' = $4 OR organization_id = $5)
+    AND (principal->>'api_key_hash' = $2 OR principal->>'user_id' = NULLIF($3, '')
+      OR principal->>'team_id' = NULLIF($4, '') OR organization_id = NULLIF($5, ''))
 ) held`
 
 // Reserve takes the hold. Under per-entity advisory locks it reads the holds
@@ -320,6 +364,8 @@ func (b *VideoBilling) Settle(ctx context.Context, job *video.Job, _ string) err
 		"output_cost_per_video_second":      job.Principal.RatePerSecond,
 		"organization_price_profile_id":     job.Principal.PriceProfileID,
 		"organization_price_profile_sha256": job.Principal.PriceProfileSHA256,
+		"margin_percent":                    job.Principal.MarginPercent,
+		"margin_fixed_amount":               job.Principal.MarginFixedAmount,
 	})
 	if err != nil {
 		return err
@@ -334,9 +380,9 @@ func (b *VideoBilling) Settle(ctx context.Context, job *video.Job, _ string) err
 		CallType:          "avideo_generation",
 		APIBase:           "/v1/videos",
 		Model:             job.Request.Model,
-		ModelID:           "runway:" + job.Request.Model,
+		ModelID:           videoProvider + ":" + job.Request.Model,
 		ModelGroup:        job.Request.Model,
-		CustomLLMProvider: "runway",
+		CustomLLMProvider: videoProvider,
 		Metadata:          string(metadata),
 		Spend:             spend,
 		APIKey:            job.Principal.APIKeyHash,

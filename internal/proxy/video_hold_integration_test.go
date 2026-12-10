@@ -121,4 +121,23 @@ func TestVideoBillingHoldsBudgetAcrossParallelJobs(t *testing.T) {
 	require.NoError(t, err)
 	_, err = movedBilling.Reserve(t.Context(), moved, "")
 	require.ErrorIs(t, err, video.ErrQuota)
+
+	// A key without an organization holds its budget the same way.
+	keyHash := "solo-" + uuid.NewString()
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM air_video_jobs WHERE organization_id=$1`, "key:"+keyHash)
+	})
+	soloBudget := 0.7 // spend 0.1: one job of 0.35 fits, a second does not
+	soloBilling := NewVideoBilling(nil, pool, fixedVideoTokens{dbmodels.TokenInfo{Token: keyHash, MaxBudget: &soloBudget, Spend: 0.1}})
+	soloPrincipal := video.Principal{APIKeyHash: keyHash, RatePerSecond: "0.07", Currency: "USD"}
+	var soloResults []error
+	for range 2 {
+		job, _, createErr := store.CreateJob(t.Context(), soloPrincipal, uuid.NewString(), request, uuid.NewString())
+		require.NoError(t, createErr)
+		require.Equal(t, "key:"+keyHash, job.OrganizationID)
+		_, reserveErr := soloBilling.Reserve(t.Context(), job, "")
+		soloResults = append(soloResults, reserveErr)
+	}
+	require.NoError(t, soloResults[0])
+	require.ErrorIs(t, soloResults[1], video.ErrQuota)
 }
