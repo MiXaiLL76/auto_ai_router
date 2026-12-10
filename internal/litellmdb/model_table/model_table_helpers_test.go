@@ -297,7 +297,8 @@ func TestConvertCredentialTableToConfigCarriesAirFields(t *testing.T) {
 	routingID := "route-7"
 	priority, fallbackPriority, weight, rpm, tpm, probe := 3, 999, 50, 200, 900000, 1024
 	isFallback, systemOne, deepseek, moonshot, google, openaiProto, drainOnAbort := true, true, true, true, true, false, true
-	header, first, commit, reserve, drain, ban := "15s", "5s", "30s", "2s", "450s", "1m"
+	header, first, commit, reserve, drain, ban := queries.DurationField("15s"), queries.DurationField("5s"),
+		queries.DurationField("30s"), queries.DurationField("2s"), queries.DurationField("450s"), queries.DurationField("1m")
 	proxy := "http://de-ber-01.egress:3128"
 
 	info := &queries.CredentialLiteLLMInfo{
