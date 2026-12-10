@@ -35,7 +35,7 @@ func (s *MemoryStore) CreateJob(_ context.Context, p Principal, idem string, req
 		return cloneJob(j), true, nil
 	}
 	now := time.Now().UTC()
-	amount, err := quote(p.RatePerSecond, req.DurationSeconds)
+	amount, err := quote(p, req.DurationSeconds)
 	if err != nil {
 		return nil, false, err
 	}

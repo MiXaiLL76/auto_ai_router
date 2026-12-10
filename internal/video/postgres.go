@@ -42,7 +42,7 @@ func (s *PostgresStore) CreateJob(ctx context.Context, principal Principal, idem
 		return nil, false, err
 	}
 	id := "vid_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	amount, err := quote(principal.RatePerSecond, req.DurationSeconds)
+	amount, err := quote(principal, req.DurationSeconds)
 	if err != nil {
 		return nil, false, err
 	}

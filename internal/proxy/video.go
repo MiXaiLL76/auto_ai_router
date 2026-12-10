@@ -25,6 +25,9 @@ type VideoIdempotencyKeys interface {
 	HasIdempotencyKey(ctx context.Context, org, idem string) (bool, error)
 }
 
+// videoProvider names the provider of every video job in spend logs and cost margins.
+const videoProvider = "runway"
+
 type VideoPrincipalResolver struct {
 	proxy *Proxy
 	keys  VideoIdempotencyKeys
@@ -45,8 +48,15 @@ func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *ht
 	if !ok {
 		return video.Principal{}, errors.New("video authentication failed")
 	}
+	// The master key has no verification-token row to hold a budget against.
+	if tokenInfo.IsMasterKey {
+		WriteErrorNotFound(w, "Video is not enabled for this key")
+		return video.Principal{}, errors.New("video master key")
+	}
 	policy, dangling := r.proxy.OrganizationPolicyForTokenInfo(tokenInfo)
-	if dangling {
+	// A deleted team loses its price overrides, so its jobs could not be
+	// priced and billed under the same team.
+	if dangling || tokenInfo.TeamDangling {
 		WriteErrorForbidden(w, "Forbidden")
 		return video.Principal{}, errors.New("video organization unavailable")
 	}
@@ -88,6 +98,11 @@ func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *ht
 		return video.Principal{}, errors.New("video model price unavailable")
 	}
 	principal.RatePerSecond = strconv.FormatFloat(price.OutputCostPerVideoPerSecond, 'f', -1, 64)
+	// The key hierarchy's cost margin applies as it does to text requests.
+	if margin, ok := tokenInfo.CostMargin(videoProvider, model); ok {
+		principal.MarginPercent = strconv.FormatFloat(margin.Percentage, 'f', -1, 64)
+		principal.MarginFixedAmount = strconv.FormatFloat(margin.FixedAmount, 'f', -1, 64)
+	}
 	limited := tokenInfo
 	if limited.OrganizationID != principal.OrganizationID {
 		limited = tokenInfo.Clone()
@@ -186,6 +201,7 @@ func NewVideoBilling(committer litellmdb.SpendCommitter, db VideoTxBeginner, tok
 
 // videoHoldsQuery sums the amounts other jobs hold, per budget level of the
 // key. User-level holds include the user's team jobs, which only overcounts.
+// An empty user, team or organization is NULL, so it matches no other job.
 const videoHoldsQuery = `
 SELECT
   COALESCE(SUM(amount) FILTER (WHERE principal->>'api_key_hash' = $2), 0)::float8,
@@ -199,8 +215,8 @@ FROM (
   FROM air_video_jobs
   WHERE reservation_id <> '' AND id <> $1
     AND state NOT IN ('completed','failed','cancelled','submission_unknown')
-    AND (principal->>'api_key_hash' = $2 OR principal->>'user_id' = $3
-      OR principal->>'team_id' = $4 OR organization_id = $5)
+    AND (principal->>'api_key_hash' = $2 OR principal->>'user_id' = NULLIF($3, '')
+      OR principal->>'team_id' = NULLIF($4, '') OR organization_id = NULLIF($5, ''))
 ) held`
 
 // Reserve takes the hold. Under per-entity advisory locks it reads the holds
@@ -348,6 +364,8 @@ func (b *VideoBilling) Settle(ctx context.Context, job *video.Job, _ string) err
 		"output_cost_per_video_second":      job.Principal.RatePerSecond,
 		"organization_price_profile_id":     job.Principal.PriceProfileID,
 		"organization_price_profile_sha256": job.Principal.PriceProfileSHA256,
+		"margin_percent":                    job.Principal.MarginPercent,
+		"margin_fixed_amount":               job.Principal.MarginFixedAmount,
 	})
 	if err != nil {
 		return err
@@ -362,9 +380,9 @@ func (b *VideoBilling) Settle(ctx context.Context, job *video.Job, _ string) err
 		CallType:          "avideo_generation",
 		APIBase:           "/v1/videos",
 		Model:             job.Request.Model,
-		ModelID:           "runway:" + job.Request.Model,
+		ModelID:           videoProvider + ":" + job.Request.Model,
 		ModelGroup:        job.Request.Model,
-		CustomLLMProvider: "runway",
+		CustomLLMProvider: videoProvider,
 		Metadata:          string(metadata),
 		Spend:             spend,
 		APIKey:            job.Principal.APIKeyHash,

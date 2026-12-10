@@ -176,16 +176,39 @@ func validCreatePrincipal(p Principal) error {
 	if p.OrganizationID != "" && (strings.TrimSpace(p.PriceProfileID) == "" || strings.TrimSpace(p.PriceProfileSHA256) == "") {
 		return ErrAuthentication
 	}
-	_, err := quote(p.RatePerSecond, 1)
+	_, err := quote(p, 1)
 	return err
 }
-func quote(rate string, seconds int) (string, error) {
-	r, ok := new(big.Rat).SetString(strings.TrimSpace(rate))
-	if !ok || r.Sign() < 0 {
+
+// quote is rate × seconds × (1 + margin percent) + margin fixed amount, exact
+// to the decimal places its parts need.
+func quote(p Principal, seconds int) (string, error) {
+	amount, ok := new(big.Rat).SetString(strings.TrimSpace(p.RatePerSecond))
+	if !ok || amount.Sign() < 0 {
 		return "", ErrInvalid
 	}
-	r.Mul(r, big.NewRat(int64(seconds), 1))
-	return r.FloatString(decimalPlaces(rate)), nil
+	amount.Mul(amount, big.NewRat(int64(seconds), 1))
+	places := decimalPlaces(p.RatePerSecond)
+	if p.MarginPercent != "" {
+		percent, ok := new(big.Rat).SetString(p.MarginPercent)
+		if !ok {
+			return "", ErrInvalid
+		}
+		amount.Mul(amount, percent.Add(percent, big.NewRat(1, 1)))
+		places += decimalPlaces(p.MarginPercent)
+	}
+	if p.MarginFixedAmount != "" {
+		fixed, ok := new(big.Rat).SetString(p.MarginFixedAmount)
+		if !ok {
+			return "", ErrInvalid
+		}
+		amount.Add(amount, fixed)
+		places = max(places, decimalPlaces(p.MarginFixedAmount))
+	}
+	if amount.Sign() < 0 {
+		return "", ErrInvalid
+	}
+	return amount.FloatString(places), nil
 }
 func decimalPlaces(v string) int {
 	if i := strings.IndexByte(v, '.'); i >= 0 {

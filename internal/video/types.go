@@ -339,7 +339,10 @@ type Principal struct {
 	PriceProfileID     string `json:"price_profile_id"`
 	PriceProfileSHA256 string `json:"price_profile_sha256"`
 	RatePerSecond      string `json:"rate_per_second"`
-	Currency           string `json:"currency"`
+	// The key hierarchy's cost margin: a fraction of the base amount and a fixed USD amount per job.
+	MarginPercent     string `json:"margin_percent,omitempty"`
+	MarginFixedAmount string `json:"margin_fixed_amount,omitempty"`
+	Currency          string `json:"currency"`
 }
 
 // Scope owns the principal's jobs and uploads: its organization, or its key
