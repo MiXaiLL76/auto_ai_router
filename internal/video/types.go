@@ -342,6 +342,18 @@ type Principal struct {
 	Currency           string `json:"currency"`
 }
 
+// Scope owns the principal's jobs and uploads: its organization, or its key
+// when it has none.
+func (p Principal) Scope() string {
+	if p.OrganizationID != "" {
+		return p.OrganizationID
+	}
+	if p.APIKeyHash != "" {
+		return "key:" + p.APIKeyHash
+	}
+	return ""
+}
+
 type PrincipalResolver interface {
 	ResolvePrincipal(http.ResponseWriter, *http.Request, string) (Principal, error)
 }

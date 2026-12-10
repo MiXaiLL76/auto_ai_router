@@ -21,12 +21,12 @@ func NewMemoryStore() *MemoryStore {
 }
 
 func (s *MemoryStore) CreateJob(_ context.Context, p Principal, idem string, req CreateRequest, hash string) (*Job, bool, error) {
-	if p.OrganizationID == "" || idem == "" {
+	if p.Scope() == "" || idem == "" {
 		return nil, false, ErrInvalid
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key := p.OrganizationID + "\x00" + idem
+	key := p.Scope() + "\x00" + idem
 	if id := s.idempotency[key]; id != "" {
 		j := s.jobs[id]
 		if j.RequestHash != hash {
@@ -39,7 +39,7 @@ func (s *MemoryStore) CreateJob(_ context.Context, p Principal, idem string, req
 	if err != nil {
 		return nil, false, err
 	}
-	j := &Job{ID: "vid_" + uuid.NewString(), OrganizationID: p.OrganizationID, IdempotencyKey: idem, RequestHash: hash, Request: req,
+	j := &Job{ID: "vid_" + uuid.NewString(), OrganizationID: p.Scope(), IdempotencyKey: idem, RequestHash: hash, Request: req,
 		Principal: p, Status: StatusQueued, State: StateReserving, Version: 1, NextRunAt: now.Add(30 * time.Second), QuotedAmount: amount, Currency: p.Currency, CreatedAt: now, UpdatedAt: now}
 	s.jobs[j.ID] = j
 	s.idempotency[key] = j.ID

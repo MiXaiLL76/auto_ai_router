@@ -29,7 +29,7 @@ func NewPostgresStore(db DB) *PostgresStore {
 }
 
 func (s *PostgresStore) CreateJob(ctx context.Context, principal Principal, idem string, req CreateRequest, hash string) (*Job, bool, error) {
-	org := principal.OrganizationID
+	org := principal.Scope()
 	if s == nil || org == "" || idem == "" || hash == "" {
 		return nil, false, ErrInvalid
 	}

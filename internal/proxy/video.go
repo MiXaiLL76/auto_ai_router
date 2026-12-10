@@ -14,6 +14,8 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/auth"
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
+	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/scope"
 	"github.com/mixaill76/auto_ai_router/internal/video"
 )
 
@@ -48,20 +50,24 @@ func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *ht
 		WriteErrorForbidden(w, "Forbidden")
 		return video.Principal{}, errors.New("video organization unavailable")
 	}
-	if policy == nil {
+	// A key without an organization owns its jobs and is priced from
+	// model_prices_link; an organization needs its own video policy.
+	if policy == nil && (tokenInfo.DirectOrganizationID != "" || tokenInfo.TeamOrganizationID != "") {
 		WriteErrorNotFound(w, "Video is not enabled for this organization")
 		return video.Principal{}, errors.New("video organization policy missing")
 	}
 
 	principal := video.Principal{
-		OrganizationID:     policy.OrganizationID,
-		APIKeyHash:         tokenInfo.Token,
-		UserID:             tokenInfo.UserID,
-		TeamID:             tokenInfo.TeamID,
-		BillingTeamID:      tokenInfo.TeamID,
-		PriceProfileID:     policy.PriceProfileID,
-		PriceProfileSHA256: policy.ProfileSHA256,
-		Currency:           "USD",
+		APIKeyHash:    tokenInfo.Token,
+		UserID:        tokenInfo.UserID,
+		TeamID:        tokenInfo.TeamID,
+		BillingTeamID: tokenInfo.TeamID,
+		Currency:      "USD",
+	}
+	if policy != nil {
+		principal.OrganizationID = policy.OrganizationID
+		principal.PriceProfileID = policy.PriceProfileID
+		principal.PriceProfileSHA256 = policy.ProfileSHA256
 	}
 	if model == "" {
 		return principal, nil
@@ -73,32 +79,54 @@ func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *ht
 		return video.Principal{}, errNoPermittedCredential
 	}
 
-	resolution, err := r.proxy.modelManager.ResolveOrganizationModelScoped(policy, model, visibility)
+	price, err := r.videoPrice(w, tokenInfo, policy, visibility, model)
 	if err != nil {
-		WriteErrorNotFound(w, "Model "+model+" not found")
 		return video.Principal{}, err
 	}
-	if !r.proxy.IsOrganizationModelAllowedForToken(tokenInfo, policy, model) {
-		WriteErrorForbidden(w, "Model not allowed")
-		return video.Principal{}, errors.New("video model not allowed")
-	}
-	if resolution.ModelPrice == nil || resolution.ModelPrice.OutputCostPerVideoPerSecond <= 0 {
+	if price == nil || price.OutputCostPerVideoPerSecond <= 0 {
 		WriteErrorServiceUnavailable(w, "Model pricing unavailable")
 		return video.Principal{}, errors.New("video model price unavailable")
 	}
-	prices := r.proxy.requestBillingPrices(&RequestLogContext{TokenInfo: tokenInfo})
-	price := prices.Apply(resolution.PriceModelID, resolution.ModelPrice)
 	principal.RatePerSecond = strconv.FormatFloat(price.OutputCostPerVideoPerSecond, 'f', -1, 64)
 	limited := tokenInfo
-	if limited.OrganizationID != policy.OrganizationID {
+	if limited.OrganizationID != principal.OrganizationID {
 		limited = tokenInfo.Clone()
-		limited.OrganizationID = policy.OrganizationID
+		limited.OrganizationID = principal.OrganizationID
 	}
-	if !r.isRepeat(req, policy.OrganizationID) && r.proxy.videoRateLimited(req.Context(), limited) {
+	if !r.isRepeat(req, principal.Scope()) && r.proxy.videoRateLimited(req.Context(), limited) {
 		WriteErrorRateLimit(w, "Rate limit exceeded")
 		return video.Principal{}, errors.New("video rate limit exceeded")
 	}
 	return principal, nil
+}
+
+// videoPrice resolves the model the key may use and its price: from the
+// organization policy when there is one, from model_prices_link otherwise.
+// The price overrides of the key's team and key apply in both cases.
+func (r *VideoPrincipalResolver) videoPrice(w http.ResponseWriter, info *dbmodels.TokenInfo, policy *routermodels.OrganizationPolicy, visibility scope.Context, model string) (*routermodels.ModelPrice, error) {
+	prices := r.proxy.requestBillingPrices(&RequestLogContext{TokenInfo: info})
+	if policy != nil {
+		resolution, err := r.proxy.modelManager.ResolveOrganizationModelScoped(policy, model, visibility)
+		if err != nil {
+			WriteErrorNotFound(w, "Model "+model+" not found")
+			return nil, err
+		}
+		if !r.proxy.IsOrganizationModelAllowedForToken(info, policy, model) {
+			WriteErrorForbidden(w, "Model not allowed")
+			return nil, errors.New("video model not allowed")
+		}
+		return prices.Apply(resolution.PriceModelID, resolution.ModelPrice), nil
+	}
+	if !r.proxy.modelManager.IsClientModelIDRoutable(model) {
+		WriteErrorNotFound(w, "Model "+model+" not found")
+		return nil, errors.New("video model not found")
+	}
+	if !r.proxy.IsModelAllowedForToken(info, model) {
+		WriteErrorForbidden(w, "Model not allowed")
+		return nil, errors.New("video model not allowed")
+	}
+	_, price := prices.Lookup(model)
+	return price, nil
 }
 
 // isRepeat reports a create whose Idempotency-Key already has a job. It

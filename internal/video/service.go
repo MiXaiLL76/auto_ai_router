@@ -61,7 +61,7 @@ func (s *Service) Create(ctx context.Context, p Principal, idem string, request 
 	sum := sha256.Sum256(raw)
 	hash := hex.EncodeToString(sum[:])
 	if strings.HasPrefix(req.InputImageID, "upl_") {
-		upload, getErr := s.store.GetUpload(ctx, p.OrganizationID, req.InputImageID)
+		upload, getErr := s.store.GetUpload(ctx, p.Scope(), req.InputImageID)
 		if getErr != nil || upload.State != "completed" || upload.Purpose != "video_input_image" {
 			return nil, false, ErrInvalid
 		}
@@ -86,7 +86,7 @@ func (s *Service) Create(ctx context.Context, p Principal, idem string, request 
 	}
 	if errors.Is(err, ErrStateChanged) {
 		// Report the job's current state: a concurrent cancel may have moved it on.
-		if current, getErr := s.store.GetJob(ctx, p.OrganizationID, job.ID); getErr == nil {
+		if current, getErr := s.store.GetJob(ctx, p.Scope(), job.ID); getErr == nil {
 			return current, false, nil
 		}
 	}
@@ -106,7 +106,7 @@ func (s *Service) Create(ctx context.Context, p Principal, idem string, request 
 		return activated, false, nil
 	}
 	if errors.Is(err, ErrStateChanged) {
-		current, getErr := s.store.GetJob(ctx, p.OrganizationID, job.ID)
+		current, getErr := s.store.GetJob(ctx, p.Scope(), job.ID)
 		if getErr == nil && current.RequestHash == hash {
 			return current, true, nil
 		}
@@ -169,7 +169,11 @@ func (s *Service) CompleteUpload(ctx context.Context, org, id string) (*Upload, 
 }
 
 func validCreatePrincipal(p Principal) error {
-	if strings.TrimSpace(p.OrganizationID) == "" || strings.TrimSpace(p.PriceProfileID) == "" || strings.TrimSpace(p.PriceProfileSHA256) == "" || strings.TrimSpace(p.RatePerSecond) == "" || strings.TrimSpace(p.Currency) == "" {
+	if strings.TrimSpace(p.Scope()) == "" || strings.TrimSpace(p.RatePerSecond) == "" || strings.TrimSpace(p.Currency) == "" {
+		return ErrAuthentication
+	}
+	// An organization is priced from its tariff profile; a key without one from model_prices_link.
+	if p.OrganizationID != "" && (strings.TrimSpace(p.PriceProfileID) == "" || strings.TrimSpace(p.PriceProfileSHA256) == "") {
 		return ErrAuthentication
 	}
 	_, err := quote(p.RatePerSecond, 1)
