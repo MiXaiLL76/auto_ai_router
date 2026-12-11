@@ -34,3 +34,23 @@ func TestDecryptStillDecryptsCiphertext(t *testing.T) {
 		t.Errorf("api_key: %q, want sk-real", *p.APIKey)
 	}
 }
+
+// The catalog's other reference: a key that names a file under the mount (`secretref`). It is not ciphertext either,
+// and a name that happens to be valid base64 of 24+ bytes must not be "decrypted" into garbage.
+func TestDecryptLeavesAFileReferenceAlone(t *testing.T) {
+	for _, ref := range []string{
+		"file:/etc/air/secrets/morerouter",
+		"file:/etc/air/secrets/a",
+		// Deliberately valid base64 of 24 bytes with the prefix on: the case the skip exists for.
+		"file:QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=",
+	} {
+		ref := ref
+		p := &queries.CredentialLiteLLMParams{APIKey: &ref}
+		if err := DecryptCredentialLiteLLMParams(p, "master-key"); err != nil {
+			t.Fatalf("%q: a reference must not fail decryption: %v", ref, err)
+		}
+		if *p.APIKey != ref {
+			t.Errorf("api_key: %q, want the reference untouched", *p.APIKey)
+		}
+	}
+}

@@ -48,7 +48,7 @@ func TestConvertCredentialTableToConfig(t *testing.T) {
 	provider := "vertex_ai"
 	name := "cred-1"
 
-	cfg := convertCredentialTableToConfig(queries.CredentialTable{
+	cfg, err := convertCredentialTableToConfig(queries.CredentialTable{
 		CredentialName: &name,
 		CredentialInfo: &queries.CredentialLiteLLMInfo{
 			CustomLLMProvider: &provider,
@@ -61,6 +61,7 @@ func TestConvertCredentialTableToConfig(t *testing.T) {
 			VertexCredentials: &credsJSON,
 		},
 	})
+	assert.NoError(t, err)
 
 	assert.Equal(t, "cred-1", cfg.Name)
 	assert.Equal(t, config.ProviderTypeVertexAI, cfg.Type)
@@ -79,7 +80,7 @@ func TestConvertInlineCredToConfig(t *testing.T) {
 		apiKey := "key"
 		apiBase := "https://api.example.com"
 
-		cfg := convertInlineCredToConfig("inline-1", &queries.GenericLiteLLMParams{
+		cfg, err := convertInlineCredToConfig("inline-1", &queries.GenericLiteLLMParams{
 			CustomLLMProvider: &provider,
 			CredentialLiteLLMParams: queries.CredentialLiteLLMParams{
 				APIKey:  &apiKey,
@@ -87,6 +88,7 @@ func TestConvertInlineCredToConfig(t *testing.T) {
 			},
 		})
 
+		assert.NoError(t, err)
 		assert.Equal(t, "inline-1", cfg.Name)
 		assert.Equal(t, config.ProviderTypeOpenAI, cfg.Type)
 		assert.Equal(t, "key", cfg.APIKey)
@@ -99,13 +101,14 @@ func TestConvertInlineCredToConfig(t *testing.T) {
 		provider := "vertex_ai"
 		project := "proj"
 
-		cfg := convertInlineCredToConfig("inline-2", &queries.GenericLiteLLMParams{
+		cfg, err := convertInlineCredToConfig("inline-2", &queries.GenericLiteLLMParams{
 			CredentialLiteLLMParams: queries.CredentialLiteLLMParams{
 				CustomLLMProviderName: &provider,
 				VertexProject:         &project,
 			},
 		})
 
+		assert.NoError(t, err)
 		assert.Equal(t, config.ProviderTypeVertexAI, cfg.Type)
 		assert.Equal(t, "proj", cfg.ProjectID)
 	})

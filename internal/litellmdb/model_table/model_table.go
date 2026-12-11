@@ -19,6 +19,7 @@ import (
 	cryptoutils "github.com/mixaill76/auto_ai_router/internal/litellmdb/crypto_utils"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/queries"
+	"github.com/mixaill76/auto_ai_router/internal/litellmdb/secretref"
 	"github.com/mixaill76/auto_ai_router/internal/scope"
 
 	manager "github.com/mixaill76/auto_ai_router/internal/models"
@@ -321,7 +322,17 @@ func buildAIRModels(
 		if cred.CredentialName == nil {
 			continue
 		}
-		cfg := convertCredentialTableToConfig(cred)
+		cfg, err := convertCredentialTableToConfig(cred)
+		if err != nil {
+			// The key names a file that is not there (yet) or outside the catalog's directory: leave this credential
+			// out of the snapshot and keep serving the others. The row stays in the database, so the next sync picks
+			// it up once the file is written.
+			logger.Warn("Skipping credential: its key could not be read",
+				"credential", derefStr(cred.CredentialName, "<nil>"),
+				"error", err,
+			)
+			continue
+		}
 		if cfg.Type == "" {
 			if provider, ok := providerByCredential[*cred.CredentialName]; ok {
 				cfg.Type = mapProviderType(provider)
@@ -378,7 +389,14 @@ func buildAIRModels(
 			// Create synthetic credential from model inline params
 			syntheticName := fmt.Sprintf("db-model-%s", derefStr(model.ModelID, modelName))
 			if !credByName[syntheticName] {
-				syntheticCred := convertInlineCredToConfig(syntheticName, model.LlmParams)
+				syntheticCred, err := convertInlineCredToConfig(syntheticName, model.LlmParams)
+				if err != nil {
+					logger.Warn("Skipping model: its inline key could not be read",
+						"model", modelName,
+						"error", err,
+					)
+					continue
+				}
 				if syntheticCred.Type == "" {
 					logger.Warn("Skipping model with unsupported inline provider",
 						"model", modelName,
@@ -585,15 +603,27 @@ func mapProviderType(provider string) config.ProviderType {
 }
 
 // fillCredentialFromParams fills a CredentialConfig from CredentialLiteLLMParams
-func fillCredentialFromParams(cfg *config.CredentialConfig, params *queries.CredentialLiteLLMParams) {
+func fillCredentialFromParams(cfg *config.CredentialConfig, params *queries.CredentialLiteLLMParams) error {
 	if params == nil {
-		return
+		return nil
 	}
 	if params.APIKey != nil {
 		// A key may be a reference (`os.environ/KEY01`): the catalog keeps keys in Vault and names them, so the value
 		// arrives here as a reference exactly as from config.yaml. Both entry points must resolve it the same way -
 		// without this the router sent the literal "os.environ/…" to the provider as the bearer.
-		cfg.APIKey = config.ResolveEnvString(*params.APIKey)
+		key := config.ResolveEnvString(*params.APIKey)
+		// A `file:` key is the catalog's own: `account-service` mounts a Secret of one file per account and names the
+		// file here (`file:/etc/air/secrets/<name>`), so a key added from the panel needs no infra PR and no restart.
+		// A file that is not there yet is not a fault of the pass: the next sync may have it, and skipping the
+		// credential leaves the others serving. Vertices and other file-shaped values are not read here: only the key.
+		if secretref.IsReference(key) {
+			resolved, err := secretref.Resolve(key)
+			if err != nil {
+				return fmt.Errorf("credential %s: %w", cfg.Name, err)
+			}
+			key = resolved
+		}
+		cfg.APIKey = key
 	}
 	if params.APIBase != nil {
 		cfg.BaseURL = *params.APIBase
@@ -607,10 +637,11 @@ func fillCredentialFromParams(cfg *config.CredentialConfig, params *queries.Cred
 	if params.VertexCredentials != nil {
 		cfg.CredentialsJSON = config.ResolveEnvString(*params.VertexCredentials)
 	}
+	return nil
 }
 
 // convertCredentialTableToConfig converts a DB CredentialTable row to config.CredentialConfig
-func convertCredentialTableToConfig(cred queries.CredentialTable) config.CredentialConfig {
+func convertCredentialTableToConfig(cred queries.CredentialTable) (config.CredentialConfig, error) {
 	cfg := config.CredentialConfig{RPM: -1, TPM: -1}
 
 	if cred.CredentialName != nil {
@@ -629,12 +660,14 @@ func convertCredentialTableToConfig(cred queries.CredentialTable) config.Credent
 
 	// LiteLLM's own values first, then the catalog's `air_*` on top: a catalog states `air_credentials_file` as an
 	// alternative to an inline `vertex_credentials`, and it must win - so it is applied after the plain fields.
-	fillCredentialFromParams(&cfg, cred.CredentialParams)
+	if err := fillCredentialFromParams(&cfg, cred.CredentialParams); err != nil {
+		return cfg, err
+	}
 	if cred.CredentialInfo != nil {
 		applyAirCredentialInfo(&cfg, cred.CredentialInfo)
 	}
 
-	return cfg
+	return cfg, nil
 }
 
 // applyAirCredentialInfo fills the catalog's own credential fields, which LiteLLM has no column for and the
@@ -776,12 +809,14 @@ func applyAirModelParams(cfg *config.ModelRPMConfig, params *queries.GenericLite
 	}
 }
 
-// convertInlineCredToConfig creates a CredentialConfig from model inline params
-func convertInlineCredToConfig(name string, params *queries.GenericLiteLLMParams) config.CredentialConfig {
+// convertInlineCredToConfig creates a CredentialConfig from model inline params.
+// Returns an error when the params' key names a file that cannot be read: the caller leaves that model out of the
+// snapshot, as it does for a credential's own key.
+func convertInlineCredToConfig(name string, params *queries.GenericLiteLLMParams) (config.CredentialConfig, error) {
 	cfg := config.CredentialConfig{Name: name, RPM: -1, TPM: -1}
 
 	if params == nil {
-		return cfg
+		return cfg, nil
 	}
 
 	// Determine provider type: prefer top-level CustomLLMProvider, then embedded one
@@ -795,8 +830,10 @@ func convertInlineCredToConfig(name string, params *queries.GenericLiteLLMParams
 		cfg.Type = mapProviderType(providerName)
 	}
 
-	fillCredentialFromParams(&cfg, &params.CredentialLiteLLMParams)
-	return cfg
+	if err := fillCredentialFromParams(&cfg, &params.CredentialLiteLLMParams); err != nil {
+		return cfg, err
+	}
+	return cfg, nil
 }
 
 // hasInlineCredentials returns true if the params have any non-empty auth credentials

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/queries"
+	"github.com/mixaill76/auto_ai_router/internal/litellmdb/secretref"
 	"golang.org/x/crypto/nacl/secretbox"
 )
 
@@ -71,11 +72,11 @@ func DecryptCredentialLiteLLMParams(params *queries.CredentialLiteLLMParams, sig
 		if *ptr == nil || **ptr == "" {
 			return nil
 		}
-		// A reference the catalog writes (a Vault key's name, `os.environ/KEY01`) is not ciphertext: it is resolved
-		// later (`config.ResolveEnvString`), and trying to decrypt it only logs a warning per sync and - worse - a
-		// value that happens to be valid base64 of 24+ bytes would decrypt to garbage or fail as "tampered". Leave it
-		// as it is.
-		if strings.HasPrefix(**ptr, "os.environ/") {
+		// A reference the catalog writes is not ciphertext: it names where the value is, and it is resolved later
+		// (`config.ResolveEnvString` for `os.environ/`, `secretref.Resolve` for `file:`). Trying to decrypt one only
+		// logs a warning per credential, per sync, and - worse - a value that happens to be valid base64 of 24+ bytes
+		// would decrypt to garbage or fail as "tampered". Leave it as it is.
+		if strings.HasPrefix(**ptr, "os.environ/") || secretref.IsReference(**ptr) {
 			return nil
 		}
 		decrypted, err := DecryptValueHelper(**ptr, fieldName, signingKey)
