@@ -537,10 +537,10 @@ func sanitizeJSONRequestBody(body []byte, isMessagesAPI bool) (sanitizedRequestB
 	}
 
 	edits := requestFieldEdits(original, reqBody)
-	// A body that is sent on changed used to be encoded again from its
-	// decoded members, which also keeps one of each duplicated name and
-	// repairs a name that is not valid UTF-8; so is one that needs either.
-	if len(edits) > 0 || top.HasDuplicates() || top.HasInvalidNames() {
+	// Re-encoding from decoded members also collapses duplicate names,
+	// repairs invalid UTF-8 in names, and normalizes escaped names before
+	// downstream filters look for their literal spelling.
+	if len(edits) > 0 || top.HasDuplicates() || top.HasInvalidNames() || top.HasEscapedNames() {
 		result.scan = top.RewriteTop(edits...)
 		result.Body = result.scan.Bytes()
 	}

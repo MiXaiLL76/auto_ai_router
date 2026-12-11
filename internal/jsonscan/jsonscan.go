@@ -34,6 +34,7 @@ type Top struct {
 	escapedASCII bool
 	// invalidNames: see HasInvalidNames.
 	invalidNames bool
+	escapedNames bool
 }
 
 // ScanTop indexes the top-level keys of body. It returns nil, false unless
@@ -70,6 +71,7 @@ func ScanTop(body []byte) (*Top, bool) {
 		if !ok {
 			return nil, false
 		}
+		top.escapedNames = top.escapedNames || escaped
 		name, ok := decodeName(body[keyStart:s.i], escaped)
 		if !ok {
 			return nil, false
@@ -119,6 +121,11 @@ func ScanTop(body []byte) (*Top, bool) {
 // by a substring search with no false negatives.
 func (t *Top) EscapedASCII() bool {
 	return t != nil && t.escapedASCII
+}
+
+// HasEscapedNames reports whether any top-level name contains a JSON escape.
+func (t *Top) HasEscapedNames() bool {
+	return t != nil && t.escapedNames
 }
 
 // HasInvalidNames reports whether a top-level name is not valid UTF-8 as
