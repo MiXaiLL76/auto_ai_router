@@ -111,7 +111,7 @@ func TestFillCredentialFromParams(t *testing.T) {
 func TestConvertCredentialTableToConfig_Scopes(t *testing.T) {
 	provider := "openai"
 	name := "team-a-openai"
-	cfg := convertCredentialTableToConfig(queries.CredentialTable{
+	cfg, err := convertCredentialTableToConfig(queries.CredentialTable{
 		CredentialName: &name,
 		CredentialInfo: &queries.CredentialLiteLLMInfo{
 			CustomLLMProvider:  &provider,
@@ -120,6 +120,7 @@ func TestConvertCredentialTableToConfig_Scopes(t *testing.T) {
 			AirForbiddenScopes: []string{"blocked"},
 		},
 	})
+	assert.NoError(t, err)
 
 	assert.Equal(t, []string{"team-a"}, cfg.Scopes)
 	assert.Equal(t, []string{"premium", "blocked"}, cfg.DeniedScopes)
@@ -152,7 +153,8 @@ func TestConvertCredentialTableToConfig_ProviderTypes(t *testing.T) {
 					CustomLLMProvider: &provider,
 				},
 			}
-			result := convertCredentialTableToConfig(cred)
+			result, err := convertCredentialTableToConfig(cred)
+			assert.NoError(t, err)
 
 			// Verify provider mapping
 			if tt.expected != "" {
@@ -167,13 +169,14 @@ func TestConvertCredentialTableToConfig_ReasoningOnly(t *testing.T) {
 	name := "anthropic-reasoning"
 	provider := "anthropic"
 
-	cfg := convertCredentialTableToConfig(queries.CredentialTable{
+	cfg, err := convertCredentialTableToConfig(queries.CredentialTable{
 		CredentialName: &name,
 		CredentialInfo: &queries.CredentialLiteLLMInfo{
 			CustomLLMProvider: &provider,
 			AirReasoningOnly:  true,
 		},
 	})
+	assert.NoError(t, err)
 
 	assert.True(t, cfg.ReasoningOnly)
 }
@@ -215,7 +218,8 @@ func TestConvertInlineCredToConfig_ProviderPriority(t *testing.T) {
 			},
 		}
 
-		result := convertInlineCredToConfig("test", params)
+		result, err := convertInlineCredToConfig("test", params)
+		assert.NoError(t, err)
 
 		// The top-level provider should take precedence in our implementation
 		// (Our code checks CustomLLMProvider first)
@@ -234,7 +238,8 @@ func TestConvertInlineCredToConfig_ProviderPriority(t *testing.T) {
 			},
 		}
 
-		result := convertInlineCredToConfig("test", params)
+		result, err := convertInlineCredToConfig("test", params)
+		assert.NoError(t, err)
 
 		// Should fall back to embedded provider
 		assert.Equal(t, "test", result.Name)
@@ -279,13 +284,13 @@ func TestFillCredentialFromParamsResolvesAnEnvReference(t *testing.T) {
 	t.Setenv("CATALOG_TEST_KEY", "sk-from-env")
 	key := "os.environ/CATALOG_TEST_KEY"
 	cfg := config.CredentialConfig{}
-	fillCredentialFromParams(&cfg, &queries.CredentialLiteLLMParams{APIKey: &key})
+	assert.NoError(t, fillCredentialFromParams(&cfg, &queries.CredentialLiteLLMParams{APIKey: &key}))
 	assert.Equal(t, "sk-from-env", cfg.APIKey)
 
 	// A literal value is untouched.
 	plain := "sk-literal"
 	cfg = config.CredentialConfig{}
-	fillCredentialFromParams(&cfg, &queries.CredentialLiteLLMParams{APIKey: &plain})
+	assert.NoError(t, fillCredentialFromParams(&cfg, &queries.CredentialLiteLLMParams{APIKey: &plain}))
 	assert.Equal(t, "sk-literal", cfg.APIKey)
 }
 
@@ -328,7 +333,8 @@ func TestConvertCredentialTableToConfigCarriesAirFields(t *testing.T) {
 		AirRequestHeaders:    map[string]string{"User-Agent": "air/1"},
 	}
 	name := "c"
-	cfg := convertCredentialTableToConfig(queries.CredentialTable{CredentialName: &name, CredentialInfo: info})
+	cfg, err := convertCredentialTableToConfig(queries.CredentialTable{CredentialName: &name, CredentialInfo: info})
+	assert.NoError(t, err)
 
 	assert.Equal(t, "bearer", cfg.AuthType, "auth_type is lower-cased as config.yaml does it")
 	assert.Equal(t, routingID, cfg.RoutingID)
@@ -359,10 +365,11 @@ func TestConvertCredentialTableToConfigCarriesAirFields(t *testing.T) {
 func TestConvertCredentialTableToConfigLeavesAbsentAirFieldsAtDefaults(t *testing.T) {
 	provider := "openai"
 	name := "c"
-	cfg := convertCredentialTableToConfig(queries.CredentialTable{
+	cfg, err := convertCredentialTableToConfig(queries.CredentialTable{
 		CredentialName: &name,
 		CredentialInfo: &queries.CredentialLiteLLMInfo{CustomLLMProvider: &provider},
 	})
+	assert.NoError(t, err)
 	assert.Equal(t, -1, cfg.RPM, "no stated rpm keeps the unlimited default")
 	assert.Equal(t, -1, cfg.TPM)
 	assert.False(t, cfg.DrainUpstreamOnAbortSet, "no stated drain flag stays unset")
@@ -378,7 +385,7 @@ func TestConvertCredentialTableToConfigReadsAVertexCredentialsFile(t *testing.T)
 	path := "/app/creds/proj-1.json"
 	inlineJSON := `{"type":"service_account"}`
 	name := "v"
-	cfg := convertCredentialTableToConfig(queries.CredentialTable{
+	cfg, err := convertCredentialTableToConfig(queries.CredentialTable{
 		CredentialName: &name,
 		CredentialParams: &queries.CredentialLiteLLMParams{
 			VertexProject:     strPtr("proj-1"),
@@ -389,6 +396,7 @@ func TestConvertCredentialTableToConfigReadsAVertexCredentialsFile(t *testing.T)
 			AirCredentialsFile: &path,
 		},
 	})
+	assert.NoError(t, err)
 	assert.Equal(t, path, cfg.CredentialsFile, "the file path is a first-class way to give a Vertex key")
 	assert.Empty(t, cfg.CredentialsJSON, "the file wins; the inline JSON is not also set")
 	assert.Equal(t, "proj-1", cfg.ProjectID)
@@ -399,11 +407,12 @@ func TestConvertCredentialTableToConfigKeepsInlineVertexJSONWithoutAFile(t *test
 	provider := "vertex-ai"
 	inlineJSON := `{"type":"service_account","project_id":"p"}`
 	name := "v"
-	cfg := convertCredentialTableToConfig(queries.CredentialTable{
+	cfg, err := convertCredentialTableToConfig(queries.CredentialTable{
 		CredentialName:   &name,
 		CredentialParams: &queries.CredentialLiteLLMParams{VertexProject: strPtr("p"), VertexCredentials: &inlineJSON},
 		CredentialInfo:   &queries.CredentialLiteLLMInfo{CustomLLMProvider: &provider},
 	})
+	assert.NoError(t, err)
 	assert.Empty(t, cfg.CredentialsFile)
 	assert.Equal(t, inlineJSON, cfg.CredentialsJSON)
 }
