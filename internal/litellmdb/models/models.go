@@ -85,6 +85,15 @@ type Config struct {
 	// TokenInfo.CostMarginConfigs. Off by default: no margin is applied.
 	EnableCostMargin bool
 
+	// A DB credential's api_key of the form "vault:<path>[:<field>]" is
+	// resolved by logging in to Vault as VaultRole and reading <path>'s
+	// <field> (default "api_key") under VaultMount -- see vaultsecret.
+	// Empty VaultRole leaves such a reference unresolved.
+	VaultAddr     string
+	VaultRole     string
+	VaultMount    string
+	VaultCacheTTL time.Duration
+
 	// Logger
 	Logger *slog.Logger
 }
@@ -146,6 +155,12 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.IncludeTeamSpendInUserSpend == nil {
 		c.IncludeTeamSpendInUserSpend = defaults.IncludeTeamSpendInUserSpend
+	}
+	if c.VaultMount == "" {
+		c.VaultMount = "accounts"
+	}
+	if c.VaultCacheTTL == 0 {
+		c.VaultCacheTTL = 10 * time.Minute
 	}
 	if c.Logger == nil {
 		c.Logger = slog.Default()

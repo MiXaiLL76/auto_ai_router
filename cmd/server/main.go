@@ -1166,6 +1166,10 @@ func initializeLiteLLMDB(cfg *config.Config, log *slog.Logger) litellmdb.Manager
 		IncludeTeamSpendInUserSpend: &cfg.LiteLLMDB.IncludeTeamSpendInUserSpend,
 		DailySpendTimezone:          cfg.LiteLLMDB.DailySpendTimezone,
 		EnableCostMargin:            cfg.LiteLLMDB.EnableCostMargin,
+		VaultAddr:                   cfg.LiteLLMDB.VaultAddr,
+		VaultRole:                   cfg.LiteLLMDB.VaultRole,
+		VaultMount:                  cfg.LiteLLMDB.VaultMount,
+		VaultCacheTTL:               cfg.LiteLLMDB.VaultCacheTTL,
 		Logger:                      log,
 	}
 

@@ -2,7 +2,10 @@ package litellmdb
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"os"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/mixaill76/auto_ai_router/internal/config"
@@ -11,6 +14,7 @@ import (
 	modeltable "github.com/mixaill76/auto_ai_router/internal/litellmdb/model_table"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/spendlog"
+	"github.com/mixaill76/auto_ai_router/internal/litellmdb/vaultsecret"
 	imodels "github.com/mixaill76/auto_ai_router/internal/models"
 )
 
@@ -150,6 +154,11 @@ type DefaultManager struct {
 	modelTable  *modeltable.ProxyModelTable
 	config      *models.Config
 	logger      *slog.Logger
+	// vault resolves a credential's "vault:<path>[:<field>]" api_key/credentials_json straight from
+	// Vault, for a credential with no infra declaration of its own (see vaultsecret). Nil when
+	// config.VaultRole is empty: such a reference then stays unresolved (logged by
+	// resolveCredentialSecrets, not fatal to the sync cycle).
+	vault *vaultsecret.Resolver
 }
 
 // New creates a new Manager instance
@@ -188,6 +197,11 @@ func New(cfg *models.Config) (Manager, error) {
 		logger.Start()
 	}
 
+	vault, err := vaultsecret.New(cfg.VaultAddr, cfg.VaultRole, cfg.VaultMount, cfg.VaultCacheTTL, cfg.Logger)
+	if err != nil {
+		return nil, fmt.Errorf("vault resolver: %w", err)
+	}
+
 	m := &DefaultManager{
 		pool:        pool,
 		auth:        authenticator,
@@ -195,6 +209,7 @@ func New(cfg *models.Config) (Manager, error) {
 		modelTable:  modeltable.NewProxyModelTable(pool, cfg.Logger),
 		config:      cfg,
 		logger:      cfg.Logger,
+		vault:       vault,
 	}
 
 	// Clear error so defer doesn't close pool
@@ -217,7 +232,57 @@ func (m *DefaultManager) FetchMasterKey(ctx context.Context, defaultKey string) 
 
 // FetchModelsForAIR loads credentials, model RPM configs, prices and model group aliases from LiteLLM DB
 func (m *DefaultManager) FetchModelsForAIR(ctx context.Context, signingKey string) ([]config.CredentialConfig, []config.ModelRPMConfig, map[string]*imodels.ModelPrice, map[string]string, error) {
-	return m.modelTable.FetchModelsForAIR(ctx, signingKey)
+	creds, modelCfgs, prices, aliases, err := m.modelTable.FetchModelsForAIR(ctx, signingKey)
+	if err != nil {
+		return creds, modelCfgs, prices, aliases, err
+	}
+	m.resolveCredentialSecrets(ctx, creds)
+	return creds, modelCfgs, prices, aliases, nil
+}
+
+// resolveCredentialSecrets resolves each DB credential's "os.environ/<VAR>" or "vault:<path>" api_key
+// and credentials_json in place -- model_table's own conversion never does (it "performs no I/O so
+// the whole conversion can be exercised against exported data"), so this is the one place in the DB
+// path that may actually reach Vault or the environment. A credential whose reference fails to
+// resolve is logged and left as the literal reference: it then behaves exactly as it already did
+// before this existed (a visibly wrong key, not a panic or a dropped credential) -- the static
+// (YAML) credential of the same name, if any, still wins the balancer's name clash regardless.
+func (m *DefaultManager) resolveCredentialSecrets(ctx context.Context, creds []config.CredentialConfig) {
+	for i := range creds {
+		if resolved, ok := m.resolveSecretString(ctx, creds[i].Name, "api_key", creds[i].APIKey); ok {
+			creds[i].APIKey = resolved
+		}
+		if resolved, ok := m.resolveSecretString(ctx, creds[i].Name, "credentials_json", creds[i].CredentialsJSON); ok {
+			creds[i].CredentialsJSON = resolved
+		}
+	}
+}
+
+const envPrefix = "os.environ/"
+
+func (m *DefaultManager) resolveSecretString(ctx context.Context, credentialName, field, value string) (string, bool) {
+	switch {
+	case value == "":
+		return "", false
+	case strings.HasPrefix(value, envPrefix):
+		envVar := strings.TrimPrefix(value, envPrefix)
+		if envValue := os.Getenv(envVar); envValue != "" {
+			return envValue, true
+		}
+		m.logger.Warn("DB credential env reference unresolved; leaving it as is",
+			"credential", credentialName, "field", field, "env_var", envVar)
+		return "", false
+	case vaultsecret.HasRef(value):
+		resolved, err := m.vault.Resolve(ctx, value)
+		if err != nil {
+			m.logger.Warn("DB credential vault reference unresolved; leaving it as is",
+				"credential", credentialName, "field", field, "error", err)
+			return "", false
+		}
+		return resolved, true
+	default:
+		return "", false
+	}
 }
 
 // ValidateToken validates a token

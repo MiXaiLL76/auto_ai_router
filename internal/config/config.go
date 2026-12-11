@@ -1451,6 +1451,18 @@ type LiteLLMDBConfig struct {
 	// team and organization on top of the calculated cost. Off by default so an
 	// existing LiteLLM DB with margins configured keeps billing the raw cost.
 	EnableCostMargin bool `yaml:"enable_cost_margin"` // default: false (opt-in)
+
+	// A DB credential's api_key may be "vault:<path>[:<field>]" instead of
+	// "os.environ/<VAR>": resolved by logging in to Vault as VaultRole (a
+	// Kubernetes-auth role bound to this pod's own ServiceAccount, infra's
+	// k8s/vault/roles.ts) and reading <path>'s <field> (default "api_key")
+	// under VaultMount. Empty VaultRole leaves "vault:" references
+	// unresolved (logged, not fatal) -- a credential with no infra
+	// declaration at all then has no working key until this is set.
+	VaultAddr     string        `yaml:"vault_addr"`      // default: the VAULT_ADDR env var the client itself reads
+	VaultRole     string        `yaml:"vault_role"`      // default: "" (disabled)
+	VaultMount    string        `yaml:"vault_mount"`     // default: "accounts"
+	VaultCacheTTL time.Duration `yaml:"vault_cache_ttl"` // default: 10m
 }
 
 // KafkaConfig holds configuration for the Kafka spend-log analytics write-path
@@ -1740,6 +1752,11 @@ func (l *LiteLLMDBConfig) UnmarshalYAML(value *yaml.Node) error {
 		DefaultEstimatedCompletionTokens string `yaml:"default_estimated_completion_tokens"`
 		DailySpendTimezone               string `yaml:"daily_spend_timezone"`
 		EnableCostMargin                 string `yaml:"enable_cost_margin"`
+
+		VaultAddr     string `yaml:"vault_addr"`
+		VaultRole     string `yaml:"vault_role"`
+		VaultMount    string `yaml:"vault_mount"`
+		VaultCacheTTL string `yaml:"vault_cache_ttl"`
 	}
 
 	var temp tempConfig
@@ -1750,6 +1767,11 @@ func (l *LiteLLMDBConfig) UnmarshalYAML(value *yaml.Node) error {
 	var err error
 
 	l.DatabaseURL = resolveEnvString(temp.DatabaseURL)
+	l.VaultAddr = resolveEnvString(temp.VaultAddr)
+	l.VaultRole = resolveEnvString(temp.VaultRole)
+	if l.VaultMount = resolveEnvString(temp.VaultMount); l.VaultMount == "" {
+		l.VaultMount = "accounts"
+	}
 
 	// Boolean fields
 	if l.Enabled, err = parseField(temp.Enabled, false, strconv.ParseBool, "litellm_db.enabled"); err != nil {
@@ -1816,6 +1838,9 @@ func (l *LiteLLMDBConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if l.BudgetReservationTTL, err = parseField(temp.BudgetReservationTTL, 15*time.Minute, time.ParseDuration, "litellm_db.budget_reservation_ttl"); err != nil {
+		return err
+	}
+	if l.VaultCacheTTL, err = parseField(temp.VaultCacheTTL, 10*time.Minute, time.ParseDuration, "litellm_db.vault_cache_ttl"); err != nil {
 		return err
 	}
 	// Timezone fields
@@ -2170,6 +2195,8 @@ func defaultLiteLLMDBConfig() LiteLLMDBConfig {
 		DefaultEstimatedCompletionTokens: 1000,
 		DailySpendTimezone:               time.UTC,
 		EnableCostMargin:                 false,
+		VaultMount:                       "accounts",
+		VaultCacheTTL:                    10 * time.Minute,
 	}
 }
 
