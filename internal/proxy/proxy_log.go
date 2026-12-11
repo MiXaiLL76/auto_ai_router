@@ -598,7 +598,10 @@ func (p *Proxy) logSpendToLiteLLMDB(logCtx *RequestLogContext) error {
 		logCtx.CompletionStartTime = endTime
 	}
 	if !logCtx.CompletionStartTime.IsZero() {
-		completionStartTime = &logCtx.CompletionStartTime
+		// The spend queue can outlive the request. A pointer to the field
+		// would keep the whole context, including its body scan, alive.
+		stamp := logCtx.CompletionStartTime
+		completionStartTime = &stamp
 	}
 
 	var pgErr error

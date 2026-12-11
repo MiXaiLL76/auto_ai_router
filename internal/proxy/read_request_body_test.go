@@ -29,6 +29,8 @@ func TestReadRequestBodyMatchesReadAll(t *testing.T) {
 		{"exactly the limit", payload[:1000], 1000, 1000},
 		{"one byte", "x", 1, 1 << 20},
 		{"declared above the presize cap", payload, maxPresizedRequestBody * 4, maxPresizedRequestBody * 8},
+		{"large body longer than hint", strings.Repeat(payload, 8), maxPresizedRequestBody + 1, 1 << 20},
+		{"large body exceeds limit", strings.Repeat(payload, 8), 1 << 20, maxPresizedRequestBody + 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			want, wantErr := io.ReadAll(io.LimitReader(strings.NewReader(tc.body), tc.limit))
@@ -45,6 +47,15 @@ func TestReadRequestBodyMatchesReadAll(t *testing.T) {
 				t.Fatalf("one-byte reads: got %d bytes, err %v", len(slow), slowErr)
 			}
 		})
+	}
+}
+
+func TestReadRequestBodyLargeKnownLengthKeepsExactCapacity(t *testing.T) {
+	payload := strings.Repeat("x", 1_220_000)
+	length := int64(len(payload))
+	body, err := readRequestBody(strings.NewReader(payload), length, 35<<20)
+	if err != nil || string(body) != payload || cap(body) != len(payload) {
+		t.Fatalf("got length %d, capacity %d, error %v", len(body), cap(body), err)
 	}
 }
 

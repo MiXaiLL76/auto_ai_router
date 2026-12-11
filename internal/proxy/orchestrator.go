@@ -97,6 +97,15 @@ type orchestratedRequest struct {
 	cacheControlOutcome string
 }
 
+// releaseBodies drops the prepared variants after the last possible retry.
+// Streaming handlers keep their own input when they need it for usage or tools.
+func (req *orchestratedRequest) releaseBodies() {
+	req.body = nil
+	req.proxyBody = nil
+	req.baseBody = nil
+	req.baseProxyBody = nil
+}
+
 func (req *credentialPreparedRequest) rewriteStreamBodies(rewrite func([]byte) []byte) {
 	if bytes.Equal(req.body, req.proxyBody) {
 		req.body = rewrite(req.body)
@@ -1410,25 +1419,73 @@ func (logCtx *RequestLogContext) scanBody(body []byte) *jsonscan.Top {
 
 // maxPresizedRequestBody caps how much memory readRequestBody reserves on the
 // strength of a Content-Length header alone, before any of the body has
-// arrived. Above it the buffer grows as the bytes come in, as io.ReadAll does.
+// arrived.
 const maxPresizedRequestBody = 256 << 10
 
 // readRequestBody reads at most limit bytes of body, like
 // io.ReadAll(io.LimitReader(body, limit)), into a buffer sized from the
 // declared Content-Length. io.ReadAll starts at 512 bytes and grows by
 // reallocating and copying, which for a 1 MB body allocates about 2.4x the
-// body; a known length up to the cap can be allocated once. contentLength <= 0
-// (unknown, chunked) reads exactly as before.
+// body. For larger bodies, grow as bytes arrive and stop growing at the
+// declared length. Unknown lengths use io.ReadAll.
 func readRequestBody(body io.Reader, contentLength, limit int64) ([]byte, error) {
 	src := io.LimitReader(body, limit)
 	if contentLength <= 0 {
 		return io.ReadAll(src)
 	}
-	size := min(contentLength, limit, maxPresizedRequestBody)
+	size := min(contentLength, limit)
+	if size > maxPresizedRequestBody {
+		return readLargeRequestBody(src, size)
+	}
 	// bytes.MinRead of headroom lets ReadFrom see EOF without growing.
 	buf := bytes.NewBuffer(make([]byte, 0, size+bytes.MinRead))
 	_, err := buf.ReadFrom(src)
 	return buf.Bytes(), err
+}
+
+func readLargeRequestBody(src io.Reader, sizeHint int64) ([]byte, error) {
+	body := make([]byte, 0, maxPresizedRequestBody)
+	var extra [1]byte
+	for {
+		if len(body) == cap(body) {
+			// Check for EOF before growing. This also handles a reader whose
+			// actual length exceeds the hint.
+			n, err := src.Read(extra[:])
+			if n == 0 {
+				if err != nil {
+					return body, requestBodyReadError(err)
+				}
+				continue
+			}
+			if int64(len(body)) == sizeHint {
+				buf := bytes.NewBuffer(body)
+				_ = buf.WriteByte(extra[0])
+				if err == nil {
+					_, err = buf.ReadFrom(src)
+				}
+				return buf.Bytes(), requestBodyReadError(err)
+			}
+			next := make([]byte, len(body)+1, min(int64(cap(body))*2, sizeHint))
+			copy(next, body)
+			next[len(body)] = extra[0]
+			body = next
+			if err != nil {
+				return body, requestBodyReadError(err)
+			}
+		}
+		n, err := src.Read(body[len(body):cap(body)])
+		body = body[:len(body)+n]
+		if err != nil {
+			return body, requestBodyReadError(err)
+		}
+	}
+}
+
+func requestBodyReadError(err error) error {
+	if err == io.EOF {
+		return nil
+	}
+	return err
 }
 
 func (p *Proxy) readRequestBodyAndSelectModel(

@@ -459,4 +459,6 @@ func TestLogSpendToLiteLLMDB_TTFTBackfillGuard(t *testing.T) {
 	require.Len(t, dbStub.loggedEntries, 4)
 	require.NotNil(t, dbStub.loggedEntries[3].CompletionStartTime)
 	assert.Equal(t, logCtx.CompletionStartTime, *dbStub.loggedEntries[3].CompletionStartTime)
+	logCtx.CompletionStartTime = time.Time{}
+	assert.Equal(t, logCtx.StartTime.Add(time.Second), *dbStub.loggedEntries[3].CompletionStartTime)
 }

@@ -683,12 +683,13 @@ type RequestLogContext struct {
 // estimator was armed for this request (tiktoken_enabled=false, or a non-streaming/
 // non-fallback path that never needed one).
 func (logCtx *RequestLogContext) promptTokensEstimate() int {
-	if logCtx == nil || logCtx.promptTokensEstimateFn == nil {
+	if logCtx == nil {
 		return 0
 	}
-	if !logCtx.promptTokensEstimateReady {
+	if !logCtx.promptTokensEstimateReady && logCtx.promptTokensEstimateFn != nil {
 		logCtx.promptTokensEstimateVal = logCtx.promptTokensEstimateFn()
 		logCtx.promptTokensEstimateReady = true
+		logCtx.promptTokensEstimateFn = nil
 	}
 	return logCtx.promptTokensEstimateVal
 }
@@ -3091,6 +3092,8 @@ dispatch:
 		// and consumed further down in the shared !proxyResp.IsStreaming logging block.
 		var nonStreamingTokenUsage *converter.TokenUsage
 		if proxyResp.IsStreaming {
+			prepared.releaseBodies()
+			logCtx.bodyScan = nil
 			p.logger.DebugContext(r.Context(), "Response is streaming (no retry for streaming)",
 				"credential", cred.Name, "status", proxyResp.StatusCode)
 			streamCompleted := false
@@ -4194,6 +4197,8 @@ dispatch:
 	p.setResponseCostHeader(w, logCtx)
 
 	if isStreamingResp {
+		prepared.releaseBodies()
+		logCtx.bodyScan = nil
 		p.writeDirectStreamingResponse(w, r, resp, prepared, cred, provResponses, logCtx,
 			modelID, realModelID, targetURL, body, start, attemptedCreds, saveResponseFn)
 	} else {

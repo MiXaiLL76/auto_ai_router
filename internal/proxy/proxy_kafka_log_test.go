@@ -64,7 +64,7 @@ func (s *stubKafkaRawBodyManager) Shutdown(context.Context) error {
 
 var _ kafkalog.RawBodyManager = (*stubKafkaRawBodyManager)(nil)
 
-func testLogCtx(t *testing.T) *RequestLogContext {
+func testLogCtx(t testing.TB) *RequestLogContext {
 	t.Helper()
 	req := httptest.NewRequest("POST", "/v1/chat/completions", nil)
 	startTime := time.Date(2026, 7, 15, 10, 0, 0, 0, time.UTC)
