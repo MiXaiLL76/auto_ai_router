@@ -195,9 +195,9 @@ func TestAnthropicDefaultMaxTokens_BudgetEstimateKeepsFallback(t *testing.T) {
 	require.True(t, ok)
 
 	var seenByBudget map[string]any
-	require.NoError(t, json.Unmarshal(prepared.body, &seenByBudget))
+	require.NoError(t, json.Unmarshal(prepared.body.Bytes(), &seenByBudget))
 	assert.NotContains(t, seenByBudget, "max_tokens", "the budget check must not see the router's default")
-	assert.Equal(t, 1000, prx.estimateCompletionTokens(prepared.body))
+	assert.Equal(t, 1000, prx.estimateCompletionTokens(prepared.body.Bytes()))
 
 	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(requestBody))
 	req.Header.Set("Authorization", "Bearer master-key")

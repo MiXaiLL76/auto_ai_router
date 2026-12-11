@@ -209,7 +209,7 @@ func TestSimulatedStreamRetryDoesNotSelectAIRForDirectSend(t *testing.T) {
 	_, _, ready, _, prepFault := prx.nextRetryCredential(
 		httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
 		&RequestLogContext{Scope: scope.PublicContext()}, "gpt-4", &direct,
-		&orchestratedRequest{baseBody: []byte(requestHeadersCases[0].body), baseProxyBody: []byte(requestHeadersCases[0].body), basePath: "/v1/chat/completions"},
+		&orchestratedRequest{baseBody: testBody([]byte(requestHeadersCases[0].body)), baseProxyBody: testBody([]byte(requestHeadersCases[0].body)), basePath: "/v1/chat/completions"},
 		false, 1, tried, map[string]bool{"direct": true},
 	)
 	assert.False(t, ready)

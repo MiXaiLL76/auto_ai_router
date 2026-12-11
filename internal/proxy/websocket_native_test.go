@@ -343,7 +343,7 @@ func TestNativeWebSocketHistoryBudgetEstimate(t *testing.T) {
 	got, ok := prx.estimateRequestCost(logCtx, "gpt-6-astra", "gpt-6-astra", "gpt-6-astra", body)
 	require.True(t, ok)
 	assert.Equal(t, base+1000, got)
-	prx.setPromptTokensEstimate(logCtx, body, "gpt-6-astra")
+	prx.setPromptTokensEstimate(logCtx, testBody(body), "gpt-6-astra")
 	assert.Equal(t, 1000+estimatePromptTokensForModel(body, "gpt-6-astra"), logCtx.promptTokensEstimate())
 }
 

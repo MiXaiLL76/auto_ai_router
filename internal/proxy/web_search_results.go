@@ -34,16 +34,6 @@ func isChatCompletionsPath(path string) bool {
 	return strings.HasSuffix(strings.TrimSuffix(path, "/"), "/chat/completions")
 }
 
-// forceWebSearchResultsForPath asks for the results on a request forwarded
-// as-is to a remote router, so that router returns them for billing here
-// instead of stripping them as if this router were the end client.
-func forceWebSearchResultsForPath(path string, body []byte) []byte {
-	if !isChatCompletionsPath(path) {
-		return body
-	}
-	return openai.ForceWebSearchResults(body)
-}
-
 // stripWebSearchResults removes the top-level "web_search" key from a JSON
 // response object. It reports false and leaves body untouched when there is
 // nothing to remove.

@@ -516,7 +516,7 @@ func TestExecuteProxyRequestDoesNotReportProxyThrottle(t *testing.T) {
 
 	upstreamReq := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader("{}"))
 	w := httptest.NewRecorder()
-	proxyResp, err := prx.forwardToProxy(w, upstreamReq, "test-model", cred, []byte(`{}`), time.Now().UTC(), nil)
+	proxyResp, err := prx.forwardToProxy(w, upstreamReq, "test-model", cred, testBody([]byte(`{}`)), time.Now().UTC(), nil)
 
 	require.NoError(t, err)
 	require.NotNil(t, proxyResp)

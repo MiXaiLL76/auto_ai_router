@@ -204,6 +204,6 @@ func BenchmarkSetPromptTokensEstimate_ArmedNeverCalled(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		logCtx := &RequestLogContext{}
-		prx.setPromptTokensEstimate(logCtx, chatBody5632Tokens, "gpt-4o-mini")
+		prx.setPromptTokensEstimate(logCtx, testBody(chatBody5632Tokens), "gpt-4o-mini")
 	}
 }

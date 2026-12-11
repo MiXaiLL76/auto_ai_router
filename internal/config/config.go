@@ -1033,6 +1033,7 @@ type ServerConfig struct {
 	HTTP2PingTimeout           time.Duration         `yaml:"http2_ping_timeout"`                // How long to wait for a liveness PING to be acked before closing the connection (default: 10s; a negative duration, e.g. -1s, disables the check — same as http2_idle_ping_timeout, either field alone turns it off)
 	MaxConnectionLifetime      time.Duration         `yaml:"max_connection_lifetime"`           // How long a provider connection takes new requests; it closes once its last request ends (default: 0, reused for as long as requests come)
 	MaxInFlightRequests        int                   `yaml:"max_in_flight_requests"`            // API requests served at once; more are answered 503 with Retry-After before their body is read (default: 0, no cap)
+	MaxInFlightBodyMB          int                   `yaml:"max_in_flight_body_mb"`             // Request body MB held by API requests in flight; a body that does not fit is answered 503 with Retry-After (default: 0, no cap; otherwise at least max_body_size_mb)
 	ReadTimeout                time.Duration         `yaml:"-"`                                 // HTTP server read timeout (equals request_timeout, not configurable via YAML)
 	WriteTimeout               time.Duration         `yaml:"write_timeout"`                     // HTTP server write timeout (default: 60s)
 	IdleTimeout                time.Duration         `yaml:"idle_timeout"`                      // HTTP server idle timeout (default: 2*write_timeout)
@@ -1161,6 +1162,7 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 		HTTP2PingTimeout           string                `yaml:"http2_ping_timeout"`
 		MaxConnectionLifetime      string                `yaml:"max_connection_lifetime"`
 		MaxInFlightRequests        string                `yaml:"max_in_flight_requests"`
+		MaxInFlightBodyMB          string                `yaml:"max_in_flight_body_mb"`
 		WriteTimeout               string                `yaml:"write_timeout"`
 		IdleTimeout                string                `yaml:"idle_timeout"`
 		MaxProviderRetries         string                `yaml:"max_provider_retries"`
@@ -1234,6 +1236,9 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if s.MaxInFlightRequests, err = parseField(temp.MaxInFlightRequests, 0, strconv.Atoi, "max_in_flight_requests"); err != nil {
+		return err
+	}
+	if s.MaxInFlightBodyMB, err = parseField(temp.MaxInFlightBodyMB, 0, strconv.Atoi, "max_in_flight_body_mb"); err != nil {
 		return err
 	}
 

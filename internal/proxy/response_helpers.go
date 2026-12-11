@@ -25,7 +25,6 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter"
-	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
 )
 
 type usageTotalTokens struct {
@@ -693,23 +692,6 @@ func sanitizeMultipartRequestBody(body []byte, params map[string]string) (saniti
 	}
 	result.Body = rewritten.Bytes()
 	return result, nil
-}
-
-func replaceRequestModel(body []byte, contentType, modelID string) ([]byte, error) {
-	mediaType, params, err := mime.ParseMediaType(contentType)
-	if err == nil && strings.EqualFold(mediaType, "multipart/form-data") {
-		return replaceMultipartRequestModel(body, params["boundary"], modelID)
-	}
-
-	var request map[string]goccyjson.RawMessage
-	if err := goccyjson.Unmarshal(body, &request); err != nil {
-		return body, nil
-	}
-	currentModel, ok := rawJSONString(request["model"])
-	if !ok || currentModel == modelID {
-		return body, nil
-	}
-	return openai.ReplaceModelInBody(body, currentModel, modelID), nil
 }
 
 func replaceMultipartRequestModel(body []byte, boundary, modelID string) ([]byte, error) {

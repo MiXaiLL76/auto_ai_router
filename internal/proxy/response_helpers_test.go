@@ -430,10 +430,10 @@ func TestUpdateStreamRequestCompatibility(t *testing.T) {
 
 func TestRewriteStreamBodiesKeepsDistinctBodies(t *testing.T) {
 	req := credentialPreparedRequest{
-		body:      []byte(`{"model":"primary"}`),
-		proxyBody: []byte(`{"model":"fallback"}`),
+		body:      testBody([]byte(`{"model":"primary"}`)),
+		proxyBody: testBody([]byte(`{"model":"fallback"}`)),
 	}
-	req.rewriteStreamBodies(setStreamTrue)
-	require.JSONEq(t, `{"model":"primary","stream":true}`, string(req.body))
-	require.JSONEq(t, `{"model":"fallback","stream":true}`, string(req.proxyBody))
+	req.editBoth(setStreamTrueBody)
+	require.JSONEq(t, `{"model":"primary","stream":true}`, string(req.body.Bytes()))
+	require.JSONEq(t, `{"model":"fallback","stream":true}`, string(req.proxyBody.Bytes()))
 }
