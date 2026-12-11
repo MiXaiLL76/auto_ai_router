@@ -47,7 +47,7 @@ func TestOrchestrateRequest_ResponsesAPIStreaming(t *testing.T) {
 	require.Equal(t, "/v1/chat/completions", prepared.request.URL.Path)
 
 	var raw map[string]interface{}
-	require.NoError(t, json.Unmarshal(prepared.body, &raw))
+	require.NoError(t, json.Unmarshal(prepared.body.Bytes(), &raw))
 
 	_, hasInput := raw["input"]
 	require.False(t, hasInput, "input should be removed after conversion")
@@ -199,11 +199,11 @@ func TestOrchestrateRequest_ResponsesAPI_PassthroughForOpenAI(t *testing.T) {
 	require.Equal(t, "/v1/responses", prepared.request.URL.Path)
 
 	var raw map[string]interface{}
-	require.NoError(t, json.Unmarshal(prepared.body, &raw))
+	require.NoError(t, json.Unmarshal(prepared.body.Bytes(), &raw))
 
 	_, hasInput := raw["input"]
 	require.True(t, hasInput, "input should remain for native passthrough")
-	require.Contains(t, string(prepared.body), `"file_id":"file-abc"`)
+	require.Contains(t, string(prepared.body.Bytes()), `"file_id":"file-abc"`)
 	_, hasMessages := raw["messages"]
 	require.False(t, hasMessages, "messages should not be injected for native passthrough")
 }
@@ -242,7 +242,7 @@ func TestOrchestrateRequest_ResponsesAPI_ConvertedForOpenAIWhenPassthroughDisabl
 	require.Equal(t, "/v1/chat/completions", prepared.request.URL.Path)
 
 	var raw map[string]interface{}
-	require.NoError(t, json.Unmarshal(prepared.body, &raw))
+	require.NoError(t, json.Unmarshal(prepared.body.Bytes(), &raw))
 
 	_, hasInput := raw["input"]
 	require.False(t, hasInput, "input should be removed after conversion")
@@ -292,7 +292,7 @@ func TestOrchestrateRequest_ResponsesAPI_ResponsesOnlyForcesPassthrough(t *testi
 	require.Equal(t, "/v1/responses", prepared.request.URL.Path)
 
 	var raw map[string]interface{}
-	require.NoError(t, json.Unmarshal(prepared.body, &raw))
+	require.NoError(t, json.Unmarshal(prepared.body.Bytes(), &raw))
 	_, hasInput := raw["input"]
 	require.True(t, hasInput, "body must stay Responses-API-shaped")
 	_, hasMessages := raw["messages"]
@@ -339,7 +339,7 @@ func TestOrchestrateRequest_ResponsesAPI_ResponsesOnlyPassthroughAppliesCodexPre
 	require.True(t, prepared.passthroughResponses)
 
 	var raw map[string]interface{}
-	require.NoError(t, json.Unmarshal(prepared.body, &raw))
+	require.NoError(t, json.Unmarshal(prepared.body.Bytes(), &raw))
 	_, hasMetadata := raw["metadata"]
 	assert.False(t, hasMetadata, "PrepareCodexPassthrough must strip proxy-internal metadata before it reaches the provider")
 	_, hasTTL := raw["ttl"]
@@ -389,7 +389,7 @@ func TestOrchestrateRequest_ResponsesAPI_ResponsesOnlyIgnoredForNonOpenAICredent
 	require.True(t, prepared.convertedResp, "must fall through to RequestToChat, same as before responses_only existed")
 
 	var raw map[string]interface{}
-	require.NoError(t, json.Unmarshal(prepared.body, &raw))
+	require.NoError(t, json.Unmarshal(prepared.body.Bytes(), &raw))
 	_, hasMessages := raw["messages"]
 	require.True(t, hasMessages, "body must be converted to Chat Completions shape for the Anthropic converter downstream")
 	_, hasInput := raw["input"]
@@ -416,7 +416,7 @@ func TestPrepareRequestForCredential_ResponsesOnlyScopedToItsOwnCredential(t *te
 	body := []byte(`{"model":"gpt-5-pro","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`)
 
 	prepared, err := prx.prepareRequestForCredential(
-		req, body, body, "gpt-5-pro", "gpt-5-pro", "/v1/chat/completions",
+		req, testBody(body), testBody(body), "gpt-5-pro", "gpt-5-pro", "/v1/chat/completions",
 		false, &openaiCred, false, false, false, false, false,
 	)
 	require.NoError(t, err)
@@ -424,7 +424,7 @@ func TestPrepareRequestForCredential_ResponsesOnlyScopedToItsOwnCredential(t *te
 	assert.Equal(t, "/v1/responses", prepared.path)
 
 	prepared, err = prx.prepareRequestForCredential(
-		req, body, body, "gpt-5-pro", "gpt-5-pro", "/v1/chat/completions",
+		req, testBody(body), testBody(body), "gpt-5-pro", "gpt-5-pro", "/v1/chat/completions",
 		false, &openrouterCred, false, false, false, false, false,
 	)
 	require.NoError(t, err)
@@ -432,7 +432,7 @@ func TestPrepareRequestForCredential_ResponsesOnlyScopedToItsOwnCredential(t *te
 		"a fallback credential for the same alias that never opted into responses_only must not be converted to Responses API shape")
 	assert.Equal(t, "/v1/chat/completions", prepared.path)
 	var raw map[string]interface{}
-	require.NoError(t, json.Unmarshal(prepared.body, &raw))
+	require.NoError(t, json.Unmarshal(prepared.body.Bytes(), &raw))
 	assert.Contains(t, raw, "messages", "the fallback credential must still receive a normal Chat Completions request")
 }
 
@@ -458,12 +458,12 @@ func TestPrepareRequestForCredential_SamplingParamsFollowFinalEffort(t *testing.
 		t.Helper()
 		req := httptest.NewRequest("POST", path, nil)
 		prepared, err := prx.prepareRequestForCredential(
-			req, []byte(body), []byte(body), model, model, path,
+			req, testBody([]byte(body)), testBody([]byte(body)), model, model, path,
 			false, &cred, strings.HasSuffix(path, "/responses"), false, false, false, false,
 		)
 		require.NoError(t, err)
 		var raw map[string]any
-		require.NoError(t, json.Unmarshal(prepared.body, &raw))
+		require.NoError(t, json.Unmarshal(prepared.body.Bytes(), &raw))
 		return raw
 	}
 	const msgs = `"messages":[{"role":"user","content":"hi"}]`
@@ -526,8 +526,8 @@ func TestPrepareRequestForCredential_UsesCredentialSpecificRealModel(t *testing.
 
 	prepared, err := prx.prepareRequestForCredential(
 		req,
-		body,
-		body,
+		testBody(body),
+		testBody(body),
 		"claude",
 		"claude",
 		"/v1/chat/completions",
@@ -541,7 +541,7 @@ func TestPrepareRequestForCredential_UsesCredentialSpecificRealModel(t *testing.
 
 	require.NoError(t, err)
 	require.Equal(t, "global.anthropic.claude-sonnet-v1:0", prepared.realModelID)
-	require.Contains(t, string(prepared.body), `"model":"global.anthropic.claude-sonnet-v1:0"`)
+	require.Contains(t, string(prepared.body.Bytes()), `"model":"global.anthropic.claude-sonnet-v1:0"`)
 }
 
 func TestSelectCredentialForModelMarksDirectSpendLogComplete(t *testing.T) {
@@ -795,8 +795,8 @@ func TestPrepareRequestForCredential_ProxyBodyKeepsOriginalParams(t *testing.T) 
 
 	prepared, err := prx.prepareRequestForCredential(
 		req,
-		body,
-		proxyBody,
+		testBody(body),
+		testBody(proxyBody),
 		"gpt-alias",
 		"o3-mini",
 		"/v1/chat/completions",
@@ -811,13 +811,13 @@ func TestPrepareRequestForCredential_ProxyBodyKeepsOriginalParams(t *testing.T) 
 	require.NoError(t, err)
 
 	var direct map[string]interface{}
-	require.NoError(t, json.Unmarshal(prepared.body, &direct))
+	require.NoError(t, json.Unmarshal(prepared.body.Bytes(), &direct))
 	require.Equal(t, "o3-mini", direct["model"])
 	require.Contains(t, direct, "max_completion_tokens")
 	require.NotContains(t, direct, "max_tokens")
 
 	var forwarded map[string]interface{}
-	require.NoError(t, json.Unmarshal(prepared.proxyBody, &forwarded))
+	require.NoError(t, json.Unmarshal(prepared.proxyBody.Bytes(), &forwarded))
 	require.Equal(t, "gpt-alias", forwarded["model"])
 	require.Contains(t, forwarded, "max_tokens")
 	require.NotContains(t, forwarded, "max_completion_tokens")
@@ -842,8 +842,8 @@ func TestPrepareRequestForCredential_ChatCompletionsNormalizesDeveloperRole(t *t
 
 	prepared, err := prx.prepareRequestForCredential(
 		req,
-		body,
-		proxyBody,
+		testBody(body),
+		testBody(proxyBody),
 		"deepseek-v4-flash-0731-alias",
 		"deepseek-v4-flash-0731",
 		"/v1/chat/completions",
@@ -858,12 +858,12 @@ func TestPrepareRequestForCredential_ChatCompletionsNormalizesDeveloperRole(t *t
 	require.NoError(t, err)
 
 	var direct map[string]interface{}
-	require.NoError(t, json.Unmarshal(prepared.body, &direct))
+	require.NoError(t, json.Unmarshal(prepared.body.Bytes(), &direct))
 	directMessages := direct["messages"].([]interface{})
 	require.Equal(t, "system", directMessages[0].(map[string]interface{})["role"])
 
 	var forwarded map[string]interface{}
-	require.NoError(t, json.Unmarshal(prepared.proxyBody, &forwarded))
+	require.NoError(t, json.Unmarshal(prepared.proxyBody.Bytes(), &forwarded))
 	forwardedMessages := forwarded["messages"].([]interface{})
 	require.Equal(t, "system", forwardedMessages[0].(map[string]interface{})["role"],
 		"proxyBody must also be normalized, or a fallback credential would hit the same rejection")
@@ -883,8 +883,8 @@ func TestPrepareRequestForCredential_ChatCompletionsPreservesDeveloperRoleForRea
 
 	prepared, err := prx.prepareRequestForCredential(
 		req,
-		body,
-		proxyBody,
+		testBody(body),
+		testBody(proxyBody),
 		"gpt-5.6-sol-alias",
 		"gpt-5.6-sol",
 		"/v1/chat/completions",
@@ -899,13 +899,13 @@ func TestPrepareRequestForCredential_ChatCompletionsPreservesDeveloperRoleForRea
 	require.NoError(t, err)
 
 	var direct map[string]interface{}
-	require.NoError(t, json.Unmarshal(prepared.body, &direct))
+	require.NoError(t, json.Unmarshal(prepared.body.Bytes(), &direct))
 	directMessages := direct["messages"].([]interface{})
 	require.Equal(t, "developer", directMessages[0].(map[string]interface{})["role"],
 		"a real OpenAI destination must keep the client's own developer role untouched")
 
 	var forwarded map[string]interface{}
-	require.NoError(t, json.Unmarshal(prepared.proxyBody, &forwarded))
+	require.NoError(t, json.Unmarshal(prepared.proxyBody.Bytes(), &forwarded))
 	forwardedMessages := forwarded["messages"].([]interface{})
 	require.Equal(t, "developer", forwardedMessages[0].(map[string]interface{})["role"])
 }
@@ -923,8 +923,8 @@ func TestPrepareRequestForCredential_ChatCompletionsPreservesDeveloperRoleForNon
 
 	prepared, err := prx.prepareRequestForCredential(
 		req,
-		body,
-		body,
+		testBody(body),
+		testBody(body),
 		"z-ai/glm-5.3",
 		"z-ai/glm-5.3",
 		"/v1/chat/completions",
@@ -939,7 +939,7 @@ func TestPrepareRequestForCredential_ChatCompletionsPreservesDeveloperRoleForNon
 	require.NoError(t, err)
 
 	var direct map[string]interface{}
-	require.NoError(t, json.Unmarshal(prepared.body, &direct))
+	require.NoError(t, json.Unmarshal(prepared.body.Bytes(), &direct))
 	directMessages := direct["messages"].([]interface{})
 	require.Equal(t, "developer", directMessages[0].(map[string]interface{})["role"])
 }
@@ -974,8 +974,8 @@ func TestPrepareRequestForCredential_ResponsesOnlyModel_ProxyBodyStaysChatShaped
 
 	prepared, err := prx.prepareRequestForCredential(
 		req,
-		body,
-		proxyBody,
+		testBody(body),
+		testBody(proxyBody),
 		"gpt-5-pro",
 		"gpt-5-pro-real",
 		"/v1/chat/completions",
@@ -992,7 +992,7 @@ func TestPrepareRequestForCredential_ResponsesOnlyModel_ProxyBodyStaysChatShaped
 	// Direct-send side: correctly converted to Responses API shape.
 	require.Equal(t, "/v1/responses", prepared.path)
 	var direct map[string]interface{}
-	require.NoError(t, json.Unmarshal(prepared.body, &direct))
+	require.NoError(t, json.Unmarshal(prepared.body.Bytes(), &direct))
 	require.Contains(t, direct, "input")
 	require.NotContains(t, direct, "messages")
 	require.Equal(t, "gpt-5-pro-real", direct["model"])
@@ -1003,7 +1003,7 @@ func TestPrepareRequestForCredential_ResponsesOnlyModel_ProxyBodyStaysChatShaped
 	require.Equal(t, "/v1/chat/completions", prepared.proxyPath,
 		"a fallback proxy-like credential must receive the original chat path, not the Responses one")
 	var forwarded map[string]interface{}
-	require.NoError(t, json.Unmarshal(prepared.proxyBody, &forwarded))
+	require.NoError(t, json.Unmarshal(prepared.proxyBody.Bytes(), &forwarded))
 	require.Contains(t, forwarded, "messages",
 		"a fallback proxy-like credential must receive a Chat-Completions-shaped body, not Responses-shaped")
 	require.NotContains(t, forwarded, "input")
@@ -1020,8 +1020,8 @@ func TestPrepareRequestForCredential_MessagesKeepsOriginalProxyRequest(t *testin
 
 	prepared, err := prx.prepareRequestForCredential(
 		req,
-		body,
-		proxyBody,
+		testBody(body),
+		testBody(proxyBody),
 		"claude-alias",
 		"claude-sonnet",
 		"/v1/messages",
@@ -1036,8 +1036,8 @@ func TestPrepareRequestForCredential_MessagesKeepsOriginalProxyRequest(t *testin
 	require.NoError(t, err)
 	require.Equal(t, "/v1/chat/completions", prepared.path)
 	require.Equal(t, "/v1/messages", prepared.proxyPath)
-	require.JSONEq(t, string(proxyBody), string(prepared.proxyBody))
-	require.Contains(t, string(prepared.body), `"model":"claude-sonnet"`)
+	require.JSONEq(t, string(proxyBody), string(prepared.proxyBody.Bytes()))
+	require.Contains(t, string(prepared.body.Bytes()), `"model":"claude-sonnet"`)
 	require.True(t, prepared.convertedMessages)
 }
 
@@ -1050,8 +1050,8 @@ func TestPrepareRequestForCredential_MessagesProxyLikeCredentialKeepsNativeForma
 
 	prepared, err := prx.prepareRequestForCredential(
 		req,
-		body,
-		proxyBody,
+		testBody(body),
+		testBody(proxyBody),
 		"claude-alias",
 		"claude-sonnet",
 		"/v1/messages",
@@ -1069,8 +1069,8 @@ func TestPrepareRequestForCredential_MessagesProxyLikeCredentialKeepsNativeForma
 	// routing/conversion, same as the Responses API passthrough contract.
 	require.Equal(t, "/v1/messages", prepared.path)
 	require.Equal(t, "/v1/messages", prepared.proxyPath)
-	require.JSONEq(t, string(body), string(prepared.body))
-	require.JSONEq(t, string(proxyBody), string(prepared.proxyBody))
+	require.JSONEq(t, string(body), string(prepared.body.Bytes()))
+	require.JSONEq(t, string(proxyBody), string(prepared.proxyBody.Bytes()))
 	require.False(t, prepared.convertedMessages)
 }
 
@@ -1085,8 +1085,8 @@ func TestPrepareRequestForCredential_MessagesPassthroughForAnthropic(t *testing.
 
 	prepared, err := prx.prepareRequestForCredential(
 		req,
-		body,
-		body,
+		testBody(body),
+		testBody(body),
 		"claude-alias",
 		"claude-sonnet",
 		"/v1/messages",
@@ -1102,7 +1102,7 @@ func TestPrepareRequestForCredential_MessagesPassthroughForAnthropic(t *testing.
 	require.True(t, prepared.passthroughMessages)
 	require.True(t, prepared.convertedMessages)
 	require.Equal(t, "/v1/messages", prepared.path)
-	require.Contains(t, string(prepared.body), `"file_id":"file_abc"`)
+	require.Contains(t, string(prepared.body.Bytes()), `"file_id":"file_abc"`)
 }
 
 func TestPrepareRequestForCredential_MessagesConvertedForCometAPIOpenAIProtocol(t *testing.T) {
@@ -1113,8 +1113,8 @@ func TestPrepareRequestForCredential_MessagesConvertedForCometAPIOpenAIProtocol(
 
 	prepared, err := prx.prepareRequestForCredential(
 		req,
-		body,
-		body,
+		testBody(body),
+		testBody(body),
 		"claude-alias",
 		"claude-sonnet",
 		"/v1/messages",
@@ -1150,8 +1150,8 @@ func TestPrepareRequestForCredential_MessagesPassthroughDisabledByModelOverride(
 
 	prepared, err := prx.prepareRequestForCredential(
 		req,
-		body,
-		body,
+		testBody(body),
+		testBody(body),
 		"claude-alias",
 		"claude-sonnet",
 		"/v1/messages",
@@ -1183,8 +1183,8 @@ func TestPrepareRequestForCredential_ResponsesRecomputesProviderMode(t *testing.
 
 	openaiReq, err := prx.prepareRequestForCredential(
 		req,
-		body,
-		body,
+		testBody(body),
+		testBody(body),
 		"qwen-5",
 		"qwen-5",
 		"/v1/responses",
@@ -1199,12 +1199,12 @@ func TestPrepareRequestForCredential_ResponsesRecomputesProviderMode(t *testing.
 	require.True(t, openaiReq.passthroughResponses)
 	require.False(t, openaiReq.convertedResp)
 	require.Equal(t, "/v1/responses", openaiReq.path)
-	require.Contains(t, string(openaiReq.body), `"input"`)
+	require.Contains(t, string(openaiReq.body.Bytes()), `"input"`)
 
 	anthropicReq, err := prx.prepareRequestForCredential(
 		req,
-		body,
-		body,
+		testBody(body),
+		testBody(body),
 		"qwen-5",
 		"qwen-5",
 		"/v1/responses",
@@ -1220,15 +1220,15 @@ func TestPrepareRequestForCredential_ResponsesRecomputesProviderMode(t *testing.
 	require.False(t, anthropicReq.passthroughResponses)
 	require.Equal(t, "/v1/chat/completions", anthropicReq.path)
 	require.Equal(t, "/v1/responses", anthropicReq.proxyPath)
-	require.Contains(t, string(anthropicReq.body), `"messages"`)
-	require.NotContains(t, string(anthropicReq.body), `"input"`)
+	require.Contains(t, string(anthropicReq.body.Bytes()), `"messages"`)
+	require.NotContains(t, string(anthropicReq.body.Bytes()), `"input"`)
 	// proxyBody must be converted too, not just body: TryFallbackProxy forwards
 	// proxyBody to fallback credentials, and a Chat-Completions-only fallback
 	// receiving the original Responses-shaped "input" body rejects it outright
 	// ("specify prompt or messages") instead of the converted request the
 	// primary attempt used.
-	require.Contains(t, string(anthropicReq.proxyBody), `"messages"`)
-	require.NotContains(t, string(anthropicReq.proxyBody), `"input"`)
+	require.Contains(t, string(anthropicReq.proxyBody.Bytes()), `"messages"`)
+	require.NotContains(t, string(anthropicReq.proxyBody.Bytes()), `"input"`)
 }
 
 // A forced tool_choice for a model that rejects it is answered by the router as a 400
@@ -1266,7 +1266,7 @@ func TestPrepareRequestForCredential_RejectsForcedToolChoice(t *testing.T) {
 			if tt.bedrock {
 				credential = &bedrock
 			}
-			_, err := prx.prepareRequestForCredential(req, body, body, tt.model, tt.model, tt.path,
+			_, err := prx.prepareRequestForCredential(req, testBody(body), testBody(body), tt.model, tt.model, tt.path,
 				false, credential, tt.isResponsesAPI, false, false, false, false)
 			if !tt.wantErr {
 				require.NoError(t, err)
@@ -1315,14 +1315,14 @@ func TestPrepareRequestForCredential_RejectsInvalidThinkingOffOnEveryMessagesPat
 			cred := path.cred
 			valid := []byte(`{"model":"claude-sonnet-5-5","max_tokens":100,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"disabled"},"output_config":{"effort":"high"}}`)
 			prepared, err := prx.prepareRequestForCredential(httptest.NewRequest("POST", "/v1/messages", nil),
-				valid, valid, path.modelID, "claude-sonnet-5-5", "/v1/messages", false, &cred, false, false, false, false, false)
+				testBody(valid), testBody(valid), path.modelID, "claude-sonnet-5-5", "/v1/messages", false, &cred, false, false, false, false, false)
 			require.NoError(t, err)
 			require.Equal(t, path.passthrough, prepared.passthroughMessages)
 
 			for _, tt := range bodies {
 				body := []byte(`{"model":"claude-sonnet-5-5","max_tokens":100,"messages":[{"role":"user","content":"hi"}]` + tt.fields + `}`)
 				_, err := prx.prepareRequestForCredential(httptest.NewRequest("POST", "/v1/messages", nil),
-					body, body, path.modelID, "claude-sonnet-5-5", "/v1/messages", false, &cred, false, false, false, false, false)
+					testBody(body), testBody(body), path.modelID, "claude-sonnet-5-5", "/v1/messages", false, &cred, false, false, false, false, false)
 				testhelpers.RequireValidationError(t, err, tt.param, "")
 			}
 		})

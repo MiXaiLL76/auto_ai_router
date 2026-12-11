@@ -138,7 +138,7 @@ func TestEnforceBudgetAndRateLimitsReservationRefusalNamesTheKeyLimit(t *testing
 			logCtx.TokenInfo = tt.info
 
 			allowed := prx.enforceBudgetAndRateLimits(
-				recorder, request, logCtx, "model-a", "model-a", []byte(`{"max_tokens":10,"messages":[]}`),
+				recorder, request, logCtx, "model-a", "model-a", testBody([]byte(`{"max_tokens":10,"messages":[]}`)),
 			)
 
 			require.False(t, allowed)
@@ -275,7 +275,7 @@ func TestEnforceBudgetAndRateLimitsRejectsUnknownPriceWhenSpendTrackingEnabled(t
 	logCtx := testLogCtx(t)
 
 	allowed := prx.enforceBudgetAndRateLimits(
-		recorder, request, logCtx, "new-model", "provider/new-model-v2", []byte(`{"messages":[]}`),
+		recorder, request, logCtx, "new-model", "provider/new-model-v2", testBody([]byte(`{"messages":[]}`)),
 	)
 
 	assert.False(t, allowed)
@@ -294,7 +294,7 @@ func TestEnforceBudgetAndRateLimitsCachesResolvedAliasPrice(t *testing.T) {
 	logCtx := testLogCtx(t)
 
 	allowed := prx.enforceBudgetAndRateLimits(
-		recorder, request, logCtx, "model-alias", "provider/model-v2", []byte(`{"messages":[]}`),
+		recorder, request, logCtx, "model-alias", "provider/model-v2", testBody([]byte(`{"messages":[]}`)),
 	)
 
 	assert.True(t, allowed)

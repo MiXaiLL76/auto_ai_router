@@ -37,6 +37,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
 	"github.com/mixaill76/auto_ai_router/internal/httputil"
 	"github.com/mixaill76/auto_ai_router/internal/proxy/modelutils"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // simulatedNonStreamAttemptResult holds one buffered provider attempt and its client-facing outcome.
@@ -333,7 +334,7 @@ func (p *Proxy) handleSimulatedNonStream(
 	logCtx *RequestLogContext,
 	saveResponseFn func(*responses.Response),
 	targetURL string,
-	requestBody []byte,
+	requestBody *reqbody.Body,
 	streaming, isEmbeddings, isImageEdit bool,
 	start time.Time,
 	triedCreds, attemptedCreds map[string]bool,
@@ -609,11 +610,11 @@ func (p *Proxy) handleSimulatedNonStream(
 		var loopErr error
 		if p.moonshotToolsEnabled && moonshotToolsEnabledFor(modelID, cred) {
 			assembled, loopUsage, searches, searchProCalls, fetches, loopErr = p.moonshotSimulatedLoop(
-				r, w, logCtx, prepared, cred, modelID, realModelID, requestBody,
+				r, w, logCtx, prepared, cred, modelID, realModelID, bodyBytes(requestBody),
 				result.finalChatBody, start, attemptedCreds)
-		} else {
+		} else if deepSeekToolsEnabledFor(modelID, cred) {
 			assembled, loopUsage, searches, fetches, loopErr = p.deepSeekSimulatedLoop(
-				r, w, logCtx, prepared, cred, modelID, realModelID, requestBody,
+				r, w, logCtx, prepared, cred, modelID, realModelID, bodyBytes(requestBody),
 				result.finalChatBody, start, attemptedCreds)
 		}
 		switch {
@@ -664,7 +665,7 @@ func (p *Proxy) finishSimulatedNonStream(
 	logCtx *RequestLogContext,
 	saveResponseFn func(*responses.Response),
 	targetURL string,
-	requestBody []byte,
+	requestBody *reqbody.Body,
 	result simulatedNonStreamAttemptResult,
 	rateLimitExhausted bool,
 ) {
@@ -1047,7 +1048,7 @@ func (p *Proxy) finishSimulatedNativeNonStream(
 	logCtx *RequestLogContext,
 	saveResponseFn func(*responses.Response),
 	targetURL string,
-	requestBody []byte,
+	requestBody *reqbody.Body,
 	result simulatedNonStreamAttemptResult,
 ) {
 	completionEstimate := result.completionEstimate
@@ -1245,7 +1246,7 @@ func (p *Proxy) finishSimulatedPassthroughNonStream(
 	modelID, realModelID string,
 	logCtx *RequestLogContext,
 	saveResponseFn func(*responses.Response),
-	requestBody []byte,
+	requestBody *reqbody.Body,
 	result simulatedNonStreamAttemptResult,
 ) {
 	completionEstimate := result.completionEstimate

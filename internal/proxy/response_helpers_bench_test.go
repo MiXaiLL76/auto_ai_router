@@ -5,6 +5,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // extractMetadataFromBodyOld reproduces the pre-fix extractMetadataFromBody
@@ -187,19 +189,22 @@ func BenchmarkRewriteStreamBodies(b *testing.B) {
 		b.Run(tc.name+"/before", func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				req := credentialPreparedRequest{body: tc.body, proxyBody: tc.body}
-				req.body = updateStreamRequestLegacy(req.body, true, false)
-				req.proxyBody = updateStreamRequestLegacy(req.proxyBody, true, false)
-				req.body = updateStreamRequestLegacy(req.body, false, true)
-				req.proxyBody = updateStreamRequestLegacy(req.proxyBody, false, true)
+				body, proxyBody := tc.body, tc.body
+				body = updateStreamRequestLegacy(body, true, false)
+				proxyBody = updateStreamRequestLegacy(proxyBody, true, false)
+				_ = updateStreamRequestLegacy(body, false, true)
+				_ = updateStreamRequestLegacy(proxyBody, false, true)
 			}
 		})
 		b.Run(tc.name+"/after", func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				req := credentialPreparedRequest{body: tc.body, proxyBody: tc.body}
-				req.rewriteStreamBodies(func(body []byte) []byte {
-					return updateStreamRequest(body, true, true)
+				req := credentialPreparedRequest{body: testBody(tc.body)}
+				req.proxyBody = req.body
+				req.editBoth(func(b *reqbody.Body) {
+					_ = b.Apply(nil, func(body []byte) ([]byte, error) {
+						return updateStreamRequest(body, true, true), nil
+					})
 				})
 			}
 		})

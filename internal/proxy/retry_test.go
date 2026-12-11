@@ -331,7 +331,7 @@ func TestTryFallbackProxy_Success(t *testing.T) {
 		nil,                  // commitCred
 		http.StatusOK,        // originalStatus
 		RetryReasonRateLimit, // originalReason
-		bodyBytes,            // body
+		testBody(bodyBytes),  // body
 		time.Now().UTC(),     // start
 		nil,                  // logCtx
 	)
@@ -383,7 +383,7 @@ func TestTryFallbackProxy_ExhaustedSetsRetryAfterFromBan(t *testing.T) {
 	w := httptest.NewRecorder()
 	success, _ := prx.TryFallbackProxy(
 		w, req, "gpt-4", "primary", nil, http.StatusTooManyRequests, RetryReasonRateLimit,
-		bodyBytes, time.Now().UTC(), nil,
+		testBody(bodyBytes), time.Now().UTC(), nil,
 	)
 
 	assert.True(t, success)
@@ -424,7 +424,7 @@ func TestTryFallbackProxy_ExhaustedSetsRetryAfter_EvenWithoutActiveBan(t *testin
 	w := httptest.NewRecorder()
 	success, _ := prx.TryFallbackProxy(
 		w, req, "gpt-4", "primary", nil, http.StatusTooManyRequests, RetryReasonRateLimit,
-		bodyBytes, time.Now().UTC(), nil,
+		testBody(bodyBytes), time.Now().UTC(), nil,
 	)
 
 	assert.True(t, success)
@@ -462,7 +462,7 @@ func TestTryFallbackProxy_ExhaustedPreservesUpstreamRetryAfter(t *testing.T) {
 	w := httptest.NewRecorder()
 	_, _ = prx.TryFallbackProxy(
 		w, req, "gpt-4", "primary", nil, http.StatusTooManyRequests, RetryReasonRateLimit,
-		bodyBytes, time.Now().UTC(), nil,
+		testBody(bodyBytes), time.Now().UTC(), nil,
 	)
 
 	assert.Equal(t, "42", w.Header().Get("Retry-After"), "must not override the upstream's own Retry-After")
@@ -569,7 +569,7 @@ func TestTryFallbackProxy_NoFallbackAvailable(t *testing.T) {
 		nil,
 		http.StatusOK,
 		RetryReasonRateLimit,
-		bodyBytes,
+		testBody(bodyBytes),
 		time.Now().UTC(),
 		nil,
 	)
@@ -719,7 +719,7 @@ func TestTryFallbackProxy_SameCredentialAsOriginal(t *testing.T) {
 		nil,
 		http.StatusOK,
 		RetryReasonRateLimit,
-		bodyBytes,
+		testBody(bodyBytes),
 		time.Now().UTC(),
 		nil,
 	)

@@ -399,6 +399,7 @@ func (s *nativeWSSession) prepare(event map[string]json.RawMessage, historyToken
 	req.Header.Del(HeaderLegacyAIRProxyClient)
 	req = captureCredentialDenylist(req, marker)
 	logCtx := &RequestLogContext{RequestID: requestid.New(), EventID: requestid.New(), StartTime: time.Now(), Request: req, Status: "unknown", IsResponsesAPI: true}
+	defer logCtx.releaseBody()
 	recorder := newCaptureResponseWriter()
 	prepared, ok := s.proxy.orchestrateRequest(recorder, req, logCtx)
 	if ok {
@@ -424,15 +425,15 @@ func (s *nativeWSSession) prepare(event map[string]json.RawMessage, historyToken
 	if prepared.cred.IsProxyLike() {
 		wireBody = prepared.proxyBody
 	}
-	wire, ok := s.prepareWireBody(logCtx, wireBody)
+	wire, ok := s.prepareWireBody(logCtx, wireBody.Bytes())
 	if !ok {
 		return nil, nil, false
 	}
 	logCtx.TargetURL = s.targetURL
-	logCtx.WebSearchRequested, logCtx.WebSearchContextSize = extractWebSearchRequestUsage(prepared.body, "application/json")
+	logCtx.WebSearchRequested, logCtx.WebSearchContextSize = webSearchUsageBody(prepared.body, "application/json")
 	s.proxy.setPromptTokensEstimate(logCtx, prepared.body, prepared.realModelID)
 	logCtx.ActualCredentialName = s.actualCredential
-	return &nativeWSTurn{log: logCtx, body: prepared.body, accumulator: s.proxy.newCompletionTokenAccumulator(prepared.realModelID, logCtx), finishKey: finishKey}, wire, true
+	return &nativeWSTurn{log: logCtx, body: prepared.body.Bytes(), accumulator: s.proxy.newCompletionTokenAccumulator(prepared.realModelID, logCtx), finishKey: finishKey}, wire, true
 }
 
 func nativeWebSocketURL(baseURL string) (string, error) {

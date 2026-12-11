@@ -252,7 +252,7 @@ func TestProxy_SetPromptTokensEstimate_ComputesWhenTiktokenEnabled(t *testing.T)
 	prx := NewTestProxyBuilder().Build() // tiktoken_enabled defaults to true
 
 	logCtx := &RequestLogContext{}
-	prx.setPromptTokensEstimate(logCtx, body, "gpt-4o-mini")
+	prx.setPromptTokensEstimate(logCtx, testBody(body), "gpt-4o-mini")
 
 	assert.NotNil(t, logCtx.promptTokensEstimateFn)
 	assert.Equal(t, estimatePromptTokensForModel(body, "gpt-4o-mini"), logCtx.promptTokensEstimate())
@@ -263,7 +263,7 @@ func TestProxy_SetPromptTokensEstimate_NoOpWhenTiktokenDisabled(t *testing.T) {
 	prx := NewTestProxyBuilder().WithTiktokenEnabled(false).Build()
 
 	logCtx := &RequestLogContext{}
-	prx.setPromptTokensEstimate(logCtx, body, "gpt-4o-mini")
+	prx.setPromptTokensEstimate(logCtx, testBody(body), "gpt-4o-mini")
 
 	assert.Nil(t, logCtx.promptTokensEstimateFn, "no estimator should be armed when tiktoken_enabled=false")
 	assert.Equal(t, 0, logCtx.promptTokensEstimate())

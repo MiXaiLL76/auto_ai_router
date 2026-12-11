@@ -222,6 +222,12 @@ func (s *ServerConfig) validate() error {
 	if s.MaxInFlightRequests < 0 {
 		return fmt.Errorf("invalid max_in_flight_requests: %d (must be >= 0, 0 = no cap)", s.MaxInFlightRequests)
 	}
+	if s.MaxInFlightBodyMB < 0 {
+		return fmt.Errorf("invalid max_in_flight_body_mb: %d (must be >= 0, 0 = no cap)", s.MaxInFlightBodyMB)
+	}
+	if s.MaxInFlightBodyMB > 0 && s.MaxInFlightBodyMB < s.MaxBodySizeMB {
+		return fmt.Errorf("invalid max_in_flight_body_mb: %d (must be 0 or at least max_body_size_mb, %d)", s.MaxInFlightBodyMB, s.MaxBodySizeMB)
+	}
 	if s.SessionStickyTTL < 0 {
 		return fmt.Errorf("invalid session_sticky_ttl_minutes: %d (must be >= 0)", s.SessionStickyTTL)
 	}
