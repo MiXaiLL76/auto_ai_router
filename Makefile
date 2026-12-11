@@ -200,8 +200,8 @@ cycloreport:
 vuln:
 	@echo "Running govulncheck..."
 	# Analyze the same patched standard library as CI and release builds,
-	# including the net/http fix (GO-2026-6859) in Go 1.27.4.
-	export PATH=/usr/local/go/bin:$$PATH && GOTOOLCHAIN=go1.27.4 $(GO) run golang.org/x/vuln/cmd/govulncheck@latest ./...
+	# including the net/http fixes of Go 1.27.4 (GO-2026-6859) and 1.27.5 (GO-2026-7052).
+	export PATH=/usr/local/go/bin:$$PATH && GOTOOLCHAIN=go1.27.5 $(GO) run golang.org/x/vuln/cmd/govulncheck@latest ./...
 	@echo "Vuln check complete"
 
 ## install-lint: Install pinned golangci-lint
