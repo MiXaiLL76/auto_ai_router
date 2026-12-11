@@ -49,7 +49,7 @@ func TestStreamToClient_NonStandard2xxStatusIsCommitted(t *testing.T) {
 	w := &statusTrackingWriter{}
 	reader := strings.NewReader(`data: {"choices":[{"delta":{"content":"hi"}}]}` + "\n\n")
 
-	err := prx.streamToClient(context.Background(), w, reader, "cred1", "gpt-4o", "/v1/chat/completions", http.StatusAccepted, nil, nil, nil)
+	err := prx.streamToClient(context.Background(), w, reader, "cred1", "gpt-4o", "/v1/chat/completions", http.StatusAccepted, nil, nil, nil, nil)
 	require.NoError(t, err)
 
 	require.Len(t, w.statusCalls, 1, "streamToClient must explicitly commit the real upstream status exactly once")
@@ -64,7 +64,7 @@ func TestStreamToClient_NonStandard2xxStatusIsCommittedOnImmediateEOF(t *testing
 	w := &statusTrackingWriter{}
 	reader := strings.NewReader("")
 
-	err := prx.streamToClient(context.Background(), w, reader, "cred1", "gpt-4o", "/v1/chat/completions", http.StatusNoContent, nil, nil, nil)
+	err := prx.streamToClient(context.Background(), w, reader, "cred1", "gpt-4o", "/v1/chat/completions", http.StatusNoContent, nil, nil, nil, nil)
 	require.NoError(t, err)
 
 	require.Len(t, w.statusCalls, 1)

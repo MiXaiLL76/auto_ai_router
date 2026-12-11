@@ -13,7 +13,6 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter"
-	"github.com/mixaill76/auto_ai_router/internal/models"
 	compatlitellm "github.com/mixaill76/auto_ai_router/internal/responsecompat/litellm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -124,7 +123,7 @@ func TestResponseCompatibilityWriterDoesNotCompleteFailedStream(t *testing.T) {
 		"credential",
 		"model",
 		"/v1/chat/completions",
-		http.StatusOK, nil, nil, nil,
+		http.StatusOK, nil, nil, nil, nil,
 	)
 	require.ErrorIs(t, err, streamErr)
 	require.ErrorIs(t, writer.Close(), streamErr)
@@ -305,10 +304,8 @@ func TestResponseCompatibilityWriterInjectsBodyCostAfterTransform(t *testing.T) 
 	recorder := httptest.NewRecorder()
 	writer := newResponseCompatibilityWriter(recorder, compatlitellm.New(), request)
 	writer.costInjector = func(body []byte) []byte {
-		if withCost, ok := injectCostIntoJSONUsage(body, 0.0042); ok {
-			return withCost
-		}
-		return body
+		withCost, _ := setUsageCost(body, "cost", 0.0042, true)
+		return withCost
 	}
 	writer.Header().Set("Content-Type", "application/json")
 
@@ -334,10 +331,7 @@ func TestResponseCompatibilityWriterInjectsBodyCostAfterTransform(t *testing.T) 
 		"the client must see the router's own cost, not the provider's stripped one")
 }
 
-// Streaming counterpart: Stream() applies the same per-event
-// dropProviderCost as Transform does for the whole body, so
-// streamCostInjector has to wrap its *output*, not the raw provider bytes
-// fed into it.
+// The transformer keeps the router price attached when it splits a usage frame.
 func TestResponseCompatibilityWriterInjectsStreamCostAfterTransform(t *testing.T) {
 	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	request, info := withResponseCompatRequest(request)
@@ -348,17 +342,13 @@ func TestResponseCompatibilityWriterInjectsStreamCostAfterTransform(t *testing.T
 
 	recorder := httptest.NewRecorder()
 	writer := newResponseCompatibilityWriter(recorder, compatlitellm.New(), request)
-	writer.streamCostInjector = func(stream io.Reader) io.Reader {
-		p := &Proxy{}
-		logCtx := &RequestLogContext{
-			OrganizationPolicy: &models.OrganizationPolicy{ReturnResponseCostInBody: true},
-			ModelPrice: &models.ModelPrice{
-				InputCostPerToken:  0.000001,
-				OutputCostPerToken: 0.000002,
-			},
-		}
-		return newCostInjectingSSEReader(stream, p, logCtx, converter.TokenUsageExtractionOptions{})
-	}
+	p := &Proxy{}
+	logCtx := testLogCtxWithFlatPrice()
+	logCtx.costInBody = true
+	wireCostInjectionForCompatWriter(writer, p, logCtx)
+	rewriter := p.newSSECostRewriter(logCtx, nil, func([]byte) *converter.TokenUsage {
+		return &converter.TokenUsage{PromptTokens: 100, CompletionTokens: 50}
+	}, nil)
 	writer.Header().Set("Content-Type", "text/event-stream")
 	writer.WriteHeader(http.StatusOK)
 
@@ -366,16 +356,17 @@ func TestResponseCompatibilityWriterInjectsStreamCostAfterTransform(t *testing.T
 	require.NoError(t, err)
 	// Provider's own usage.cost (aggregator shape) -- must end up stripped,
 	// replaced by the router's.
-	_, err = writer.Write([]byte(
-		"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]," +
+	_, err = writer.Write(rewriter.rewrite([]byte(
+		"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],"+
 			"\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50,\"total_tokens\":150,\"cost\":9.99}}\n\n",
-	))
+	), true))
 	require.NoError(t, err)
 	require.NoError(t, writer.Close())
 
 	out := recorder.Body.String()
 	assert.Contains(t, out, `"content":"hello"`)
 	assert.NotContains(t, out, "9.99", "the provider's own reported cost must stay stripped")
+	assert.NotContains(t, out, writer.streamCostField)
 
 	var sawCost bool
 	for _, line := range strings.Split(out, "\n") {

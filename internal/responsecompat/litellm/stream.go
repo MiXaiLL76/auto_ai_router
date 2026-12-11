@@ -140,6 +140,13 @@ func (r *streamReader) readFrame() error {
 			dropResponsesProviderCost(body)
 		}
 	}
+	if field := r.ctx.StreamCostField; field != "" {
+		restoreStreamCost(body, field)
+		restoreStreamCost(r.pendingUsage, field)
+		if response, ok := body["response"].(map[string]any); ok {
+			restoreStreamCost(response, field)
+		}
+	}
 	stripRoutingMetadata(body)
 
 	encoded, err := json.Marshal(stripNulls(body, false))
@@ -158,6 +165,15 @@ func (r *streamReader) readFrame() error {
 		r.writeFrame("data: " + string(mustMarshal(stripNulls(usage, false))))
 	}
 	return nil
+}
+
+func restoreStreamCost(body map[string]any, field string) {
+	if usage, ok := body["usage"].(map[string]any); ok {
+		if cost, ok := usage[field].(float64); ok {
+			usage["cost"] = cost
+		}
+		delete(usage, field)
+	}
 }
 
 func (r *streamReader) normalizeTextChunk(body map[string]any) bool {

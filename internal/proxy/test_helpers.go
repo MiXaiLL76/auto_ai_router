@@ -115,6 +115,7 @@ type TestProxyConfig struct {
 	Retry                  config.RetryConfig
 	DrainUpstreamOnAbort   bool
 	ForceStreamForTTFT     bool
+	ResponseCostInBody     bool
 	TiktokenEnabled        bool
 	ResponseHeaderMode     config.ResponseHeaderMode
 	CredentialNameAsTeamID bool
@@ -324,6 +325,13 @@ func (b *TestProxyBuilder) WithForceStreamForTTFT(v bool) *TestProxyBuilder {
 	return b
 }
 
+// WithResponseCostInBody enables or disables the response_cost_in_body toggle:
+// every client response of the text endpoints gets the billed cost as usage.cost.
+func (b *TestProxyBuilder) WithResponseCostInBody(v bool) *TestProxyBuilder {
+	b.config.ResponseCostInBody = v
+	return b
+}
+
 // WithTiktokenEnabled overrides the default (true) local tiktoken-based prompt/completion
 // token fallback estimation toggle. Use WithTiktokenEnabled(false) to test the codepath
 // where a provider's own usage is unavailable and no local estimate backfills it.
@@ -387,6 +395,7 @@ func (b *TestProxyBuilder) Build() *Proxy {
 		Retry:                  b.config.Retry,
 		DrainUpstreamOnAbort:   b.config.DrainUpstreamOnAbort,
 		ForceStreamForTTFT:     b.config.ForceStreamForTTFT,
+		ResponseCostInBody:     b.config.ResponseCostInBody,
 		TiktokenEnabled:        b.config.TiktokenEnabled,
 		ResponseHeaderMode:     b.config.ResponseHeaderMode,
 		CredentialNameAsTeamID: b.config.CredentialNameAsTeamID,

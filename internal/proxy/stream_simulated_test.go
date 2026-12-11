@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/converter"
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
 	"github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
@@ -264,12 +265,10 @@ func TestProxyRequest_ForceStreamForTTFT_E2E(t *testing.T) {
 
 // writeSimulatedBody is the one write path all three simulated non-stream
 // handlers (chat-shaped, native Responses, passthrough Responses) share,
-// called right after setResponseCostHeader -- so logCtx.responseCostUSD/
-// responseCostKnown are already set by the same logSpendToLiteLLMDB/
-// finalizeStreamingLog* call the header reads, the same way they are for
-// the plain (non-simulated) non-streaming path. This was the one path left
-// uncovered when response_cost_in_body first shipped: the header appeared,
-// the body didn't.
+// called once the request's usage is final, the same way the plain
+// (non-simulated) non-streaming path adds the cost. This was the one path
+// left uncovered when response_cost_in_body first shipped: the header
+// appeared, the body didn't.
 func TestWriteSimulatedBody_InjectsCostForOptedInOrganization(t *testing.T) {
 	p := NewTestProxyBuilder().
 		WithSingleCredential("openai", config.ProviderTypeOpenAI, "http://unused.invalid", "upstream-key").
@@ -279,8 +278,8 @@ func TestWriteSimulatedBody_InjectsCostForOptedInOrganization(t *testing.T) {
 	cred := &config.CredentialConfig{Name: "openai"}
 	logCtx := &RequestLogContext{
 		OrganizationPolicy: &models.OrganizationPolicy{ReturnResponseCostInBody: true},
-		responseCostKnown:  true,
-		responseCostUSD:    0.0042,
+		ModelPrice:         &models.ModelPrice{InputCostPerToken: 0.0003, OutputCostPerToken: 0.00024},
+		TokenUsage:         &converter.TokenUsage{PromptTokens: 10, CompletionTokens: 5},
 	}
 	body := []byte(`{"id":"chatcmpl-1","object":"chat.completion","choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`)
 

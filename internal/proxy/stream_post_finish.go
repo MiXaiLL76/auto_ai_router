@@ -10,12 +10,105 @@ import (
 	"slices"
 )
 
-// chatPostFinishFilter holds an incomplete SSE event and tracks which choices
-// have finished in this response.
-type chatPostFinishFilter struct {
+// sseEventBuffer reassembles the SSE events of a stream read in chunks: an
+// event ends at an empty line. It holds the incomplete rest and remembers how
+// far it has scanned, so an event split over many reads is scanned once.
+type sseEventBuffer struct {
 	pending []byte
 	scan    int
 	line    int
+}
+
+// next passes each event chunk completes to each, in order, and returns what
+// each returned. The incomplete rest is held for the next call; final passes
+// it on as the last event.
+func (b *sseEventBuffer) next(chunk []byte, final bool, each func(event []byte) []byte) []byte {
+	b.pending = append(b.pending, chunk...)
+	var output []byte
+	eventStart := 0
+	for b.scan < len(b.pending) {
+		next := bytes.IndexByte(b.pending[b.scan:], '\n')
+		if next < 0 {
+			b.scan = len(b.pending)
+			break
+		}
+		end := b.scan + next
+		if len(bytes.TrimSuffix(b.pending[b.line:end], []byte("\r"))) == 0 {
+			output = append(output, each(b.pending[eventStart:end+1])...)
+			eventStart = end + 1
+		}
+		b.scan = end + 1
+		b.line = b.scan
+	}
+	if final {
+		output = append(output, each(b.pending[eventStart:])...)
+		*b = sseEventBuffer{}
+		return output
+	}
+	if eventStart > 0 {
+		b.pending = b.pending[:copy(b.pending, b.pending[eventStart:])]
+		b.scan -= eventStart
+		b.line -= eventStart
+	}
+	return output
+}
+
+// sseEventData returns the data of one SSE event: its data lines joined by
+// newlines, as the SSE format defines it, with surrounding whitespace
+// trimmed.
+func sseEventData(event []byte) []byte {
+	var data []byte
+	lines := 0
+	for line := range bytes.SplitSeq(event, []byte("\n")) {
+		value, ok := bytes.CutPrefix(line, []byte("data:"))
+		if !ok {
+			continue
+		}
+		value = bytes.TrimPrefix(bytes.TrimSuffix(value, []byte("\r")), []byte(" "))
+		switch lines {
+		case 0:
+			data = value
+		case 1:
+			// One buffer for the rest, so joining stays linear.
+			data = append(make([]byte, 0, len(event)), data...)
+			fallthrough
+		default:
+			data = append(append(data, '\n'), value...)
+		}
+		lines++
+	}
+	return bytes.TrimSpace(data)
+}
+
+// withSSEEventData returns event with its data replaced by data, one data
+// line per line of data, in place of the first data line; its other fields
+// and framing are kept.
+func withSSEEventData(event, data []byte) []byte {
+	var output []byte
+	replaced := false
+	for line := range bytes.SplitAfterSeq(event, []byte("\n")) {
+		if !bytes.HasPrefix(line, []byte("data:")) {
+			output = append(output, line...)
+		} else if !replaced {
+			ending := line[len(bytes.TrimRight(line, "\r\n")):]
+			for i, dataLine := range bytes.Split(data, []byte("\n")) {
+				if i > 0 {
+					output = append(output, ending...)
+				}
+				output = append(output, "data: "...)
+				output = append(output, dataLine...)
+			}
+			output = append(output, ending...)
+			replaced = true
+		}
+	}
+	return output
+}
+
+// chatPostFinishFilter holds an incomplete SSE event and tracks which choices
+// have finished in this response.
+type chatPostFinishFilter struct {
+	events  sseEventBuffer
 	choices map[int]chatPostFinishChoice
 	report  func(int, string, []string)
 }
@@ -49,51 +142,11 @@ func (f *chatPostFinishFilter) filter(chunk []byte, final bool) []byte {
 	if f == nil {
 		return chunk
 	}
-	f.pending = append(f.pending, chunk...)
-	var output []byte
-	eventStart := 0
-	for f.scan < len(f.pending) {
-		next := bytes.IndexByte(f.pending[f.scan:], '\n')
-		if next < 0 {
-			f.scan = len(f.pending)
-			break
-		}
-		end := f.scan + next
-		if len(bytes.TrimSuffix(f.pending[f.line:end], []byte("\r"))) == 0 {
-			output = append(output, f.filterEvent(f.pending[eventStart:end+1])...)
-			eventStart = end + 1
-		}
-		f.scan = end + 1
-		f.line = f.scan
-	}
-	if final {
-		output = append(output, f.filterEvent(f.pending[eventStart:])...)
-		f.pending = nil
-		return output
-	}
-	if eventStart > 0 {
-		f.pending = f.pending[:copy(f.pending, f.pending[eventStart:])]
-		f.scan -= eventStart
-		f.line -= eventStart
-	}
-	return output
+	return f.events.next(chunk, final, f.filterEvent)
 }
 
 func (f *chatPostFinishFilter) filterEvent(event []byte) []byte {
-	var payload []byte
-	hasData := false
-	for line := range bytes.SplitSeq(event, []byte("\n")) {
-		if data, ok := bytes.CutPrefix(line, []byte("data:")); ok {
-			data = bytes.TrimPrefix(bytes.TrimSuffix(data, []byte("\r")), []byte(" "))
-			if hasData {
-				payload = slices.Concat(payload, []byte("\n"), data)
-			} else {
-				payload = data
-				hasData = true
-			}
-		}
-	}
-	payload = bytes.TrimSpace(payload)
+	payload := sseEventData(event)
 	if len(payload) == 0 || payload[0] != '{' {
 		return event
 	}
@@ -148,18 +201,7 @@ func (f *chatPostFinishFilter) filterEvent(event []byte) []byte {
 		delete(body, "usage")
 	}
 	filtered, _ := json.Marshal(body)
-	// Replace the data fields while retaining SSE metadata and framing.
-	var output []byte
-	for line := range bytes.SplitAfterSeq(event, []byte("\n")) {
-		if !bytes.HasPrefix(line, []byte("data:")) {
-			output = append(output, line...)
-		} else if filtered != nil {
-			output = append(output, "data: "...)
-			output = append(output, filtered...)
-			output = append(output, line[len(bytes.TrimRight(line, "\r\n")):]...)
-			filtered = nil
-		}
-	}
+	output := withSSEEventData(event, filtered)
 	if splitUsage {
 		usageChunk := map[string]json.RawMessage{"choices": json.RawMessage("[]"), "usage": usage}
 		for _, field := range []string{"id", "object", "created", "model", "system_fingerprint", "service_tier"} {

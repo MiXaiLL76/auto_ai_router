@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter"
@@ -164,7 +165,10 @@ func (e proxyProviderStreamError) Error() string {
 // proxyStreamErrorCapture reconstructs SSE frames across arbitrary network
 // reads. Keeping only the unfinished frame bounds memory for long successful
 // streams while still recognizing an error JSON object split across reads.
+// A converter may read the stream on its own goroutine while the cost
+// rewriter asks Seen on another, hence mu.
 type proxyStreamErrorCapture struct {
+	mu      sync.Mutex
 	pending []byte
 	payload string
 }
@@ -184,10 +188,12 @@ func (w proxyStreamErrorObserver) Write(chunk []byte) (int, error) {
 }
 
 func (c *proxyStreamErrorCapture) Observe(chunk []byte) string {
-	if c == nil || c.payload != "" || len(chunk) == 0 {
-		if c == nil {
-			return ""
-		}
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.payload != "" || len(chunk) == 0 {
 		return c.payload
 	}
 
@@ -215,11 +221,24 @@ func (c *proxyStreamErrorCapture) Observe(chunk []byte) string {
 	return ""
 }
 
+// Seen reports whether an error event has arrived, an unterminated last one
+// included, without ending the capture as Finalize does.
+func (c *proxyStreamErrorCapture) Seen() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.payload != "" {
+		return true
+	}
+	return frameMayCarryStreamError(c.pending) && extractStreamErrorEvent(c.pending) != ""
+}
+
 func (c *proxyStreamErrorCapture) Finalize() string {
-	if c == nil || c.payload != "" {
-		if c == nil {
-			return ""
-		}
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.payload != "" {
 		return c.payload
 	}
 	if frameMayCarryStreamError(c.pending) {
@@ -403,7 +422,9 @@ func resolveCapturedProviderStreamError(
 // writeProxyResponse writes raw upstream proxy response to client.
 // Respects the client's Accept-Encoding header to compress the response appropriately.
 // Used by both primary proxy path and fallback retry path to avoid duplication.
-func (p *Proxy) writeProxyResponse(w http.ResponseWriter, resp *ProxyResponse, clientReq *http.Request, cred *config.CredentialConfig, modelID string, logCtx *RequestLogContext, usageOptions ...converter.TokenUsageExtractionOptions) {
+// usage is the usage the caller bills for resp, which the client's usage.cost
+// is priced from.
+func (p *Proxy) writeProxyResponse(w http.ResponseWriter, resp *ProxyResponse, clientReq *http.Request, cred *config.CredentialConfig, modelID string, logCtx *RequestLogContext, usage *converter.TokenUsage, usageOptions ...converter.TokenUsageExtractionOptions) {
 	if resp == nil {
 		return
 	}
@@ -466,6 +487,14 @@ func (p *Proxy) writeProxyResponse(w http.ResponseWriter, resp *ProxyResponse, c
 		if logCtx != nil && logCtx.HideWebSearchResults {
 			if stripped, ok := stripWebSearchResults(responseBody); ok {
 				responseBody = stripped
+				responseBodyChanged = true
+			}
+		}
+		// The client's usage.cost (see client_cost.go). Not on System One
+		// paths: their callers finish the billed usage after this write.
+		if shouldExposeCostToClient(logCtx) && isCostInBodyPath(endpoint) {
+			if withCost := p.withClientCost(logCtx, responseBody, usage); !bytes.Equal(withCost, responseBody) {
+				responseBody = withCost
 				responseBodyChanged = true
 			}
 		}
@@ -709,6 +738,7 @@ func (p *Proxy) writeProxyStreamingResponseWithTokens(
 	}
 
 	if _, ok := w.(http.Flusher); ok {
+		cost := p.newSSECostRewriter(logCtx, w.Header(), func([]byte) *converter.TokenUsage { return lastUsage }, func() { usageLines.Finalize(onLine) })
 		err := p.streamToClient(
 			clientReq.Context(),
 			w,
@@ -719,6 +749,7 @@ func (p *Proxy) writeProxyStreamingResponseWithTokens(
 			resp.StatusCode,
 			onChunk,
 			nil,
+			cost,
 			logCtx,
 		)
 		if err != nil && p.effectiveDrainUpstreamOnAbort(cred, modelID) {
@@ -736,13 +767,16 @@ func (p *Proxy) writeProxyStreamingResponseWithTokens(
 		return finalize(err)
 	}
 
-	// Non-flushing fallback: copy without incremental token accounting.
-	// Unlike the streamToClient path above, there's no preflight gate here to
-	// delay the header, so the real upstream status is committed immediately.
+	// Non-flushing fallback: copy without incremental token accounting, so
+	// there is no usage to price either; a provider's own usage.cost is still
+	// removed. Unlike the streamToClient path above, there's no preflight gate
+	// here to delay the header, so the real upstream status is committed
+	// immediately.
 	finishFilter := p.newChatPostFinishFilter(clientReq.Context(), w.Header(), endpointFromRequest(clientReq), resp.StatusCode, modelID, logCtx)
+	cost := p.newSSECostRewriter(logCtx, w.Header(), nil, nil)
 	w.WriteHeader(resp.StatusCode)
 	var responseIDScanner clientResponseIDScanner
-	observedReader := io.TeeReader(clientReader, clientResponseIDObserver{scanner: &responseIDScanner, logCtx: logCtx})
+	observedReader := io.TeeReader(newSSECostReader(clientReader, cost), clientResponseIDObserver{scanner: &responseIDScanner, logCtx: logCtx})
 	var dst io.Writer = w
 	if finishFilter != nil {
 		dst = chatPostFinishWriter{dst: w, filter: finishFilter}
