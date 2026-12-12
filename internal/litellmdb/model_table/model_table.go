@@ -277,20 +277,31 @@ func buildAIRModels(
 		p := dbModels[i].LlmParams
 		if p.CustomLLMProvider != nil && *p.CustomLLMProvider != "" {
 			decrypted, err := cryptoutils.DecryptValueHelper(*p.CustomLLMProvider, "custom_llm_provider", signingKey)
-			if err != nil {
+			switch {
+			case errors.Is(err, cryptoutils.ErrNotCiphertext):
+				// The catalog writes this one in plaintext (account-service's projection), and LiteLLM encrypts it:
+				// both are valid, and neither is a reason to log.
+			case err != nil:
 				logger.Warn("Failed to decrypt model custom_llm_provider",
 					"model", derefStr(dbModels[i].ModelName, "<nil>"),
 					"error", err,
 				)
-			} else {
+			default:
 				p.CustomLLMProvider = &decrypted
 			}
 		}
-		// LiteLLM stores the bound credential name encrypted. A plaintext name (written
-		// by another tool) fails authentication and is kept as is.
+		// LiteLLM stores the bound credential name encrypted; the catalog writes it in plaintext, and both bind a
+		// deployment to its credential. Only real ciphertext that does not open is worth a word.
 		if p.LiteLLMCredentialName != nil && *p.LiteLLMCredentialName != "" {
-			if decrypted, err := cryptoutils.DecryptValueHelper(*p.LiteLLMCredentialName, "litellm_credential_name", signingKey); err == nil {
+			decrypted, err := cryptoutils.DecryptValueHelper(*p.LiteLLMCredentialName, "litellm_credential_name", signingKey)
+			switch {
+			case err == nil:
 				p.LiteLLMCredentialName = &decrypted
+			case !errors.Is(err, cryptoutils.ErrNotCiphertext):
+				logger.Warn("Failed to decrypt model credential name",
+					"model", derefStr(dbModels[i].ModelName, "<nil>"),
+					"error", err,
+				)
 			}
 		}
 	}
@@ -391,7 +402,8 @@ func buildAIRModels(
 			if !credByName[syntheticName] {
 				syntheticCred, err := convertInlineCredToConfig(syntheticName, model.LlmParams)
 				if err != nil {
-					logger.Warn("Skipping model: its inline key could not be read",
+					// Also a Vertex deployment without what an OAuth token needs (requireUsableAuth): it is not a route.
+					logger.Warn("Skipping model: its inline credentials are not usable",
 						"model", modelName,
 						"error", err,
 					)
@@ -440,6 +452,26 @@ func buildAIRModels(
 		// Map real provider model name (e.g. "gemini-2.0-flash" → "vertex_ai/gemini-2.0-flash")
 		if model.LlmParams.Model != nil && *model.LlmParams.Model != "" {
 			if realName := config.TrimVLLMProviderPrefix(*model.LlmParams.Model); realName != modelName {
+				rpmCfg.Model = realName
+			}
+		}
+		// Vertex and Bedrock address a model by its bare id: the converter builds the URL as
+		// `{base}/model/<id>/invoke` and `.../publishers/<publisher>/models/<id>:...`, so a LiteLLM-style prefix
+		// (`vertex_ai/gemini-3`, `bedrock/<id>`) would end up inside the path and name a model the provider does not
+		// have. The provider may be stated on the deployment or only on its credential (`credential_info`): either
+		// one names the prefix, and the credential's type is already resolved above.
+		//
+		// Deliberately not applied to every type. For an OpenAI-wire or Anthropic credential the model id travels in
+		// the request body, and infra's own config.yaml uses `openai/…` and `anthropic/…` in it on purpose - they are
+		// part of what the gateway upstream is asked for (`ru01/models.ts`: `openai/gpt-5.3-codex` on requesty,
+		// `anthropic/claude-opus-5-5` on qlan). Trimming those would send a different model than the same route does
+		// from the file. vLLM keeps its own trim above, which is the one LiteLLM's `hosted_vllm/` spelling needs.
+		providerType := mapProviderType(modelProviderName(model.LlmParams))
+		if providerType == "" {
+			providerType = credTypeByName[credName]
+		}
+		if providerType == config.ProviderTypeVertexAI || providerType == config.ProviderTypeBedrock {
+			if realName := config.TrimProviderPrefix(providerType, rpmCfg.Model); realName != rpmCfg.Model {
 				rpmCfg.Model = realName
 			}
 		}
@@ -572,6 +604,13 @@ func hasInlineEndpoint(params *queries.GenericLiteLLMParams) bool {
 	if hasInlineCredentials(&params.CredentialLiteLLMParams) {
 		return true
 	}
+	// The provider block LiteLLM nests inline (`litellm_params.api_key` as an object) is the deployment's own
+	// connection details too, whatever the provider: a Vertex deployment states project and location there.
+	for _, key := range []string{"api_key", "api_base", "vertex_project", "vertex_location", "vertex_credentials"} {
+		if params.InlineProvider[key] != "" {
+			return true
+		}
+	}
 	return mapProviderType(modelProviderName(params)) == config.ProviderTypeVLLM &&
 		params.APIBase != nil && *params.APIBase != ""
 }
@@ -579,6 +618,13 @@ func hasInlineEndpoint(params *queries.GenericLiteLLMParams) bool {
 // mapProviderType converts a LiteLLM custom_llm_provider string to config.ProviderType
 func mapProviderType(provider string) config.ProviderType {
 	p := strings.ToLower(provider)
+	// A value that is already one of the router's own types passes through: `config.yaml` takes `type` as it is
+	// (`CredentialConfig.Type` is the `ProviderType` itself), and a database row carries LiteLLM's
+	// `custom_llm_provider` - `anthropic`, `bedrock`, `vertex-ai` - which are those same words. Guessing from
+	// substrings below then only has to cover LiteLLM's own aliases (`vertex_ai`, `hosted_vllm`).
+	if t := config.ProviderType(p); t.IsValid() {
+		return t
+	}
 	switch {
 	case config.IsVLLMProviderName(p):
 		return config.ProviderTypeVLLM
@@ -594,6 +640,10 @@ func mapProviderType(provider string) config.ProviderType {
 		return config.ProviderTypeCometAPI
 	case strings.Contains(p, "proman") || strings.Contains(p, "pro-man") || strings.Contains(p, "pro_man"):
 		return config.ProviderTypeProMan
+	case strings.Contains(p, "anthropic") || strings.Contains(p, "claude"):
+		return config.ProviderTypeAnthropic
+	case strings.Contains(p, "bedrock"):
+		return config.ProviderTypeBedrock
 	case strings.Contains(p, "xai"):
 		return config.ProviderTypeOpenAI
 	default:
@@ -640,6 +690,68 @@ func fillCredentialFromParams(cfg *config.CredentialConfig, params *queries.Cred
 	return nil
 }
 
+// fillCredentialFromInline fills a credential from the object LiteLLM nests provider details in, under the names
+// LiteLLM reads them (the keys `api_key`, `api_base`, `vertex_project`, `vertex_location`, `api_credentials`).
+func fillCredentialFromInline(cfg *config.CredentialConfig, inline map[string]string) error {
+	get := func(keys ...string) (string, bool) {
+		for _, key := range keys {
+			if value, ok := inline[key]; ok && value != "" {
+				return value, true
+			}
+		}
+		return "", false
+	}
+	if key, ok := get("api_key"); ok {
+		key := config.ResolveEnvString(key)
+		if secretref.IsReference(key) {
+			resolved, err := secretref.Resolve(key)
+			if err != nil {
+				return fmt.Errorf("credential %s: %w", cfg.Name, err)
+			}
+			key = resolved
+		}
+		cfg.APIKey = key
+	}
+	if base, ok := get("api_base"); ok {
+		cfg.BaseURL = config.ResolveEnvString(base)
+	}
+	// The provider is on the deployment, not inside the block; a block that states `custom_llm_provider` on its own
+	// wins over it, as LiteLLM reads it.
+	if provider, ok := get("custom_llm_provider"); ok {
+		if t := mapProviderType(provider); t != "" {
+			cfg.Type = t
+		}
+	}
+	if project, ok := get("vertex_project"); ok {
+		cfg.ProjectID = project
+	}
+	if location, ok := get("vertex_location"); ok {
+		cfg.Location = location
+	}
+	if credentials, ok := get("api_credentials", "vertex_credentials"); ok {
+		// `file:/app/creds/<project>.json` names the mount infra gives every Vertex project. A plain path is the same
+		// thing stated as config.yaml states it (`credentials_file`, which the token manager opens), and only a JSON
+		// document is the inline form (`credentials_json`). The three are alternatives; a path must not reach the
+		// token manager as JSON, which it would fail to parse.
+		switch {
+		case secretref.IsReference(credentials):
+			resolved, err := secretref.ResolveServiceAccount(credentials)
+			if err != nil {
+				return fmt.Errorf("credential %s: %w", cfg.Name, err)
+			}
+			cfg.CredentialsJSON = resolved
+			cfg.CredentialsFile = ""
+		case strings.HasPrefix(strings.TrimSpace(credentials), "{"):
+			cfg.CredentialsJSON = config.ResolveEnvString(credentials)
+			cfg.CredentialsFile = ""
+		default:
+			cfg.CredentialsFile = config.ResolveEnvString(credentials)
+			cfg.CredentialsJSON = ""
+		}
+	}
+	return nil
+}
+
 // convertCredentialTableToConfig converts a DB CredentialTable row to config.CredentialConfig
 func convertCredentialTableToConfig(cred queries.CredentialTable) (config.CredentialConfig, error) {
 	cfg := config.CredentialConfig{RPM: -1, TPM: -1}
@@ -667,6 +779,23 @@ func convertCredentialTableToConfig(cred queries.CredentialTable) (config.Creden
 		applyAirCredentialInfo(&cfg, cred.CredentialInfo)
 	}
 
+	// config.yaml trims a trailing `/v1` from every base_url (config.Normalize), and a row must produce the same
+	// CredentialConfig as the file does. Which converter needs it differs, so the trim is applied for all of them:
+	//
+	// - OpenAI/proxy/: `BuildURL` returns "" and the proxy concatenates `base_url + <client path>`; the client's
+	//   path already starts with `/v1`, so a `/v1` base gives `/v1/v1/chat/completions` without this.
+	// - Bedrock: the URL is `base + /model/<id>/invoke`, and that endpoint has no version segment, so a `/v1` base
+	//   would ask for `/v1/model/…` - a 404.
+	// - Anthropic: `converterutil.BuildVersionedURL` already collapses a doubled `/v1`, so there the trim changes
+	//   nothing either way. It is here for the parity with config.yaml, not to fix the URL.
+	// - Vertex: the URL is built from project and location, so base_url is not read at all.
+	cfg.BaseURL = strings.TrimSuffix(cfg.BaseURL, "/v1")
+	// The same refusal the inline path makes: the DB path never runs config.Validate (balancer.UpdateDBCredentials),
+	// and a Vertex route without a project, a location or something to authenticate with is not a route - it would
+	// send an empty bearer on every request.
+	if err := requireUsableAuth(&cfg); err != nil {
+		return cfg, err
+	}
 	return cfg, nil
 }
 
@@ -833,7 +962,37 @@ func convertInlineCredToConfig(name string, params *queries.GenericLiteLLMParams
 	if err := fillCredentialFromParams(&cfg, &params.CredentialLiteLLMParams); err != nil {
 		return cfg, err
 	}
+	// A deployment's inline provider block: filled after the typed fields, so the shape LiteLLM itself would send is
+	// the one that wins. Its `api_credentials` holds the service account - the key LiteLLM reads it as - where the
+	// credential table's own name for the same thing is `vertex_credentials`.
+	if err := fillCredentialFromInline(&cfg, params.InlineProvider); err != nil {
+		return cfg, err
+	}
+	cfg.BaseURL = strings.TrimSuffix(cfg.BaseURL, "/v1")
+	if err := requireUsableAuth(&cfg); err != nil {
+		return cfg, err
+	}
 	return cfg, nil
+}
+
+// requireUsableAuth refuses a credential config.Validate would refuse: Vertex needs a project and a location, and a
+// token manager needs something to authenticate with - an API key (Express mode) or a service-account JSON. The DB
+// path never runs config.Validate (see balancer.UpdateDBCredentials), and a Vertex route without them is not a route:
+// it would either send an empty bearer or fail on every request with the same error.
+func requireUsableAuth(cfg *config.CredentialConfig) error {
+	if cfg.Type != config.ProviderTypeVertexAI {
+		return nil
+	}
+	if cfg.ProjectID == "" {
+		return fmt.Errorf("credential %s: project_id is required for vertex-ai type", cfg.Name)
+	}
+	if cfg.Location == "" {
+		return fmt.Errorf("credential %s: location is required for vertex-ai type", cfg.Name)
+	}
+	if cfg.APIKey == "" && cfg.CredentialsFile == "" && cfg.CredentialsJSON == "" {
+		return fmt.Errorf("credential %s: api_key or a service account is required for vertex-ai type", cfg.Name)
+	}
+	return nil
 }
 
 // hasInlineCredentials returns true if the params have any non-empty auth credentials

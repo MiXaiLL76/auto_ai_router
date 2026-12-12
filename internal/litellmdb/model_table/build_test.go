@@ -224,7 +224,8 @@ func TestBuildAIRModels_VLLMCredentials(t *testing.T) {
 		assert.Equal(t, config.ProviderTypeVLLM, f.credential(t, name).Type, name)
 	}
 	ray := f.credential(t, "ray-service-prod")
-	assert.Equal(t, "http://ray:8000/v1", ray.BaseURL, "the encrypted api_base is decrypted")
+	// The encrypted api_base is decrypted, and trimmed like config.yaml's (`/v1` is the part every converter adds).
+	assert.Equal(t, "http://ray:8000", ray.BaseURL)
 	assert.Empty(t, ray.APIKey, "vLLM is used without an API key")
 	assert.Equal(t, config.ProviderTypeOpenAI, f.credential(t, "openai-cred").Type)
 
@@ -289,7 +290,7 @@ func TestBuildAIRModels_CredentialBinding(t *testing.T) {
 	assert.Equal(t, "inline-model-real", inline.Model)
 	synthetic := f.credential(t, "db-model-id-inline")
 	assert.Equal(t, config.ProviderTypeVLLM, synthetic.Type)
-	assert.Equal(t, "http://inline:8000/v1", synthetic.BaseURL)
+	assert.Equal(t, "http://inline:8000", synthetic.BaseURL)
 
 	known := map[string]bool{}
 	for _, c := range f.creds {

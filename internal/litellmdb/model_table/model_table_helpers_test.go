@@ -147,8 +147,15 @@ func TestConvertCredentialTableToConfig_ProviderTypes(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			provider := tt.provider
+			// A Vertex row must state what a token manager needs, or the converter refuses it (requireUsableAuth):
+			// this test is about the provider name, so the rest of the route is present for every case.
 			cred := queries.CredentialTable{
 				CredentialName: ptr("test"),
+				CredentialParams: &queries.CredentialLiteLLMParams{
+					VertexProject:     strPtr("proj-1"),
+					VertexLocation:    strPtr("us-central1"),
+					VertexCredentials: strPtr(`{"type":"service_account"}`),
+				},
 				CredentialInfo: &queries.CredentialLiteLLMInfo{
 					CustomLLMProvider: &provider,
 				},
@@ -215,6 +222,10 @@ func TestConvertInlineCredToConfig_ProviderPriority(t *testing.T) {
 			CustomLLMProvider: &topProvider,
 			CredentialLiteLLMParams: queries.CredentialLiteLLMParams{
 				CustomLLMProviderName: &embeddedProvider,
+				// A Vertex credential needs what the token manager needs (requireUsableAuth).
+				VertexProject:     ptrTo("test-project"),
+				VertexLocation:    ptrTo("us-central1"),
+				VertexCredentials: ptrTo(`{"type":"service_account"}`),
 			},
 		}
 
@@ -235,6 +246,8 @@ func TestConvertInlineCredToConfig_ProviderPriority(t *testing.T) {
 			CredentialLiteLLMParams: queries.CredentialLiteLLMParams{
 				CustomLLMProviderName: &embeddedProvider,
 				VertexProject:         &project,
+				VertexLocation:        ptrTo("us-central1"),
+				VertexCredentials:     ptrTo(`{"type":"service_account"}`),
 			},
 		}
 
@@ -389,6 +402,7 @@ func TestConvertCredentialTableToConfigReadsAVertexCredentialsFile(t *testing.T)
 		CredentialName: &name,
 		CredentialParams: &queries.CredentialLiteLLMParams{
 			VertexProject:     strPtr("proj-1"),
+			VertexLocation:    strPtr("us-central1"),
 			VertexCredentials: &inlineJSON,
 		},
 		CredentialInfo: &queries.CredentialLiteLLMInfo{
@@ -408,11 +422,15 @@ func TestConvertCredentialTableToConfigKeepsInlineVertexJSONWithoutAFile(t *test
 	inlineJSON := `{"type":"service_account","project_id":"p"}`
 	name := "v"
 	cfg, err := convertCredentialTableToConfig(queries.CredentialTable{
-		CredentialName:   &name,
-		CredentialParams: &queries.CredentialLiteLLMParams{VertexProject: strPtr("p"), VertexCredentials: &inlineJSON},
-		CredentialInfo:   &queries.CredentialLiteLLMInfo{CustomLLMProvider: &provider},
+		CredentialName: &name,
+		CredentialParams: &queries.CredentialLiteLLMParams{
+			VertexProject: strPtr("p"), VertexLocation: strPtr("global"), VertexCredentials: &inlineJSON,
+		},
+		CredentialInfo: &queries.CredentialLiteLLMInfo{CustomLLMProvider: &provider},
 	})
 	assert.NoError(t, err)
 	assert.Empty(t, cfg.CredentialsFile)
 	assert.Equal(t, inlineJSON, cfg.CredentialsJSON)
 }
+
+func ptrTo[T any](v T) *T { return &v }

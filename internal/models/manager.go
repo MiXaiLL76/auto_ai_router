@@ -3511,21 +3511,6 @@ func (m *Manager) GetModelTPMForCredential(modelID, credentialName string) int {
 	return -1
 }
 
-// providerTypeLiteLLMPrefix maps our provider type to the LiteLLM-compatible model prefix.
-// vertex-ai uses underscore to match LiteLLM's "vertex_ai/model" convention.
-var providerTypeLiteLLMPrefix = map[config.ProviderType]string{
-	config.ProviderTypeOpenAI:    "openai",
-	config.ProviderTypeVertexAI:  "vertex_ai",
-	config.ProviderTypeGemini:    "gemini",
-	config.ProviderTypeAnthropic: "anthropic",
-	config.ProviderTypeCometAPI:  "cometapi",
-	config.ProviderTypeProMan:    "proman",
-	config.ProviderTypeBedrock:   "bedrock",
-	config.ProviderTypeProxy:     "openai",
-	config.ProviderTypeAIR:       "openai",
-	config.ProviderTypeVLLM:      config.VLLMLiteLLMProvider,
-}
-
 // GetAllModelsWithAccessGroups returns all models in "provider/model-id" format,
 // used when the caller requests ?include_model_access_groups=True.
 // Each (provider, model) pair appears at most once in the response.
@@ -3552,7 +3537,7 @@ func (m *Manager) GetAllModelsWithAccessGroupsScoped(visibility scope.Context) M
 		if !cred.VisibleTo(visibility) {
 			continue
 		}
-		prefix, ok := providerTypeLiteLLMPrefix[cred.Type]
+		prefix, ok := config.LiteLLMProviderPrefix[cred.Type]
 		if !ok {
 			prefix = string(cred.Type)
 		}
