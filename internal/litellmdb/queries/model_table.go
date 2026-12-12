@@ -3,6 +3,7 @@ package queries
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 )
 
 const QueryProxyModelTable = `SELECT model_id, model_name, litellm_params, model_info FROM public."LiteLLM_ProxyModelTable"`
@@ -171,9 +172,17 @@ type GenericLiteLLMParams struct {
 	InlineProvider map[string]string `json:"-"`
 }
 
-// UnmarshalJSON decodes litellm_params and, when `api_key` is the object LiteLLM nests inline provider details in,
-// keeps it in InlineProvider instead of failing the string field with a type error. Every other shape is left to the
-// typed fields: a string `api_key` is the credential's key, not a provider block.
+// UnmarshalJSON decodes litellm_params and reads `api_key` by its shape, because LiteLLM uses one field for two
+// things:
+//
+//   - a string is the deployment's key, and belongs in APIKey like any other field;
+//   - an object is the provider block LiteLLM nests for a deployment with no credential row
+//     (`{"api_key": "…", "api_base": "…", "vertex_project": "…"}`), which the typed string field cannot hold. It is
+//     kept in InlineProvider.
+//
+// The typed field cannot decode this itself: `api_key` arrives here as a shadowing field, and encoding/json drops a
+// deeper field of the same name entirely, so the embedded APIKey would stay nil for a string too. Hence the explicit
+// decode. Any other shape (a number, an array) is an error, as it was before this method existed.
 func (p *GenericLiteLLMParams) UnmarshalJSON(data []byte) error {
 	type plain GenericLiteLLMParams // no methods: the default decoding below
 	var raw struct {
@@ -184,18 +193,33 @@ func (p *GenericLiteLLMParams) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*p = GenericLiteLLMParams(raw.plain)
-	if trimmed := bytes.TrimSpace(raw.APIKey); len(trimmed) > 0 && trimmed[0] == '{' {
+
+	trimmed := bytes.TrimSpace(raw.APIKey)
+	switch {
+	case len(trimmed) == 0 || string(trimmed) == "null":
+		return nil
+	case trimmed[0] == '{':
 		inline := make(map[string]any, 8)
-		if err := json.Unmarshal(trimmed, &inline); err == nil {
-			p.InlineProvider = make(map[string]string, len(inline))
-			for key, value := range inline {
-				if s, ok := value.(string); ok {
-					p.InlineProvider[key] = s
-				}
+		if err := json.Unmarshal(trimmed, &inline); err != nil {
+			return fmt.Errorf("litellm_params.api_key: %w", err)
+		}
+		p.InlineProvider = make(map[string]string, len(inline))
+		for key, value := range inline {
+			if s, ok := value.(string); ok {
+				p.InlineProvider[key] = s
 			}
 		}
+		return nil
+	case trimmed[0] == '"':
+		var key string
+		if err := json.Unmarshal(trimmed, &key); err != nil {
+			return fmt.Errorf("litellm_params.api_key: %w", err)
+		}
+		p.CredentialLiteLLMParams.APIKey = &key
+		return nil
+	default:
+		return fmt.Errorf("litellm_params.api_key: want a string or an object, got %s", trimmed)
 	}
-	return nil
 }
 
 // EffectiveCredentialName returns the credential this deployment is bound to,

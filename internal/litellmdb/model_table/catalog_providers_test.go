@@ -123,3 +123,86 @@ func TestCatalog_NestedProviderBlockIsReadNotRefused(t *testing.T) {
 	assert.Equal(t, "https://gateway.example", cfg.BaseURL)
 	assert.Equal(t, "inline-cred", params.EffectiveCredentialName())
 }
+
+// A provider prefix on the real model id is LiteLLM's spelling, and the converters build the URL from the bare id.
+// The provider may be stated on the deployment or only on its credential - the prefix must go either way.
+func TestCatalog_ProviderPrefixIsTrimmedFromTheModelId(t *testing.T) {
+	t.Run("provider on the deployment", func(t *testing.T) {
+		creds, models := buildCatalog(t,
+			[]queries.CredentialTable{
+				catalogCredential(t, "vertex-cred",
+					map[string]any{
+						"vertex_project": "p", "vertex_location": "us-central1",
+						"vertex_credentials": `{"type":"service_account"}`,
+					},
+					map[string]any{"custom_llm_provider": "vertex-ai"}),
+				catalogCredential(t, "bedrock-cred",
+					map[string]any{"api_key": "token", "api_base": "https://bedrock-runtime.eu-west-1.amazonaws.com"},
+					map[string]any{"custom_llm_provider": "bedrock"}),
+			},
+			[]queries.ModelTable{
+				modelRow(t, "id-v", "gemini-3", map[string]any{
+					"model":                   encrypted(t, "vertex_ai/gemini-3"),
+					"custom_llm_provider":     "vertex-ai",
+					"litellm_credential_name": encrypted(t, "vertex-cred"),
+				}, chatInfo(), false),
+				modelRow(t, "id-b", "claude-opus-5", map[string]any{
+					"model":                   encrypted(t, "bedrock/anthropic.claude-opus-5-v1:0"),
+					"custom_llm_provider":     "bedrock",
+					"litellm_credential_name": encrypted(t, "bedrock-cred"),
+				}, chatInfo(), false),
+			})
+
+		require.Len(t, creds, 2)
+		assert.Equal(t, "gemini-3", findModel(t, models, "gemini-3").Model)
+		assert.Equal(t, "anthropic.claude-opus-5-v1:0", findModel(t, models, "claude-opus-5").Model)
+	})
+
+	t.Run("provider only on the credential", func(t *testing.T) {
+		// LiteLLM keeps custom_llm_provider on the credential too, and a catalog row may state it nowhere else.
+		_, models := buildCatalog(t,
+			[]queries.CredentialTable{
+				catalogCredential(t, "vertex-cred",
+					map[string]any{
+						"vertex_project": "p", "vertex_location": "us-central1",
+						"vertex_credentials": `{"type":"service_account"}`,
+					},
+					map[string]any{"custom_llm_provider": "vertex-ai"}),
+			},
+			[]queries.ModelTable{
+				modelRow(t, "id-v", "gemini-3", map[string]any{
+					"model":                   encrypted(t, "vertex_ai/gemini-3"),
+					"litellm_credential_name": encrypted(t, "vertex-cred"),
+				}, chatInfo(), false),
+			})
+
+		assert.Equal(t, "gemini-3", findModel(t, models, "gemini-3").Model,
+			"the credential's own type names the prefix when the deployment states none")
+	})
+}
+
+// A named Vertex credential without what a token manager needs is not a route, exactly as an inline one is not.
+func TestCatalog_NamedVertexCredentialWithoutAuthIsDropped(t *testing.T) {
+	for name, values := range map[string]map[string]any{
+		"no project":     {"vertex_location": "us-central1"},
+		"no location":    {"vertex_project": "p"},
+		"nothing to use": {"vertex_project": "p", "vertex_location": "us-central1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			creds, models := buildCatalog(t,
+				[]queries.CredentialTable{
+					catalogCredential(t, "v", values, map[string]any{"custom_llm_provider": "vertex-ai"}),
+				},
+				[]queries.ModelTable{
+					modelRow(t, "id-v", "gemini-3", map[string]any{
+						"model":                   encrypted(t, "gemini-3"),
+						"custom_llm_provider":     "vertex-ai",
+						"litellm_credential_name": encrypted(t, "v"),
+					}, chatInfo(), false),
+				})
+
+			assert.Empty(t, creds, "a Vertex route with an empty bearer must not be served")
+			assert.Empty(t, models)
+		})
+	}
+}

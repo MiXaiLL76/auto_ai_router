@@ -458,7 +458,13 @@ func buildAIRModels(
 		// A provider name on the deployment is the prefix LiteLLM puts in front of the model: `vertex_ai/gemini-2.0-flash`,
 		// `bedrock/…`. The converter builds the URL from project and location for a Vertex credential, and from the
 		// model id alone for Bedrock, so carrying the prefix would ask the provider for a model called "vertex_ai/…".
-		if realName := config.TrimProviderPrefix(mapProviderType(modelProviderName(model.LlmParams)), rpmCfg.Model); realName != rpmCfg.Model {
+		// The provider may be stated on the deployment or only on its credential (`credential_info`): either one names
+		// the prefix, and the credential's type is already resolved above.
+		providerType := mapProviderType(modelProviderName(model.LlmParams))
+		if providerType == "" {
+			providerType = credTypeByName[credName]
+		}
+		if realName := config.TrimProviderPrefix(providerType, rpmCfg.Model); realName != rpmCfg.Model {
 			rpmCfg.Model = realName
 		}
 		applyAirModelParams(&rpmCfg, model.LlmParams)
@@ -699,7 +705,7 @@ func fillCredentialFromInline(cfg *config.CredentialConfig, inline map[string]st
 		cfg.APIKey = key
 	}
 	if base, ok := get("api_base"); ok {
-		cfg.BaseURL = base
+		cfg.BaseURL = config.ResolveEnvString(base)
 	}
 	// The provider is on the deployment, not inside the block; a block that states `custom_llm_provider` on its own
 	// wins over it, as LiteLLM reads it.
@@ -715,17 +721,24 @@ func fillCredentialFromInline(cfg *config.CredentialConfig, inline map[string]st
 		cfg.Location = location
 	}
 	if credentials, ok := get("api_credentials", "vertex_credentials"); ok {
-		// `file:/app/creds/<project>.json` names the mount infra gives every Vertex project; a plain path or the JSON
-		// itself passes through, as from config.yaml.
-		resolved, err := secretref.ResolveServiceAccount(credentials)
-		if err != nil {
-			return fmt.Errorf("credential %s: %w", cfg.Name, err)
-		}
-		if secretref.IsReference(credentials) {
+		// `file:/app/creds/<project>.json` names the mount infra gives every Vertex project. A plain path is the same
+		// thing stated as config.yaml states it (`credentials_file`, which the token manager opens), and only a JSON
+		// document is the inline form (`credentials_json`). The three are alternatives; a path must not reach the
+		// token manager as JSON, which it would fail to parse.
+		switch {
+		case secretref.IsReference(credentials):
+			resolved, err := secretref.ResolveServiceAccount(credentials)
+			if err != nil {
+				return fmt.Errorf("credential %s: %w", cfg.Name, err)
+			}
 			cfg.CredentialsJSON = resolved
 			cfg.CredentialsFile = ""
-		} else {
-			cfg.CredentialsJSON = config.ResolveEnvString(resolved)
+		case strings.HasPrefix(strings.TrimSpace(credentials), "{"):
+			cfg.CredentialsJSON = config.ResolveEnvString(credentials)
+			cfg.CredentialsFile = ""
+		default:
+			cfg.CredentialsFile = config.ResolveEnvString(credentials)
+			cfg.CredentialsJSON = ""
 		}
 	}
 	return nil
@@ -763,6 +776,12 @@ func convertCredentialTableToConfig(cred queries.CredentialTable) (config.Creden
 	// Anthropic one's with `/v1/messages`'s - sending both unchanged would ask for `/v1/v1/…`. The DB path must
 	// produce the same CredentialConfig as the file does.
 	cfg.BaseURL = strings.TrimSuffix(cfg.BaseURL, "/v1")
+	// The same refusal the inline path makes: the DB path never runs config.Validate (balancer.UpdateDBCredentials),
+	// and a Vertex route without a project, a location or something to authenticate with is not a route - it would
+	// send an empty bearer on every request.
+	if err := requireUsableAuth(&cfg); err != nil {
+		return cfg, err
+	}
 	return cfg, nil
 }
 

@@ -1122,14 +1122,14 @@ func syncDBModelTable(
 	)
 }
 
-// logUnroutableDBCredentials names the rows of this sync that cannot build a request: a base URL is what every
-// converter but a proxy's and a Vertex's starts from, and a row without one is a catalog mistake (the account's
-// base_url was left empty), not something a retry fixes.
+// logUnroutableDBCredentials names the rows of this sync that cannot build a request: every converter but Vertex's
+// starts from a base URL (config.Validate requires one for every type, these included - validation.go), so a row
+// without one is a catalog mistake (the account's base_url was left empty), not something a retry fixes. Vertex is the
+// exception: its URL is built from the project and location, and it has no base_url of its own.
 func logUnroutableDBCredentials(log *slog.Logger, creds []config.CredentialConfig) {
 	var missing []string
 	for _, cred := range creds {
-		switch cred.Type {
-		case config.ProviderTypeProxy, config.ProviderTypeAIR, config.ProviderTypeVLLM, config.ProviderTypeVertexAI:
+		if cred.Type == config.ProviderTypeVertexAI {
 			continue
 		}
 		if cred.BaseURL == "" {
