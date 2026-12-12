@@ -579,6 +579,13 @@ func hasInlineEndpoint(params *queries.GenericLiteLLMParams) bool {
 // mapProviderType converts a LiteLLM custom_llm_provider string to config.ProviderType
 func mapProviderType(provider string) config.ProviderType {
 	p := strings.ToLower(provider)
+	// A value that is already one of the router's own types passes through: `config.yaml` takes `type` as it is
+	// (`CredentialConfig.Type` is the `ProviderType` itself), and a database row carries LiteLLM's
+	// `custom_llm_provider` - `anthropic`, `bedrock`, `vertex-ai` - which are those same words. Guessing from
+	// substrings below then only has to cover LiteLLM's own aliases (`vertex_ai`, `hosted_vllm`).
+	if t := config.ProviderType(p); t.IsValid() {
+		return t
+	}
 	switch {
 	case config.IsVLLMProviderName(p):
 		return config.ProviderTypeVLLM
@@ -594,6 +601,10 @@ func mapProviderType(provider string) config.ProviderType {
 		return config.ProviderTypeCometAPI
 	case strings.Contains(p, "proman") || strings.Contains(p, "pro-man") || strings.Contains(p, "pro_man"):
 		return config.ProviderTypeProMan
+	case strings.Contains(p, "anthropic") || strings.Contains(p, "claude"):
+		return config.ProviderTypeAnthropic
+	case strings.Contains(p, "bedrock"):
+		return config.ProviderTypeBedrock
 	case strings.Contains(p, "xai"):
 		return config.ProviderTypeOpenAI
 	default:

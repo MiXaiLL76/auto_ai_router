@@ -22,6 +22,7 @@ func TestMapProviderType(t *testing.T) {
 		{"auto-ai-router", "auto-ai-router", config.ProviderTypeAIR},
 		{"vertex", "VERTEX", config.ProviderTypeVertexAI},
 		{"vertex_ai", "vertex_ai", config.ProviderTypeVertexAI},
+		{"vertex-ai", "vertex-ai", config.ProviderTypeVertexAI},
 		{"google", "GoogleAI", config.ProviderTypeGemini},
 		{"google_ai_studio", "google_ai_studio", config.ProviderTypeGemini},
 		{"cometapi", "cometapi", config.ProviderTypeCometAPI},
@@ -29,12 +30,35 @@ func TestMapProviderType(t *testing.T) {
 		{"proman", "proman", config.ProviderTypeProMan},
 		{"pro-man", "pro-man", config.ProviderTypeProMan},
 		{"xai", "xAI", config.ProviderTypeOpenAI},
+		// LiteLLM's custom_llm_provider spellings of the types config.yaml accepts as they are.
+		{"anthropic", "anthropic", config.ProviderTypeAnthropic},
+		{"anthropic-upper", "Anthropic", config.ProviderTypeAnthropic},
+		{"claude", "claude", config.ProviderTypeAnthropic},
+		{"bedrock", "bedrock", config.ProviderTypeBedrock},
+		{"bedrock-aws", "aws-bedrock", config.ProviderTypeBedrock},
+		{"hosted_vllm", "hosted_vllm", config.ProviderTypeVLLM},
 		{"unknown", "some-other", ""},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.expected, mapProviderType(tt.input))
+		})
+	}
+}
+
+// TestMapProviderType_EveryCredentialType verifies every type a credential table may carry reaches the snapshot:
+// infra's config.yaml takes `type` verbatim (it is the ProviderType itself), so a type that config would accept must
+// survive the database path too, or the credential is dropped with "unsupported provider".
+func TestMapProviderType_EveryCredentialType(t *testing.T) {
+	for _, name := range []string{
+		"openai", "vertex-ai", "gemini", "anthropic", "cometapi", "proman", "bedrock", "proxy", "air", "vllm",
+		// LiteLLM's own spellings of the same providers
+		"vertex_ai", "hosted_vllm",
+	} {
+		t.Run(name, func(t *testing.T) {
+			mapped := mapProviderType(name)
+			require.True(t, mapped.IsValid(), "credential type %q maps to %q", name, mapped)
 		})
 	}
 }
