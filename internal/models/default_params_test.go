@@ -41,5 +41,5 @@ func TestManager_DefaultParamsPerCredentialAndAlias(t *testing.T) {
 }
 
 func TestManager_VLLMUsesLiteLLMHostedPrefix(t *testing.T) {
-	assert.Equal(t, "hosted_vllm", providerTypeLiteLLMPrefix[config.ProviderTypeVLLM])
+	assert.Equal(t, "hosted_vllm", config.LiteLLMProviderPrefix[config.ProviderTypeVLLM])
 }

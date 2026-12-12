@@ -129,6 +129,8 @@ func TestConvertInlineCredToConfig(t *testing.T) {
 			CredentialLiteLLMParams: queries.CredentialLiteLLMParams{
 				CustomLLMProviderName: &provider,
 				VertexProject:         &project,
+				VertexLocation:        ptrTo("us-central1"),
+				VertexCredentials:     ptrTo(`{"type":"service_account"}`),
 			},
 		})
 

@@ -152,6 +152,34 @@ func TrimVLLMProviderPrefix(model string) string {
 	return model
 }
 
+// LiteLLMProviderPrefix maps a provider type to the prefix LiteLLM puts in front of the model id
+// ("vertex_ai/gemini-2.0-flash", "bedrock/anthropic.claude-…"), which a database row may carry as its real model name.
+var LiteLLMProviderPrefix = map[ProviderType]string{
+	ProviderTypeOpenAI:    "openai",
+	ProviderTypeVertexAI:  "vertex_ai",
+	ProviderTypeGemini:    "gemini",
+	ProviderTypeAnthropic: "anthropic",
+	ProviderTypeCometAPI:  "cometapi",
+	ProviderTypeProMan:    "proman",
+	ProviderTypeBedrock:   "bedrock",
+	ProviderTypeProxy:     "openai",
+	ProviderTypeAIR:       "openai",
+	ProviderTypeVLLM:      VLLMLiteLLMProvider,
+}
+
+// TrimProviderPrefix removes the prefix LiteLLM's own spelling of the provider puts in front of a model id, for the
+// providers whose converters build the request from the bare model: a Vertex converter asks aiplatform for
+// project/location/publisher/model, and a Bedrock one for the model id alone, so "vertex_ai/gemini-3" would name a
+// model the provider does not have. Only a prefix this type owns is removed, so "Qwen/Qwen3-8B" stays as it is.
+func TrimProviderPrefix(providerType ProviderType, model string) string {
+	if prefix, ok := LiteLLMProviderPrefix[providerType]; ok && prefix != "" {
+		if rest, cut := strings.CutPrefix(model, prefix+"/"); cut {
+			return rest
+		}
+	}
+	return model
+}
+
 // ModelRPMConfig represents RPM and TPM limits for a specific model
 type ModelRPMConfig struct {
 	Name       string `yaml:"name"`

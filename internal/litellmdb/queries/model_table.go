@@ -1,6 +1,9 @@
 package queries
 
-import "encoding/json"
+import (
+	"bytes"
+	"encoding/json"
+)
 
 const QueryProxyModelTable = `SELECT model_id, model_name, litellm_params, model_info FROM public."LiteLLM_ProxyModelTable"`
 
@@ -160,6 +163,39 @@ type GenericLiteLLMParams struct {
 	AirReasoningEffortMap   map[string]string `json:"air_reasoning_effort_map,omitempty"`
 
 	ModelInfo map[string]interface{} `json:"model_info,omitempty"`
+
+	// InlineProvider is a deployment's own connection details, as LiteLLM nests them: `api_key` here is not a
+	// string but an object of the same names the credential's values use
+	// (`{"api_key": "…", "api_base": "https://…", "vertex_project": "…"}`), so the typed fields above do not decode
+	// it. UnmarshalJSON collects it; it is set only when litellm_params.api_key is an object.
+	InlineProvider map[string]string `json:"-"`
+}
+
+// UnmarshalJSON decodes litellm_params and, when `api_key` is the object LiteLLM nests inline provider details in,
+// keeps it in InlineProvider instead of failing the string field with a type error. Every other shape is left to the
+// typed fields: a string `api_key` is the credential's key, not a provider block.
+func (p *GenericLiteLLMParams) UnmarshalJSON(data []byte) error {
+	type plain GenericLiteLLMParams // no methods: the default decoding below
+	var raw struct {
+		plain
+		APIKey json.RawMessage `json:"api_key"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*p = GenericLiteLLMParams(raw.plain)
+	if trimmed := bytes.TrimSpace(raw.APIKey); len(trimmed) > 0 && trimmed[0] == '{' {
+		inline := make(map[string]any, 8)
+		if err := json.Unmarshal(trimmed, &inline); err == nil {
+			p.InlineProvider = make(map[string]string, len(inline))
+			for key, value := range inline {
+				if s, ok := value.(string); ok {
+					p.InlineProvider[key] = s
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // EffectiveCredentialName returns the credential this deployment is bound to,

@@ -391,7 +391,8 @@ func buildAIRModels(
 			if !credByName[syntheticName] {
 				syntheticCred, err := convertInlineCredToConfig(syntheticName, model.LlmParams)
 				if err != nil {
-					logger.Warn("Skipping model: its inline key could not be read",
+					// Also a Vertex deployment without what an OAuth token needs (requireUsableAuth): it is not a route.
+					logger.Warn("Skipping model: its inline credentials are not usable",
 						"model", modelName,
 						"error", err,
 					)
@@ -442,6 +443,12 @@ func buildAIRModels(
 			if realName := config.TrimVLLMProviderPrefix(*model.LlmParams.Model); realName != modelName {
 				rpmCfg.Model = realName
 			}
+		}
+		// A provider name on the deployment is the prefix LiteLLM puts in front of the model: `vertex_ai/gemini-2.0-flash`,
+		// `bedrock/…`. The converter builds the URL from project and location for a Vertex credential, and from the
+		// model id alone for Bedrock, so carrying the prefix would ask the provider for a model called "vertex_ai/…".
+		if realName := config.TrimProviderPrefix(mapProviderType(modelProviderName(model.LlmParams)), rpmCfg.Model); realName != rpmCfg.Model {
+			rpmCfg.Model = realName
 		}
 		applyAirModelParams(&rpmCfg, model.LlmParams)
 		// Default request params are a vLLM-deployment feature only.
@@ -572,6 +579,13 @@ func hasInlineEndpoint(params *queries.GenericLiteLLMParams) bool {
 	if hasInlineCredentials(&params.CredentialLiteLLMParams) {
 		return true
 	}
+	// The provider block LiteLLM nests inline (`litellm_params.api_key` as an object) is the deployment's own
+	// connection details too, whatever the provider: a Vertex deployment states project and location there.
+	for _, key := range []string{"api_key", "api_base", "vertex_project", "vertex_location", "vertex_credentials"} {
+		if params.InlineProvider[key] != "" {
+			return true
+		}
+	}
 	return mapProviderType(modelProviderName(params)) == config.ProviderTypeVLLM &&
 		params.APIBase != nil && *params.APIBase != ""
 }
@@ -651,6 +665,61 @@ func fillCredentialFromParams(cfg *config.CredentialConfig, params *queries.Cred
 	return nil
 }
 
+// fillCredentialFromInline fills a credential from the object LiteLLM nests provider details in, under the names
+// LiteLLM reads them (the keys `api_key`, `api_base`, `vertex_project`, `vertex_location`, `api_credentials`).
+func fillCredentialFromInline(cfg *config.CredentialConfig, inline map[string]string) error {
+	get := func(keys ...string) (string, bool) {
+		for _, key := range keys {
+			if value, ok := inline[key]; ok && value != "" {
+				return value, true
+			}
+		}
+		return "", false
+	}
+	if key, ok := get("api_key"); ok {
+		key := config.ResolveEnvString(key)
+		if secretref.IsReference(key) {
+			resolved, err := secretref.Resolve(key)
+			if err != nil {
+				return fmt.Errorf("credential %s: %w", cfg.Name, err)
+			}
+			key = resolved
+		}
+		cfg.APIKey = key
+	}
+	if base, ok := get("api_base"); ok {
+		cfg.BaseURL = base
+	}
+	// The provider is on the deployment, not inside the block; a block that states `custom_llm_provider` on its own
+	// wins over it, as LiteLLM reads it.
+	if provider, ok := get("custom_llm_provider"); ok {
+		if t := mapProviderType(provider); t != "" {
+			cfg.Type = t
+		}
+	}
+	if project, ok := get("vertex_project"); ok {
+		cfg.ProjectID = project
+	}
+	if location, ok := get("vertex_location"); ok {
+		cfg.Location = location
+	}
+	if credentials, ok := get("api_credentials", "vertex_credentials"); ok {
+		// `file:/app/creds/<project>.json` names the mount infra gives every Vertex project; a plain path or the JSON
+		// itself passes through, as from config.yaml.
+		resolved, err := secretref.ResolveServiceAccount(credentials)
+		if err != nil {
+			return fmt.Errorf("credential %s: %w", cfg.Name, err)
+		}
+		if secretref.IsReference(credentials) {
+			cfg.CredentialsJSON = resolved
+			cfg.CredentialsFile = ""
+		} else {
+			cfg.CredentialsJSON = config.ResolveEnvString(resolved)
+		}
+	}
+	return nil
+}
+
 // convertCredentialTableToConfig converts a DB CredentialTable row to config.CredentialConfig
 func convertCredentialTableToConfig(cred queries.CredentialTable) (config.CredentialConfig, error) {
 	cfg := config.CredentialConfig{RPM: -1, TPM: -1}
@@ -678,6 +747,11 @@ func convertCredentialTableToConfig(cred queries.CredentialTable) (config.Creden
 		applyAirCredentialInfo(&cfg, cred.CredentialInfo)
 	}
 
+	// config.yaml trims a trailing `/v1` from every base_url (config.Normalize), and every converter builds the path
+	// from a bare host: an OpenAI deployment's `api_base` ends with `/v1/chat/completions`'s root there, and an
+	// Anthropic one's with `/v1/messages`'s - sending both unchanged would ask for `/v1/v1/…`. The DB path must
+	// produce the same CredentialConfig as the file does.
+	cfg.BaseURL = strings.TrimSuffix(cfg.BaseURL, "/v1")
 	return cfg, nil
 }
 
@@ -844,7 +918,37 @@ func convertInlineCredToConfig(name string, params *queries.GenericLiteLLMParams
 	if err := fillCredentialFromParams(&cfg, &params.CredentialLiteLLMParams); err != nil {
 		return cfg, err
 	}
+	// A deployment's inline provider block: filled after the typed fields, so the shape LiteLLM itself would send is
+	// the one that wins. Its `api_credentials` holds the service account - the key LiteLLM reads it as - where the
+	// credential table's own name for the same thing is `vertex_credentials`.
+	if err := fillCredentialFromInline(&cfg, params.InlineProvider); err != nil {
+		return cfg, err
+	}
+	cfg.BaseURL = strings.TrimSuffix(cfg.BaseURL, "/v1")
+	if err := requireUsableAuth(&cfg); err != nil {
+		return cfg, err
+	}
 	return cfg, nil
+}
+
+// requireUsableAuth refuses a credential config.Validate would refuse: Vertex needs a project and a location, and a
+// token manager needs something to authenticate with - an API key (Express mode) or a service-account JSON. The DB
+// path never runs config.Validate (see balancer.UpdateDBCredentials), and a Vertex route without them is not a route:
+// it would either send an empty bearer or fail on every request with the same error.
+func requireUsableAuth(cfg *config.CredentialConfig) error {
+	if cfg.Type != config.ProviderTypeVertexAI {
+		return nil
+	}
+	if cfg.ProjectID == "" {
+		return fmt.Errorf("credential %s: project_id is required for vertex-ai type", cfg.Name)
+	}
+	if cfg.Location == "" {
+		return fmt.Errorf("credential %s: location is required for vertex-ai type", cfg.Name)
+	}
+	if cfg.APIKey == "" && cfg.CredentialsFile == "" && cfg.CredentialsJSON == "" {
+		return fmt.Errorf("credential %s: api_key or a service account is required for vertex-ai type", cfg.Name)
+	}
+	return nil
 }
 
 // hasInlineCredentials returns true if the params have any non-empty auth credentials

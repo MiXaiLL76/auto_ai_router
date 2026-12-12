@@ -215,6 +215,10 @@ func TestConvertInlineCredToConfig_ProviderPriority(t *testing.T) {
 			CustomLLMProvider: &topProvider,
 			CredentialLiteLLMParams: queries.CredentialLiteLLMParams{
 				CustomLLMProviderName: &embeddedProvider,
+				// A Vertex credential needs what the token manager needs (requireUsableAuth).
+				VertexProject:     ptrTo("test-project"),
+				VertexLocation:    ptrTo("us-central1"),
+				VertexCredentials: ptrTo(`{"type":"service_account"}`),
 			},
 		}
 
@@ -235,6 +239,8 @@ func TestConvertInlineCredToConfig_ProviderPriority(t *testing.T) {
 			CredentialLiteLLMParams: queries.CredentialLiteLLMParams{
 				CustomLLMProviderName: &embeddedProvider,
 				VertexProject:         &project,
+				VertexLocation:        ptrTo("us-central1"),
+				VertexCredentials:     ptrTo(`{"type":"service_account"}`),
 			},
 		}
 
@@ -416,3 +422,5 @@ func TestConvertCredentialTableToConfigKeepsInlineVertexJSONWithoutAFile(t *test
 	assert.Empty(t, cfg.CredentialsFile)
 	assert.Equal(t, inlineJSON, cfg.CredentialsJSON)
 }
+
+func ptrTo[T any](v T) *T { return &v }
