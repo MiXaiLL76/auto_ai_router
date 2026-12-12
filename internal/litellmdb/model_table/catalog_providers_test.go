@@ -239,3 +239,36 @@ func TestCatalog_TrailingV1InBaseURL(t *testing.T) {
 		assert.Equal(t, "https://bedrock-runtime.eu-west-1.amazonaws.com", cred.BaseURL)
 	})
 }
+
+// The prefix trim is for Vertex and Bedrock only. For an OpenAI-wire or Anthropic credential the model id travels in
+// the request body, and infra's config.yaml puts `openai/…` and `anthropic/…` there on purpose - the same route must
+// ask the upstream for the same thing whether it came from the file or the database.
+func TestCatalog_ProviderPrefixKeptForWireProtocolModels(t *testing.T) {
+	_, models := buildCatalog(t,
+		[]queries.CredentialTable{
+			catalogCredential(t, "requesty-d4y-cloud",
+				map[string]any{"api_key": "k", "api_base": "https://gateway.example/v1"},
+				map[string]any{"custom_llm_provider": "openai"}),
+			catalogCredential(t, "qlan-claude",
+				map[string]any{"api_key": "k", "api_base": "https://qlan.example/v1"},
+				map[string]any{"custom_llm_provider": "openai"}),
+			catalogCredential(t, "morerouter-anthropic",
+				map[string]any{"api_key": "k", "api_base": "https://morerouter.example/v1"},
+				map[string]any{"custom_llm_provider": "anthropic"}),
+		},
+		[]queries.ModelTable{
+			modelRow(t, "id-codex", "cloud-ru-requesty-gpt-5.3-codex",
+				catalogParams(t, "openai", "openai/gpt-5.3-codex", "requesty-d4y-cloud"), chatInfo(), false),
+			modelRow(t, "id-opus", "claude-opus-5.5",
+				catalogParams(t, "openai", "anthropic/claude-opus-5-5", "qlan-claude"), chatInfo(), false),
+			modelRow(t, "id-sonnet", "claude-sonnet-5",
+				catalogParams(t, "anthropic", "anthropic/claude-sonnet-5", "morerouter-anthropic"), chatInfo(), false),
+		})
+
+	assert.Equal(t, "openai/gpt-5.3-codex", findModel(t, models, "cloud-ru-requesty-gpt-5.3-codex").Model,
+		"config.yaml sends this exact id to requesty; the database route must too")
+	assert.Equal(t, "anthropic/claude-opus-5-5", findModel(t, models, "claude-opus-5.5").Model,
+		"an OpenAI-wire gateway that is asked for an anthropic/ id")
+	assert.Equal(t, "anthropic/claude-sonnet-5", findModel(t, models, "claude-sonnet-5").Model,
+		"an Anthropic credential's model id travels in the body, prefix and all")
+}

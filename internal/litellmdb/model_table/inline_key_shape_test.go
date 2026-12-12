@@ -83,7 +83,9 @@ func TestInlineKey_AStringKeyedDeploymentReachesTheSnapshot(t *testing.T) {
 
 	require.Len(t, models, 1)
 	assert.Equal(t, creds[0].Name, models[0].Credential, "the model must be bound, not orphaned")
-	assert.Equal(t, "inline-model-real", models[0].Model)
+	// The provider is openai, so the id goes into the request body as stated - the same rule as a route from
+	// config.yaml, which keeps `openai/…` on the model (`TestCatalog_ProviderPrefixKeptForWireProtocolModels`).
+	assert.Equal(t, "openai/inline-model-real", models[0].Model)
 }
 
 // A plain path in the provider block is config.yaml's `credentials_file`, not inline JSON: the token manager opens a

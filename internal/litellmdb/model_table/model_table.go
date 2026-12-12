@@ -455,17 +455,25 @@ func buildAIRModels(
 				rpmCfg.Model = realName
 			}
 		}
-		// A provider name on the deployment is the prefix LiteLLM puts in front of the model: `vertex_ai/gemini-2.0-flash`,
-		// `bedrock/…`. The converter builds the URL from project and location for a Vertex credential, and from the
-		// model id alone for Bedrock, so carrying the prefix would ask the provider for a model called "vertex_ai/…".
-		// The provider may be stated on the deployment or only on its credential (`credential_info`): either one names
-		// the prefix, and the credential's type is already resolved above.
+		// Vertex and Bedrock address a model by its bare id: the converter builds the URL as
+		// `{base}/model/<id>/invoke` and `.../publishers/<publisher>/models/<id>:...`, so a LiteLLM-style prefix
+		// (`vertex_ai/gemini-3`, `bedrock/<id>`) would end up inside the path and name a model the provider does not
+		// have. The provider may be stated on the deployment or only on its credential (`credential_info`): either
+		// one names the prefix, and the credential's type is already resolved above.
+		//
+		// Deliberately not applied to every type. For an OpenAI-wire or Anthropic credential the model id travels in
+		// the request body, and infra's own config.yaml uses `openai/…` and `anthropic/…` in it on purpose - they are
+		// part of what the gateway upstream is asked for (`ru01/models.ts`: `openai/gpt-5.3-codex` on requesty,
+		// `anthropic/claude-opus-5-5` on qlan). Trimming those would send a different model than the same route does
+		// from the file. vLLM keeps its own trim above, which is the one LiteLLM's `hosted_vllm/` spelling needs.
 		providerType := mapProviderType(modelProviderName(model.LlmParams))
 		if providerType == "" {
 			providerType = credTypeByName[credName]
 		}
-		if realName := config.TrimProviderPrefix(providerType, rpmCfg.Model); realName != rpmCfg.Model {
-			rpmCfg.Model = realName
+		if providerType == config.ProviderTypeVertexAI || providerType == config.ProviderTypeBedrock {
+			if realName := config.TrimProviderPrefix(providerType, rpmCfg.Model); realName != rpmCfg.Model {
+				rpmCfg.Model = realName
+			}
 		}
 		applyAirModelParams(&rpmCfg, model.LlmParams)
 		// Default request params are a vLLM-deployment feature only.
