@@ -273,11 +273,14 @@ func TestCatalog_ProviderPrefixKeptForWireProtocolModels(t *testing.T) {
 		"an Anthropic credential's model id travels in the body, prefix and all")
 }
 
-// A service_tier is an OpenAI Chat/Responses parameter, and config.Validate refuses a route that states one on any
-// other credential at startup (config/service_tier.go). The DB path never ran that check: production served such a row
-// and every request failed 500 "invalid configured service_tier" - gr_aws_luciano_global (bedrock) on claude-haiku-4.5
-// after the catalog's rows started reaching the snapshot.
-func TestCatalog_ServiceTierOnlyOnAnOpenAICredential(t *testing.T) {
+// A service_tier is an OpenAI Chat/Responses parameter, and the proxy refuses a request that carries one on any other
+// route (orchestrator.go: 500 "invalid configured service_tier"). config.Validate rejects such a row at startup; the
+// DB path does not run it, so production served one and every request to gr_aws_luciano_global (bedrock,
+// claude-haiku-4.5) failed 500 after #481.
+//
+// The tier is dropped, not the model: a tier says which upstream capacity class to ask for, and a route serves
+// without it - losing the route over an optional field would take a working provider out of rotation.
+func TestCatalog_ServiceTierIsDroppedWhereItCannotBeSent(t *testing.T) {
 	build := func(t *testing.T, provider string, values map[string]any, model string, tier string) []config.ModelRPMConfig {
 		t.Helper()
 		params := catalogParams(t, provider, model, "c")
@@ -288,18 +291,33 @@ func TestCatalog_ServiceTierOnlyOnAnOpenAICredential(t *testing.T) {
 		return models
 	}
 
-	bedrock := build(t, "bedrock",
-		map[string]any{"api_key": "k", "api_base": "https://bedrock-runtime.eu-west-1.amazonaws.com"},
-		"anthropic.claude-haiku-4-5", "priority")
-	assert.Empty(t, bedrock, "a Bedrock route cannot carry service_tier; serving it fails every request")
+	for name, tc := range map[string]struct {
+		provider string
+		values   map[string]any
+		model    string
+	}{
+		"bedrock": {
+			provider: "bedrock",
+			values:   map[string]any{"api_key": "k", "api_base": "https://bedrock-runtime.eu-west-1.amazonaws.com"},
+			model:    "anthropic.claude-haiku-4-5",
+		},
+		"anthropic": {
+			provider: "anthropic",
+			values:   map[string]any{"api_key": "k", "api_base": "https://llm.morerouter.com/v1"},
+			model:    "claude-haiku-4-5",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			models := build(t, tc.provider, tc.values, tc.model, "priority")
+			require.Len(t, models, 1, "the route must keep serving")
+			assert.Empty(t, models[0].ServiceTier, "the tier cannot be sent there, so it is dropped")
+		})
+	}
 
-	anthropic := build(t, "anthropic",
-		map[string]any{"api_key": "k", "api_base": "https://llm.morerouter.com/v1"},
-		"claude-haiku-4-5", "priority")
-	assert.Empty(t, anthropic, "the same for an Anthropic route")
-
-	openai := build(t, "openai",
-		map[string]any{"api_key": "k", "api_base": "https://gw.example/v1"}, "gpt-5-mini", "priority")
-	require.Len(t, openai, 1, "an OpenAI-wire route keeps its tier")
-	assert.Equal(t, "priority", openai[0].ServiceTier)
+	t.Run("openai keeps it", func(t *testing.T) {
+		models := build(t, "openai",
+			map[string]any{"api_key": "k", "api_base": "https://gw.example/v1"}, "gpt-5-mini", "priority")
+		require.Len(t, models, 1)
+		assert.Equal(t, "priority", models[0].ServiceTier)
+	})
 }

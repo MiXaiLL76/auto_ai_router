@@ -482,26 +482,33 @@ func buildAIRModels(
 			}
 		}
 		applyAirModelParams(&rpmCfg, model.LlmParams)
-		// service_tier is an OpenAI Chat/Responses parameter. config.Validate refuses a model that states one on
-		// another credential's route at startup (config/service_tier.go); the DB path never runs it, so such a row
-		// used to be served and every request failed 500 "invalid configured service_tier" - a catalog mistake
-		// discovered one request at a time. It is refused here instead, once per sync, and the rest of the row's
-		// siblings keep serving.
+		// service_tier is an OpenAI Chat/Responses parameter, and the proxy refuses a request that carries one on any
+		// other route (`orchestrator.go`: 500 "invalid configured service_tier"). config.yaml never ships such a row
+		// because config.Validate rejects it at startup (config/service_tier.go); the DB path does not run that check,
+		// so a catalog row that states one on, say, a Bedrock credential failed every request - gr_aws_luciano_global
+		// on claude-haiku-4.5 after #481.
+		//
+		// The tier is dropped here, once per sync, and the model serves without it: a tier is an optimisation (which
+		// upstream capacity class to ask for), not a property of the route, and losing it costs latency, not the
+		// route. Dropping the model instead - what config.Validate does, where a human can fix the file before it
+		// ships - would take a working provider out of rotation over a field nobody needs to serve it.
 		if rpmCfg.ServiceTier != "" {
 			owner := credentialsByName[credName]
-			if owner.EffectiveProviderType() != config.ProviderTypeOpenAI || owner.SystemOne {
-				logger.Warn("Skipping model: service_tier needs an OpenAI-compatible Chat or Responses credential",
-					"model", modelName, "credential", credName, "type", owner.Type, "service_tier", rpmCfg.ServiceTier)
-				continue
-			}
 			realModel := rpmCfg.Model
 			if realModel == "" {
 				realModel = modelName
 			}
-			if err := converterutil.ValidateServiceTier(rpmCfg.ServiceTier, realModel); err != nil {
-				logger.Warn("Skipping model: its service_tier does not apply to this model",
-					"model", modelName, "credential", credName, "service_tier", rpmCfg.ServiceTier, "error", err)
-				continue
+			switch {
+			case owner.EffectiveProviderType() != config.ProviderTypeOpenAI || owner.SystemOne:
+				logger.Warn("Dropping service_tier: it needs an OpenAI-compatible Chat or Responses credential",
+					"model", modelName, "credential", credName, "type", owner.Type, "service_tier", rpmCfg.ServiceTier)
+				rpmCfg.ServiceTier = ""
+			default:
+				if err := converterutil.ValidateServiceTier(rpmCfg.ServiceTier, realModel); err != nil {
+					logger.Warn("Dropping service_tier: it does not apply to this model",
+						"model", modelName, "credential", credName, "service_tier", rpmCfg.ServiceTier, "error", err)
+					rpmCfg.ServiceTier = ""
+				}
 			}
 		}
 		// Default request params are a vLLM-deployment feature only.
