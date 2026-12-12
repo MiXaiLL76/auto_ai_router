@@ -771,10 +771,16 @@ func convertCredentialTableToConfig(cred queries.CredentialTable) (config.Creden
 		applyAirCredentialInfo(&cfg, cred.CredentialInfo)
 	}
 
-	// config.yaml trims a trailing `/v1` from every base_url (config.Normalize), and every converter builds the path
-	// from a bare host: an OpenAI deployment's `api_base` ends with `/v1/chat/completions`'s root there, and an
-	// Anthropic one's with `/v1/messages`'s - sending both unchanged would ask for `/v1/v1/…`. The DB path must
-	// produce the same CredentialConfig as the file does.
+	// config.yaml trims a trailing `/v1` from every base_url (config.Normalize), and a row must produce the same
+	// CredentialConfig as the file does. Which converter needs it differs, so the trim is applied for all of them:
+	//
+	// - OpenAI/proxy/: `BuildURL` returns "" and the proxy concatenates `base_url + <client path>`; the client's
+	//   path already starts with `/v1`, so a `/v1` base gives `/v1/v1/chat/completions` without this.
+	// - Bedrock: the URL is `base + /model/<id>/invoke`, and that endpoint has no version segment, so a `/v1` base
+	//   would ask for `/v1/model/…` - a 404.
+	// - Anthropic: `converterutil.BuildVersionedURL` already collapses a doubled `/v1`, so there the trim changes
+	//   nothing either way. It is here for the parity with config.yaml, not to fix the URL.
+	// - Vertex: the URL is built from project and location, so base_url is not read at all.
 	cfg.BaseURL = strings.TrimSuffix(cfg.BaseURL, "/v1")
 	// The same refusal the inline path makes: the DB path never runs config.Validate (balancer.UpdateDBCredentials),
 	// and a Vertex route without a project, a location or something to authenticate with is not a route - it would

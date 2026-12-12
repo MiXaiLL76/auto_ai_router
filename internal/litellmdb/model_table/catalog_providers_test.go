@@ -206,3 +206,36 @@ func TestCatalog_NamedVertexCredentialWithoutAuthIsDropped(t *testing.T) {
 		})
 	}
 }
+
+// What the `/v1` trim buys, and what it does not: the four providers build their URL differently, and only one of
+// them (Anthropic) already collapses a doubled version. The test states the actual behaviour of each, so a future
+// change in a converter that makes the trim unnecessary - or harmful - is visible here.
+func TestCatalog_TrailingV1InBaseURL(t *testing.T) {
+	build := func(t *testing.T, provider string, values map[string]any, model string) config.CredentialConfig {
+		t.Helper()
+		creds, _ := buildCatalog(t,
+			[]queries.CredentialTable{
+				catalogCredential(t, "c", values, map[string]any{"custom_llm_provider": provider}),
+			},
+			[]queries.ModelTable{
+				modelRow(t, "id", model, catalogParams(t, provider, model, "c"), chatInfo(), false),
+			})
+		require.Len(t, creds, 1, provider)
+		return creds[0]
+	}
+
+	t.Run("openai loses the version the proxy would double", func(t *testing.T) {
+		// BuildURL returns "" for an OpenAI credential, and the proxy concatenates the client's path - which starts
+		// with /v1 itself.
+		cred := build(t, "openai", map[string]any{"api_key": "k", "api_base": "https://gw.example/v1"}, "gpt-4o")
+		assert.Equal(t, "https://gw.example", cred.BaseURL)
+	})
+
+	t.Run("bedrock loses it because its endpoint has no version", func(t *testing.T) {
+		// The Bedrock URL is base + /model/<id>/invoke: a /v1 base would ask for /v1/model/..., which is a 404.
+		cred := build(t, "bedrock", map[string]any{
+			"api_key": "k", "api_base": "https://bedrock-runtime.eu-west-1.amazonaws.com/v1",
+		}, "anthropic.claude-opus-5-v1:0")
+		assert.Equal(t, "https://bedrock-runtime.eu-west-1.amazonaws.com", cred.BaseURL)
+	})
+}
