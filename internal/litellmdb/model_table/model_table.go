@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/connection"
 	cryptoutils "github.com/mixaill76/auto_ai_router/internal/litellmdb/crypto_utils"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
@@ -366,6 +367,11 @@ func buildAIRModels(
 		airCredentials = append(airCredentials, cfg)
 	}
 
+	credentialsByName := make(map[string]config.CredentialConfig, len(airCredentials))
+	for _, cfg := range airCredentials {
+		credentialsByName[cfg.Name] = cfg
+	}
+
 	// Process models → RPM configs, inline credentials, prices
 	var airModels []config.ModelRPMConfig
 	airPrices := make(map[string]*manager.ModelPrice)
@@ -476,6 +482,28 @@ func buildAIRModels(
 			}
 		}
 		applyAirModelParams(&rpmCfg, model.LlmParams)
+		// service_tier is an OpenAI Chat/Responses parameter. config.Validate refuses a model that states one on
+		// another credential's route at startup (config/service_tier.go); the DB path never runs it, so such a row
+		// used to be served and every request failed 500 "invalid configured service_tier" - a catalog mistake
+		// discovered one request at a time. It is refused here instead, once per sync, and the rest of the row's
+		// siblings keep serving.
+		if rpmCfg.ServiceTier != "" {
+			owner := credentialsByName[credName]
+			if owner.EffectiveProviderType() != config.ProviderTypeOpenAI || owner.SystemOne {
+				logger.Warn("Skipping model: service_tier needs an OpenAI-compatible Chat or Responses credential",
+					"model", modelName, "credential", credName, "type", owner.Type, "service_tier", rpmCfg.ServiceTier)
+				continue
+			}
+			realModel := rpmCfg.Model
+			if realModel == "" {
+				realModel = modelName
+			}
+			if err := converterutil.ValidateServiceTier(rpmCfg.ServiceTier, realModel); err != nil {
+				logger.Warn("Skipping model: its service_tier does not apply to this model",
+					"model", modelName, "credential", credName, "service_tier", rpmCfg.ServiceTier, "error", err)
+				continue
+			}
+		}
 		// Default request params are a vLLM-deployment feature only.
 		if credTypeByName[credName] == config.ProviderTypeVLLM {
 			rpmCfg.DefaultParams = model.LlmParams.DefaultRequestParams()

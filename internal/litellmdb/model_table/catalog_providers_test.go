@@ -272,3 +272,34 @@ func TestCatalog_ProviderPrefixKeptForWireProtocolModels(t *testing.T) {
 	assert.Equal(t, "anthropic/claude-sonnet-5", findModel(t, models, "claude-sonnet-5").Model,
 		"an Anthropic credential's model id travels in the body, prefix and all")
 }
+
+// A service_tier is an OpenAI Chat/Responses parameter, and config.Validate refuses a route that states one on any
+// other credential at startup (config/service_tier.go). The DB path never ran that check: production served such a row
+// and every request failed 500 "invalid configured service_tier" - gr_aws_luciano_global (bedrock) on claude-haiku-4.5
+// after the catalog's rows started reaching the snapshot.
+func TestCatalog_ServiceTierOnlyOnAnOpenAICredential(t *testing.T) {
+	build := func(t *testing.T, provider string, values map[string]any, model string, tier string) []config.ModelRPMConfig {
+		t.Helper()
+		params := catalogParams(t, provider, model, "c")
+		params["air_service_tier"] = tier
+		_, models := buildCatalog(t,
+			[]queries.CredentialTable{catalogCredential(t, "c", values, map[string]any{"custom_llm_provider": provider})},
+			[]queries.ModelTable{modelRow(t, "id", model, params, chatInfo(), false)})
+		return models
+	}
+
+	bedrock := build(t, "bedrock",
+		map[string]any{"api_key": "k", "api_base": "https://bedrock-runtime.eu-west-1.amazonaws.com"},
+		"anthropic.claude-haiku-4-5", "priority")
+	assert.Empty(t, bedrock, "a Bedrock route cannot carry service_tier; serving it fails every request")
+
+	anthropic := build(t, "anthropic",
+		map[string]any{"api_key": "k", "api_base": "https://llm.morerouter.com/v1"},
+		"claude-haiku-4-5", "priority")
+	assert.Empty(t, anthropic, "the same for an Anthropic route")
+
+	openai := build(t, "openai",
+		map[string]any{"api_key": "k", "api_base": "https://gw.example/v1"}, "gpt-5-mini", "priority")
+	require.Len(t, openai, 1, "an OpenAI-wire route keeps its tier")
+	assert.Equal(t, "priority", openai[0].ServiceTier)
+}
