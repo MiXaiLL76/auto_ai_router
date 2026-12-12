@@ -72,7 +72,7 @@ func TestTryFallbackProxy_NoFallback(t *testing.T) {
 		nil,                        // commitCred
 		http.StatusTooManyRequests, // originalStatus
 		RetryReasonRateLimit,       // originalReason
-		bodyBytes,                  // request body to retry
+		testBody(bodyBytes),        // request body to retry
 		time.Now().UTC(),           // start time
 		nil,                        // logCtx
 	)
@@ -161,7 +161,7 @@ func TestTryFallbackProxy_SameCredential(t *testing.T) {
 		nil,                        // commitCred
 		http.StatusTooManyRequests, // originalStatus
 		RetryReasonRateLimit,       // originalReason
-		bodyBytes,                  // request body to retry
+		testBody(bodyBytes),        // request body to retry
 		time.Now().UTC(),           // start time
 		nil,                        // logCtx
 	)

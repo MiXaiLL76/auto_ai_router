@@ -9,6 +9,8 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 var spendAggregationOldestUnixNano atomic.Int64
@@ -131,6 +133,36 @@ var (
 			Name: "auto_ai_router_requests_shed_total",
 			Help: "API requests answered 503 at server.max_in_flight_requests, before their body was read",
 		},
+	)
+
+	RequestsBodyShedTotal = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "auto_ai_router_requests_body_shed_total",
+			Help: "API requests answered 503 at server.max_in_flight_body_mb",
+		},
+	)
+
+	InFlightBodyBytes = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "auto_ai_router_in_flight_body_bytes",
+			Help: "Request body bytes held by API requests in flight, counted always; refused only above server.max_in_flight_body_mb",
+		},
+	)
+
+	RequestBodyFlattenTotal = promauto.NewCounterFunc(
+		prometheus.CounterOpts{
+			Name: "auto_ai_router_request_body_flatten_total",
+			Help: "Edited request bodies copied into one slice",
+		},
+		func() float64 { return float64(reqbody.Flattens()) },
+	)
+
+	RequestBodyCanonicalizedTotal = promauto.NewCounterFunc(
+		prometheus.CounterOpts{
+			Name: "auto_ai_router_request_body_canonicalized_total",
+			Help: "Request bodies with duplicate names, escaped identifiers or invalid UTF-8 rewritten into the canonical form",
+		},
+		func() float64 { return float64(reqbody.Canonicalized()) },
 	)
 
 	AbortedRequestsTotal = promauto.NewCounterVec(

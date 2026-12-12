@@ -16,6 +16,7 @@ import (
 	"github.com/tiktoken-go/tokenizer"
 
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // Fixed OpenAI Chat Completions framing tokens around messages and the assistant reply.
@@ -382,17 +383,27 @@ func (c *promptSampleCodec) ErrorMode() tokenizer.ErrorMode { return tokenizer.E
 func (c *promptSampleCodec) SetErrorMode(tokenizer.ErrorMode) {}
 
 func (c *promptSampleCodec) tokens(enc tokenizer.Codec) int {
+	return c.windows().count(enc)
+}
+
+// promptWindows are the texts promptSampleCodec.tokens tokenizes: every text whole, or the sampled pieces.
+type promptWindows struct {
+	whole      bool
+	pieces     []string
+	bytes      int
+	sizeTokens int
+}
+
+func (c *promptSampleCodec) windows() promptWindows {
+	w := promptWindows{bytes: c.bytes, sizeTokens: c.sizeTokens}
 	if c.bytes <= promptSampleWindows*promptSampleWindowBytes {
-		total := 0
-		for _, text := range c.texts {
-			total += countTextTokens(enc, text)
-		}
-		return total
+		w.whole = true
+		w.pieces = c.texts
+		return w
 	}
 	// A window may span several texts; each is tokenized on its own, and a text no
 	// longer than a window is taken whole to keep its token boundaries.
 	stride := c.bytes / promptSampleWindows
-	sampleBytes, sampleTokens := 0, 0
 	index, start := 0, 0
 	for window := range promptSampleWindows {
 		offset := window*stride + stride/2
@@ -409,16 +420,52 @@ func (c *promptSampleCodec) tokens(enc tokenizer.Codec) int {
 				to = nextRuneBoundary(text, min(end-textStart, len(text)))
 			}
 			if to > from {
-				sampleBytes += to - from
-				sampleTokens += countTextTokensDirect(enc, text[from:to])
+				w.pieces = append(w.pieces, text[from:to])
 			}
 			textStart += len(text)
 		}
 	}
-	if sampleBytes == 0 || sampleTokens == 0 {
-		return c.sizeTokens
+	return w
+}
+
+// count is promptSampleCodec.tokens of the texts w was taken from.
+func (w promptWindows) count(enc tokenizer.Codec) int {
+	if w.whole {
+		total := 0
+		for _, text := range w.pieces {
+			total += countTextTokens(enc, text)
+		}
+		return total
 	}
-	return max(1, int(math.Ceil(float64(c.bytes)*float64(sampleTokens)/float64(sampleBytes))))
+	sampleBytes, sampleTokens := 0, 0
+	for _, piece := range w.pieces {
+		sampleBytes += len(piece)
+		sampleTokens += countTextTokensDirect(enc, piece)
+	}
+	if sampleBytes == 0 || sampleTokens == 0 {
+		return w.sizeTokens
+	}
+	return max(1, int(math.Ceil(float64(w.bytes)*float64(sampleTokens)/float64(sampleBytes))))
+}
+
+// clone returns w with its pieces copied into one string.
+func (w promptWindows) clone() promptWindows {
+	size := 0
+	for _, piece := range w.pieces {
+		size += len(piece)
+	}
+	var all strings.Builder
+	all.Grow(size)
+	for _, piece := range w.pieces {
+		all.WriteString(piece)
+	}
+	joined := all.String()
+	pieces := make([]string, len(w.pieces))
+	for i, piece := range w.pieces {
+		pieces[i], joined = joined[:len(piece)], joined[len(piece):]
+	}
+	w.pieces = pieces
+	return w
 }
 
 func estimateLongWordTokensByBytes(bytes int) int {
@@ -547,21 +594,22 @@ func (p *Proxy) newCompletionTokenAccumulator(model string, logCtx *RequestLogCo
 }
 
 // setPromptTokensEstimate arms logCtx's lazy local-tokenizer fallback estimate for the
-// given request body/model. The estimator itself (full body JSON decode + tiktoken BPE)
-// only runs if a consumer later calls logCtx.promptTokensEstimate() — i.e. only when the
-// provider genuinely didn't report usage. body must not be mutated by the caller after
-// this point (verified true at every current call site: the retry loops that could
-// reassign body/proxyBody have already broken out by the time streaming starts).
+// given request body view/model. The tokenizer only runs if a consumer later calls
+// logCtx.promptTokensEstimate() — i.e. only when the provider genuinely didn't report
+// usage; commitRequestBody and releaseBody freeze the estimate before the body is freed.
 // No-op (leaves the estimator unarmed, so promptTokensEstimate() returns 0) when
 // tiktoken_enabled=false.
-func (p *Proxy) setPromptTokensEstimate(logCtx *RequestLogContext, body []byte, model string) {
+func (p *Proxy) setPromptTokensEstimate(logCtx *RequestLogContext, body *reqbody.Body, model string) {
 	if logCtx == nil || !p.tiktokenEnabled {
 		return
 	}
 	// Re-armed for another attempt's body: the memoized value is stale.
 	logCtx.promptTokensEstimateReady = false
+	estimate := newPromptEstimate(body, model)
+	estimate.reuseWalk(logCtx.promptEstimate)
+	logCtx.promptEstimate = estimate
 	logCtx.promptTokensEstimateFn = func() int {
-		tokens := estimatePromptTokensForModel(body, model)
+		tokens := estimate.Tokens(model)
 		tokens = addNativeWSHistoryTokens(logCtx.Context(), tokens)
 		return tokens
 	}

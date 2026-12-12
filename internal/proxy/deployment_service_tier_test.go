@@ -166,7 +166,7 @@ func TestPrepareDeploymentServiceTierCompatibility(t *testing.T) {
 			prx := builder.Build()
 			body := []byte(`{"model":"alias","messages":[{"role":"user","content":"test"}],"max_tokens":32}`)
 			r := httptest.NewRequest(http.MethodPost, tt.path, nil)
-			_, err := prx.prepareRequestForCredential(r, body, body, "alias", "alias", tt.path, false, &cred, false, false, false, false, false)
+			_, err := prx.prepareRequestForCredential(r, testBody(body), testBody(body), "alias", "alias", tt.path, false, &cred, false, false, false, false, false)
 			require.ErrorIs(t, err, errServiceTierConfiguration)
 			assert.False(t, isClientRequestFault(err), "an operator setting must not be blamed on client input")
 			r = httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader(string(body)))
@@ -237,10 +237,10 @@ func TestDeploymentServiceTierVLLMDefaults(t *testing.T) {
 			prx := builder.Build()
 			body := []byte(`{"model":"alias","messages":[{"role":"user","content":"test"}]}`)
 			r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
-			prepared, err := prx.prepareRequestForCredential(r, body, body, "alias", "alias", r.URL.Path, false, &cred, false, false, false, false, false)
+			prepared, err := prx.prepareRequestForCredential(r, testBody(body), testBody(body), "alias", "alias", r.URL.Path, false, &cred, false, false, false, false, false)
 			require.NoError(t, err)
 			var outgoing map[string]any
-			require.NoError(t, json.Unmarshal(prepared.body, &outgoing))
+			require.NoError(t, json.Unmarshal(prepared.body.Bytes(), &outgoing))
 			want := configured
 			if want == "" {
 				want = "default"

@@ -6,6 +6,7 @@ import (
 
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 func (p *Proxy) effectiveOrganizationPolicy(info *dbmodels.TokenInfo) (*routermodels.OrganizationPolicy, string, bool) {
@@ -76,16 +77,16 @@ func (p *Proxy) selectOrganizationPolicy(w http.ResponseWriter, logCtx *RequestL
 func (p *Proxy) admitOrganizationModel(
 	w http.ResponseWriter,
 	r *http.Request,
-	body []byte,
+	body *reqbody.Body,
 	publicModelID string,
 	logCtx *RequestLogContext,
-) ([]byte, string, string, bool) {
+) (string, string, bool) {
 	policy, ok := p.selectOrganizationPolicy(w, logCtx)
 	if !ok {
-		return nil, "", "", false
+		return "", "", false
 	}
 	if !policy.HasCustomPricing() {
-		return body, "", "", true
+		return "", "", true
 	}
 
 	resolution, err := p.modelManager.ResolveOrganizationModelScoped(policy, publicModelID, logCtx.Scope)
@@ -95,7 +96,7 @@ func (p *Proxy) admitOrganizationModel(
 		logCtx.ErrorMsg = fmt.Sprintf("Model %s not found", publicModelID)
 		logCtx.Logged = true
 		WriteErrorNotFound(w, logCtx.ErrorMsg)
-		return nil, "", "", false
+		return "", "", false
 	}
 
 	candidates := modelNameCandidates(resolution.PublicModelID, resolution.CanonicalModelID, resolution.ModelID)
@@ -104,7 +105,7 @@ func (p *Proxy) admitOrganizationModel(
 		logCtx.HTTPStatus = http.StatusForbidden
 		logCtx.ErrorMsg = "Model not allowed"
 		WriteErrorForbidden(w, "Model not allowed")
-		return nil, "", "", false
+		return "", "", false
 	}
 	if resolution.ModelPrice == nil {
 		logCtx.Status = "failure"
@@ -112,14 +113,14 @@ func (p *Proxy) admitOrganizationModel(
 		logCtx.ErrorMsg = "model pricing unavailable"
 		logCtx.Logged = true
 		WriteErrorServiceUnavailable(w, "Model pricing unavailable")
-		return nil, "", "", false
+		return "", "", false
 	}
 
 	// The public → canonical → model → real chain always lands on RealModelID
 	// (each replacement overwrites the model field unconditionally), so rewrite
 	// the body once instead of parsing and re-serializing it up to three times.
 	if resolution.RealModelID != publicModelID {
-		body = replaceModelInBodyPreserveContentType(body, r.Header.Get("Content-Type"), publicModelID, resolution.RealModelID)
+		replaceModelInBodyPreserveContentTypeBody(body, r.Header.Get("Content-Type"), publicModelID, resolution.RealModelID)
 	}
 
 	logCtx.PublicModelID = resolution.PublicModelID
@@ -137,7 +138,7 @@ func (p *Proxy) admitOrganizationModel(
 	logCtx.billingPriceModelID = resolution.PriceModelID
 	logCtx.billingPrice = logCtx.ModelPrice
 
-	return body, resolution.ModelID, resolution.RealModelID, true
+	return resolution.ModelID, resolution.RealModelID, true
 }
 
 func (p *Proxy) IsOrganizationModelAllowedForToken(
@@ -174,14 +175,12 @@ func (p *Proxy) resolveRetryBillingPrice(
 	return id, price
 }
 
-func replaceModelInBodyPreserveContentType(body []byte, contentType, oldModel, newModel string) []byte {
+// replaceModelInBodyPreserveContentTypeBody sets the model of b to newModel unless either model is empty or they are equal.
+func replaceModelInBodyPreserveContentTypeBody(b *reqbody.Body, contentType, oldModel, newModel string) {
 	if oldModel == "" || newModel == "" || oldModel == newModel {
-		return body
+		return
 	}
-	if replaced, err := replaceRequestModel(body, contentType, newModel); err == nil {
-		return replaced
-	}
-	return body
+	_ = replaceRequestModelBody(b, contentType, newModel)
 }
 
 func modelNameCandidates(publicModelID, canonicalModelID, modelID string) []string {

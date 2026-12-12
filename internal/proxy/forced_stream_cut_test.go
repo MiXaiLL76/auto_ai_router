@@ -135,15 +135,15 @@ func TestApplyForceStream_BlockerCoversResponsesBranches(t *testing.T) {
 	req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{}`))
 	body := []byte(`{"model":"m","input":"hi","use_beam_search":true}`)
 
-	native := prx.applyForceStream(credentialPreparedRequest{body: body, proxyBody: body, path: "/v1/responses", nativeResponses: true},
+	native := prx.applyForceStream(credentialPreparedRequest{body: testBody(body), proxyBody: testBody(body), path: "/v1/responses", nativeResponses: true},
 		false, &config.CredentialConfig{Name: "anthropic", Type: config.ProviderTypeAnthropic, BaseURL: "http://upstream"}, req, false)
 	assert.False(t, native.forcedNativeNonStream)
-	assert.Equal(t, string(body), string(native.body))
+	assert.Equal(t, string(body), string(native.body.Bytes()))
 
-	passthrough := prx.applyForceStream(credentialPreparedRequest{body: body, proxyBody: body, path: "/v1/responses", passthroughResponses: true},
+	passthrough := prx.applyForceStream(credentialPreparedRequest{body: testBody(body), proxyBody: testBody(body), path: "/v1/responses", passthroughResponses: true},
 		false, &config.CredentialConfig{Name: "openai", Type: config.ProviderTypeOpenAI, BaseURL: "http://upstream"}, req, false)
 	assert.False(t, passthrough.forcedPassthroughNonStream)
-	assert.Equal(t, string(body), string(passthrough.body))
+	assert.Equal(t, string(body), string(passthrough.body.Bytes()))
 }
 
 // A native Responses stream (Anthropic / Vertex / Bedrock) that ended cleanly
@@ -179,8 +179,8 @@ func TestHandleSimulatedNativeNonStream_CutStreamRetriesOnNextCredential(t *test
 	nativeBody := []byte(`{"model":"claude-haiku-4.5","input":"hi"}`)
 	prepared := &orchestratedRequest{
 		streaming: false, nativeResponses: true, forcedNativeNonStream: true,
-		body: nativeBody, responsesMetadata: &responses.ResponsesMetadata{},
-		baseBody: nativeBody, baseProxyBody: nativeBody, baseRealModelID: "claude-haiku-4.5", basePath: "/v1/responses",
+		body: testBody(nativeBody), responsesMetadata: &responses.ResponsesMetadata{},
+		baseBody: testBody(nativeBody), baseProxyBody: testBody(nativeBody), baseRealModelID: "claude-haiku-4.5", basePath: "/v1/responses",
 		isResponsesAPI: true,
 	}
 	provResponses := &errorPropagatingProviderResponses{final: &responses.Response{

@@ -13,6 +13,8 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/converter"
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
+	"github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 type reservedEntity struct {
@@ -259,6 +261,11 @@ func (p *Proxy) estimateRequestCost(logCtx *RequestLogContext, publicModelID, mo
 	} else {
 		completionTokens = p.estimateCompletionTokens(body)
 	}
+	return p.costForTokens(logCtx, modelPrice, promptTokens, completionTokens)
+}
+
+// costForTokens is the reserved cost of promptTokens and completionTokens at modelPrice, margin applied.
+func (p *Proxy) costForTokens(logCtx *RequestLogContext, modelPrice *models.ModelPrice, promptTokens, completionTokens int) (float64, bool) {
 	usage := &converter.TokenUsage{
 		PromptTokens:     promptTokens,
 		CompletionTokens: completionTokens,
@@ -342,7 +349,7 @@ func (p *Proxy) enforceBudgetAndRateLimits(
 	logCtx *RequestLogContext,
 	modelID string,
 	realModelID string,
-	body []byte,
+	body *reqbody.Body,
 ) bool {
 	if !p.checkModelPriceAvailable(w, r, logCtx, modelID, realModelID) {
 		return false
@@ -357,7 +364,7 @@ func (p *Proxy) enforceBudgetAndRateLimits(
 	}
 
 	levels := budgetLevels(logCtx.TokenInfo)
-	estimatedCost, costKnown := p.estimateRequestCost(logCtx, logCtx.PublicModelID, modelID, realModelID, body)
+	estimatedCost, costKnown := p.estimateRequestCostBody(logCtx, logCtx.PublicModelID, modelID, realModelID, body)
 	if budgetEnabled && !costKnown {
 		p.logger.DebugContext(r.Context(), "Budget reservation skipped: model price unavailable", "model", modelID)
 	}

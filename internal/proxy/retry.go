@@ -11,6 +11,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter"
 	"github.com/mixaill76/auto_ai_router/internal/httputil"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/mixaill76/auto_ai_router/internal/scope"
 	"github.com/mixaill76/auto_ai_router/internal/upstreamerror"
 )
@@ -295,7 +296,7 @@ func (p *Proxy) TryFallbackProxy(
 	commitCred *config.CredentialConfig,
 	originalStatus int,
 	originalReason RetryReason,
-	body []byte,
+	body *reqbody.Body,
 	start time.Time,
 	logCtx *RequestLogContext,
 ) (bool, string) {

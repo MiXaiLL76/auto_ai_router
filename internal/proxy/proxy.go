@@ -43,6 +43,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/moonshottools"
 	"github.com/mixaill76/auto_ai_router/internal/proxy/modelutils"
 	"github.com/mixaill76/auto_ai_router/internal/ratelimit"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/mixaill76/auto_ai_router/internal/requestid"
 	compatlitellm "github.com/mixaill76/auto_ai_router/internal/responsecompat/litellm"
 	"github.com/mixaill76/auto_ai_router/internal/responsestore"
@@ -138,7 +139,7 @@ func (p *Proxy) applyCredentialCompatibilityRouting(
 		return true
 	}
 
-	reason, provider := unsupportedCredentialRequest(cred, prepared.body, modelID)
+	reason, provider := unsupportedCredentialRequestBody(cred, prepared.body, modelID)
 	if reason == "" {
 		return true
 	}
@@ -243,7 +244,7 @@ func (p *Proxy) nextPrimaryAfterUnsupportedCredential(
 			return nil, credentialPreparedRequest{}, false, nil
 		}
 		triedCreds[candidate.Name] = true
-		if candidateReason, _ := unsupportedCredentialRequest(candidate, prepared.baseBody, modelID); candidateReason != "" {
+		if candidateReason, _ := unsupportedCredentialRequestBody(candidate, prepared.baseBody, modelID); candidateReason != "" {
 			continue
 		}
 
@@ -354,7 +355,7 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 		}
 		triedCreds[candidate.Name] = true
 		exclude[candidate.Name] = true
-		if reason, _ := unsupportedCredentialRequest(candidate, prepared.baseBody, modelID); reason != "" {
+		if reason, _ := unsupportedCredentialRequestBody(candidate, prepared.baseBody, modelID); reason != "" {
 			continue
 		}
 		preparedRetry, prepErr := p.prepareRequestForCredential(
@@ -659,6 +660,11 @@ type RequestLogContext struct {
 	promptTokensEstimateVal   int
 	promptTokensEstimateReady bool
 
+	// reqBody is the client body of this request; commitRequestBody and releaseBody free it.
+	reqBody *reqbody.Body
+	// promptEstimate is the prompt-token estimate of the body sent, frozen before the body is freed.
+	promptEstimate *promptEstimate
+
 	// responseCostUSD/responseCostKnown carry the request's final billed cost out
 	// of the spend-log path so the response path can surface it as X-Total-Cost —
 	// but only for organizations that opted in via response_cost_mode (see
@@ -705,6 +711,7 @@ type Config struct {
 	Balancer                     *balancer.RoundRobin
 	Logger                       *slog.Logger
 	MaxBodySizeMB                int
+	MaxInFlightBodyMB            int // Request body MB held by requests in flight above which a new body is answered 503 (default: 0, counted only)
 	ResponseBodyMultiplier       int // Multiplier for response body size limit (default: DefaultResponseBodyMultiplier)
 	RequestTimeout               time.Duration
 	MaxIdleConns                 int
@@ -861,6 +868,7 @@ type Proxy struct {
 	globalAttemptReserve         time.Duration
 	logger                       *slog.Logger
 	maxBodySizeMB                int
+	bodyLimiter                  *reqbody.Limiter
 	maxResponseBodySize          int64 // Pre-computed max response body size in bytes
 	requestTimeout               time.Duration
 	metrics                      *monitoring.Metrics
@@ -1019,6 +1027,7 @@ func New(cfg *Config) *Proxy {
 		balancer:                         cfg.Balancer,
 		logger:                           cfg.Logger,
 		maxBodySizeMB:                    cfg.MaxBodySizeMB,
+		bodyLimiter:                      reqbody.NewLimiter(int64(cfg.MaxInFlightBodyMB)<<20, func(n int64) { monitoring.InFlightBodyBytes.Set(float64(n)) }),
 		maxResponseBodySize:              maxResponseBodySize,
 		requestTimeout:                   cfg.RequestTimeout,
 		metrics:                          cfg.Metrics,
@@ -1675,7 +1684,7 @@ func (p *Proxy) executeProxyRequest(
 	r *http.Request,
 	cred *config.CredentialConfig,
 	modelID string,
-	body []byte,
+	body *reqbody.Body,
 	start time.Time,
 	logCtx *RequestLogContext,
 ) (*ProxyResponse, error) {
@@ -1704,12 +1713,16 @@ func (p *Proxy) executeProxyRequest(
 			cancelUpstream()
 		}
 	}()
+	body = cloneBody(body)
 	var anthropicBetas []string
 	if r.URL.Path == "/v1/messages" {
-		body, anthropicBetas = anthropicconv.ExtractBetaHeader(body)
+		anthropicBetas = anthropicconv.ExtractBetaHeaderBody(body)
 	}
-	body = forceWebSearchResultsForPath(r.URL.Path, body)
-	proxyReq, err := http.NewRequestWithContext(httputil.WithProxyURL(upstreamCtx, cred.ProxyURL), r.Method, targetURL, bytes.NewReader(body)) //nolint:gosec // G704: targetURL's host is proxyBaseURL from a configured credential, not attacker-controlled — only the path/query comes from the incoming request
+	forceWebSearchResultsBody(r.URL.Path, body)
+	proxyReq, err := http.NewRequestWithContext(httputil.WithProxyURL(upstreamCtx, cred.ProxyURL), r.Method, targetURL, nil) //nolint:gosec // G704: targetURL's host is proxyBaseURL from a configured credential, not attacker-controlled — only the path/query comes from the incoming request
+	if err == nil {
+		err = body.AttachTo(proxyReq)
+	}
 	if err != nil {
 		p.logger.ErrorContext(r.Context(), "Failed to create proxy request", "error", upstreamErrorForLog(err, targetURL), "url", security.RedactURLForLog(targetURL))
 		return nil, err
@@ -1872,7 +1885,7 @@ func (p *Proxy) forwardToProxy(
 	r *http.Request,
 	modelID string,
 	cred *config.CredentialConfig,
-	body []byte,
+	body *reqbody.Body,
 	start time.Time,
 	logCtx *RequestLogContext,
 ) (*ProxyResponse, error) {
@@ -2019,7 +2032,7 @@ type credentialSendOutcome struct {
 	conv             *converter.ProviderConverter
 	provResponses    responses.ProviderResponses
 	targetURL        string
-	requestBody      []byte
+	requestBody      *reqbody.Body
 	proxyReq         *http.Request
 	loopGateForced   *loopGateForcedStream
 	fanOutInputFault bool
@@ -2058,22 +2071,23 @@ func (p *Proxy) sendToCredential(
 	cred *config.CredentialConfig,
 	prepared *orchestratedRequest,
 	modelID, realModelID string,
-	body []byte,
+	body *reqbody.Body,
 	streaming, isEmbeddings, isImageEdit bool,
 	attempt int,
 	start time.Time,
 	attemptedCreds map[string]bool,
 	embedFanOutReplies *embedContentFanOutReplies,
 ) (outcome credentialSendOutcome, done bool, isClientGone bool, shouldRetry bool, retryReason RetryReason, transportErr error) {
+	body = cloneBody(body)
 	// A retry or model switch may replay Gemini's signed tool IDs through an
 	// unrelated provider. Keep the suffix only for Gemini and downstream AIR.
-	body = stripThoughtSignaturesForCredential(body, cred.Type)
-	body = p.applyAnthropicDefaultMaxTokens(cred, prepared, realModelID, body)
+	stripThoughtSignaturesBody(body, cred.Type)
+	p.applyAnthropicDefaultMaxTokensBody(cred, prepared, realModelID, body)
 
 	// Create converter and build request body / target URL.
 	// nativeResponses path uses ProviderResponses (Vertex AI, Anthropic) directly.
 	// All other paths use the Chat Completions ProviderConverter.
-	var requestBody []byte
+	var requestBody *reqbody.Body
 	var conv *converter.ProviderConverter
 	var provResponses responses.ProviderResponses
 	var targetURL string
@@ -2104,8 +2118,11 @@ func (p *Proxy) sendToCredential(
 			WriteErrorInternal(w, "Failed to convert request")
 			return credentialSendOutcome{}, true, false, false, "", nil
 		}
-		var convErr error
-		requestBody, _, convErr = provResponses.RequestFrom(body)
+		in := body.Bytes()
+		out, _, convErr := provResponses.RequestFrom(in)
+		if convErr == nil {
+			requestBody = deriveBody(body.Clone(), in, out)
+		}
 		if convErr != nil {
 			var validationErr *converterutil.RequestValidationError
 			if errors.As(convErr, &validationErr) {
@@ -2170,7 +2187,7 @@ func (p *Proxy) sendToCredential(
 			IsVLLM:              cred.Type == config.ProviderTypeVLLM,
 		})
 		var convErr error
-		requestBody, convErr = conv.RequestFrom(body)
+		requestBody, convErr = conv.RequestFromBody(body.Clone())
 		if convErr != nil {
 			var validationErr *converterutil.RequestValidationError
 			if errors.As(convErr, &validationErr) {
@@ -2228,8 +2245,7 @@ func (p *Proxy) sendToCredential(
 	// credentials on /v1/messages (see ExtractBetaHeader call there).
 	switch cred.EffectiveProviderType() {
 	case config.ProviderTypeAnthropic, config.ProviderTypeProMan, config.ProviderTypeCometAPI:
-		var generatedBetas []string
-		requestBody, generatedBetas = anthropicconv.ExtractBetaHeader(requestBody)
+		generatedBetas := anthropicconv.ExtractBetaHeaderBody(requestBody)
 		anthropicBetas = append(anthropicBetas, generatedBetas...)
 	}
 	// Mirrors orchestrator.go's InjectCacheControl call, which runs on the
@@ -2259,8 +2275,7 @@ func (p *Proxy) sendToCredential(
 		case prepared.cacheControlOutcome != "":
 			logCtx.CacheControlOutcome = prepared.cacheControlOutcome
 		case p.stickyAutoCacheCtrl && prepared.stickyCacheEligible && !prepared.autoCacheControlDisabled:
-			var outcome anthropicconv.CacheControlOutcome
-			requestBody, outcome = anthropicconv.InjectCacheControlOutcome(requestBody)
+			outcome := cacheControlOutcomeBody(requestBody)
 			logCtx.CacheControlOutcome = string(outcome)
 		default:
 			// Not eligible for auto-injection: the returned (possibly
@@ -2270,9 +2285,8 @@ func (p *Proxy) sendToCredential(
 			// true regardless of eligibility. CacheControlRouterInjected
 			// would be a lie (we deliberately didn't send that body); report
 			// CacheControlNone for it and for CacheControlNone itself.
-			_, outcome := anthropicconv.InjectCacheControlOutcome(requestBody)
-			if outcome == anthropicconv.CacheControlClientSupplied {
-				logCtx.CacheControlOutcome = string(outcome)
+			if anthropicconv.ClientSuppliedCacheControlBody(requestBody) {
+				logCtx.CacheControlOutcome = string(anthropicconv.CacheControlClientSupplied)
 			} else {
 				logCtx.CacheControlOutcome = string(anthropicconv.CacheControlNone)
 			}
@@ -2291,8 +2305,7 @@ func (p *Proxy) sendToCredential(
 	}
 	logCtx.loopGateFormat, logCtx.loopGateSettings = p.loopGateAttemptFormat(r.Context(), cred, modelID,
 		loopGateUpstreamFormat(cred, r.URL.Path, prepared.passthroughResponses, prepared.passthroughMessages))
-	var loopGateForced *loopGateForcedStream
-	requestBody, loopGateForced = p.loopGateUpstreamBody(r.Context(), logCtx, cred, modelID, streaming, requestBody)
+	loopGateForced := p.loopGateUpstreamView(r.Context(), logCtx, cred, modelID, streaming, requestBody)
 	switch cred.EffectiveProviderType() {
 	case config.ProviderTypeAnthropic, config.ProviderTypeCometAPI, config.ProviderTypeProMan, config.ProviderTypeBedrock:
 		// Counted here, after loopGateUpstreamBody, not right after the
@@ -2303,7 +2316,7 @@ func (p *Proxy) sendToCredential(
 		// actually gets sent. Same retry-survival rule as CacheControlOutcome:
 		// a later non-Anthropic-wire attempt simply isn't in this switch, so
 		// it can't reset what an earlier attempt already counted.
-		logCtx.CacheMarkersOut = anthropicconv.CountCacheMarkers(requestBody)
+		logCtx.CacheMarkersOut = anthropicconv.CountCacheMarkersBody(requestBody)
 	}
 
 	// For Vertex AI, obtain OAuth2 token
@@ -2339,14 +2352,13 @@ func (p *Proxy) sendToCredential(
 	// Record only the tier, from the final outgoing body, on this attempt's span.
 	// Do not retain prompts or replace the ingress-only RequestBodyRaw snapshot.
 	if p.modelManager != nil && p.modelManager.GetServiceTier(modelID, cred.Name) != "" {
-		var outgoing struct {
-			ServiceTier string `json:"service_tier"`
-		}
-		if json.Unmarshal(requestBody, &outgoing) == nil {
-			upstreamCtx = httputil.WithServiceTier(upstreamCtx, outgoing.ServiceTier)
-		}
+		tier, _ := requestBody.String("service_tier")
+		upstreamCtx = httputil.WithServiceTier(upstreamCtx, tier)
 	}
-	proxyReq, reqErr := http.NewRequestWithContext(httputil.WithProxyURL(upstreamCtx, cred.ProxyURL), r.Method, targetURL, bytes.NewReader(requestBody)) //nolint:gosec // G704: targetURL's host comes from the matched credential's base URL, not the incoming request
+	proxyReq, reqErr := http.NewRequestWithContext(httputil.WithProxyURL(upstreamCtx, cred.ProxyURL), r.Method, targetURL, nil) //nolint:gosec // G704: targetURL's host comes from the matched credential's base URL, not the incoming request
+	if reqErr == nil {
+		reqErr = requestBody.AttachTo(proxyReq)
+	}
 	if reqErr != nil {
 		// Fatal: request creation error
 		p.logger.ErrorContext(r.Context(), "Failed to create proxy request", "error", upstreamErrorForLog(reqErr, targetURL), "url", security.RedactURLForLog(targetURL))
@@ -2406,17 +2418,17 @@ func (p *Proxy) sendToCredential(
 	httputil.ApplyCredentialRequestHeaders(proxyReq.Header, cred)
 	logCtx.loopGateRespawn = nil
 	if streaming && logCtx.loopGateFormat == loopgate.FormatChat && logCtx.loopGateSettings.Mode == config.LoopGateEnforce {
-		logCtx.loopGateRespawn = p.loopGateRespawner(r, proxyReq, requestBody, cred, modelID)
+		logCtx.loopGateRespawn = p.loopGateRespawner(r, proxyReq, heldBytes(requestBody), cred, modelID)
 	}
 	if loopGateForced != nil {
-		loopGateForced.respawn = p.loopGateRespawner(r, proxyReq, requestBody, cred, modelID)
+		loopGateForced.respawn = p.loopGateRespawner(r, proxyReq, heldBytes(requestBody), cred, modelID)
 		p.setPromptTokensEstimate(logCtx, body, realModelID)
 	}
 
 	if p.logger.Enabled(context.Background(), slog.LevelDebug) {
 		p.logger.DebugContext(r.Context(), "Proxy request details",
 			"target_url", security.RedactURLForLog(targetURL), "credential", cred.Name,
-			"request_body", logger.SanitizeRequestBodyForLog(requestBody, 500))
+			"request_body", logger.SanitizeRequestBodyForLog(requestBody.Bytes(), 500))
 	}
 
 	var configuredHeaders map[string]bool
@@ -2490,7 +2502,7 @@ func (p *Proxy) sendToCredential(
 			template:   proxyReq,
 			model:      realModelID,
 			bodies:     fanOut,
-			request:    body,
+			request:    body.Bytes(),
 			credential: cred.Name,
 			limitModel: modelID,
 		}, embedFanOutReplies)
@@ -2678,6 +2690,7 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		Status:         "unknown",
 		IsProxyRequest: false,
 	}
+	defer logCtx.releaseBody()
 	// Arms w, if it is the LiteLLM response-compatibility writer, to re-add
 	// the router's own cost after that writer's transform has already run --
 	// see wireCostInjectionForCompatWriter. Safe to call unconditionally and
@@ -2728,7 +2741,7 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 	r = prepared.request
 	logCtx.Request = r
 	body := prepared.body
-	var proxyBody []byte
+	var proxyBody *reqbody.Body
 	modelID := prepared.modelID
 	realModelID := prepared.realModelID
 	streaming := prepared.streaming
@@ -2787,13 +2800,13 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 	isImageEdit := strings.Contains(r.URL.Path, "/images/edits")
 	logCtx.IsImageGeneration = isImageGeneration || isImageEdit
 	if logCtx.IsImageGeneration {
-		logCtx.ImageCount, logCtx.imageBillingRequest = imageRequestFromBody(body, r.Header.Get("Content-Type"), isImageEdit)
+		logCtx.ImageCount, logCtx.imageBillingRequest = imageRequestFromBody(body.Bytes(), r.Header.Get("Content-Type"), isImageEdit)
 	}
-	if webSearchRequested, webSearchContextSize := extractWebSearchRequestUsage(body, r.Header.Get("Content-Type")); webSearchRequested {
+	if webSearchRequested, webSearchContextSize := webSearchUsageBody(body, r.Header.Get("Content-Type")); webSearchRequested {
 		logCtx.WebSearchRequested = true
 		logCtx.WebSearchContextSize = webSearchContextSize
 	}
-	logCtx.HideWebSearchResults = webSearchResultsHiddenFromClient(r.URL.Path, body)
+	logCtx.HideWebSearchResults = webSearchResultsHiddenFromClientBody(r.URL.Path, body)
 
 	if !p.applyCredentialCompatibilityRouting(w, r, prepared, logCtx, start) {
 		return
@@ -2943,6 +2956,10 @@ dispatch:
 			}
 
 			if proxyResp.IsStreaming {
+				if proxyResp.StatusCode < http.StatusBadRequest {
+					p.armProxyStreamEstimate(logCtx, prepared, proxyResp.StatusCode, body, proxyBody, modelID, realModelID)
+				}
+				p.commitRequestBody(logCtx)
 				break // can't retry streaming
 			}
 
@@ -3149,7 +3166,6 @@ dispatch:
 				if logCtx.IsProxyRequest && logCtx.ActualCredentialName != "" {
 					w.Header().Set("X-Credential-Name", logCtx.ActualCredentialName)
 				}
-				p.setPromptTokensEstimate(logCtx, body, realModelID)
 				fakeResp := &http.Response{
 					StatusCode: proxyResp.StatusCode,
 					Header:     proxyResp.Headers,
@@ -3174,7 +3190,6 @@ dispatch:
 				if proxyResp.StatusCode >= 200 && proxyResp.StatusCode < 300 {
 					p.markAudioUsageExcludesCachedForClient(w, logCtx)
 				}
-				p.setPromptTokensEstimate(logCtx, body, realModelID)
 				fakeResp := &http.Response{
 					StatusCode: proxyResp.StatusCode,
 					Header:     proxyResp.Headers,
@@ -3199,7 +3214,6 @@ dispatch:
 				if proxyResp.StatusCode >= 200 && proxyResp.StatusCode < 300 {
 					p.markAudioUsageContractForClient(w, logCtx, tokenUsageOptions.AudioInputIncludesCachedAudio)
 				}
-				p.setPromptTokensEstimate(logCtx, body, realModelID)
 				fakeResp := &http.Response{
 					StatusCode: proxyResp.StatusCode,
 					Header:     proxyResp.Headers,
@@ -3217,7 +3231,6 @@ dispatch:
 				if tokenizerModelID == "" {
 					tokenizerModelID = modelID
 				}
-				p.setPromptTokensEstimate(logCtx, proxyBody, tokenizerModelID)
 				streamUsage, err := p.writeProxyStreamingResponseWithTokens(
 					w, proxyResp, r, cred, modelID, tokenizerModelID, logCtx, tokenUsageOptions,
 				)
@@ -3313,7 +3326,7 @@ dispatch:
 			}
 			p.setCredentialResponseHeader(w, logCtx, logCtx.ActualCredentialName)
 			p.writeProxyResponse(w, proxyResp, r, cred, modelID, logCtx, usage, tokenUsageOptions)
-			tokens, usage = p.systemOneUsage(r.Context(), logCtx, cred.Name, proxyResp.StatusCode, proxyBody, realModelID, tokens, usage)
+			tokens, usage = p.systemOneUsage(r.Context(), logCtx, cred.Name, proxyResp.StatusCode, p.systemOneRequestBytes(logCtx, proxyBody), realModelID, tokens, usage)
 			nonStreamingTokenUsage = usage
 			if tokens > 0 {
 				p.rateLimiter.ConsumeTokens(cred.Name, tokens)
@@ -3819,6 +3832,15 @@ dispatch:
 			p.recordProviderResponse(r.Context(), attemptNumber, cred, modelID, realModelID, resp.StatusCode, resp.Header, nil)
 			// Cannot retry streaming responses
 			logCtx.TargetURL = targetURL
+			if !p.simulatesNonStream(prepared, streaming, resp.StatusCode) {
+				if resp.StatusCode < http.StatusBadRequest {
+					p.setPromptTokensEstimate(logCtx, body, realModelID)
+				}
+				if p.routerToolLoopPossible(modelID, cred) {
+					body.Hold()
+				}
+				p.commitRequestBody(logCtx)
+			}
 			break
 		}
 
@@ -4164,8 +4186,7 @@ dispatch:
 		// but applyForceStream sent "stream": true upstream. Consume the SSE,
 		// measure TTFT from the first content delta and reassemble the response
 		// into the non-stream JSON the client expects.
-		chatResponse := p.forceStreamForTTFT && !streaming && !prepared.nativeResponses && !prepared.passthroughResponses
-		if (chatResponse || prepared.forcedNativeNonStream || prepared.forcedPassthroughNonStream) && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		if p.simulatesNonStream(prepared, streaming, resp.StatusCode) {
 			// The simulated handler owns the initial response and any retries.
 			p.handleSimulatedNonStream(w, r, resp, prepared, cred, provResponses, modelID, realModelID, logCtx, saveResponseFn, targetURL, body,
 				streaming, isEmbeddings, isImageEdit, start, triedCreds, attemptedCreds, attemptNumber)
@@ -4255,7 +4276,7 @@ func (p *Proxy) writeDirectStreamingResponse(
 	provResponses responses.ProviderResponses,
 	logCtx *RequestLogContext,
 	modelID, realModelID, targetURL string,
-	body []byte,
+	body *reqbody.Body,
 	start time.Time,
 	attemptedCreds map[string]bool,
 	saveResponseFn func(*responses.Response),
@@ -4283,12 +4304,6 @@ func (p *Proxy) writeDirectStreamingResponse(
 		return
 	}
 	setSuccessfulSSEHeaders(w.Header(), resp.StatusCode)
-
-	// Arms the lazy fallback estimate; the actual json-decode + tiktoken pass only
-	// runs later, inside finalizeStreamingLog, and only if the provider never sent
-	// usage — logging it eagerly here would defeat that (DebugContext's args are
-	// evaluated unconditionally regardless of whether debug level is enabled).
-	p.setPromptTokensEstimate(logCtx, body, realModelID)
 
 	p.logger.DebugContext(r.Context(), "Streaming handler selection",
 		"is_responses_api", prepared.isResponsesAPI,
@@ -4362,14 +4377,14 @@ func (p *Proxy) writeDirectStreamingResponse(
 			// As on the Chat path, only a request that offers one of the
 			// router's tools needs the buffered loop; without them the
 			// stream is relayed as it is.
-			if (p.deepSeekToolsEnabled && deepSeekToolsEnabledFor(modelID, cred) && deepseektools.ExposesTool(body)) ||
-				(p.moonshotToolsEnabled && moonshotToolsEnabledFor(modelID, cred) && moonshottools.ExposesTool(body)) {
+			if (p.deepSeekToolsEnabled && deepSeekToolsEnabledFor(modelID, cred) && deepseektools.ExposesTool(bodyBytes(body))) ||
+				(p.moonshotToolsEnabled && moonshotToolsEnabledFor(modelID, cred) && moonshottools.ExposesTool(bodyBytes(body))) {
 				var buffered []byte
 				var loopUsage *converter.TokenUsage
 				var loopErr error
 				if moonshotToolsEnabledFor(modelID, cred) {
 					moonshotRun, moonshotErr := p.runMoonshotStreamToolLoopBuffered(r, w, logCtx, prepared, cred,
-						modelID, realModelID, body, resp, start, attemptedCreds)
+						modelID, realModelID, bodyBytes(body), resp, start, attemptedCreds)
 					loopErr = moonshotErr
 					if moonshotRun != nil {
 						responsesLoopRan = true
@@ -4378,7 +4393,7 @@ func (p *Proxy) writeDirectStreamingResponse(
 					}
 				} else {
 					deepSeekRun, deepSeekErr := p.runDeepSeekStreamToolLoopBuffered(r, w, logCtx, prepared, cred,
-						modelID, realModelID, body, resp, start, attemptedCreds)
+						modelID, realModelID, bodyBytes(body), resp, start, attemptedCreds)
 					loopErr = deepSeekErr
 					if deepSeekRun != nil {
 						responsesLoopRan = true
@@ -4477,8 +4492,8 @@ func (p *Proxy) writeDirectStreamingResponse(
 		// client cannot be shown a tool call for a tool it never declared.
 		// The stream is buffered, the tool run, and the model asked again.
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 &&
-			((p.deepSeekToolsEnabled && deepSeekToolsEnabledFor(modelID, cred) && deepseektools.ExposesTool(body)) ||
-				(p.moonshotToolsEnabled && moonshotToolsEnabledFor(modelID, cred) && moonshottools.ExposesTool(body))) {
+			((p.deepSeekToolsEnabled && deepSeekToolsEnabledFor(modelID, cred) && deepseektools.ExposesTool(bodyBytes(body))) ||
+				(p.moonshotToolsEnabled && moonshotToolsEnabledFor(modelID, cred) && moonshottools.ExposesTool(bodyBytes(body)))) {
 			// The two adapters never overlap: each engages only for its
 			// own provider's credential, so exactly one of them runs.
 			//
@@ -4491,7 +4506,7 @@ func (p *Proxy) writeDirectStreamingResponse(
 			streamLoopRan := false
 			if moonshotToolsEnabledFor(modelID, cred) {
 				moonshotRun, moonshotErr := p.runMoonshotStreamToolLoop(r, w, logCtx, prepared, cred,
-					modelID, realModelID, body, resp, start, attemptedCreds)
+					modelID, realModelID, bodyBytes(body), resp, start, attemptedCreds)
 				streamErr = moonshotErr
 				if moonshotRun != nil {
 					streamLoopRan = true
@@ -4505,7 +4520,7 @@ func (p *Proxy) writeDirectStreamingResponse(
 				}
 			} else {
 				deepSeekRun, deepSeekErr := p.runDeepSeekStreamToolLoop(r, w, logCtx, prepared, cred,
-					modelID, realModelID, body, resp, start, attemptedCreds)
+					modelID, realModelID, bodyBytes(body), resp, start, attemptedCreds)
 				streamErr = deepSeekErr
 				if deepSeekRun != nil {
 					streamLoopRan = true
@@ -4657,7 +4672,7 @@ func (p *Proxy) prepareDirectBufferedResponse(
 	provResponses responses.ProviderResponses,
 	logCtx *RequestLogContext,
 	modelID, realModelID, targetURL string,
-	body []byte,
+	body *reqbody.Body,
 	start time.Time,
 	attemptedCreds map[string]bool,
 	saveResponseFn func(*responses.Response),
@@ -4710,14 +4725,14 @@ func (p *Proxy) prepareDirectBufferedResponse(
 		var toolErr error
 		if p.moonshotToolsEnabled && moonshotToolsEnabledFor(modelID, cred) {
 			moonshotRun, moonshotErr := p.runMoonshotToolLoop(r, w, logCtx, prepared, cred, modelID, realModelID,
-				body, []byte(decodedBody), start, attemptedCreds)
+				bodyBytes(body), []byte(decodedBody), start, attemptedCreds)
 			toolErr = moonshotErr
 			if moonshotRun != nil {
 				toolRun = moonshotRun
 			}
-		} else {
+		} else if deepSeekToolsEnabledFor(modelID, cred) {
 			deepSeekRun, deepSeekErr := p.runDeepSeekToolLoop(r, w, logCtx, prepared, cred, modelID, realModelID,
-				body, []byte(decodedBody), start, attemptedCreds)
+				bodyBytes(body), []byte(decodedBody), start, attemptedCreds)
 			toolErr = deepSeekErr
 			if deepSeekRun != nil {
 				toolRun = deepSeekRun
@@ -4887,7 +4902,7 @@ func (p *Proxy) prepareDirectBufferedResponse(
 	// bodyForTokenExtraction is not mutated between here and its next use
 	// below.
 	tokens, directProviderTokenUsage := extractOpenAITokensAndUsage(bodyForTokenExtraction, tokenUsageOptions)
-	tokens, directProviderTokenUsage = p.systemOneUsage(r.Context(), logCtx, cred.Name, resp.StatusCode, body, realModelID, tokens, directProviderTokenUsage)
+	tokens, directProviderTokenUsage = p.systemOneUsage(r.Context(), logCtx, cred.Name, resp.StatusCode, p.systemOneRequestBytes(logCtx, body), realModelID, tokens, directProviderTokenUsage)
 	// A fan-out consumed its replies' tokens on the credentials that served
 	// them, call by call.
 	if tokens > 0 && !fannedOut {

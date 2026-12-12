@@ -349,6 +349,7 @@ func main() {
 		Balancer:                     bal,
 		Logger:                       log,
 		MaxBodySizeMB:                cfg.Server.MaxBodySizeMB,
+		MaxInFlightBodyMB:            cfg.Server.MaxInFlightBodyMB,
 		ImageDownload:                cfg.ImageDownload,
 		ResponseBodyMultiplier:       cfg.Server.ResponseBodyMultiplier,
 		RequestTimeout:               cfg.Server.RequestTimeout,

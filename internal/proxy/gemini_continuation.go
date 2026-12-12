@@ -13,6 +13,7 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter/vertex"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // geminiContinuationRetryDelay is the pause before the one retry of a follow-up
@@ -42,7 +43,7 @@ type geminiContinuation struct {
 // newGeminiContinuation returns the follow-up sender for a request to realModelID
 // through cred, or nil when that model does not decode past one request.
 func (p *Proxy) newGeminiContinuation(r *http.Request, cred *config.CredentialConfig, modelID, realModelID string,
-	template *http.Request, body []byte, logCtx *RequestLogContext) *geminiContinuation {
+	template *http.Request, body *reqbody.Body, logCtx *RequestLogContext) *geminiContinuation {
 	switch cred.EffectiveProviderType() {
 	case config.ProviderTypeVertexAI, config.ProviderTypeGemini:
 	default:
@@ -57,7 +58,7 @@ func (p *Proxy) newGeminiContinuation(r *http.Request, cred *config.CredentialCo
 		cred:      cred,
 		modelID:   modelID,
 		template:  template,
-		body:      body,
+		body:      heldBytes(body),
 	}
 	if logCtx != nil {
 		c.requestID = logCtx.RequestID

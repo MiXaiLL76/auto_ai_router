@@ -297,10 +297,10 @@ func TestSystemOneUsage(t *testing.T) {
 	assert.Equal(t, "estimated", systemOne.UsageSource)
 
 	armed := &RequestLogContext{IsSystemOne: true}
-	prx.setPromptTokensEstimate(armed, []byte(systemOneTestBody), "m")
+	prx.setPromptTokensEstimate(armed, testBody([]byte(systemOneTestBody)), "m")
 	tokens, usage = prx.systemOneUsage(t.Context(), armed, "c", http.StatusOK, nil, "m", 0, nil)
 	require.NotNil(t, usage, "without a body the armed estimate is billed")
-	assert.Equal(t, estimatePromptTokensForModel([]byte(systemOneTestBody), "m"), usage.PromptTokens)
+	assert.Equal(t, newPromptEstimate(testBody([]byte(systemOneTestBody)), "m").Tokens("m"), usage.PromptTokens)
 	assert.Equal(t, usage.PromptTokens, tokens)
 	assert.Equal(t, "estimated", armed.UsageSource)
 
@@ -325,11 +325,11 @@ func TestSystemOne_ProxyFallbackWithoutUsageBillsEstimate(t *testing.T) {
 	w := httptest.NewRecorder()
 
 	success, reason := prx.TryFallbackProxy(w, systemOneRequest("/v1/systemone", systemOneTestBody), "typesafe/jev-1.14", "primary", nil,
-		http.StatusServiceUnavailable, RetryReasonServerErr, []byte(systemOneTestBody), time.Now().UTC(), logCtx)
+		http.StatusServiceUnavailable, RetryReasonServerErr, testBody([]byte(systemOneTestBody)), time.Now().UTC(), logCtx)
 
 	require.True(t, success, reason)
 	require.Equal(t, int32(1), fallback.calls.Load())
-	want := estimatePromptTokensForModel([]byte(systemOneTestBody), "typesafe/jev-1.14")
+	want := newPromptEstimate(testBody([]byte(systemOneTestBody)), "typesafe/jev-1.14").Tokens("typesafe/jev-1.14")
 	require.Positive(t, want)
 	require.NotNil(t, logCtx.TokenUsage, "a reply without usage is not a free call")
 	assert.Equal(t, want, logCtx.TokenUsage.PromptTokens)

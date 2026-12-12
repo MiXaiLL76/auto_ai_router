@@ -156,7 +156,7 @@ func (p *Proxy) runMoonshotToolStep(
 ) ([]byte, error) {
 	embedFanOutReplies := &embedContentFanOutReplies{}
 	outcome, done, isClientGone, shouldRetry, _, transportErr := p.sendToCredential(
-		r, w, logCtx, cred, prepared, modelID, realModelID, body,
+		r, w, logCtx, cred, prepared, modelID, realModelID, stepBody(body),
 		prepared.streaming, false, false, 0, start, attemptedCreds, embedFanOutReplies,
 	)
 	if done || isClientGone {
