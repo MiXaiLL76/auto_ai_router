@@ -1073,6 +1073,10 @@ func syncDBModelTable(
 
 	// Apply DB credentials to balancer (diff is computed inside UpdateDBCredentials).
 	bal.UpdateDBCredentials(dbCreds)
+	// The one line this path never printed: with logging_level at warn nothing but the skips was visible, so an
+	// empty base_url on a provider type that needs one (every one but a proxy, vllm and Vertex) built the request
+	// against the relative path alone and every attempt failed with no trace of why. One line per sync.
+	logUnroutableDBCredentials(log, dbCreds)
 
 	// Build the current complete credential list (static + new DB) for model mapping.
 	allCreds := append(append([]config.CredentialConfig(nil), staticCreds...), dbCreds...)
@@ -1118,6 +1122,26 @@ func syncDBModelTable(
 	)
 }
 
+// logUnroutableDBCredentials names the rows of this sync that cannot build a request: every converter but Vertex's
+// starts from a base URL (config.Validate requires one for every type, these included - validation.go), so a row
+// without one is a catalog mistake (the account's base_url was left empty), not something a retry fixes. Vertex is the
+// exception: its URL is built from the project and location, and it has no base_url of its own.
+func logUnroutableDBCredentials(log *slog.Logger, creds []config.CredentialConfig) {
+	var missing []string
+	for _, cred := range creds {
+		if cred.Type == config.ProviderTypeVertexAI {
+			continue
+		}
+		if cred.BaseURL == "" {
+			missing = append(missing, fmt.Sprintf("%s (%s)", cred.Name, cred.Type))
+		}
+	}
+	if len(missing) > 0 {
+		log.Warn("DB credentials without a base_url cannot route; fill base_url in the catalog",
+			"count", len(missing), "credentials", missing)
+	}
+}
+
 // applyInitialDBModelTable fetches DB data and applies it through UpdateDBCredentials /
 // UpdateDBModels (same path as the sync loop). This guarantees that staticCreds and
 // staticModelLimits inside the balancer and model manager are YAML-only, so subsequent
@@ -1145,6 +1169,7 @@ func applyInitialDBModelTable(
 	}
 
 	bal.UpdateDBCredentials(dbCreds)
+	logUnroutableDBCredentials(log, dbCreds)
 
 	allCreds := append(append([]config.CredentialConfig(nil), staticCreds...), dbCreds...)
 	modelManager.UpdateDBModels(dbModelCfgs, staticCreds, allCreds)

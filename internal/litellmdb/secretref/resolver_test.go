@@ -106,3 +106,34 @@ func TestResolveKeepsTheValueOutOfAnError(t *testing.T) {
 		t.Errorf("error %q names the path %q", err, want)
 	}
 }
+
+func TestResolveServiceAccountReadsAVertexMountAndLeavesAPlainPathAlone(t *testing.T) {
+	account := `{"type":"service_account","project_id":"p"}`
+	base, path := mounted(t, "p.json", account+"\n")
+
+	got, err := resolveServiceAccountIn(base, ReferencePrefix+path)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if got != account {
+		t.Errorf("value = %q, want the file's JSON with the newline stripped", got)
+	}
+
+	// config.yaml states a plain path, and the token manager opens it as one: the resolver must not touch it.
+	plain := "/app/creds/p.json"
+	if got, err := resolveServiceAccountIn(base, plain); err != nil || got != plain {
+		t.Errorf("resolve(%q) = %q, %v; want it unchanged", plain, got, err)
+	}
+}
+
+func TestResolveServiceAccountKeepsTheFileInsideItsDirectory(t *testing.T) {
+	base, _ := mounted(t, "present", "{}")
+	for _, path := range []string{"/etc/passwd", base + "../../outside.json", ""} {
+		if _, err := resolveServiceAccountIn(base, ReferencePrefix+path); !errors.Is(err, ErrOutsideCatalog) {
+			t.Errorf("resolve(%q) = %v, want ErrOutsideCatalog", path, err)
+		}
+	}
+	if _, err := resolveServiceAccountIn(base, ReferencePrefix+base+"later.json"); !errors.Is(err, ErrMissingFile) {
+		t.Errorf("want ErrMissingFile for a file not written yet, got %v", err)
+	}
+}
