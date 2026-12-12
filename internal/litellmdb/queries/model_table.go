@@ -215,7 +215,9 @@ func (p *GenericLiteLLMParams) UnmarshalJSON(data []byte) error {
 		if err := json.Unmarshal(trimmed, &key); err != nil {
 			return fmt.Errorf("litellm_params.api_key: %w", err)
 		}
-		p.CredentialLiteLLMParams.APIKey = &key
+		// No field of this name on GenericLiteLLMParams itself - the embedded one is the key; the shadowing above is
+		// local to the decoding struct, and is what made the field arrive nil.
+		p.APIKey = &key
 		return nil
 	default:
 		return fmt.Errorf("litellm_params.api_key: want a string or an object, got %s", trimmed)
