@@ -277,20 +277,31 @@ func buildAIRModels(
 		p := dbModels[i].LlmParams
 		if p.CustomLLMProvider != nil && *p.CustomLLMProvider != "" {
 			decrypted, err := cryptoutils.DecryptValueHelper(*p.CustomLLMProvider, "custom_llm_provider", signingKey)
-			if err != nil {
+			switch {
+			case errors.Is(err, cryptoutils.ErrNotCiphertext):
+				// The catalog writes this one in plaintext (account-service's projection), and LiteLLM encrypts it:
+				// both are valid, and neither is a reason to log.
+			case err != nil:
 				logger.Warn("Failed to decrypt model custom_llm_provider",
 					"model", derefStr(dbModels[i].ModelName, "<nil>"),
 					"error", err,
 				)
-			} else {
+			default:
 				p.CustomLLMProvider = &decrypted
 			}
 		}
-		// LiteLLM stores the bound credential name encrypted. A plaintext name (written
-		// by another tool) fails authentication and is kept as is.
+		// LiteLLM stores the bound credential name encrypted; the catalog writes it in plaintext, and both bind a
+		// deployment to its credential. Only real ciphertext that does not open is worth a word.
 		if p.LiteLLMCredentialName != nil && *p.LiteLLMCredentialName != "" {
-			if decrypted, err := cryptoutils.DecryptValueHelper(*p.LiteLLMCredentialName, "litellm_credential_name", signingKey); err == nil {
+			decrypted, err := cryptoutils.DecryptValueHelper(*p.LiteLLMCredentialName, "litellm_credential_name", signingKey)
+			switch {
+			case err == nil:
 				p.LiteLLMCredentialName = &decrypted
+			case !errors.Is(err, cryptoutils.ErrNotCiphertext):
+				logger.Warn("Failed to decrypt model credential name",
+					"model", derefStr(dbModels[i].ModelName, "<nil>"),
+					"error", err,
+				)
 			}
 		}
 	}
