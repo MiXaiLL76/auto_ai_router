@@ -778,7 +778,7 @@ func (p *Proxy) writeProxyStreamingResponseWithTokens(
 	echo := responsesStreamEchoFor(w.Header(), endpointFromRequest(clientReq), resp.StatusCode, logCtx)
 	w.WriteHeader(resp.StatusCode)
 	var responseIDScanner clientResponseIDScanner
-	var observedReader io.Reader = io.TeeReader(newSSECostReader(clientReader, cost), clientResponseIDObserver{scanner: &responseIDScanner, logCtx: logCtx})
+	observedReader := io.TeeReader(newSSECostReader(clientReader, cost), clientResponseIDObserver{scanner: &responseIDScanner, logCtx: logCtx})
 	if echo != nil {
 		observedReader = &responseModelStreamReader{source: bufio.NewReader(observedReader), echo: echo}
 	}
