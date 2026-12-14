@@ -30,6 +30,31 @@ var invalidDocs = []string{
 	`{"a":01}`, `{"a":"unterminated}`, `{"a":[1,2}`, `{'a':1}`, `{"a":tru}`,
 }
 
+func TestRawSpanAndRangeMembers(t *testing.T) {
+	body := []byte(realEscapes(` {"outer" : {"value":42}, "value":42, "v%u0061lue" : 42} `)[0])
+	top, ok := ScanTop(body)
+	if !ok {
+		t.Fatal("ScanTop rejected a valid object")
+	}
+	raw, offset, ok := top.RawSpan("value")
+	if !ok || string(raw) != "42" || offset != strings.LastIndex(string(body), "42") {
+		t.Fatalf("RawSpan(value) = %q at %d, found %t", raw, offset, ok)
+	}
+	var members []string
+	top.RangeMembers(func(_ string, member []byte) { members = append(members, string(member)) })
+	want := realEscapes(`"outer" : {"value":42}`, `"value":42`, `"v%u0061lue" : 42`)
+	if !reflect.DeepEqual(members, want) {
+		t.Fatalf("RangeMembers = %q, want %q", members, want)
+	}
+
+	rewritten := top.RewriteTop(Edit{Name: "value", Raw: []byte("7")})
+	members = nil
+	rewritten.RangeMembers(func(_ string, member []byte) { members = append(members, string(member)) })
+	if !reflect.DeepEqual(members, []string{`"outer":{"value":42}`, `"value":7`}) {
+		t.Fatalf("RangeMembers on rewritten object = %q", members)
+	}
+}
+
 func TestScanTopAgreesWithEncodingJSON(t *testing.T) {
 	for _, doc := range validDocs {
 		top, ok := ScanTop([]byte(doc))

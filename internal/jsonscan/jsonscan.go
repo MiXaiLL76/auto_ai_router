@@ -173,15 +173,33 @@ func (t *Top) Has(name string) bool {
 // the scanned body, not a copy). With duplicate names the last one wins,
 // matching encoding/json.
 func (t *Top) Raw(name string) ([]byte, bool) {
+	raw, _, ok := t.RawSpan(name)
+	return raw, ok
+}
+
+// RawSpan returns Raw and its starting byte offset in Bytes.
+func (t *Top) RawSpan(name string) (raw []byte, offset int, ok bool) {
 	if t == nil {
-		return nil, false
+		return nil, 0, false
 	}
 	for i := len(t.entries) - 1; i >= 0; i-- {
 		if e := t.entries[i]; e.name == name {
-			return t.body[e.start:e.end], true
+			return t.body[e.start:e.end], int(e.start), true
 		}
 	}
-	return nil, false
+	return nil, 0, false
+}
+
+// RawFold returns the last value whose name matches under Unicode case folding.
+func (t *Top) RawFold(name string) []byte {
+	if t != nil {
+		for i := len(t.entries) - 1; i >= 0; i-- {
+			if e := t.entries[i]; strings.EqualFold(e.name, name) {
+				return t.body[e.start:e.end]
+			}
+		}
+	}
+	return nil
 }
 
 // RawFoldAll returns, in document order, the value of every top-level key
@@ -240,6 +258,21 @@ func (t *Top) Range(fn func(name string, raw []byte)) {
 	}
 	for _, e := range t.entries {
 		fn(e.name, t.body[e.start:e.end])
+	}
+}
+
+// RangeMembers calls fn for each member in document order, including duplicates.
+// member covers the original quoted name, colon and value, without separators.
+func (t *Top) RangeMembers(fn func(name string, member []byte)) {
+	if t == nil {
+		return
+	}
+	var previousEnd int64
+	for _, e := range t.entries {
+		// Before the next name there are only delimiters and whitespace.
+		start := previousEnd + int64(bytes.IndexByte(t.body[previousEnd:e.start], '"'))
+		fn(e.name, t.body[start:e.end])
+		previousEnd = e.end
 	}
 }
 

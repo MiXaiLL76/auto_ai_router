@@ -29,6 +29,7 @@ import (
 
 	json "github.com/goccy/go-json"
 
+	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 	"github.com/mixaill76/auto_ai_router/internal/sse"
 )
 
@@ -61,23 +62,17 @@ var (
 // the TTFT (force_stream_for_ttft) or is observed instead of gated (the loop
 // gate's force_stream).
 func forcedStreamBlocker(body []byte) string {
-	// Neither key in the bytes: most requests skip the decode.
+	// Most requests have neither key and skip indexing the object.
 	if !forcedStreamHasKeys(body) {
 		return ""
 	}
-	var req struct {
-		BestOf        json.RawMessage `json:"best_of"`
-		UseBeamSearch json.RawMessage `json:"use_beam_search"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		return ""
-	}
+	top, _ := jsonscan.ScanTop(body)
 	// A loosely typed client sends the value as a string ("3", "true"), which
 	// the provider coerces: it counts as the number or the boolean it spells.
-	if bestOf, err := strconv.ParseFloat(forcedStreamScalar(req.BestOf), 64); err == nil && bestOf > 1 {
+	if bestOf, err := strconv.ParseFloat(forcedStreamScalar(top.RawFold("best_of")), 64); err == nil && bestOf > 1 {
 		return "best_of"
 	}
-	if beam, err := strconv.ParseBool(forcedStreamScalar(req.UseBeamSearch)); err == nil && beam {
+	if beam, err := strconv.ParseBool(forcedStreamScalar(top.RawFold("use_beam_search"))); err == nil && beam {
 		return "use_beam_search"
 	}
 	return ""
@@ -90,7 +85,7 @@ type forcedStreamKeysContextKey struct{}
 // forcedStreamHasKeys reports whether body holds either option key anywhere
 // in its bytes: the scan forcedStreamBlocker starts with.
 func forcedStreamHasKeys(body []byte) bool {
-	return bytes.Contains(body, forcedStreamBestOfKey) || bytes.Contains(body, forcedStreamBeamSearchKey)
+	return bytes.Contains(body, forcedStreamBestOfKey) || bytes.Contains(body, forcedStreamBeamSearchKey) || jsonscan.HasEscapedASCII(body)
 }
 
 // withForcedStreamKeyScan scans the request's base body for the option keys

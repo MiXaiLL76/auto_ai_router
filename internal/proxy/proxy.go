@@ -2346,11 +2346,8 @@ func (p *Proxy) sendToCredential(
 	// Record only the tier, from the final outgoing body, on this attempt's span.
 	// Do not retain prompts or replace the ingress-only RequestBodyRaw snapshot.
 	if p.modelManager != nil && p.modelManager.GetServiceTier(modelID, cred.Name) != "" {
-		var outgoing struct {
-			ServiceTier string `json:"service_tier"`
-		}
-		if json.Unmarshal(requestBody, &outgoing) == nil {
-			upstreamCtx = httputil.WithServiceTier(upstreamCtx, outgoing.ServiceTier)
+		if tier, ok := outgoingServiceTier(requestBody); ok {
+			upstreamCtx = httputil.WithServiceTier(upstreamCtx, tier)
 		}
 	}
 	proxyReq, reqErr := http.NewRequestWithContext(httputil.WithProxyURL(upstreamCtx, cred.ProxyURL), r.Method, targetURL, bytes.NewReader(requestBody)) //nolint:gosec // G704: targetURL's host comes from the matched credential's base URL, not the incoming request

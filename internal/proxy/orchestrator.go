@@ -1574,11 +1574,12 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 	}
 	if info := responseCompatRequestFromContext(r.Context()); info != nil {
 		info.RequestedModel = sanitized.ModelID
-		info.IncludeUsage = strings.Contains(r.URL.Path, "/responses") || clientRequestedStreamUsage(body)
+		info.IncludeUsage = strings.Contains(r.URL.Path, "/responses") || clientRequestedStreamUsage(sanitized.scan)
 		info.Streaming = sanitized.Streaming
-		compatibleBody := applyLiteLLMRequestCompatibility(r.URL.Path, body)
-		if !bytes.Equal(compatibleBody, body) {
-			body = compatibleBody
+		compatible := applyLiteLLMRequestCompatibility(r.URL.Path, sanitized.scan)
+		if compatible != sanitized.scan {
+			body = compatible.Bytes()
+			logCtx.bodyScan = compatible
 			sanitized.Changed = true
 		}
 	}

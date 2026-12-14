@@ -276,6 +276,22 @@ func extractSessionIDFromHeaders(header http.Header) string {
 	return ""
 }
 
+func outgoingServiceTier(body []byte) (string, bool) {
+	top, ok := jsonscan.ScanTop(body)
+	if !ok {
+		return "", false
+	}
+	var tier string
+	// Match decoding a single string struct field, including folded names,
+	// duplicates and null values, while leaving all other fields unread.
+	for _, raw := range top.RawFoldAll("service_tier") {
+		if json.Unmarshal(raw, &tier) != nil {
+			return "", false
+		}
+	}
+	return tier, true
+}
+
 var rawJSONTrue = goccyjson.RawMessage("true")
 
 // injectIncludeUsageRaw ensures reqBody["stream_options"]["include_usage"] is

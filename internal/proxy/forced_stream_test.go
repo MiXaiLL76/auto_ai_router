@@ -50,10 +50,13 @@ func TestForcedStreamBlocker(t *testing.T) {
 		"a nested best_of":          {`{"model":"m","messages":[],"metadata":{"best_of":5}}`, ""},
 		"not a JSON object":         {`"best_of"`, ""},
 		"both, best_of comes first": {`{"best_of":2,"use_beam_search":true}`, "best_of"},
+		"escaped beam search":       {`{"use%u005fbeam_search":"true","metadata":{"n":1e999}}`, "use_beam_search"},
+		"last folded option wins":   {`{"best_of":2,"BEST_OF":1}`, ""},
+		"trailing JSON":             {`{"best_of":2} {}`, ""},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, tc.want, forcedStreamBlocker([]byte(tc.body)))
+			assert.Equal(t, tc.want, forcedStreamBlocker([]byte(realEscapes(tc.body)[0])))
 		})
 	}
 }
