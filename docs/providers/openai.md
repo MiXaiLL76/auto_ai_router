@@ -49,6 +49,33 @@ with the credential's API key as a Bearer token. See the
 [Azure WebSocket guide](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/websockets)
 and [router session limits](../advanced/responses.md#native-upstream-mode).
 
+## Mistral
+
+Use Mistral's OpenAI-compatible endpoint: it answers with a string `content` and the reasoning in
+`reasoning_content`, while the native `https://api.mistral.ai` endpoint sends a reasoning
+model's `content` as a list of parts.
+
+```yaml
+credentials:
+  - name: "mistral"
+    type: "openai"
+    api_key: "os.environ/MISTRAL_API_KEY"
+    base_url: "https://api.mistral.ai/openai"
+
+models:
+  - name: "mistral-large-4-0"
+    credential: "mistral"
+    passthrough_responses: false
+```
+
+Mistral rejects `thinking_blocks` and `reasoning` on an assistant message and takes earlier
+reasoning back only in `reasoning_content`. For a credential on this endpoint the router moves the
+reasoning of each assistant message there, so an Anthropic client such as Claude Code can replay
+its thinking on `/v1/messages`. The endpoint has no Responses API
+(`POST https://api.mistral.ai/openai/v1/responses` answers 404): set `passthrough_responses: false`
+for each Mistral model, since a `type: openai` credential forwards Responses requests natively by
+default, and leave `responses_only` off.
+
 ## Per-Model Configuration
 
 Use the `models` section to control per-model behavior:
@@ -70,11 +97,11 @@ models:
 
 Controls whether Responses API (`/v1/responses`) requests for this model are forwarded natively to the provider's `/v1/responses` endpoint instead of being converted to Chat Completions format.
 
-| Value   | Behavior                                                                 |
-| ------- | ------------------------------------------------------------------------ |
-| `true`  | Always forward as native Responses API (no Chat Completions conversion)  |
-| `false` | Always convert to Chat Completions (even if model name contains "codex") |
-| omitted | Auto-detect: `true` if model name contains `codex`, `false` otherwise    |
+| Value   | Behavior                                                                            |
+| ------- | ----------------------------------------------------------------------------------- |
+| `true`  | Always forward as native Responses API (no Chat Completions conversion)             |
+| `false` | Always convert to Chat Completions (even if model name contains "codex")            |
+| omitted | `true` for `openai`, `vllm`, `proxy` and `air` credentials, `false` for other types |
 
 This is useful when deploying non-codex models that natively support `/v1/responses`, or to force conversion for codex-named models behind a Chat Completions-only endpoint.
 

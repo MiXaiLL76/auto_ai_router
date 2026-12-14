@@ -327,6 +327,32 @@ func TestProxyRequestRejectsUnknownPriceBeforeProvider(t *testing.T) {
 	assert.Zero(t, providerCalls.Load())
 }
 
+// A /v1/messages turn reaches Mistral's OpenAI-compatible endpoint with its
+// thinking_blocks moved into reasoning_content, so it reserves what the same
+// turn sent on /v1/chat/completions reserves.
+func TestEstimateRequestCostCountsReasoningMistralIsSent(t *testing.T) {
+	registry := routermodels.NewModelPriceRegistry()
+	registry.Update(map[string]*routermodels.ModelPrice{
+		"mistral-large-4-0": {InputCostPerToken: 0.01, OutputCostPerToken: 0.02},
+	})
+	reasoning := strings.Repeat("seventeen times twenty three ", 20)
+	withBlocks := []byte(`{"messages":[{"role":"assistant","content":"391","thinking_blocks":[{"type":"thinking","thinking":"` +
+		reasoning + `"}]}],"max_completion_tokens":10}`)
+	asChat := []byte(`{"messages":[{"role":"assistant","content":"391","reasoning_content":"` + reasoning + `"}],"max_completion_tokens":10}`)
+	prx := NewTestProxyBuilder().WithTiktokenEnabled(true).Build()
+	prx.priceRegistry = registry
+	estimate := func(baseURL string, body []byte) float64 {
+		logCtx := &RequestLogContext{Credential: &config.CredentialConfig{Type: config.ProviderTypeOpenAI, BaseURL: baseURL}}
+		cost, ok := prx.estimateRequestCost(logCtx, "mistral-large-4-0", "mistral-large-4-0", "mistral-large-4-0", body)
+		require.True(t, ok)
+		return cost
+	}
+
+	mistral := "https://api.mistral.ai/openai"
+	assert.InDelta(t, estimate(mistral, asChat), estimate(mistral, withBlocks), 1e-9)
+	assert.Less(t, estimate("https://api.cometapi.com/v1", withBlocks), estimate(mistral, withBlocks))
+}
+
 // TestEstimateRequestCostSkipsPromptTokenEstimateWhenTiktokenDisabled is a
 // regression test: estimateRequestCost used to call
 // estimatePromptTokensForModel (the full tiktoken BPE pass) unconditionally,

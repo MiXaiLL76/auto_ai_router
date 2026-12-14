@@ -15,7 +15,10 @@ import (
 	goccyjson "github.com/goccy/go-json"
 	"github.com/tiktoken-go/tokenizer"
 
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/converter"
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
+	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
 )
 
 // Fixed OpenAI Chat Completions framing tokens around messages and the assistant reply.
@@ -561,11 +564,24 @@ func (p *Proxy) setPromptTokensEstimate(logCtx *RequestLogContext, body []byte, 
 	// Re-armed for another attempt's body: the memoized value is stale.
 	logCtx.promptTokensEstimateReady = false
 	logCtx.promptTokensEstimateVal = 0
+	cred := logCtx.Credential
 	logCtx.promptTokensEstimateFn = func() int {
-		tokens := estimatePromptTokensForModel(body, model)
+		tokens := estimatePromptTokensForModel(promptBodyForEstimate(cred, body), model)
 		tokens = addNativeWSHistoryTokens(logCtx.Context(), tokens)
 		return tokens
 	}
+}
+
+// promptBodyForEstimate returns body with the assistant reasoning moved into
+// reasoning_content where the request to cred gets that move
+// (converter.MovesReasoningToReasoningContent): the count reads
+// reasoning_content, not thinking_blocks, and the provider bills that text as
+// input. Every other body is counted as is.
+func promptBodyForEstimate(cred *config.CredentialConfig, body []byte) []byte {
+	if cred != nil && converter.MovesReasoningToReasoningContent(cred.EffectiveProviderType(), cred.BaseURL) {
+		return openai.ReasoningToReasoningContent(body)
+	}
+	return body
 }
 
 func (a *completionTokenAccumulator) AddChunk(chunk []byte) {

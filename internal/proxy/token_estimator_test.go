@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -257,6 +258,34 @@ func TestProxy_SetPromptTokensEstimate_ComputesWhenTiktokenEnabled(t *testing.T)
 
 	assert.NotNil(t, logCtx.promptTokensEstimateFn)
 	assert.Equal(t, estimatePromptTokensForModel(body, "gpt-4o-mini"), logCtx.promptTokensEstimate())
+}
+
+// On Mistral's OpenAI-compatible endpoint the history's thinking_blocks are
+// sent as reasoning_content, which the count reads, so the estimate includes
+// them there and only there: a /v1/messages turn and the same turn on
+// /v1/chat/completions reserve alike.
+func TestProxy_SetPromptTokensEstimate_CountsReasoningMistralIsSent(t *testing.T) {
+	reasoning := strings.Repeat("seventeen times twenty three ", 20)
+	withBlocks := []byte(`{"model":"mistral-large-4-0","messages":[{"role":"assistant","content":"391",` +
+		`"thinking_blocks":[{"type":"thinking","thinking":"` + reasoning + `"}]}]}`)
+	asChat := []byte(`{"model":"mistral-large-4-0","messages":[{"role":"assistant","content":"391","reasoning_content":"` + reasoning + `"}]}`)
+	prx := NewTestProxyBuilder().Build()
+
+	for _, tc := range []struct {
+		cred config.CredentialConfig
+		want []byte
+	}{
+		{config.CredentialConfig{Type: config.ProviderTypeOpenAI, BaseURL: "https://api.mistral.ai/openai"}, asChat},
+		{config.CredentialConfig{Type: config.ProviderTypeVLLM, BaseURL: "https://api.mistral.ai/openai"}, asChat},
+		{config.CredentialConfig{Type: config.ProviderTypeOpenAI, BaseURL: "https://api.cometapi.com/v1"}, withBlocks},
+		// A proxy credential forwards the body unconverted.
+		{config.CredentialConfig{Type: config.ProviderTypeProxy, BaseURL: "https://api.mistral.ai/openai"}, withBlocks},
+	} {
+		logCtx := &RequestLogContext{Credential: &tc.cred}
+		prx.setPromptTokensEstimate(logCtx, withBlocks, "mistral-large-4-0")
+		assert.Equal(t, estimatePromptTokensForModel(tc.want, "mistral-large-4-0"), logCtx.promptTokensEstimate(), tc.cred)
+	}
+	assert.Greater(t, estimatePromptTokensForModel(asChat, "mistral-large-4-0"), estimatePromptTokensForModel(withBlocks, "mistral-large-4-0"))
 }
 
 func TestProxy_SetPromptTokensEstimate_NoOpWhenTiktokenDisabled(t *testing.T) {

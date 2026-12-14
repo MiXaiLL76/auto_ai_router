@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -286,6 +287,40 @@ func TestProviderConverter_RequestFrom_StripsOpenRouterOnlyFieldsForOpenAICompat
 	}
 	if _, present := m["provider"]; present {
 		t.Fatalf("expected provider to be stripped, got %s", string(got))
+	}
+}
+
+// Mistral takes the history's reasoning only in reasoning_content; every
+// other OpenAI-compatible destination gets thinking_blocks as before.
+func TestProviderConverter_RequestFrom_MovesReasoningToReasoningContentForMistral(t *testing.T) {
+	block := map[string]any{"type": "thinking", "thinking": "17*23=391", "signature": "c2ln"}
+	body := []byte(`{"model":"mistral-large-4-0","messages":[{"role":"user","content":"17*23?"},` +
+		`{"role":"assistant","content":"391","thinking_blocks":[{"type":"thinking","thinking":"17*23=391","signature":"c2ln"}]}]}`)
+
+	for _, tc := range []struct {
+		providerType config.ProviderType
+		baseURL      string
+		want         map[string]any
+	}{
+		{config.ProviderTypeOpenAI, "https://api.mistral.ai/openai",
+			map[string]any{"role": "assistant", "content": "391", "reasoning_content": "17*23=391"}},
+		// Any other destination gets the block whole, signature included.
+		{config.ProviderTypeOpenAI, "https://api.mistral.ai",
+			map[string]any{"role": "assistant", "content": "391", "thinking_blocks": []any{block}}},
+		{config.ProviderTypeOpenAI, "https://api.cometapi.com/v1",
+			map[string]any{"role": "assistant", "content": "391", "thinking_blocks": []any{block}}},
+		{config.ProviderTypeProxy, "https://api.mistral.ai/openai",
+			map[string]any{"role": "assistant", "content": "391", "thinking_blocks": []any{block}}},
+	} {
+		c := New(tc.providerType, RequestMode{ModelID: "mistral-large-4-0", BaseURL: tc.baseURL})
+		got, err := c.RequestFrom(body)
+		if err != nil {
+			t.Fatalf("RequestFrom error: %v", err)
+		}
+		assistant := mustUnmarshal[map[string]any](t, got)["messages"].([]any)[1]
+		if !reflect.DeepEqual(assistant, tc.want) {
+			t.Fatalf("%s %s: assistant message %v, want %v", tc.providerType, tc.baseURL, assistant, tc.want)
+		}
 	}
 }
 

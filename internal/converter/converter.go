@@ -48,10 +48,10 @@ type RequestMode struct {
 	DisplayModelID      string // alias to echo in responses; falls back to ModelID when empty
 	ContentType         string // original request content type (needed for multipart endpoints)
 	// BaseURL is the credential's configured base_url. Only used to
-	// distinguish genuine OpenRouter from another third-party server that
-	// merely speaks OpenAI's wire protocol (see openaiconv.IsOpenRouterHost)
-	// -- provider Type alone can't tell them apart, since both are
-	// configured as type: "openai".
+	// recognize genuine OpenRouter and Mistral among the third-party servers
+	// that merely speak OpenAI's wire protocol (see openaiconv.IsOpenRouterHost,
+	// openaiconv.IsMistralOpenAIEndpoint) -- provider Type alone can't tell them apart,
+	// since all are configured as type: "openai".
 	BaseURL string
 	// ImageBudget bounds the image downloads performed while converting this
 	// request. A request may carry several image_url parts, and each one is
@@ -226,6 +226,17 @@ func (c *ProviderConverter) shouldStripOpenRouterOnlyFields() bool {
 	return !openaiconv.IsOpenRouterHost(c.mode.BaseURL)
 }
 
+// MovesReasoningToReasoningContent reports whether a Chat Completions request
+// to an OpenAI-wire credential of providerType at baseURL gets
+// openaiconv.ReasoningToReasoningContent: Mistral's OpenAI-compatible endpoint
+// is the destination confirmed to reject thinking_blocks and reasoning on a
+// message. providerType is the credential's effective type
+// (config.CredentialConfig.EffectiveProviderType); the prompt estimates use the
+// same check.
+func MovesReasoningToReasoningContent(providerType config.ProviderType, baseURL string) bool {
+	return providerType == config.ProviderTypeOpenAI && openaiconv.IsMistralOpenAIEndpoint(baseURL)
+}
+
 // RequestFrom converts an OpenAI-format request body to the provider-specific format.
 // Returns the original body unchanged for OpenAI-compatible providers (passthrough).
 func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
@@ -384,6 +395,10 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 			if err != nil {
 				return nil, err
 			}
+		}
+
+		if !c.mode.IsResponsesAPI && MovesReasoningToReasoningContent(c.providerType, c.mode.BaseURL) {
+			body = openaiconv.ReasoningToReasoningContent(body)
 		}
 
 		// A provider that speaks the OpenAI wire protocol but fronts a
