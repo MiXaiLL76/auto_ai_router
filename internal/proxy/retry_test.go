@@ -107,6 +107,62 @@ func TestShouldRetryWithFallback_NotFound(t *testing.T) {
 	assert.Equal(t, RetryReasonServerErr, reason)
 }
 
+// Azure's Responses API answers a rate limit with HTTP 200 and an error event inside it, and that error object always
+// carries the field `content_filters`. Matched as a plain substring, "content_filter" hit the field's NAME, so the
+// rate limit was taken for a content refusal and the cascade stopped - although another credential answers a rate
+// limit fine. 16 000 client errors on three models in one night, on a pool with healthy fallbacks.
+func TestShouldRetryWithFallback_ContentFiltersFieldIsNotARefusal(t *testing.T) {
+	body := []byte(`{"error":{"message":"Rate limit reached for requests","type":"rate_limit_error",` +
+		`"code":"rate_limit_exceeded","content_filters":null}}`)
+
+	for _, status := range []int{http.StatusBadRequest, http.StatusTooManyRequests} {
+		shouldRetry, _ := ShouldRetryWithFallback(status, body)
+		assert.True(t, shouldRetry, "status %d: a rate limit carrying the empty content_filters field is retryable", status)
+	}
+
+	// The same words as a VALUE are still a refusal: Azure's 403 names "content_filter" as its code, and every
+	// credential refuses that content identically.
+	refusal := []byte(`{"error":{"message":"The response was filtered.","code":"content_filter"}}`)
+	shouldRetry, _ := ShouldRetryWithFallback(http.StatusForbidden, refusal)
+	assert.False(t, shouldRetry, "a refusal stated as a value must still stop the cascade")
+}
+
+// The retry policy scans at most maxRetryBodyScan bytes. A cut through the middle of a JSON key leaves the key's
+// opening quote and the marker with no closing quote (`..."content_filter`); it is still a key, not a value, or a
+// long body would restore the false refusal the guard exists to prevent.
+func TestShouldRetryWithFallback_TruncatedKeyIsStillAKey(t *testing.T) {
+	head := `{"pad":"`
+	mid := `","`
+	padLen := 8178 - len(head) - len(mid)
+	body := []byte(head + strings.Repeat("a", padLen) + mid + `content_filters":null}`)
+
+	shouldRetry, _ := ShouldRetryWithFallback(http.StatusBadRequest, body)
+	assert.True(t, shouldRetry, "a key cut by the 8 KiB scan boundary is a key, so the rate limit is retryable")
+}
+
+// An operator's marker is matched case-insensitively against the lowercased body, as docs/advanced/retry.md says and
+// as mergeMarkers did before the built-in/operator split. The split reads the operator's list before WithDefaults, so
+// it has to lowercase it itself.
+func TestShouldRetryWithFallback_OperatorMarkersAreCaseInsensitive(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  config.RetryConfig
+		body string
+		code int
+	}{
+		{"non_retryable", config.RetryConfig{NonRetryableMarkers: []string{"Custom_Blocked_Reason"}},
+			`{"error":{"message":"custom_blocked_reason"}}`, http.StatusBadRequest},
+		{"bad_request", config.RetryConfig{BadRequestMarkers: []string{"Unsupported_Param"}},
+			`{"error":{"message":"unsupported_param"}}`, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rp := newRetryPolicy(tc.cfg)
+			shouldRetry, _ := rp.shouldRetry(nil, tc.code, []byte(tc.body))
+			assert.False(t, shouldRetry, "the operator's marker must match the lowercased body regardless of case")
+		})
+	}
+}
+
 func TestShouldRetryWithFallback_ContentPolicyViolation(t *testing.T) {
 	// Content policy violations are NOT retried — they are provider-specific business logic errors
 	tests := []struct {
@@ -830,4 +886,23 @@ func TestRetryPolicy_GlobalStatusCodesReachVLLM(t *testing.T) {
 	assert.True(t, retry, "explicit vllm override wins")
 	retry, _ = rp.shouldRetry(vllm, http.StatusTooManyRequests, nil)
 	assert.False(t, retry, "explicit vllm override replaces status_codes")
+}
+
+// An operator's marker is a plain substring over the whole body, as docs/advanced/retry.md promises: naming a text
+// that also looks like a JSON key must still stop the retry. The built-in content-policy list is the opposite - it
+// takes the field-name guard, because `content_filter` is a prefix of Azure's `content_filters` field.
+func TestShouldRetryWithFallback_OperatorMarkersArePlainSubstrings(t *testing.T) {
+	operator := newRetryPolicy(config.RetryConfig{NonRetryableMarkers: []string{"content_filters"}})
+	body := []byte(`{"error":{"code":"rate_limit_exceeded","content_filters":null}}`)
+	shouldRetry, _ := operator.shouldRetry(nil, http.StatusTooManyRequests, body)
+	assert.False(t, shouldRetry, "an operator marker that is a field name still stops the retry")
+
+	operatorBad := newRetryPolicy(config.RetryConfig{BadRequestMarkers: []string{"unsupported_parameter"}})
+	shouldRetry, _ = operatorBad.shouldRetry(nil, http.StatusBadRequest, []byte(`{"error":{"unsupported_parameter":"max_tokens"}}`))
+	assert.False(t, shouldRetry, "an operator bad-request marker that is a field name still stops the retry of a 400")
+
+	// The built-in list keeps the guard: the same field name there is not a refusal.
+	builtin := newRetryPolicy(config.RetryConfig{})
+	shouldRetry, _ = builtin.shouldRetry(nil, http.StatusTooManyRequests, body)
+	assert.True(t, shouldRetry, "the built-in content_filter marker must not match the content_filters field")
 }
