@@ -35,13 +35,13 @@ The client gets every other response unchanged, straight from the first credenti
 
 ### Parameters
 
-| Parameter               | Type          | Default                                 | Description                                                                                                                  |
-| ----------------------- | ------------- | --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `status_codes`          | list          | `[400, 401, 402, 403, 404, 429, "5xx"]` | Status codes that are retried. Each entry is an exact code (`429`) or a class (`"4xx"`, `"5xx"`). Empty or omitted = default |
+| Parameter               | Type          | Default                                 | Description                                                                                                                                                                                |
+| ----------------------- | ------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `status_codes`          | list          | `[400, 401, 402, 403, 404, 429, "5xx"]` | Status codes that are retried. Each entry is an exact code (`429`) or a class (`"4xx"`, `"5xx"`). Empty or omitted = default                                                               |
 | `non_retryable_markers` | list (string) | content-policy texts                    | Body substrings (case-insensitive) that stop the retry for **any** status. A marker that appears only as the name of a JSON field (`"marker":`) does not count. Added to the built-in list |
-| `bad_request_markers`   | list (string) | known "the request is wrong" texts      | Body substrings (case-insensitive) that stop the retry of a **400**. A marker that appears only as the name of a JSON field (`"marker":`) does not count. Added to the built-in list           |
-| `provider_overrides`    | map           | `vllm`: `status_codes` without `400`    | Replaces `status_codes` for every credential of a provider type (`vllm`, `openai`, `anthropic`, ...)                         |
-| `credential_overrides`  | map           | —                                       | Replaces `status_codes` for one credential, keyed by its `name`                                                              |
+| `bad_request_markers`   | list (string) | known "the request is wrong" texts      | Body substrings (case-insensitive) that stop the retry of a **400**. A marker that appears only as the name of a JSON field (`"marker":`) does not count. Added to the built-in list       |
+| `provider_overrides`    | map           | `vllm`: `status_codes` without `400`    | Replaces `status_codes` for every credential of a provider type (`vllm`, `openai`, `anthropic`, ...)                                                                                       |
+| `credential_overrides`  | map           | —                                       | Replaces `status_codes` for one credential, keyed by its `name`                                                                                                                            |
 
 ### Precedence
 
