@@ -107,6 +107,26 @@ func TestShouldRetryWithFallback_NotFound(t *testing.T) {
 	assert.Equal(t, RetryReasonServerErr, reason)
 }
 
+// Azure's Responses API answers a rate limit with HTTP 200 and an error event inside it, and that error object always
+// carries the field `content_filters`. Matched as a plain substring, "content_filter" hit the field's NAME, so the
+// rate limit was taken for a content refusal and the cascade stopped - although another credential answers a rate
+// limit fine. 16 000 client errors on three models in one night, on a pool with healthy fallbacks.
+func TestShouldRetryWithFallback_ContentFiltersFieldIsNotARefusal(t *testing.T) {
+	body := []byte(`{"error":{"message":"Rate limit reached for requests","type":"rate_limit_error",` +
+		`"code":"rate_limit_exceeded","content_filters":null}}`)
+
+	for _, status := range []int{http.StatusBadRequest, http.StatusTooManyRequests} {
+		shouldRetry, _ := ShouldRetryWithFallback(status, body)
+		assert.True(t, shouldRetry, "status %d: a rate limit carrying the empty content_filters field is retryable", status)
+	}
+
+	// The same words as a VALUE are still a refusal: Azure's 403 names "content_filter" as its code, and every
+	// credential refuses that content identically.
+	refusal := []byte(`{"error":{"message":"The response was filtered.","code":"content_filter"}}`)
+	shouldRetry, _ := ShouldRetryWithFallback(http.StatusForbidden, refusal)
+	assert.False(t, shouldRetry, "a refusal stated as a value must still stop the cascade")
+}
+
 func TestShouldRetryWithFallback_ContentPolicyViolation(t *testing.T) {
 	// Content policy violations are NOT retried — they are provider-specific business logic errors
 	tests := []struct {

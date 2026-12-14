@@ -201,11 +201,83 @@ func IsContentPolicyRefusal(body []byte) bool {
 			return false
 		}
 	}
-	// The refusal markers, over the whole body, for the same reason.
+	// The refusal markers, over the whole body, for the same reason -- but a
+	// marker that appears only as the NAME of a JSON field is not a refusal.
+	//
+	// Azure's Responses API answers a rate limit with HTTP 200 and then an
+	// error event inside it, and that error object always carries the field
+	// `content_filters`. Read as a plain substring, "content_filter" matched
+	// that field's name and the rate limit became a content-policy refusal:
+	// the retry cascade stopped (a different credential answers a rate limit
+	// fine) and the health worker was told the credential was alive. 16 000
+	// client errors on three models in one night, on a pool with healthy
+	// fallbacks.
+	//
+	// The same words in a VALUE are still a refusal, which is what Azure's
+	// 403 says ("content_filter" as the code, "ResponsibleAIPolicyViolation"
+	// as the reason). So the search skips a match that is a key: quoted, and
+	// followed by a colon.
 	for _, marker := range ContentPolicyMarkers {
-		if strings.Contains(bodyLower, strings.ToLower(marker)) {
+		if containsAsValue(bodyLower, strings.ToLower(marker)) {
 			return true
 		}
 	}
 	return false
+}
+
+// ContainsMarkerAsValue reports whether marker appears in a body somewhere other than as a JSON field name: not as
+// `"marker":`. It is the retry policy's matcher (internal/proxy/retry.go), so one body reaches one verdict whether it
+// is judged here or there.
+//
+// The body is not always JSON -- a gateway's HTML page, a bare provider code -- so a marker in a body that does not
+// parse as JSON is still a match: there is no field to be a name of.
+func ContainsMarkerAsValue(bodyLower, marker []byte) bool {
+	return containsAsValue(string(bodyLower), string(marker))
+}
+
+// containsAsValue is ContainsMarkerAsValue over strings.
+func containsAsValue(bodyLower, marker string) bool {
+	for offset := 0; ; {
+		index := strings.Index(bodyLower[offset:], marker)
+		if index < 0 {
+			return false
+		}
+		index += offset
+		if !isJSONFieldName(bodyLower, index, len(marker)) {
+			return true
+		}
+		offset = index + len(marker)
+	}
+}
+
+// isJSONFieldName reports whether the marker at [start, start+length) is part
+// of a quoted JSON key: the opening quote is just before it, and the rest of
+// the key runs to a closing quote with only spaces before a colon.
+//
+// The marker may end mid-key, which is the case this exists for:
+// `content_filter` is a prefix of `content_filters`, Azure's field name, so the
+// tail of the key has to be read past before the colon is looked for.
+func isJSONFieldName(body string, start, length int) bool {
+	if start == 0 || body[start-1] != '"' {
+		return false
+	}
+	after := start + length
+	for after < len(body) && isKeyRune(body[after]) {
+		after++
+	}
+	if after >= len(body) || body[after] != '"' {
+		return false
+	}
+	after++
+	for after < len(body) && (body[after] == ' ' || body[after] == '\t') {
+		after++
+	}
+	return after < len(body) && body[after] == ':'
+}
+
+// isKeyRune reports whether c may continue a JSON object key, so a marker that
+// is a prefix of a longer key is recognized as part of that key.
+func isKeyRune(c byte) bool {
+	return c == '_' || c == '-' || c == '.' ||
+		(c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 }

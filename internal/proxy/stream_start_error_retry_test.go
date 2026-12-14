@@ -219,3 +219,36 @@ func TestPeekStreamStartErrorReplaysBytesWhenErrorFound(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, streamStartRateLimitEvent, string(got))
 }
+
+// A provider that answers HTTP 200 and then states a rate limit INSIDE the stream is a rate limit, and the health
+// worker has to be told about that 429 -- not about the 200 it saw first.
+//
+// This pins the contract that already holds: the retry branch rewrites resp.StatusCode from the event and calls
+// recordProviderResponse, whose own reportHealth sends the worker the 429. It is here because the branch looks like
+// it forgets to report (the call is one level down), and a refactor that "adds" a report by calling reportHealth in
+// the branch would send the same 429 twice -- two ban votes for one failure.
+func TestStreamStartRateLimitEventReachesTheHealthWorker(t *testing.T) {
+	var primaryHits, secondaryHits atomic.Int32
+	primary := sseServer(t, &primaryHits, streamStartRateLimitEvent)
+	defer primary.Close()
+	secondary := sseServer(t, &secondaryHits, streamOKChunks)
+	defer secondary.Close()
+
+	prx := twoCredentialProxy(primary.URL, secondary.URL)
+	events := &fakeAccountEvents{}
+	prx.events = events
+
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, newRequestHeadersClientRequest("/v1/chat/completions", streamChatRequestBody))
+	require.Equal(t, http.StatusOK, w.Code, "the request itself succeeds on the fallback credential")
+
+	var primaryEvents []reportedEvent
+	for _, event := range events.reported {
+		if event.credential == "primary" {
+			primaryEvents = append(primaryEvents, event)
+		}
+	}
+	require.Len(t, primaryEvents, 1, "exactly one report per failed attempt: a second would be a second ban vote")
+	assert.Equal(t, http.StatusTooManyRequests, primaryEvents[0].statusCode,
+		"the worker must judge the credential by the 429 the provider stated, not by its 200")
+}

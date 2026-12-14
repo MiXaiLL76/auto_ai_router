@@ -73,3 +73,54 @@ func TestIsContentPolicyRefusal(t *testing.T) {
 		})
 	}
 }
+
+// Azure's Responses API answers a rate limit with HTTP 200 and an error event inside it, and that error object always
+// carries the field `content_filters`. Read as a plain substring, "content_filter" matched the FIELD'S NAME, so a
+// rate limit was taken for a content refusal: the retry cascade stopped although another credential answers it, and
+// the health worker was told the credential was alive. 16 000 client errors on three models in one night.
+func TestIsContentPolicyRefusalIgnoresAFieldName(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want bool
+	}{
+		{
+			name: "a rate limit that carries the empty content_filters field",
+			body: `{"error":{"message":"Rate limit reached for requests","type":"rate_limit_error","code":"rate_limit_exceeded","content_filters":null}}`,
+			want: false,
+		},
+		{
+			name: "the same field with whitespace before the colon",
+			body: `{"error":{"message":"Rate limit reached","code":"rate_limit_exceeded","content_filters" : null}}`,
+			want: false,
+		},
+		{
+			name: "a field name beside an unrelated failure",
+			body: `{"error":{"message":"The server is overloaded","code":"server_error"},"content_filter_results":null}`,
+			want: false,
+		},
+		// The same words as a VALUE are still a refusal: this is what Azure's 403 says.
+		{
+			name: "Azure's refusal code as a value",
+			body: `{"error":{"message":"The response was filtered.","code":"content_filter"}}`,
+			want: true,
+		},
+		{
+			name: "Azure's reason as a value",
+			body: `{"error":{"code":"ResponsibleAIPolicyViolation","message":"The response was filtered."}}`,
+			want: true,
+		},
+		// A body that is not JSON has no field names to mistake; a marker in it is a match.
+		{
+			name: "a bare provider code",
+			body: `content_filter`,
+			want: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsContentPolicyRefusal([]byte(tc.body)); got != tc.want {
+				t.Errorf("IsContentPolicyRefusal(%s) = %v, want %v", tc.body, got, tc.want)
+			}
+		})
+	}
+}

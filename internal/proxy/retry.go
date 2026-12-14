@@ -191,9 +191,17 @@ func providerMessageRetryable(respBody []byte) (retryable bool, said bool) {
 	return upstreamerror.ProviderMessageRetryable(info)
 }
 
+// containsAnyMarker reports whether the body carries one of the markers as text, skipping a marker that appears only
+// as the NAME of a JSON field.
+//
+// Azure's Responses API answers a rate limit with HTTP 200 and an error event inside it, and that error object always
+// carries the field `content_filters`. Matched as a plain substring, "content_filter" hit the field's name: the rate
+// limit read as a content refusal, the cascade stopped although other credentials answer it, and 16 000 client errors
+// reached three models in one night. The same words as a VALUE are still a marker - Azure's 403 names
+// "content_filter" as its code - so a match that is a key is skipped rather than the marker dropped.
 func containsAnyMarker(bodyLower []byte, markers [][]byte) bool {
 	for _, marker := range markers {
-		if bytes.Contains(bodyLower, marker) {
+		if upstreamerror.ContainsMarkerAsValue(bodyLower, marker) {
 			return true
 		}
 	}
