@@ -298,6 +298,47 @@ func isUnstartedClientAbort(logCtx *RequestLogContext) bool {
 	return usage.PromptTokens > 0
 }
 
+// prepareBillableUsage applies to usage the corrections the spend log makes
+// before pricing a request: the image count and per-image pricing inputs, the
+// request's web search context size, and normalization.
+func (logCtx *RequestLogContext) prepareBillableUsage(usage *converter.TokenUsage, status string) {
+	logCtx.finalizeImageUsage(usage, status)
+	logCtx.applyWebSearchUsageDefaults(usage, status)
+	usage.Normalize()
+}
+
+// priceUsage prices prepared usage the way the spend log bills it: the
+// request's billing price and the price rows it refers to, plus the key's
+// margin, which a failed request pays only when something was priced. A
+// request with no price is billed nothing when it used nothing, and is an
+// error otherwise.
+func (p *Proxy) priceUsage(logCtx *RequestLogContext, usage *converter.TokenUsage, status string) (string, *converter.TokenCosts, error) {
+	priceModelID, modelPrice := p.billingModelPrice(logCtx)
+	var tokenCosts *converter.TokenCosts
+	if modelPrice == nil {
+		// No price and nothing was ever billable (e.g. rejected before any
+		// provider was contacted, such as the "no credentials available" 429
+		// path in selectCredentialForModel) — write a $0 audit row instead of
+		// dropping it silently. Only fail closed when real usage exists that
+		// we can't price, which is the actual billing-integrity risk.
+		if !usage.IsZero() {
+			return priceModelID, nil, fmt.Errorf("model price unavailable for %q", priceModelID)
+		}
+		tokenCosts = &converter.TokenCosts{}
+	} else {
+		tokenCosts = modelPrice.CalculateCostsWithResolver(usage, p.billingPriceResolver(logCtx))
+		if tokenCosts == nil {
+			return priceModelID, nil, fmt.Errorf("cost calculation failed for %q", priceModelID)
+		}
+	}
+	// LiteLLM bills a fixed margin only on priced responses; AIR also writes
+	// $0 audit rows for failed requests, which must not be charged the fee.
+	if tokenCosts.TotalCost > 0 || status == "success" {
+		logCtx.applyCostMargin(tokenCosts)
+	}
+	return priceModelID, tokenCosts, nil
+}
+
 // logSpendToLiteLLMDB logs request to LiteLLM_SpendLogs table and, if enabled,
 // publishes an expanded copy of the same event to Kafka for ClickHouse
 // analytics (internal/kafkalog). The two write-paths are independent: either
@@ -430,9 +471,7 @@ func (p *Proxy) logSpendToLiteLLMDB(logCtx *RequestLogContext) error {
 	if logCtx.TokenUsage == nil {
 		logCtx.TokenUsage = &converter.TokenUsage{}
 	}
-	logCtx.finalizeImageUsage(status)
-	logCtx.applyWebSearchUsageDefaults(status)
-	logCtx.TokenUsage.Normalize()
+	logCtx.prepareBillableUsage(logCtx.TokenUsage, status)
 
 	// A request the provider never started answering must not be billed for its
 	// input. When a client disconnects before the provider sends a single token,
@@ -479,32 +518,9 @@ func (p *Proxy) logSpendToLiteLLMDB(logCtx *RequestLogContext) error {
 	}
 
 	logSpendCtx := logCtx.Context()
-	modelPrice := logCtx.ModelPrice
-	priceModelID := logCtx.PriceModelID
-	if modelPrice == nil {
-		priceModelID, modelPrice = p.resolveBillingPrice(logCtx, logCtx.PublicModelID, logCtx.ModelID, logCtx.RealModelID)
-	}
-	var tokenCosts *converter.TokenCosts
-	if modelPrice == nil {
-		// No price and nothing was ever billable (e.g. rejected before any
-		// provider was contacted, such as the "no credentials available" 429
-		// path in selectCredentialForModel) — write a $0 audit row instead of
-		// dropping it silently. Only fail closed when real usage exists that
-		// we can't price, which is the actual billing-integrity risk.
-		if !logCtx.TokenUsage.IsZero() {
-			return fmt.Errorf("model price unavailable for %q", priceModelID)
-		}
-		tokenCosts = &converter.TokenCosts{}
-	} else {
-		tokenCosts = modelPrice.CalculateCostsWithResolver(logCtx.TokenUsage, p.billingPriceResolver(logCtx))
-		if tokenCosts == nil {
-			return fmt.Errorf("cost calculation failed for %q", priceModelID)
-		}
-	}
-	// LiteLLM bills a fixed margin only on priced responses; AIR also writes
-	// $0 audit rows for failed requests, which must not be charged the fee.
-	if tokenCosts.TotalCost > 0 || status == "success" {
-		logCtx.applyCostMargin(tokenCosts)
+	priceModelID, tokenCosts, err := p.priceUsage(logCtx, logCtx.TokenUsage, status)
+	if err != nil {
+		return err
 	}
 	cost := tokenCosts.TotalCost
 	// Record the client-billed cost so the response path can surface it as

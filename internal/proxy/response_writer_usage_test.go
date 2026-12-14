@@ -31,7 +31,7 @@ func TestWriteProxyResponseSynthesizesCacheCreationFromRequestyNaming(t *testing
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	w := httptest.NewRecorder()
 
-	NewTestProxyBuilder().Build().writeProxyResponse(w, resp, req, &config.CredentialConfig{Name: "test"}, "anthropic/claude-sonnet-4.6", nil)
+	NewTestProxyBuilder().Build().writeProxyResponse(w, resp, req, &config.CredentialConfig{Name: "test"}, "anthropic/claude-sonnet-4.6", nil, nil)
 
 	require.Equal(t, http.StatusOK, w.Code)
 	var payload struct {
@@ -68,7 +68,7 @@ func TestWriteProxyResponseNormalizesQwenUsageBeforeCompression(t *testing.T) {
 	req.Header.Set("Accept-Encoding", "gzip")
 	w := httptest.NewRecorder()
 
-	NewTestProxyBuilder().Build().writeProxyResponse(w, resp, req, &config.CredentialConfig{Name: "test"}, "qwen/qwen3.6-35b-a3b", nil)
+	NewTestProxyBuilder().Build().writeProxyResponse(w, resp, req, &config.CredentialConfig{Name: "test"}, "qwen/qwen3.6-35b-a3b", nil, nil)
 
 	require.Equal(t, http.StatusOK, w.Code)
 	require.Equal(t, "gzip", w.Header().Get("Content-Encoding"))
@@ -124,7 +124,7 @@ func TestWriteProxyResponseMasksError(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	w := httptest.NewRecorder()
 
-	NewTestProxyBuilder().Build().writeProxyResponse(w, resp, req, &config.CredentialConfig{Name: "test"}, "qwen3.6-35b-a3b", nil)
+	NewTestProxyBuilder().Build().writeProxyResponse(w, resp, req, &config.CredentialConfig{Name: "test"}, "qwen3.6-35b-a3b", nil, nil)
 
 	assert.Equal(t, http.StatusBadGateway, w.Code)
 	assert.NotContains(t, w.Body.String(), "upstream failed")
@@ -142,7 +142,7 @@ func TestWriteProxyResponseClassifiesBadRequestError(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	w := httptest.NewRecorder()
 
-	NewTestProxyBuilder().Build().writeProxyResponse(w, resp, req, &config.CredentialConfig{Name: "test"}, "gpt-4o", nil)
+	NewTestProxyBuilder().Build().writeProxyResponse(w, resp, req, &config.CredentialConfig{Name: "test"}, "gpt-4o", nil, nil)
 
 	require.Equal(t, http.StatusBadRequest, w.Code)
 	assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
@@ -163,7 +163,7 @@ func TestWriteProxyResponseAddsMissingQwenTextTokens(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	w := httptest.NewRecorder()
 
-	NewTestProxyBuilder().Build().writeProxyResponse(w, resp, req, &config.CredentialConfig{Name: "test"}, "qwen3.7-plus", nil)
+	NewTestProxyBuilder().Build().writeProxyResponse(w, resp, req, &config.CredentialConfig{Name: "test"}, "qwen3.7-plus", nil, nil)
 
 	assert.Contains(t, w.Body.String(), `"text_tokens":8`)
 	assert.Contains(t, w.Body.String(), `"reasoning_tokens":194`)
@@ -179,7 +179,7 @@ func TestWriteProxyResponseUsesQwenResponseModel(t *testing.T) {
 	w := httptest.NewRecorder()
 
 	logCtx := &RequestLogContext{PublicModelID: "qwen3.7-plus"}
-	NewTestProxyBuilder().Build().writeProxyResponse(w, resp, req, &config.CredentialConfig{Name: "test"}, "provider-backend-alias", logCtx)
+	NewTestProxyBuilder().Build().writeProxyResponse(w, resp, req, &config.CredentialConfig{Name: "test"}, "provider-backend-alias", logCtx, nil)
 
 	assert.Contains(t, w.Body.String(), `"text_tokens":8`)
 }
@@ -201,7 +201,7 @@ func TestWriteProxyResponseProManMasksErrorAndStripsHeaders(t *testing.T) {
 	w := httptest.NewRecorder()
 	cred := &config.CredentialConfig{Name: "proman", Type: config.ProviderTypeProMan}
 
-	NewTestProxyBuilder().Build().writeProxyResponse(w, resp, req, cred, "claude-haiku-4.5", nil)
+	NewTestProxyBuilder().Build().writeProxyResponse(w, resp, req, cred, "claude-haiku-4.5", nil, nil)
 
 	require.Equal(t, http.StatusBadRequest, w.Code)
 	assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
@@ -229,7 +229,7 @@ func TestWriteProxyResponseProManSanitizesSuccessBody(t *testing.T) {
 	w := httptest.NewRecorder()
 	cred := &config.CredentialConfig{Name: "proman", Type: config.ProviderTypeProMan}
 
-	NewTestProxyBuilder().Build().writeProxyResponse(w, resp, req, cred, "claude-haiku-4.5", nil)
+	NewTestProxyBuilder().Build().writeProxyResponse(w, resp, req, cred, "claude-haiku-4.5", nil, nil)
 
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Empty(t, w.Header().Get("X-Litellm-Version"))
@@ -253,7 +253,7 @@ func TestWriteProxyResponseSanitizesAllCredentialTypes(t *testing.T) {
 	w := httptest.NewRecorder()
 	cred := &config.CredentialConfig{Name: "anthropic-promanYT-01", Type: config.ProviderTypeAnthropic}
 
-	NewTestProxyBuilder().Build().writeProxyResponse(w, resp, req, cred, "claude-haiku-4.5", nil)
+	NewTestProxyBuilder().Build().writeProxyResponse(w, resp, req, cred, "claude-haiku-4.5", nil, nil)
 
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, "provider-server", w.Header().Get("Server"))

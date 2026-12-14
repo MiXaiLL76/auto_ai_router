@@ -74,6 +74,16 @@ func (p *Proxy) billingPriceResolver(logCtx *RequestLogContext) models.PriceReso
 	}
 }
 
+// billingModelPrice returns the price row a request is billed by: the one
+// resolved for it, or the one the registry has for it now; nil when there is
+// none.
+func (p *Proxy) billingModelPrice(logCtx *RequestLogContext) (string, *models.ModelPrice) {
+	if logCtx.ModelPrice != nil {
+		return logCtx.PriceModelID, logCtx.ModelPrice
+	}
+	return p.resolveBillingPrice(logCtx, logCtx.PublicModelID, logCtx.ModelID, logCtx.RealModelID)
+}
+
 // resolveBillingPrice resolves and caches the billing price on logCtx so that
 // budget reservation (called once per request, before the provider call) and
 // final spend logging (called once per request, after the response) agree on

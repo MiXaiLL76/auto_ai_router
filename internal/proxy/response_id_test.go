@@ -58,7 +58,7 @@ func TestStreamToClientCapturesResponseID(t *testing.T) {
 
 	err := NewTestProxyBuilder().Build().streamToClient(
 		context.Background(), recorder, strings.NewReader(payload), "cred", "model",
-		"/v1/chat/completions", http.StatusOK, nil, nil, logCtx,
+		"/v1/chat/completions", http.StatusOK, nil, nil, nil, logCtx,
 	)
 
 	require.NoError(t, err)
@@ -77,7 +77,7 @@ func TestWriteProxyResponseCapturesResponseID(t *testing.T) {
 	}
 
 	NewTestProxyBuilder().Build().writeProxyResponse(
-		recorder, response, request, &config.CredentialConfig{Name: "cred"}, "model", logCtx,
+		recorder, response, request, &config.CredentialConfig{Name: "cred"}, "model", logCtx, nil,
 	)
 
 	assert.Equal(t, "chatcmpl-response-123", logCtx.ClientResponseID)

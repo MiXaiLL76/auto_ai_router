@@ -91,6 +91,10 @@ organization_policies:
 
 This field works with or without a tariff profile on the same entry, and does not require `price_profile_id` / `model_prices_link`. A request from an organization with no matching policy entry, or whose policy omits the field, keeps the global default.
 
+### Adding the request cost to responses
+
+An organization policy entry can set `response_cost_in_body: true` to add the request cost to that organization's responses, independently of pricing or credential restrictions. See [Request cost in the response](#request-cost-in-the-response).
+
 ### Refresh interval
 
 Prices are read once at startup and then re-read in the background every `model_prices_sync_interval`. Set it to any Go duration string:
@@ -317,7 +321,7 @@ When the object is present, the counters it carries are authoritative, zeros inc
 
 Spend metadata gets the counters in `usage_object.server_tool_use` (`x_search_calls`, `x_posts_fetched`, `x_users_fetched`, `code_execution_calls`, `attachment_search_calls`, `collections_search_calls`, `mcp_calls`, `image_generation_calls`, `image_edit_calls`) and the charges in `cost_breakdown` (`x_search_cost`, `code_execution_cost`, `attachment_search_cost`, `collections_search_cost`, `image_generation_tool_cost`). `cost_breakdown.tool_usage_cost` is the sum of all tool charges, Web Search included, and is already part of `total_cost`. The Kafka spend event carries the same fields (see `clickhouse/migrations/005_tool_usage_columns.sql`).
 
-The provider's own cost of the request (xAI `usage.cost_in_usd_ticks` / `cost_in_nano_usd`, aggregators' `usage.cost`) is logged as `provider_reported_cost` for reconciliation only: it is never added to the billed price, and LiteLLM compatibility mode removes it from client responses.
+The provider's own cost of the request (xAI `usage.cost_in_usd_ticks` / `cost_in_nano_usd`, aggregators' `usage.cost`) is logged as `provider_reported_cost` for reconciliation only: it is never added to the billed price, and LiteLLM compatibility mode removes it from client responses. When AIR adds its own [request cost to the response](#request-cost-in-the-response), `usage.cost` carries only that.
 
 ### Cost margin
 
@@ -344,6 +348,28 @@ Within a layer the model wins over the provider, and the provider over `global`.
 | Personal     | key → user                       |
 
 The marked-up cost goes to `spend`, budgets and Kafka `total_cost`; `cost_breakdown` keeps `original_cost` and the `margin_*` fields. Failed requests with no usage are not charged `fixed_amount`. Changes apply once the auth cache entry expires.
+
+### Request cost in the response
+
+With `server.response_cost_in_body: true` AIR adds the request cost to the `usage` object of every client response on `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, `/v1/embeddings`, `/v1/images/generations` and `/v1/images/edits`, as OpenRouter does. An [organization policy](#adding-the-request-cost-to-responses) with `response_cost_in_body: true` does the same for one organization.
+
+```json
+"usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": 0.0000125}
+```
+
+The cost is priced like `spend`: the same prices, organization profile and margin, in the unit of your price file, not rounded. A JSON response carries `spend` of its request when spend logging is on.
+
+| Format            | Response     | Stream                                                        |
+| ----------------- | ------------ | ------------------------------------------------------------- |
+| Chat, Completions | `usage.cost` | `usage.cost` of every chunk with `usage`                      |
+| Responses         | `usage.cost` | `response.usage.cost` of `response.completed` / `.incomplete` |
+| Messages          | `usage.cost` | `usage.cost` of `message_delta`; `message_start` has none     |
+| Embeddings        | `usage.cost` | —                                                             |
+| Images            | `usage.cost` | `usage.cost` of every event with `usage` (`*.completed`)      |
+
+A stream event is relayed once it is complete, without waiting for later ones (an image event with base64 data is held whole, a few MB): each one with `usage` carries the cost of the usage read so far, and the last value in the response is the total. Read the last one. It differs from `spend` when the total changes after that event: the provider fails or the connection drops later, AIR corrects the token counts at the end of the stream (an explicit final zero, or a count the streamed text outgrew). LiteLLM compatibility preserves AIR's accumulated cost on the usage events it sends.
+
+A response without `usage`, an error and an event without usage carry no `cost`; AIR adds no `usage` or events of its own. In a stream, an event also carries none until AIR has read some usage from the stream, or for images the number of images: it cannot tell a report of all zeros from usage it could not read. A stream event still incomplete after AIR has buffered 64 MB of it passes unchanged, a provider's `cost` included. No `cost` does not mean nothing was charged: the spend log has the amount. Under the switch `usage.cost` is AIR's cost only: a provider's own `usage.cost` is replaced, or removed where AIR adds none, and stays in the spend log as `provider_reported_cost`. A router that answers another AIR router leaves the response as it is; the router that answers the client adds the cost. Responses over WebSocket are left as they are.
 
 ### Regular input tokens
 

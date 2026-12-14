@@ -6,10 +6,11 @@ import (
 )
 
 type Context struct {
-	Endpoint       string
-	RequestedModel string
-	RequestID      string
-	IncludeUsage   bool
+	Endpoint        string
+	RequestedModel  string
+	RequestID       string
+	IncludeUsage    bool
+	StreamCostField string // private field carrying the router's cost for this stream
 }
 
 type Response struct {

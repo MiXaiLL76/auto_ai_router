@@ -125,7 +125,7 @@ func TestMessagesRefusalDropsStaleIntegrityHeaders(t *testing.T) {
 					if path == "fallback" {
 						prx.writeFallbackResponse(w, req, resp, cred, model, "original", ctx, time.Now())
 					} else {
-						prx.writeProxyResponse(w, resp, req, cred, model, ctx)
+						prx.writeProxyResponse(w, resp, req, cred, model, ctx, nil)
 					}
 				}
 				require.Equal(t, http.StatusOK, w.Code, w.Body.String())

@@ -807,15 +807,12 @@ func mapHTTPStatusToErrorClass(statusCode int) string {
 	}
 }
 
-func (logCtx *RequestLogContext) applyWebSearchUsageDefaults(status string) {
+func (logCtx *RequestLogContext) applyWebSearchUsageDefaults(usage *converter.TokenUsage, status string) {
 	if logCtx == nil || status != "success" {
 		return
 	}
-	if logCtx.TokenUsage == nil {
-		logCtx.TokenUsage = &converter.TokenUsage{}
-	}
 	if logCtx.WebSearchContextSize != "" {
-		logCtx.TokenUsage.WebSearchContextSize = logCtx.WebSearchContextSize
+		usage.WebSearchContextSize = logCtx.WebSearchContextSize
 	}
 }
 

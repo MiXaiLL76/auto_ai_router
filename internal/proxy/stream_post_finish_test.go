@@ -35,7 +35,7 @@ func TestChatPostFinishStreamToClient(t *testing.T) {
 	var observed bytes.Buffer
 	err := p.streamToClient(req.Context(), w, source, "cred", "model", req.URL.Path, http.StatusOK, func(chunk []byte) {
 		_, _ = observed.Write(chunk)
-	}, nil, logCtx)
+	}, nil, nil, logCtx)
 	require.NoError(t, err)
 	require.Equal(t, postFinishTerminal+
 		"event: message\r\ndata: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"kept\"},\"finish_reason\":\"stop\"}]}\r\n\r\n"+
@@ -72,7 +72,7 @@ func TestChatPostFinishFilterScope(t *testing.T) {
 			w := httptest.NewRecorder()
 			w.Header().Set("Content-Type", tt.contentType)
 			body := postFinishTerminal + postFinishLate + postFinishDone
-			require.NoError(t, p.streamToClient(req.Context(), w, strings.NewReader(body), "cred", "model", req.URL.Path, tt.status, nil, nil, nil))
+			require.NoError(t, p.streamToClient(req.Context(), w, strings.NewReader(body), "cred", "model", req.URL.Path, tt.status, nil, nil, nil, nil))
 			require.Equal(t, body, w.Body.String())
 		})
 	}
@@ -89,7 +89,7 @@ func TestChatPostFinishProxyStreamingResponse(t *testing.T) {
 			var w http.ResponseWriter = recorder
 			body := postFinishTerminal + postFinishLate + postFinishDone
 			if name == "tool replay" {
-				p.replayToolStream(w, req, "model", nil, []byte(body))
+				p.replayToolStream(w, req, "model", nil, []byte(body), nil)
 			} else {
 				if name == "non-flushing" {
 					w = nonFlushingChatWriter{w}
@@ -124,8 +124,15 @@ func TestChatPostFinishUsageOrdering(t *testing.T) {
 			w := httptest.NewRecorder()
 			w.Header().Set("Content-Type", "text/event-stream")
 			reader := io.MultiReader(strings.NewReader(tt.input[:55]), strings.NewReader(tt.input[55:]))
-			require.NoError(t, p.streamToClient(req.Context(), w, reader, "cred", "model", req.URL.Path, http.StatusOK, nil, nil, nil))
+			require.NoError(t, p.streamToClient(req.Context(), w, reader, "cred", "model", req.URL.Path, http.StatusOK, nil, nil, nil, nil))
 			require.Equal(t, tt.want, w.Body.String())
 		})
 	}
+}
+
+// An event's data lines join in one buffer, however many there are.
+func TestSSEEventDataJoinsLinesInOneBuffer(t *testing.T) {
+	event := []byte("event: x\n" + strings.Repeat("data: ab\n", 1000) + "\n")
+	require.Equal(t, strings.TrimSuffix(strings.Repeat("ab\n", 1000), "\n"), string(sseEventData(event)))
+	require.LessOrEqual(t, testing.AllocsPerRun(10, func() { sseEventData(event) }), 1.0)
 }

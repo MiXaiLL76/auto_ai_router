@@ -465,7 +465,7 @@ func TestBillingPriceOverrideFollowsSourceRow(t *testing.T) {
 					require.True(t, ok)
 					assert.Equal(t, 60.0, reserve)
 
-					cost, ok := proxy.clientFacingCost(ctx, &converter.TokenUsage{PromptTokens: 1, CompletionTokens: 1})
+					cost, ok := proxy.clientCost(ctx, &converter.TokenUsage{PromptTokens: 1, CompletionTokens: 1})
 					require.True(t, ok)
 					assert.Equal(t, 8.0, cost)
 				})
@@ -505,7 +505,7 @@ func TestBillingPriceOverridesAcrossRetry(t *testing.T) {
 		require.Equal(t, "alias", id)
 		require.Equal(t, tc.input, price.InputCostPerToken)
 		require.Equal(t, tc.output, price.OutputCostPerToken)
-		cost, ok := proxy.clientFacingCost(ctx, &converter.TokenUsage{PromptTokens: 1, CompletionTokens: 1})
+		cost, ok := proxy.clientCost(ctx, &converter.TokenUsage{PromptTokens: 1, CompletionTokens: 1})
 		require.True(t, ok)
 		require.Equal(t, tc.input+tc.output, cost)
 		spend := &stubKafkaManager{enabled: true}
