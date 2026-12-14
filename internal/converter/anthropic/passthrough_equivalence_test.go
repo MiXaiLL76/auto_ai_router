@@ -84,6 +84,10 @@ func assertNormalizePassthroughMatchesDecode(t testing.TB, body []byte) {
 
 var cacheInjectionBodies = []string{
 	``, `null`, `[]`, `{`, `{} x`, `{}`, `{"model":"m"}`,
+	`{"temperature":1e999,"system":"s","messages":[{"role":"user","content":"u1"},{"role":"user","content":"u2"}]}`,
+	`{"metadata":{"n":[-1e999]},"system":"s","messages":[{"role":"user","content":"u1"},{"role":"user","content":"u2"}]}`,
+	`{"metadata":{"n":1e999},"metadata":null,"system":"s","messages":[{"role":"user","content":"u1"},{"role":"user","content":"u2"}]}`,
+	`{"metadata":{"n":"1e999"},"system":"s","messages":[{"role":"user","content":"u1"},{"role":"user","content":"u2"}]}`,
 	`{"messages":[]}`, `{"messages":null}`, `{"messages":"x"}`, `{"messages":{"role":"user"}}`, `{"messages":[],"system":null}`, `{"messages":[],"system":""}`,
 	`{"messages":[],"system":"You are helpful."}`, `{"messages":[],"system":7}`, `{"messages":[],"system":{"type":"text"}}`, `{"messages":[],"system":[]}`,
 	`{"messages":[],"system":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}`, `{"messages":[],"system":["a","b"]}`, `{"messages":[],"system":[{"type":"text","text":"a"},"tail"]}`,

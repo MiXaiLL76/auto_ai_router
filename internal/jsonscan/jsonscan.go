@@ -47,7 +47,11 @@ type Top struct {
 // map[string]interface{}, it does not convert numbers, so a number literal
 // outside the float64 range (1e999) does not make the document invalid.
 func ScanTop(body []byte) (*Top, bool) {
-	s := syntaxScanner{b: body}
+	return scanTop(body, false)
+}
+
+func scanTop(body []byte, float64Numbers bool) (*Top, bool) {
+	s := syntaxScanner{b: body, float64Numbers: float64Numbers}
 	s.skipSpace()
 	if s.i >= len(body) || body[s.i] != '{' {
 		return nil, false
@@ -484,7 +488,17 @@ type Object struct {
 // ParseObject opens body. It returns false for anything json.Unmarshal would
 // not decode into a non-nil map[string]json.RawMessage.
 func ParseObject(body []byte) (*Object, bool) {
-	top, ok := ScanTop(body)
+	return parseObject(body, false)
+}
+
+// ParseObjectWithFloat64Numbers indexes body and checks that every number
+// can be decoded into float64, as required by a decode into map[string]any.
+func ParseObjectWithFloat64Numbers(body []byte) (*Object, bool) {
+	return parseObject(body, true)
+}
+
+func parseObject(body []byte, float64Numbers bool) (*Object, bool) {
+	top, ok := scanTop(body, float64Numbers)
 	if !ok {
 		return nil, false
 	}

@@ -435,8 +435,6 @@ func replaceBodyParamFields(modelID string, data map[string]json.RawMessage) {
 // The body is scanned, not decoded: only a message whose text contains the
 // word "developer" (or an escape that could spell it) is decoded to look at
 // its role, and only a renamed message is re-encoded.
-// normalizeDeveloperRoleDecode is the whole-body implementation this replaced
-// and the reference it is tested against.
 func NormalizeDeveloperRole(body []byte) []byte {
 	if !bytes.Contains(body, developerWord) && !jsonscan.HasEscapedASCII(body) {
 		return body

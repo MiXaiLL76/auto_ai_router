@@ -21,7 +21,7 @@ import (
 // implementation (injectCacheControlDecode) uses, which remains the fallback
 // and the reference in tests.
 func injectCacheControl(body []byte) ([]byte, CacheControlOutcome) {
-	obj, ok := jsonscan.ParseObject(body)
+	obj, ok := jsonscan.ParseObjectWithFloat64Numbers(body)
 	if !ok {
 		return injectCacheControlDecode(body)
 	}

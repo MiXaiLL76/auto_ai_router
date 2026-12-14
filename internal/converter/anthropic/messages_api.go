@@ -196,7 +196,7 @@ func MessagesToChat(body []byte) ([]byte, MessagesAdapterMetadata, error) {
 // implementation, kept for bodies the scanner refuses (it produces their
 // validation error) and as the reference in tests.
 func NormalizeMessagesForPassthrough(body []byte, model string, isRealAnthropicBackend bool) ([]byte, error) {
-	obj, ok := jsonscan.ParseObject(body)
+	obj, ok := jsonscan.ParseObjectWithFloat64Numbers(body)
 	if !ok {
 		return normalizeMessagesForPassthroughDecode(body, model, isRealAnthropicBackend)
 	}
