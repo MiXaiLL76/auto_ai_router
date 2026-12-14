@@ -1,6 +1,10 @@
 package upstreamerror
 
-import "testing"
+import (
+	"strconv"
+	"strings"
+	"testing"
+)
 
 // A provider that refuses content may answer with any status -- Azure
 // answers content_filter with a 403 -- and that status is the same one it
@@ -210,5 +214,44 @@ func TestIsContentPolicyRefusalQuotedWordInNonJSONText(t *testing.T) {
 	body := []byte(`warning: "content_filter": request refused`)
 	if !IsContentPolicyRefusal(body) {
 		t.Error("a non-JSON text whose quoted word is not an object key is read as a value")
+	}
+}
+
+func TestIsContentPolicyRefusalTracksJSONContainers(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"truncated array value", `{"details":["neutral","azure_content_filter`, true},
+		{"truncated nested object key", `{"details":["neutral",{"azure_content_filter`, false},
+		{"object key after nested array", `{"details":[{"neutral":true}],"azure_content_filter`, false},
+		{"key contains spaces and escaped quotes", `{"provider\" content_filter":null}`, false},
+		{"marker in a value after a matching key", `{"content_filter":null,"details":"content_filter"}`, true},
+		{"scan ends before the key colon", `{"content_filter" `, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsContentPolicyRefusal([]byte(tc.body)); got != tc.want {
+				t.Errorf("IsContentPolicyRefusal(%q) = %v, want %v", tc.body, got, tc.want)
+			}
+		})
+	}
+}
+
+func BenchmarkContainsMarkerAsValueRepeatedKey(b *testing.B) {
+	for _, count := range []int{64, 128, 256} {
+		b.Run(strconv.Itoa(count), func(b *testing.B) {
+			body := []byte(`{"` + strings.Repeat("content_filter_", count) + `":null}`)
+			marker := []byte("content_filter")
+			b.SetBytes(int64(len(body)))
+			b.ReportAllocs()
+
+			for b.Loop() {
+				if ContainsMarkerAsValue(body, marker) {
+					b.Fatal("matched a JSON key")
+				}
+			}
+		})
 	}
 }

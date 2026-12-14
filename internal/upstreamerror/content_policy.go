@@ -226,102 +226,85 @@ func IsContentPolicyRefusal(body []byte) bool {
 	return false
 }
 
-// ContainsMarkerAsValue reports whether marker appears in a body somewhere other than as a JSON field name: not as
-// `"marker":`. It is the retry policy's matcher (internal/proxy/retry.go), so one body reaches one verdict whether it
-// is judged here or there.
-//
-// The body is not always JSON -- a gateway's HTML page, a bare provider code -- so a marker in a body that does not
-// parse as JSON is still a match: there is no field to be a name of.
+// ContainsMarkerAsValue reports whether marker occurs outside a JSON object key.
+// It searches raw, lowercased text, including plain-text upstream error bodies.
 func ContainsMarkerAsValue(bodyLower, marker []byte) bool {
 	return containsAsValue(string(bodyLower), string(marker))
 }
 
-// containsAsValue is ContainsMarkerAsValue over strings.
-func containsAsValue(bodyLower, marker string) bool {
-	for offset := 0; ; {
-		index := strings.Index(bodyLower[offset:], marker)
-		if index < 0 {
-			return false
-		}
-		index += offset
-		if !isJSONFieldName(bodyLower, index, len(marker)) {
-			return true
-		}
-		offset = index + len(marker)
+func containsAsValue(body, marker string) bool {
+	match := strings.Index(body, marker)
+	if match < 0 {
+		return false
 	}
-}
 
-// isJSONFieldName reports whether the marker at [start, start+length) is part
-// of a quoted JSON key: the key may start before the marker and end after it,
-// and the key's closing quote is followed by only spaces and a colon.
-//
-// The marker may sit anywhere inside the key: `content_filter` is a prefix of
-// Azure's `content_filters`, and `azure_content_filter` or `provider_content_filters`
-// are keys a provider could name. The key's opening quote is found by walking
-// back over key characters, so a marker in the middle or at the end of a key
-// is recognized as part of that key too.
-func isJSONFieldName(body string, start, length int) bool {
-	// The key's opening quote: the marker is inside a quoted string when the
-	// characters before it, back to a quote, are all key runes. The quote must
-	// be an opening one (a key starts there), not the closing quote of a value.
-	quote := start
-	for quote > 0 && isKeyRune(body[quote-1]) {
-		quote--
-	}
-	if quote == 0 || body[quote-1] != '"' {
-		return false
-	}
-	if quote == start && body[start-1] != '"' {
-		return false
-	}
-	// If the scan back stopped on a quote that closes a VALUE, the marker is in
-	// a value, not a key: the value's opening quote is preceded by a colon.
-	// `startsAKey` checks that the quote opens a key (after a comma, an opening
-	// brace, or at the start of the body).
-	if !startsAKey(body, quote-1) {
-		return false
-	}
-	after := start + length
-	for after < len(body) && isKeyRune(body[after]) {
-		after++
-	}
-	// The scanned body may END inside the key: the retry policy cuts the body at maxRetryBodyScan, and a cut
-	// through `"content_filters":null` leaves `"content_filter` with no closing quote. It is a key when what
-	// precedes the opening quote says so - a colon, a comma or an opening brace, the places a key starts - and not
-	// when it follows the colon that introduces a value (`"code":"content_filter` cut mid-value).
-	if after == len(body) {
+	start := len(body) - len(strings.TrimLeft(body, " \t\r\n"))
+	if match <= start || (body[start] != '{' && body[start] != '[') {
 		return true
 	}
-	if body[after] != '"' {
-		return false
-	}
-	after++
-	for after < len(body) && (body[after] == ' ' || body[after] == '\t' || body[after] == '\r' || body[after] == '\n') {
-		after++
-	}
-	return after < len(body) && body[after] == ':'
-}
 
-// startsAKey reports whether the opening quote at `quote` begins an object key: the previous non-space byte is a
-// comma (a following key) or an opening brace (the first key). A quote that follows a colon opens a VALUE, not a
-// key.
-func startsAKey(body string, quote int) bool {
-	for i := quote - 1; i >= 0; i-- {
-		switch body[i] {
+	// Track the enclosing container so a comma in an array cannot introduce
+	// a key. Walk each string once, then resume matching after the whole key.
+	var nesting [16]byte
+	containers := nesting[:0]
+	var previous byte
+	for i := start; i < match; i++ {
+		switch ch := body[i]; ch {
+		case '{', '[':
+			containers = append(containers, ch)
+			previous = ch
+		case '}', ']':
+			if len(containers) == 0 {
+				return true
+			}
+			containers = containers[:len(containers)-1]
+			previous = ch
+		case '"':
+			quote := jsonClosingQuote(body, i+1)
+			if match < quote {
+				inObject := len(containers) > 0 && containers[len(containers)-1] == '{'
+				if !inObject || (previous != '{' && previous != ',') || match+len(marker) > quote || !isJSONKeyEnd(body, quote) {
+					return true
+				}
+				if quote == len(body) {
+					return false
+				}
+				next := strings.Index(body[quote+1:], marker)
+				if next < 0 {
+					return false
+				}
+				match = quote + 1 + next
+			}
+			i = quote
+			previous = '"'
 		case ' ', '\t', '\r', '\n':
-			continue
-		case ',', '{':
-			return true
 		default:
-			return false
+			previous = ch
 		}
 	}
-	return false
+	return true
 }
 
-// isKeyRune reports whether c may continue a JSON object key, so a marker that
-// is a prefix of a longer key is recognized as part of that key.
-func isKeyRune(c byte) bool {
-	return c == '_' || c == '-' || c == '.' ||
-		(c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+// jsonClosingQuote returns the offset of the closing quote, or len(body)
+// when the response ends inside the string.
+func jsonClosingQuote(body string, start int) int {
+	for i := start; i < len(body); i++ {
+		switch body[i] {
+		case '"':
+			return i
+		case '\\':
+			i++
+		}
+	}
+	return len(body)
+}
+
+// Once a string starts in key position, a scan cut may fall inside the key
+// or in the whitespace before its colon.
+func isJSONKeyEnd(body string, quote int) bool {
+	if quote == len(body) {
+		return true
+	}
+	rest := strings.TrimLeft(body[quote+1:], " \t\r\n")
+	return len(rest) == 0 || rest[0] == ':'
 }
