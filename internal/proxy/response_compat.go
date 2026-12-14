@@ -3,13 +3,13 @@ package proxy
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"io"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
 
+	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 	compatlitellm "github.com/mixaill76/auto_ai_router/internal/responsecompat/litellm"
 )
 
@@ -36,33 +36,18 @@ func responseCompatRequestFromContext(ctx context.Context) *responseCompatReques
 	return info
 }
 
-func clientRequestedStreamUsage(body []byte) bool {
-	var request map[string]any
-	if json.Unmarshal(body, &request) != nil {
-		return false
-	}
-	options, _ := request["stream_options"].(map[string]any)
-	includeUsage, _ := options["include_usage"].(bool)
-	return includeUsage
+func clientRequestedStreamUsage(top *jsonscan.Top) bool {
+	raw, _ := top.Raw("stream_options")
+	options, _ := jsonscan.ScanTop(raw)
+	includeUsage, _ := options.Raw("include_usage")
+	return bytes.Equal(includeUsage, []byte("true"))
 }
 
-func applyLiteLLMRequestCompatibility(path string, body []byte) []byte {
-	if path != "/v1/embeddings" {
-		return body
+func applyLiteLLMRequestCompatibility(path string, top *jsonscan.Top) *jsonscan.Top {
+	if path != "/v1/embeddings" || top.Has("encoding_format") {
+		return top
 	}
-	var request map[string]any
-	if json.Unmarshal(body, &request) != nil {
-		return body
-	}
-	if _, exists := request["encoding_format"]; exists {
-		return body
-	}
-	request["encoding_format"] = "float"
-	compatible, err := json.Marshal(request)
-	if err != nil {
-		return body
-	}
-	return compatible
+	return top.RewriteTop(jsonscan.Edit{Name: "encoding_format", Raw: []byte(`"float"`)})
 }
 
 type responseCompatibilityWriter struct {

@@ -19,6 +19,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	promanutils "github.com/mixaill76/auto_ai_router/internal/converter/proman/utils"
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
+	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 	"github.com/mixaill76/auto_ai_router/internal/loopgate"
 	"github.com/mixaill76/auto_ai_router/internal/proxy/modelutils"
 	"github.com/mixaill76/auto_ai_router/internal/sse"
@@ -572,11 +573,7 @@ func webSearchRequestsFromUsage(values ...int) int {
 var (
 	sseDataPrefix   = []byte("data:")
 	sseDoneSentinel = []byte("[DONE]")
-	// sseUsageNeedle is the byte-level prefilter needle (Reviewer #2 / plan
-	// item D): stream_options.include_usage forces usage to arrive only in
-	// the final chunk, so a chunk that doesn't even contain this substring
-	// cannot possibly carry usage/total_tokens — skip the unmarshal attempt
-	// entirely rather than paying for it on every content-only chunk.
+	// sseUsageNeedle is the usual wire spelling of the usage key.
 	sseUsageNeedle = []byte(`"usage"`)
 	// sseTypeNeedle prefilters Responses / Messages events, which all carry a
 	// "type".
@@ -618,15 +615,17 @@ func frameMayCarryStreamError(frame []byte) bool {
 	return bytes.Contains(frame, sseErrorNeedle) || bytes.Contains(frame, sseResponseFailedNeedle)
 }
 
-// chunkMayCarryTokenUsage reports whether chunk could possibly yield a
-// non-nil result from extractTokenUsageFromPayloads/
-// converter.ExtractTokenUsageWithOptions — i.e. it contains "usage", or
-// either of the web-search-only signal shapes those functions also read
-// (see sseWebSearchCallNeedle/sseAnnotationsNeedle above). Used to gate the
-// per-chunk usage-extraction attempt (plan item D) without dropping the
-// web-search billing signal for chunks that carry it without any "usage" key.
+// mayCarryUsageObject recognizes candidates for a plain or escaped usage key.
+// Usage observation and cost rewriting share it so an event is observed
+// before the router prices its usage.
+func mayCarryUsageObject(data []byte) bool {
+	return bytes.Contains(data, sseUsageNeedle) || jsonscan.HasEscapedASCII(data)
+}
+
+// chunkMayCarryTokenUsage also accepts web search signals that carry billable
+// usage without a usage object.
 func chunkMayCarryTokenUsage(chunk []byte) bool {
-	return bytes.Contains(chunk, sseUsageNeedle) ||
+	return mayCarryUsageObject(chunk) ||
 		bytes.Contains(chunk, sseWebSearchCallNeedle) ||
 		bytes.Contains(chunk, sseAnnotationsNeedle) ||
 		bytes.Contains(chunk, sseWebSearchResultsNeedle)
@@ -840,12 +839,8 @@ func (tcw *tokenCapturingWriter) observe(p []byte) {
 	// count below, the completion accumulator, and onChunk.
 	tcw.payloadBuf = splitSSEPayloads(p, tcw.payloadBuf)
 
-	// Byte-level prefilter (plan item D): stream_options.include_usage means
-	// total_tokens can only ever appear in a chunk containing "usage" — but
-	// converter.ExtractTokenUsageWithOptions (via the onChunk callback below)
-	// can also derive a billable WebSearchRequests from "web_search_call"/
-	// "annotations" shapes with no "usage" key at all, so the gate has to
-	// cover those too (see chunkMayCarryTokenUsage's doc comment).
+	// Share the prefilter with the upstream stream observer, including web
+	// search signals used by the callback below.
 	hasUsage := chunkMayCarryTokenUsage(p)
 	if hasUsage {
 		// Extract tokens from the data being written.

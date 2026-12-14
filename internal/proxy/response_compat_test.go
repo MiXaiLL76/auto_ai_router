@@ -13,6 +13,7 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter"
+	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 	compatlitellm "github.com/mixaill76/auto_ai_router/internal/responsecompat/litellm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -87,17 +88,37 @@ func TestResponseCompatibilityWriterDetectsStreamWithWrongContentType(t *testing
 }
 
 func TestLiteLLMRequestCompatibilityAddsEmbeddingEncodingFormat(t *testing.T) {
-	body := applyLiteLLMRequestCompatibility(
-		"/v1/embeddings",
-		[]byte(`{"input":"AIR shadow fixture","model":"text-embedding-3-small"}`),
-	)
+	input := `[[9007199254740993, 1.0]]`
+	top, ok := jsonscan.ScanTop([]byte(`{"input":` + input + `,"model":"text-embedding-3-small"}`))
+	require.True(t, ok)
+	compatible := applyLiteLLMRequestCompatibility("/v1/embeddings", top)
+	encoding, _ := compatible.Raw("encoding_format")
+	assert.Equal(t, `"float"`, string(encoding))
+	rawInput, _ := compatible.Raw("input")
+	assert.Equal(t, input, string(rawInput))
+	assert.Same(t, top, applyLiteLLMRequestCompatibility("/v1/chat/completions", top))
 
-	var request map[string]any
-	require.NoError(t, json.Unmarshal(body, &request))
-	assert.Equal(t, "float", request["encoding_format"])
+	explicit, ok := jsonscan.ScanTop([]byte(realEscapes(`{"input":"fixture","encoding%u005fformat":null}`)[0]))
+	require.True(t, ok)
+	assert.Same(t, explicit, applyLiteLLMRequestCompatibility("/v1/embeddings", explicit))
+	assert.Nil(t, applyLiteLLMRequestCompatibility("/v1/embeddings", nil))
+}
 
-	explicit := []byte(`{"input":"fixture","model":"text-embedding-3-small","encoding_format":"base64"}`)
-	assert.Equal(t, explicit, applyLiteLLMRequestCompatibility("/v1/embeddings", explicit))
+func TestClientRequestedStreamUsage(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want bool
+	}{
+		{`{"messages":[{"content":1e999}],"stream%u005foptions":{"include%u005fusage":true}}`, true},
+		{`{"stream_options":{"include_usage":false,"include_usage":true}}`, true},
+		{`{"stream_options":{"include_usage":true},"stream_options":null}`, false},
+		{`{"stream_options":{"include_usage":"true"}}`, false},
+		{`{"input":{"stream_options":{"include_usage":true}}}`, false},
+		{`{"stream_options":{"include_usage":true}} trailing`, false},
+	} {
+		top, _ := jsonscan.ScanTop([]byte(realEscapes(tc.body)[0]))
+		assert.Equal(t, tc.want, clientRequestedStreamUsage(top), tc.body)
+	}
 }
 
 func TestResponseCompatibilityWriterDoesNotCompleteFailedStream(t *testing.T) {
@@ -193,6 +214,32 @@ func TestProxyRequestLiteLLMCompatibility(t *testing.T) {
 	choice := body["choices"].([]any)[0].(map[string]any)
 	assert.Equal(t, float64(0), choice["index"])
 	assert.Equal(t, "stop", choice["finish_reason"])
+}
+
+func TestProxyRequestLiteLLMEmbeddingPreservesInput(t *testing.T) {
+	const input = `[[9007199254740993, 1.0]]`
+	upstream := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if !assert.NoError(t, err) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		assert.Equal(t, "/v1/embeddings", r.URL.Path)
+		assert.Contains(t, string(body), `"encoding_format":"float"`)
+		assert.Contains(t, string(body), `"input":`+input)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.5]}],"model":"public-model","usage":{"prompt_tokens":2,"total_tokens":2}}`))
+	}))
+	defer upstream.Close()
+
+	prx := NewTestProxyBuilder().WithSingleCredential("openai", "openai", upstream.URL, "upstream-key").Build()
+	prx.responseCompat = compatlitellm.New()
+	request := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"public-model","input":`+input+`}`))
+	request.Header.Set("Authorization", "Bearer master-key")
+	request.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	prx.ProxyRequest(recorder, request)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 }
 
 func TestProxyRequestLiteLLMStreamingCompatibility(t *testing.T) {

@@ -14,6 +14,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestOutgoingServiceTierMatchesStructDecoding(t *testing.T) {
+	for _, body := range realEscapes(
+		`{"payload":[1e999,{"service_tier":"nested"}],"service%u005ftier":"flex"}`,
+		`{"service_tier":"flex","SERVICE_TIER":"priority","service_tier":null}`,
+		`{"service_tier":false,"service_tier":"flex"}`,
+		`{"metadata":{"service_tier":"nested"}}`,
+		`{"service_tier":"flex"} trailing`,
+	) {
+		var decoded struct {
+			ServiceTier string `json:"service_tier"`
+		}
+		wantOK := json.Unmarshal([]byte(body), &decoded) == nil
+		tier, ok := outgoingServiceTier([]byte(body))
+		require.Equal(t, wantOK, ok, body)
+		if ok {
+			assert.Equal(t, decoded.ServiceTier, tier, body)
+		}
+	}
+}
+
 func TestProxyRequestDeploymentServiceTier(t *testing.T) {
 	const (
 		chatPath           = "/v1/chat/completions"

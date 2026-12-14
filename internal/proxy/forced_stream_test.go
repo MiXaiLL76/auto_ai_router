@@ -50,10 +50,13 @@ func TestForcedStreamBlocker(t *testing.T) {
 		"a nested best_of":          {`{"model":"m","messages":[],"metadata":{"best_of":5}}`, ""},
 		"not a JSON object":         {`"best_of"`, ""},
 		"both, best_of comes first": {`{"best_of":2,"use_beam_search":true}`, "best_of"},
+		"escaped beam search":       {`{"use%u005fbeam_search":"true","metadata":{"n":1e999}}`, "use_beam_search"},
+		"last folded option wins":   {`{"best_of":2,"BEST_OF":1}`, ""},
+		"trailing JSON":             {`{"best_of":2} {}`, ""},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, tc.want, forcedStreamBlocker([]byte(tc.body)))
+			assert.Equal(t, tc.want, forcedStreamBlocker([]byte(realEscapes(tc.body)[0])))
 		})
 	}
 }
@@ -419,6 +422,35 @@ func TestLoopGate_ForceStreamSkipsStreamIncompatibleOptions(t *testing.T) {
 	var outbound map[string]any
 	require.NoError(t, json.Unmarshal(gotBody, &outbound))
 	assert.NotEqual(t, true, outbound["stream"], "the request must not be streamed upstream: %s", gotBody)
+}
+
+func TestProxyRequest_StreamingStripsEscapedCacheSalt(t *testing.T) {
+	upstream := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var outbound map[string]json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&outbound); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if _, exists := outbound["cache_salt"]; exists {
+			http.Error(w, "unknown parameter: cache_salt", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(openAIChatSSE(
+			`{"id":"c1","object":"chat.completion.chunk","model":"gpt-4o","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}`,
+		)))
+	}))
+	defer upstream.Close()
+
+	prx := NewTestProxyBuilder().
+		WithSingleCredential("openai", config.ProviderTypeOpenAI, upstream.URL, "k").
+		Build()
+	body := realEscapes(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true},"cache%u005fsalt":"synthetic"}`)[0]
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, forcedStreamRequest("/v1/chat/completions", body))
+
+	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+	assert.Contains(t, w.Body.String(), "chat.completion.chunk")
 }
 
 // The TTFT of a forced stream is recorded per model, so one model served by

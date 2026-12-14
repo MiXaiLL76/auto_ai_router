@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -148,6 +149,20 @@ func TestSetCostField(t *testing.T) {
 }
 
 func TestSetUsageCost(t *testing.T) {
+	t.Run("only the last usage is edited, preserving unrelated duplicates", func(t *testing.T) {
+		body := realEscapes(` {"usage":{"c%u006fst":9},"us%u0061ge":{"n" : 1e999,"cost":1,"n":2,"c%u006fst":9}} `)[0]
+		want := realEscapes(` {"usage":{"c%u006fst":9},"us%u0061ge":{"n" : 1e999,"n":2,"cost":0.25}} `)[0]
+		out, changed := setUsageCost([]byte(body), "cost", 0.25, true)
+		require.True(t, changed)
+		assert.Equal(t, want, string(out))
+	})
+	t.Run("malformed tail leaves the entire response unchanged", func(t *testing.T) {
+		body := []byte(`{"usage":{"cost":9}} {}`)
+		out, changed := setUsageCost(body, "cost", 0.25, true)
+		assert.False(t, changed)
+		assert.Equal(t, body, out)
+	})
+
 	t.Run("targets the top-level usage, not a nested one", func(t *testing.T) {
 		body := []byte(`{"metadata":{"usage":{"prompt_tokens":10}},"usage":{"prompt_tokens":10}}`)
 		out, changed := setUsageCost(body, "cost", 0.25, true)
@@ -174,6 +189,14 @@ func TestSetUsageCost(t *testing.T) {
 			assert.Equal(t, body, string(out))
 		})
 	}
+}
+
+func TestSSECostRewriterEscapedUsage(t *testing.T) {
+	body := realEscapes(`{"response":{"metadata":{"us%u0061ge":{"cost":9}},"us%u0061ge":{"c%u006fst":9}}}`)[0]
+	want := realEscapes(`{"response":{"metadata":{"us%u0061ge":{"cost":9}},"us%u0061ge":{"cost":0.25}}}`)[0]
+	rewriter := &sseCostRewriter{field: "cost", price: func([]byte) (float64, bool) { return 0.25, true }}
+	out := rewriter.rewrite([]byte("data: "+body+"\n\n"), false)
+	assert.Equal(t, "data: "+want+"\n\n", string(out))
 }
 
 func TestRewriteUsageCost(t *testing.T) {
@@ -511,15 +534,15 @@ func mustReadAll(t *testing.T, r interface{ Read([]byte) (int, error) }) []byte 
 	return out.Bytes()
 }
 
-func TestAppendCostField(t *testing.T) {
+func TestSetCostFieldFormatting(t *testing.T) {
 	t.Run("inserts before the closing brace with a leading comma", func(t *testing.T) {
-		out, ok := appendCostField([]byte(`{"a":1,"b":2}`), "cost", 0.5)
+		out, ok := setCostField([]byte(`{"a":1,"b":2}`), "cost", 0.5, true)
 		require.True(t, ok)
 		assert.JSONEq(t, `{"a":1,"b":2,"cost":0.5}`, string(out))
 	})
 
 	t.Run("an empty object gets no leading comma", func(t *testing.T) {
-		out, ok := appendCostField([]byte(`{}`), "cost", 0.5)
+		out, ok := setCostField([]byte(`{}`), "cost", 0.5, true)
 		require.True(t, ok)
 		assert.JSONEq(t, `{"cost":0.5}`, string(out))
 	})
@@ -531,74 +554,19 @@ func TestAppendCostField(t *testing.T) {
 		// strconv.FormatFloat(_, 'f', -1, 64) prints the shortest decimal
 		// that round-trips instead.
 		cost := 1000*0.000001 + 1000*0.000002
-		out, ok := appendCostField([]byte(`{}`), "cost", cost)
+		out, ok := setCostField([]byte(`{}`), "cost", cost, true)
 		require.True(t, ok)
 		assert.Contains(t, string(out), `"cost":0.003}`)
 
-		small, ok := appendCostField([]byte(`{}`), "cost", 0.0000001)
+		small, ok := setCostField([]byte(`{}`), "cost", 0.0000001, true)
 		require.True(t, ok)
 		assert.NotContains(t, string(small), "e-", "must not use exponent notation")
 	})
 
 	t.Run("rejects non-object or garbage bytes", func(t *testing.T) {
-		_, ok := appendCostField([]byte(`[1,2]`), "cost", 1.0)
+		_, ok := setCostField([]byte(`[1,2]`), "cost", 1.0, true)
 		assert.False(t, ok)
-		_, ok = appendCostField([]byte(`{not json}`), "cost", 1.0)
-		assert.False(t, ok)
-	})
-}
-
-func TestSpliceBytesFrom(t *testing.T) {
-	out, ok := spliceBytesFrom([]byte("abc-DEF-ghi"), 0, []byte("DEF"), []byte("xyzw"))
-	require.True(t, ok)
-	assert.Equal(t, "abc-xyzw-ghi", string(out))
-
-	_, ok = spliceBytesFrom([]byte("abc"), 0, []byte("not-there"), []byte("x"))
-	assert.False(t, ok)
-
-	// Regression (Bug 1): searching from byte 0 of a document that repeats
-	// the exact same byte sequence earlier would patch the wrong
-	// occurrence. Searching from a tracked offset instead finds the right
-	// one even though "DEF" appears twice.
-	t.Run("searches only from the given offset, ignoring an earlier identical match", func(t *testing.T) {
-		frame := []byte("DEF-abc-DEF-ghi")
-		out, ok := spliceBytesFrom(frame, 8, []byte("DEF"), []byte("xyzw"))
-		require.True(t, ok)
-		assert.Equal(t, "DEF-abc-xyzw-ghi", string(out))
-	})
-
-	t.Run("from out of range is rejected", func(t *testing.T) {
-		_, ok := spliceBytesFrom([]byte("abc"), 10, []byte("a"), []byte("b"))
-		assert.False(t, ok)
-		_, ok = spliceBytesFrom([]byte("abc"), -1, []byte("a"), []byte("b"))
-		assert.False(t, ok)
-	})
-}
-
-func TestTopLevelEntries(t *testing.T) {
-	t.Run("only top-level keys, not ones nested deeper under the same name", func(t *testing.T) {
-		entries, ok := topLevelEntries([]byte(`{"metadata":{"usage":{"prompt_tokens":10}},"usage":{"prompt_tokens":20}}`))
-		require.True(t, ok)
-		usage, has := entries["usage"]
-		require.True(t, has)
-		assert.JSONEq(t, `{"prompt_tokens":20}`, string(usage.value))
-		// searchFrom must point at (or after) this top-level "usage"'s own
-		// value, not the one nested under "metadata" earlier in the bytes.
-		assert.GreaterOrEqual(t, usage.searchFrom, 45)
-	})
-
-	t.Run("a repeated key resolves to the last occurrence, matching a standard decoder", func(t *testing.T) {
-		entries, ok := topLevelEntries([]byte(`{"cost":1,"cost":2}`))
-		require.True(t, ok)
-		cost, has := entries["cost"]
-		require.True(t, has)
-		assert.Equal(t, "2", string(bytes.TrimSpace(cost.value)))
-	})
-
-	t.Run("rejects non-object input", func(t *testing.T) {
-		_, ok := topLevelEntries([]byte(`[1,2,3]`))
-		assert.False(t, ok)
-		_, ok = topLevelEntries([]byte(`not json`))
+		_, ok = setCostField([]byte(`{not json}`), "cost", 1.0, true)
 		assert.False(t, ok)
 	})
 }
@@ -639,6 +607,36 @@ func costInBodyRequest(path, body string) *http.Request {
 	req.Header.Set("Authorization", "Bearer master-key")
 	req.Header.Set("Content-Type", "application/json")
 	return req
+}
+
+func TestProxyRequest_StreamCostUsesEscapedFinalUsage(t *testing.T) {
+	const running = `{"id":"c1","model":"test-model","choices":[{"index":0,"delta":{"content":"hi"}}],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}`
+	final := realEscapes(`{"id":"c1","model":"test-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"%u0075sage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"cost":9.99}}`)[0]
+	stream := "data: " + running + "\n\ndata: " + final + "\n\ndata: [DONE]\n\n"
+	for _, provider := range []config.ProviderType{config.ProviderTypeOpenAI, config.ProviderTypeAIR} {
+		t.Run(string(provider), func(t *testing.T) {
+			upstream := costInBodyUpstream(t, "text/event-stream", stream)
+			prx, db := costInBodyProxy(provider, upstream.URL, true)
+			w := httptest.NewRecorder()
+			prx.ProxyRequest(w, costInBodyRequest("/v1/chat/completions", `{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			var costs []float64
+			for _, payload := range splitSSEPayloads(w.Body.Bytes(), nil) {
+				var event struct {
+					Usage struct {
+						Cost *float64 `json:"cost"`
+					} `json:"usage"`
+				}
+				require.NoError(t, json.Unmarshal(payload, &event))
+				if event.Usage.Cost != nil {
+					costs = append(costs, *event.Usage.Cost)
+				}
+			}
+			assert.Equal(t, []float64{6, 10}, costs)
+			require.Len(t, db.loggedEntries, 1)
+			assert.Equal(t, 10.0, db.loggedEntries[0].Spend)
+		})
+	}
 }
 
 // The node's response_cost_in_body gives every client the billed cost: the

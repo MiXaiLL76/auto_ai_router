@@ -11,6 +11,7 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/converter"
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
+	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 	"github.com/mixaill76/auto_ai_router/internal/models"
 )
 
@@ -57,28 +58,14 @@ type imageResponseFacts struct {
 // bytes) tells nothing about what the client received, so the count stays
 // unknown rather than zero.
 func imageFactsFromResponseBody(body []byte, requested int) imageResponseFacts {
-	var response struct {
-		Data  *[]json.RawMessage `json:"data"`
-		Usage json.RawMessage    `json:"usage"`
-	}
-	if err := json.Unmarshal(body, &response); err != nil {
-		// Decoding "data" straight into entries avoids copying a payload that
-		// can hold megabytes of base64, but fails the whole body when "data"
-		// isn't an array; the usage can still be read then.
-		var usageOnly struct {
-			Usage json.RawMessage `json:"usage"`
-		}
-		if json.Unmarshal(body, &usageOnly) != nil {
-			return imageResponseFacts{}
-		}
-		response.Data, response.Usage = nil, usageOnly.Usage
-	}
+	top, _ := jsonscan.ScanTop(body)
 
 	var facts imageResponseFacts
-	usage := decodeImageUsage(response.Usage)
+	usage := decodeImageUsage(top.RawFold("usage"))
 	facts.InputImages, facts.InputImagesKnown = usage.inputImages()
 	reported, reportedKnown := usage.generatedImages()
-	if entries, ok := classifyImageEntries(response.Data); ok {
+	if items, ok := imageResponseData(top); ok {
+		entries := classifyImageEntries(items)
 		hint := requested
 		if reportedKnown {
 			hint = reported
@@ -92,6 +79,19 @@ func imageFactsFromResponseBody(body []byte, requested int) imageResponseFacts {
 	return facts
 }
 
+func imageResponseData(top *jsonscan.Top) ([][]byte, bool) {
+	var data []byte
+	for _, raw := range top.RawFoldAll("data") {
+		// Match the typed data field: an invalid type in any occurrence
+		// leaves only usage available for billing.
+		if raw[0] != '[' && !jsonscan.IsNull(raw) {
+			return nil, false
+		}
+		data = raw
+	}
+	return jsonscan.ScanArray(data)
+}
+
 // imageFactsFromStreamPayloads reads the most recent usage event among SSE
 // data payloads of a streaming image response. Streams only carry totals
 // there, so image sizes stay unknown.
@@ -100,13 +100,8 @@ func imageFactsFromStreamPayloads(payloads [][]byte) imageResponseFacts {
 		if !bytes.Contains(payloads[i], []byte(`"generated_images"`)) && !bytes.Contains(payloads[i], []byte(`"input_images"`)) {
 			continue
 		}
-		var event struct {
-			Usage json.RawMessage `json:"usage"`
-		}
-		if err := json.Unmarshal(payloads[i], &event); err != nil {
-			continue
-		}
-		usage := decodeImageUsage(event.Usage)
+		top, _ := jsonscan.ScanTop(payloads[i])
+		usage := decodeImageUsage(top.RawFold("usage"))
 		var facts imageResponseFacts
 		facts.Count, facts.CountKnown = usage.generatedImages()
 		facts.InputImages, facts.InputImagesKnown = usage.inputImages()
@@ -159,30 +154,22 @@ type imageEntries struct {
 }
 
 // classifyImageEntries sorts a response "data" array into image entries and
-// entries of unknown shape. ok=false when data is absent (or null).
-func classifyImageEntries(data *[]json.RawMessage) (entries imageEntries, ok bool) {
-	if data == nil || *data == nil {
-		return imageEntries{}, false
-	}
-	for _, raw := range *data {
-		var item struct {
-			URL     json.RawMessage `json:"url"`
-			B64JSON json.RawMessage `json:"b64_json"`
-			Size    json.RawMessage `json:"size"`
-			Error   json.RawMessage `json:"error"`
-		}
-		if err := json.Unmarshal(raw, &item); err != nil {
+// entries of unknown shape.
+func classifyImageEntries(data [][]byte) (entries imageEntries) {
+	for _, raw := range data {
+		item, ok := jsonscan.ScanTop(raw)
+		if !ok && !jsonscan.IsNull(raw) {
 			// Not an object (a bare string, a number...).
 			entries.unrecognized++
 			continue
 		}
 		switch {
-		case isNonEmptyJSONString(item.URL) || isNonEmptyJSONString(item.B64JSON):
+		case isNonEmptyJSONString(item.RawFold("url")) || isNonEmptyJSONString(item.RawFold("b64_json")):
 			entries.images++
 			var size string
-			_ = json.Unmarshal(item.Size, &size)
+			_ = json.Unmarshal(item.RawFold("size"), &size)
 			entries.pixels = append(entries.pixels, imagePixels(size))
-		case !isEmptyJSONValue(item.Error):
+		case !isEmptyJSONValue(item.RawFold("error")):
 			// A per-image failure (e.g. filtered output) is not a delivered image.
 		case isEmptyImageEntry(raw):
 			// null, {} or {"url":null}: nothing was delivered.
@@ -190,7 +177,7 @@ func classifyImageEntries(data *[]json.RawMessage) (entries imageEntries, ok boo
 			entries.unrecognized++
 		}
 	}
-	return entries, true
+	return entries
 }
 
 // isNonEmptyJSONString reports whether raw is a JSON string with content,
@@ -269,11 +256,11 @@ func imageRequestFromBody(body []byte, contentType string, edit bool) (requested
 		return requested, details
 	}
 
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &fields); err != nil {
+	object, ok := jsonscan.ParseObject(body)
+	if !ok {
 		return requested, details
 	}
-	for name, raw := range fields {
+	for name, raw := range object.Fields {
 		if edit && (name == "image" || name == "images") {
 			details.InputImages += jsonImageCount(raw)
 			continue
@@ -311,8 +298,8 @@ func jsonImageCount(raw json.RawMessage) int {
 	case '"', '{':
 		return jsonImageEntryCount(trimmed)
 	case '[':
-		var items []json.RawMessage
-		if err := json.Unmarshal(trimmed, &items); err != nil {
+		items, ok := jsonscan.ScanArray(trimmed)
+		if !ok {
 			return 0
 		}
 		count := 0

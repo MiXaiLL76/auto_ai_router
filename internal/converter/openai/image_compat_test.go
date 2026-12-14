@@ -29,6 +29,15 @@ func TestImageMiniJSONModelScope(t *testing.T) {
 	}
 }
 
+func TestImageRequestRewritesPreserveRawInput(t *testing.T) {
+	const image = `[{"data" : "<inline>", "id":9007199254740993}]`
+	body := realEscapes(`{"image":` + image + `,"qual%u0069ty":"hd","input_fidelity":"high"}`)[0]
+	require.Equal(t, `{"image":`+image+`,"quality":"high"}`, string(RewriteImageMiniJSON([]byte(body), "gpt-image-1-mini", true)))
+
+	body = realEscapes(`{"image":` + image + `,"water%u006dark":true}`)[0]
+	require.Equal(t, `{"image":`+image+`,"watermark":false}`, string(DisableImageWatermark([]byte(body))))
+}
+
 func TestAddsImageWatermarkModelScope(t *testing.T) {
 	for model, want := range map[string]bool{
 		"seedream-4-5-251128":          true,
