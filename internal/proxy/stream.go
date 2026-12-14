@@ -2431,6 +2431,11 @@ func (p *Proxy) handlePassthroughResponsesStreaming(
 		logCtx,
 		modelID,
 	)
+	if logCtx != nil && logCtx.responsesStreamEcho != nil {
+		// The request fields are written into the provider's events
+		// (normalizeSuccessfulResponseModelStream): its digests no longer hold.
+		dropRepresentationIntegrityHeaders(w.Header())
+	}
 	cost := p.newSSECostRewriter(logCtx, w.Header(), func([]byte) *converter.TokenUsage { return logCtx.streamUsageSoFar() }, nil)
 	if err := p.streamToClient(respCtx(resp), w, clientReader, credName, metricModelID(modelID, logCtx), endpointFromLogContext(logCtx), resp.StatusCode, onChunk, nil, cost, logCtx); err != nil {
 		p.logStreamHandlerError(respCtx(resp), "streamToClient error in handlePassthroughResponsesStreaming", err,

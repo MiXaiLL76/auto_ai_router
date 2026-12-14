@@ -278,6 +278,9 @@ func (p *Proxy) orchestrateRequest(
 		// Extract Responses-API-only metadata before the fields are deleted.
 		meta := responses.ExtractResponsesMetadata(body)
 		responsesMetadata = &meta
+		if streaming {
+			logCtx.responsesStreamEcho = responsesMetadata
+		}
 
 		if meta.PreviousResponseID != "" && p.responseStore != nil && nativeWSRoutingFromContext(r.Context()) == nil {
 			apiKeyHash := litellmdb.HashToken(logCtx.Token)

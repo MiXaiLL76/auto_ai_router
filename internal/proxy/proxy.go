@@ -674,6 +674,10 @@ type RequestLogContext struct {
 	// once after authentication; read through shouldExposeCostToClient.
 	costInBody            bool
 	compatStreamCostField string // private field carrying cost through the LiteLLM stream transformer
+	// responsesStreamEcho holds the Responses request's store, metadata and
+	// previous_response_id for the client's stream (normalizeSuccessfulResponseModelStream).
+	// Nil without a client stream: a forced stream is enriched as JSON.
+	responsesStreamEcho *responses.ResponsesMetadata
 	// responseCostBreakdown is the per-component cost breakdown (JSON), recorded
 	// alongside the total and emitted as X-Cost-Breakdown for organizations whose
 	// response_cost_mode is breakdown. Nil until the cost is computed.

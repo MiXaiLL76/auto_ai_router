@@ -12,6 +12,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
 )
 
 func TestNormalizeSuccessfulResponseModelPreservesLargeNumbers(t *testing.T) {
@@ -231,6 +233,73 @@ func TestNormalizeSuccessfulResponseModelStreamPreservesErrorEventsAndFraming(t 
 	assert.Equal(t, `data: {"type":"response.failed","response":{"model":"backend"}}`, lines[4])
 	assert.Equal(t, `data: {"type":"response.error","model":"backend"}`, lines[6])
 	assert.Equal(t, "data: [DONE]", lines[8])
+}
+
+func echoStream(t *testing.T, stream string, echo *responses.ResponsesMetadata) []string {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	logCtx := &RequestLogContext{Request: request, responsesStreamEcho: echo}
+	result, err := io.ReadAll(normalizeSuccessfulResponseModelStream(strings.NewReader(stream), http.StatusOK, logCtx, ""))
+	require.NoError(t, err)
+	return strings.Split(string(result), "\n")
+}
+
+func TestNormalizeSuccessfulResponseModelStreamEchoesRequestFields(t *testing.T) {
+	echo := &responses.ResponsesMetadata{Store: true, PreviousResponseID: "resp_prev", Metadata: map[string]string{"job": "42"}}
+	for _, eventType := range []string{"response.created", "response.in_progress", "response.completed", "response.incomplete"} {
+		t.Run(eventType, func(t *testing.T) {
+			line := `data: {"type":"` + eventType + `","response":{"id":"resp_1","store":false,"metadata":{},"previous_response_id":null}}`
+			lines := echoStream(t, line+"\n\n", echo)
+
+			var event struct {
+				Response map[string]any `json:"response"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(lines[0], "data: ")), &event))
+			assert.Equal(t, true, event.Response["store"])
+			assert.Equal(t, map[string]any{"job": "42"}, event.Response["metadata"])
+			assert.Equal(t, "resp_prev", event.Response["previous_response_id"])
+			assert.Equal(t, "resp_1", event.Response["id"])
+		})
+	}
+}
+
+func TestNormalizeSuccessfulResponseModelStreamEchoFollowsJSONRule(t *testing.T) {
+	// applyResponsesMetadata: store always, previous_response_id and metadata only when the request set them.
+	line := `data: {"type":"response.completed","response":{"store":true,"metadata":{"provider":"x"},"previous_response_id":"resp_up"}}`
+	lines := echoStream(t, line+"\n\n", &responses.ResponsesMetadata{})
+
+	var event struct {
+		Response map[string]any `json:"response"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(lines[0], "data: ")), &event))
+	assert.Equal(t, false, event.Response["store"])
+	assert.Equal(t, map[string]any{"provider": "x"}, event.Response["metadata"])
+	assert.Equal(t, "resp_up", event.Response["previous_response_id"])
+}
+
+func TestNormalizeSuccessfulResponseModelStreamEchoLeavesOtherEventsAlone(t *testing.T) {
+	echo := &responses.ResponsesMetadata{Store: true, Metadata: map[string]string{"job": "42"}}
+	stream := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\n\n" +
+		"data: {\"type\":\"response.failed\",\"response\":{\"store\":false,\"metadata\":{}}}\n\n" +
+		"data: {\"type\":\"error\",\"error\":{\"message\":\"boom\"}}\n\n" +
+		"data: [DONE]\n\n"
+	lines := echoStream(t, stream, echo)
+
+	assert.Equal(t, `data: {"type":"response.output_text.delta","delta":"Hi"}`, lines[0])
+	assert.Equal(t, `data: {"type":"response.failed","response":{"store":false,"metadata":{}}}`, lines[2])
+	assert.Equal(t, `data: {"type":"error","error":{"message":"boom"}}`, lines[4])
+	assert.Equal(t, "data: [DONE]", lines[6])
+}
+
+func TestNormalizeSuccessfulResponseModelStreamWithoutEchoKeepsBytes(t *testing.T) {
+	line := `data: {"type":"response.completed","response":{"store":false,"metadata":{}}}`
+	assert.Equal(t, line, echoStream(t, line+"\n\n", nil)[0])
+}
+
+func TestNormalizeSuccessfulResponseModelStreamEchoAlreadyPresentKeepsBytes(t *testing.T) {
+	line := `data: {"type":"response.completed","response":{"store":true,"metadata":{"job":"42"}}}`
+	lines := echoStream(t, line+"\n\n", &responses.ResponsesMetadata{Store: true, Metadata: map[string]string{"job": "42"}})
+	assert.Equal(t, line, lines[0])
 }
 
 func TestFinalizeStreamingLogKeepsExplicitZeroProviderUsage(t *testing.T) {

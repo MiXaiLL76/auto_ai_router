@@ -16,6 +16,8 @@ import (
 	// tiny typed-struct payloads; goccy measured ~1.5x faster here too
 	// (map[string]interface{} decode+encode, not just typed structs).
 	goccyjson "github.com/goccy/go-json"
+
+	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
 )
 
 const maxSSEModelRewriteLineBytes = 64 * 1024 * 1024
@@ -109,7 +111,9 @@ func streamRouteReturnsModel(logCtx *RequestLogContext) bool {
 
 // normalizeSuccessfulResponseModelStream rewrites only JSON carried by SSE
 // data lines. Event names, blank-line framing, [DONE], malformed payloads and
-// provider error events are retained byte-for-byte.
+// provider error events are retained byte-for-byte. On a Responses stream the
+// client asked for, each nested response object also gets the request fields
+// the router took off before the provider, as the JSON path does.
 func normalizeSuccessfulResponseModelStream(
 	reader io.Reader,
 	statusCode int,
@@ -120,13 +124,15 @@ func normalizeSuccessfulResponseModelStream(
 		return reader
 	}
 	publicModel := clientVisibleResponseModel(logCtx, fallbackModel)
-	if publicModel == "" {
+	echo := logCtx.responsesStreamEcho
+	if publicModel == "" && echo == nil {
 		return reader
 	}
 	return &responseModelStreamReader{
 		source:                      bufio.NewReader(reader),
 		publicModel:                 publicModel,
 		preserveNestedResponseModel: responseCompatRequestFromContext(logCtx.Request.Context()) != nil,
+		echo:                        echo,
 		maxLineBytes:                maxSSEModelRewriteLineBytes,
 	}
 }
@@ -135,6 +141,7 @@ type responseModelStreamReader struct {
 	source                      *bufio.Reader
 	publicModel                 string
 	preserveNestedResponseModel bool
+	echo                        *responses.ResponsesMetadata
 	pending                     []byte
 	pendingErr                  error
 	line                        []byte
@@ -183,7 +190,7 @@ func (r *responseModelStreamReader) Read(dst []byte) (int, error) {
 		if errors.Is(err, bufio.ErrBufferFull) {
 			continue
 		}
-		r.pending = normalizeSSEDataLineModelWithOptions(r.line, r.publicModel, r.preserveNestedResponseModel)
+		r.pending = normalizeSSEDataLine(r.line, r.publicModel, r.preserveNestedResponseModel, r.echo)
 		r.line = nil
 		r.pendingErr = err
 	}
@@ -194,10 +201,13 @@ func (r *responseModelStreamReader) Read(dst []byte) (int, error) {
 }
 
 func normalizeSSEDataLineModel(line []byte, publicModel string) []byte {
-	return normalizeSSEDataLineModelWithOptions(line, publicModel, false)
+	return normalizeSSEDataLine(line, publicModel, false, nil)
 }
 
-func normalizeSSEDataLineModelWithOptions(line []byte, publicModel string, preserveNestedResponseModel bool) []byte {
+// normalizeSSEDataLine gives one SSE data line the client-visible model (when
+// publicModel is set) and, with echo, writes the request fields into its nested
+// response object (rewriteNestedResponse).
+func normalizeSSEDataLine(line []byte, publicModel string, preserveNestedResponseModel bool, echo *responses.ResponsesMetadata) []byte {
 	newline := []byte(nil)
 	body := line
 	switch {
@@ -282,17 +292,23 @@ func normalizeSSEDataLineModelWithOptions(line []byte, publicModel string, prese
 	}
 
 	changed := false
-	if _, exists := event["model"]; exists {
-		if rawMessageString(event["model"]) != publicModel {
+	if publicModel != "" {
+		if _, exists := event["model"]; exists {
+			if rawMessageString(event["model"]) != publicModel {
+				event["model"] = marshalJSONString(publicModel)
+				changed = true
+			}
+		} else if object := rawMessageString(event["object"]); object == "chat.completion.chunk" || object == "text_completion" {
 			event["model"] = marshalJSONString(publicModel)
 			changed = true
 		}
-	} else if object := rawMessageString(event["object"]); object == "chat.completion.chunk" || object == "text_completion" {
-		event["model"] = marshalJSONString(publicModel)
-		changed = true
 	}
-	if rawResponse, ok := event["response"]; ok && !preserveNestedResponseModel {
-		if updated, nestedChanged := rewriteNestedResponseModel(rawResponse, publicModel); nestedChanged {
+	if rawResponse, ok := event["response"]; ok {
+		nestedModel := publicModel
+		if preserveNestedResponseModel {
+			nestedModel = ""
+		}
+		if updated, nestedChanged := rewriteNestedResponse(rawResponse, nestedModel, echo); nestedChanged {
 			event["response"] = updated
 			changed = true
 		}
@@ -336,18 +352,51 @@ func decodeShallowJSONObject(data []byte) (map[string]goccyjson.RawMessage, erro
 	return object, nil
 }
 
-// rewriteNestedResponseModel mirrors the /v1/responses handling of the old deep
+// rewriteNestedResponse mirrors the /v1/responses handling of the old deep
 // decode: if "response" is a JSON object it is given the client-visible model
-// (added when absent), touching only that one nested field.
-func rewriteNestedResponseModel(raw goccyjson.RawMessage, publicModel string) (goccyjson.RawMessage, bool) {
+// (when publicModel is set, added when absent) and, with echo, the request
+// fields the router took off before the provider, by applyResponsesMetadata's
+// rule: store always, previous_response_id and metadata when the request set
+// them. No other field changes.
+func rewriteNestedResponse(raw goccyjson.RawMessage, publicModel string, echo *responses.ResponsesMetadata) (goccyjson.RawMessage, bool) {
+	if publicModel == "" && echo == nil {
+		return raw, false
+	}
 	var nested map[string]goccyjson.RawMessage
 	if err := goccyjson.Unmarshal(raw, &nested); err != nil || nested == nil {
 		return raw, false
 	}
-	if _, ok := nested["model"]; ok && rawMessageString(nested["model"]) == publicModel {
+	changed := false
+	if publicModel != "" {
+		if _, ok := nested["model"]; !ok || rawMessageString(nested["model"]) != publicModel {
+			nested["model"] = marshalJSONString(publicModel)
+			changed = true
+		}
+	}
+	if echo != nil {
+		set := func(key string, value goccyjson.RawMessage) {
+			if !bytes.Equal(bytes.TrimSpace(nested[key]), value) {
+				nested[key] = value
+				changed = true
+			}
+		}
+		store := goccyjson.RawMessage("false")
+		if echo.Store {
+			store = goccyjson.RawMessage("true")
+		}
+		set("store", store)
+		if echo.PreviousResponseID != "" {
+			set("previous_response_id", marshalJSONString(echo.PreviousResponseID))
+		}
+		if echo.Metadata != nil {
+			if metadata, err := goccyjson.Marshal(echo.Metadata); err == nil {
+				set("metadata", metadata)
+			}
+		}
+	}
+	if !changed {
 		return raw, false
 	}
-	nested["model"] = marshalJSONString(publicModel)
 	updated, err := goccyjson.Marshal(nested)
 	if err != nil {
 		return raw, false

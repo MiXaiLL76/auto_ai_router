@@ -30,25 +30,25 @@ import (
 func TestNormalizeSSEDataLineModelGateSkipsOnlyUnusableChunks(t *testing.T) {
 	// No model, no object, no response: nothing to rewrite.
 	skipped := []byte("data: {\"id\":\"c1\",\"choices\":[]}\n\n")
-	assert.Equal(t, skipped, normalizeSSEDataLineModelWithOptions(skipped, "alias", true),
+	assert.Equal(t, skipped, normalizeSSEDataLine(skipped, "alias", true, nil),
 		"a chunk with no model, object or response must be left alone")
 
 	// An "object" naming a chunk shape: the alias is added, so the chunk
 	// must NOT be skipped.
 	added := []byte("data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\"}\n\n")
-	got := string(normalizeSSEDataLineModelWithOptions(added, "alias", true))
+	got := string(normalizeSSEDataLine(added, "alias", true, nil))
 	assert.Contains(t, got, `"model":"alias"`,
 		"a chunk with an object gets the alias added -- the gate must not skip it")
 
 	// A "model" of its own: rewritten.
 	own := []byte("data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"upstream\"}\n\n")
-	got = string(normalizeSSEDataLineModelWithOptions(own, "alias", true))
+	got = string(normalizeSSEDataLine(own, "alias", true, nil))
 	assert.Contains(t, got, `"model":"alias"`,
 		"a chunk with its own model has it rewritten")
 
 	// A nested "response" object (the /v1/responses shape).
 	nested := []byte("data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"inner\"}}\n\n")
-	got = string(normalizeSSEDataLineModelWithOptions(nested, "alias", false))
+	got = string(normalizeSSEDataLine(nested, "alias", false, nil))
 	assert.Contains(t, got, `"model":"alias"`,
 		"a nested response object has its model rewritten")
 }
@@ -107,7 +107,7 @@ func TestNormalizeSSEDataLineModelKeepsErrorEventsAndFraming(t *testing.T) {
 		"data: [DONE]\n\n",
 		"event: message\ndata: {\"id\":\"c1\"}\n\n",
 	} {
-		assert.Equal(t, line, string(normalizeSSEDataLineModelWithOptions([]byte(line), "alias", true)),
+		assert.Equal(t, line, string(normalizeSSEDataLine([]byte(line), "alias", true, nil)),
 			"line %q must be retained byte-for-byte", line)
 	}
 }
@@ -129,7 +129,7 @@ func TestDecodeShallowJSONObjectRejectsTrailingContent(t *testing.T) {
 // it and the client would keep seeing the upstream's model name.
 func TestNormalizeSSEDataLineModelRewritesAnEscapedModelKey(t *testing.T) {
 	line := []byte("data: {\"\\u006dodel\":\"upstream-name\"}\n\n")
-	got := string(normalizeSSEDataLineModelWithOptions(line, "public-alias", true))
+	got := string(normalizeSSEDataLine(line, "public-alias", true, nil))
 	assert.NotEqual(t, string(line), got, "the escaped model key must be rewritten")
 	assert.Contains(t, got, `"model":"public-alias"`,
 		"the escaped model key must be rewritten to the client's alias")

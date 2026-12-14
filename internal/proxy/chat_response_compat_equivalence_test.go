@@ -129,7 +129,7 @@ func TestModelRewriteGateDecidesAsThePreviousOne(t *testing.T) {
 			// chunk that had nothing to rewrite. The output must be the
 			// same either way, which the loop below checks.
 			line := []byte("data: " + payload + "\n\n")
-			require.Equal(t, string(normalizeSSEDataLineModelWithOptions(line, "alias", true)),
+			require.Equal(t, string(normalizeSSEDataLine(line, "alias", true, nil)),
 				string(previousNormalize(line, "alias", true)),
 				"payload %s", payload)
 			continue
@@ -164,7 +164,7 @@ func TestModelRewriteOutputIsUnchangedForRandomChunks(t *testing.T) {
 		line = append(line, '\n', '\n')
 		for _, preserveNested := range []bool{true, false} {
 			require.Equal(t, string(previousNormalize(line, "public-alias", preserveNested)),
-				string(normalizeSSEDataLineModelWithOptions(line, "public-alias", preserveNested)),
+				string(normalizeSSEDataLine(line, "public-alias", preserveNested, nil)),
 				"chunk %s", body)
 		}
 	}
@@ -186,7 +186,7 @@ func TestModelRewriteOutputIsUnchangedForLargeChunks(t *testing.T) {
 		line := append([]byte("data: "), shape...)
 		line = append(line, '\n', '\n')
 		require.Equal(t, string(previousNormalize(line, "public-alias", true)),
-			string(normalizeSSEDataLineModelWithOptions(line, "public-alias", true)),
+			string(normalizeSSEDataLine(line, "public-alias", true, nil)),
 			"shape of length %d", len(shape))
 	}
 }
@@ -235,7 +235,7 @@ func previousNormalize(line []byte, publicModel string, preserveNestedResponseMo
 		changed = true
 	}
 	if rawResponse, ok := event["response"]; ok && !preserveNestedResponseModel {
-		if updated, nestedChanged := rewriteNestedResponseModel(rawResponse, publicModel); nestedChanged {
+		if updated, nestedChanged := rewriteNestedResponse(rawResponse, publicModel, nil); nestedChanged {
 			event["response"] = updated
 			changed = true
 		}
@@ -282,7 +282,7 @@ func TestModelRewriteSkipsResponsesDeltaChunks(t *testing.T) {
 		require.True(t, currentGate(payload),
 			"a Responses delta must be skipped, not decoded: %s", line)
 		require.Equal(t, line+"\n\n",
-			string(normalizeSSEDataLineModelWithOptions([]byte(line+"\n\n"), "public-alias", true)),
+			string(normalizeSSEDataLine([]byte(line+"\n\n"), "public-alias", true, nil)),
 			"a Responses delta must be left byte-for-byte alone: %s", line)
 	}
 }
@@ -293,7 +293,7 @@ func TestModelRewriteRewritesResponsesLifecycleEvents(t *testing.T) {
 		`data: {"type":"response.created","sequence_number":1,"response":{"id":"r1","model":"upstream-model","status":"in_progress"}}`,
 		`data: {"type":"response.completed","response":{"id":"r1","model":"upstream-model","status":"completed"}}`,
 	} {
-		out := string(normalizeSSEDataLineModelWithOptions([]byte(line+"\n\n"), "public-alias", false))
+		out := string(normalizeSSEDataLine([]byte(line+"\n\n"), "public-alias", false, nil))
 		require.Contains(t, out, `"model":"public-alias"`,
 			"the nested response model must be rewritten: %s", line)
 	}
