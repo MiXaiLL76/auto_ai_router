@@ -15,6 +15,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
 	promanutils "github.com/mixaill76/auto_ai_router/internal/converter/proman/utils"
+	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
 	"github.com/mixaill76/auto_ai_router/internal/httputil"
 	"github.com/mixaill76/auto_ai_router/internal/requestid"
 )
@@ -578,6 +579,13 @@ func (s *nativeWSSession) upstreamEvent(body []byte) bool {
 		}
 	}
 	original := body
+	if turn != nil && turn.log.responsesStreamEcho != nil {
+		// Native turns use store:false and let the provider manage continuation.
+		echo := responses.ResponsesMetadata{Metadata: turn.log.responsesStreamEcho.Metadata}
+		if updated := rewriteResponseStreamEvent(body, "", true, &echo); updated != nil {
+			body = updated
+		}
+	}
 	body, _ = promanutils.SanitizeUpstreamJSONBody(body, s.model)
 	delivered := !s.clientAborted && writeNativeWS(s.client, body) == nil
 	if !delivered {

@@ -279,6 +279,22 @@ func normalizeSSEDataLine(line []byte, publicModel string, preserveNestedRespons
 	if len(payload) == 0 || payload[0] != '{' {
 		return line
 	}
+	normalized := rewriteResponseStreamEvent(payload, publicModel, preserveNestedResponseModel, echo)
+	if normalized == nil {
+		return line
+	}
+	prefixLen := len(rest) - len(bytes.TrimLeft(rest, " \t"))
+	result := make([]byte, 0, len(body)+len(newline))
+	result = append(result, []byte("data:")...)
+	result = append(result, rest[:prefixLen]...)
+	result = append(result, normalized...)
+	result = append(result, newline...)
+	return result
+}
+
+// rewriteResponseStreamEvent returns the rewritten JSON, or nil when the event
+// should be forwarded as received.
+func rewriteResponseStreamEvent(payload []byte, publicModel string, preserveNestedResponseModel bool, echo *responses.ResponsesMetadata) []byte {
 	// A chunk can only carry a model to rewrite if it has a "model" field of its
 	// own, or an "object" naming a shape the alias is ADDED to (a chunk
 	// without a model), or a nested "response" object (the /v1/responses
@@ -326,7 +342,7 @@ func normalizeSSEDataLine(line []byte, publicModel string, preserveNestedRespons
 	hasModelOrObject := publicModel != "" && (bytes.Contains(payload, []byte(`model"`)) ||
 		bytes.Contains(payload, []byte(`object"`)))
 	if !hasModelOrObject && !bytes.Contains(payload, []byte(`response"`)) && bytes.IndexByte(payload, '\\') < 0 {
-		return line
+		return nil
 	}
 	// Shallow decode: every field but "model" (and, on /v1/responses, the
 	// nested response object) is kept as opaque bytes so a multi-MB base64
@@ -334,12 +350,12 @@ func normalizeSSEDataLine(line []byte, publicModel string, preserveNestedRespons
 	// re-marshaled — same technique as normalizeSuccessfulResponseModel.
 	event, err := decodeShallowJSONObject(payload)
 	if err != nil || event == nil {
-		return line
+		return nil
 	}
 	rawError, hasError := event["error"]
 	eventType := rawMessageString(event["type"])
 	if isStreamErrorEvent(eventType, hasError && !isJSONNull(rawError)) {
-		return line
+		return nil
 	}
 
 	changed := false
@@ -365,20 +381,14 @@ func normalizeSSEDataLine(line []byte, publicModel string, preserveNestedRespons
 		}
 	}
 	if !changed {
-		return line
+		return nil
 	}
 
 	normalized, err := goccyjson.Marshal(event)
 	if err != nil {
-		return line
+		return nil
 	}
-	prefixLen := len(rest) - len(bytes.TrimLeft(rest, " \t"))
-	result := make([]byte, 0, len(body)+len(newline))
-	result = append(result, []byte("data:")...)
-	result = append(result, rest[:prefixLen]...)
-	result = append(result, normalized...)
-	result = append(result, newline...)
-	return result
+	return normalized
 }
 
 // decodeShallowJSONObject decodes exactly one JSON object, keeping each value as

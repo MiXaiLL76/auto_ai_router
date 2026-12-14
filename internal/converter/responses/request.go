@@ -1362,7 +1362,7 @@ func convertContentParts(parts []interface{}) ([]interface{}, error) {
 
 		partType, _ := partMap["type"].(string)
 		switch partType {
-		case "output_text":
+		case "input_text", "output_text", "text":
 			result = append(result, map[string]interface{}{
 				"type": "text",
 				"text": partMap["text"],
@@ -1372,12 +1372,6 @@ func convertContentParts(parts []interface{}) ([]interface{}, error) {
 			result = append(result, map[string]interface{}{
 				"type": "text",
 				"text": partMap["refusal"],
-			})
-
-		case "input_text":
-			result = append(result, map[string]interface{}{
-				"type": "text",
-				"text": partMap["text"],
 			})
 
 		case "input_image":

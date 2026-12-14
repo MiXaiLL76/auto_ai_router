@@ -184,6 +184,18 @@ func TestRequestToChat_DeveloperRoleNormalizedToSystem(t *testing.T) {
 	assert.Equal(t, "user", messages[1].(map[string]interface{})["role"])
 }
 
+func TestRequestToChat_InstructionsWithTextPart(t *testing.T) {
+	body := []byte(`{"model":"gpt-4.1","input":"hi","instructions":[{"role":"developer","content":[{"type":"text","text":"Be brief."}]}]}`)
+	converted, err := RequestToChat(body)
+	require.NoError(t, err)
+	var request struct {
+		Messages []json.RawMessage `json:"messages"`
+	}
+	require.NoError(t, json.Unmarshal(converted, &request))
+	require.Len(t, request.Messages, 2)
+	assert.JSONEq(t, `{"role":"system","content":[{"type":"text","text":"Be brief."}]}`, string(request.Messages[0]))
+}
+
 func TestRequestToChat_InstructionsArray(t *testing.T) {
 	body := `{
 		"model": "gpt-4o",
