@@ -178,11 +178,37 @@ func TestIsContentPolicyRefusalIgnoresAKeyWhoseValueIsABoolean(t *testing.T) {
 	}
 }
 
-// The guard reads punctuation, not JSON: a non-JSON text that happens to quote a word before a colon is read as a
-// key too. The chosen behaviour is pinned here rather than promised as "non-JSON always matches".
+// A key may hold the marker anywhere inside it, not only at the start: `provider_content_filters` and
+// `azure_content_filter` are keys a provider could name, and matching them as a refusal would restore the defect on
+// a differently spelled field.
+func TestIsContentPolicyRefusalIgnoresAMarkerInsideALongerKey(t *testing.T) {
+	for _, body := range []string{
+		`{"provider_content_filters":null}`,
+		`{"azure_content_filter":null}`,
+		`{"content_filters":null}`,
+		`{"error":{"content_filters":null}}`,
+	} {
+		if IsContentPolicyRefusal([]byte(body)) {
+			t.Errorf("a marker inside a JSON key is not a refusal: %s", body)
+		}
+	}
+	// The same words inside a VALUE are still a refusal.
+	for _, body := range []string{
+		`{"error":{"code":"content_filter"}}`,
+		`{"error":{"message":"provider_content_filters"}}`,
+	} {
+		if !IsContentPolicyRefusal([]byte(body)) {
+			t.Errorf("a marker in a value is still a refusal: %s", body)
+		}
+	}
+}
+
+// The guard reads punctuation, not JSON. A quoted word before a colon that is not after a comma or an opening brace
+// is read as a value, so a non-JSON text carrying the marker that way is a refusal - the safer default for a stop
+// rule (a refusal is not retried, which is cheap; a missed refusal is replayed across the pool).
 func TestIsContentPolicyRefusalQuotedWordInNonJSONText(t *testing.T) {
 	body := []byte(`warning: "content_filter": request refused`)
-	if IsContentPolicyRefusal(body) {
-		t.Error("a quoted word followed by a colon reads as a key even outside JSON")
+	if !IsContentPolicyRefusal(body) {
+		t.Error("a non-JSON text whose quoted word is not an object key is read as a value")
 	}
 }

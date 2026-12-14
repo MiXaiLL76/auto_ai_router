@@ -252,14 +252,33 @@ func containsAsValue(bodyLower, marker string) bool {
 }
 
 // isJSONFieldName reports whether the marker at [start, start+length) is part
-// of a quoted JSON key: the opening quote is just before it, and the rest of
-// the key runs to a closing quote with only spaces before a colon.
+// of a quoted JSON key: the key may start before the marker and end after it,
+// and the key's closing quote is followed by only spaces and a colon.
 //
-// The marker may end mid-key, which is the case this exists for:
-// `content_filter` is a prefix of `content_filters`, Azure's field name, so the
-// tail of the key has to be read past before the colon is looked for.
+// The marker may sit anywhere inside the key: `content_filter` is a prefix of
+// Azure's `content_filters`, and `azure_content_filter` or `provider_content_filters`
+// are keys a provider could name. The key's opening quote is found by walking
+// back over key characters, so a marker in the middle or at the end of a key
+// is recognized as part of that key too.
 func isJSONFieldName(body string, start, length int) bool {
-	if start == 0 || body[start-1] != '"' {
+	// The key's opening quote: the marker is inside a quoted string when the
+	// characters before it, back to a quote, are all key runes. The quote must
+	// be an opening one (a key starts there), not the closing quote of a value.
+	quote := start
+	for quote > 0 && isKeyRune(body[quote-1]) {
+		quote--
+	}
+	if quote == 0 || body[quote-1] != '"' {
+		return false
+	}
+	if quote == start && body[start-1] != '"' {
+		return false
+	}
+	// If the scan back stopped on a quote that closes a VALUE, the marker is in
+	// a value, not a key: the value's opening quote is preceded by a colon.
+	// `startsAKey` checks that the quote opens a key (after a comma, an opening
+	// brace, or at the start of the body).
+	if !startsAKey(body, quote-1) {
 		return false
 	}
 	after := start + length
@@ -271,7 +290,7 @@ func isJSONFieldName(body string, start, length int) bool {
 	// precedes the opening quote says so - a colon, a comma or an opening brace, the places a key starts - and not
 	// when it follows the colon that introduces a value (`"code":"content_filter` cut mid-value).
 	if after == len(body) {
-		return startsAKey(body, start-1)
+		return true
 	}
 	if body[after] != '"' {
 		return false
