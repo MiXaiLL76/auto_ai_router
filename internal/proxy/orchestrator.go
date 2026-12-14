@@ -250,6 +250,9 @@ func (p *Proxy) orchestrateRequest(
 	if !p.admitSystemOneRequest(w, logCtx, modelID, streaming, logCtx.IsSystemOne, systemOneExcluded) {
 		return nil, false
 	}
+	if p.rejectCachedImagePolicyRequest(w, r, logCtx, modelID) {
+		return nil, false
+	}
 	for name := range systemOneExcluded {
 		if routingExclusions == nil {
 			routingExclusions = make(map[string]bool)
@@ -1541,6 +1544,7 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 		}
 		return nil, "", "", false, false
 	}
+	p.captureImagePolicyCacheKey(r, logCtx, body, sanitized)
 	body = sanitized.Body
 	logCtx.bodyScan = sanitized.scan
 	logCtx.clientServiceTiers = sanitized.ServiceTiers
@@ -1728,6 +1732,10 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 	return body, modelID, realModelID, streaming, true
 }
 
+func (p *Proxy) isConfiguredModel(modelID string) bool {
+	return p.modelManager == nil || !p.modelManager.IsEnabled() || len(p.modelManager.GetCredentialsForModel(modelID)) != 0
+}
+
 func (p *Proxy) selectCredentialForModel(
 	w http.ResponseWriter,
 	modelID string,
@@ -1736,7 +1744,7 @@ func (p *Proxy) selectCredentialForModel(
 	exclude map[string]bool,
 	logCtx *RequestLogContext,
 ) (*config.CredentialConfig, bool) {
-	if p.modelManager != nil && p.modelManager.IsEnabled() && len(p.modelManager.GetCredentialsForModel(modelID)) == 0 {
+	if !p.isConfiguredModel(modelID) {
 		errorMsg := fmt.Sprintf("Model %s not found", modelID)
 		p.logger.WarnContext(logCtx.Context(), "Model is not configured",
 			"error_code", http.StatusNotFound,

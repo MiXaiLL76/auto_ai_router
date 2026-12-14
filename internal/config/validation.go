@@ -216,6 +216,9 @@ func (s *ServerConfig) validate() error {
 	if s.MaxFallbackAttempts < 0 {
 		return fmt.Errorf("invalid max_fallback_attempts: %d (must be >= 0)", s.MaxFallbackAttempts)
 	}
+	if s.ImagePolicyCacheTTL != 0 && s.ImagePolicyCacheTTL < time.Millisecond {
+		return fmt.Errorf("invalid image_policy_cache_ttl: %s (must be at least 1ms or zero for the default)", s.ImagePolicyCacheTTL)
+	}
 	if s.MaxConnectionLifetime < 0 {
 		return fmt.Errorf("invalid max_connection_lifetime: %s (must be >= 0)", s.MaxConnectionLifetime)
 	}

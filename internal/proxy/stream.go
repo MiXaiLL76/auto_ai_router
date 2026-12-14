@@ -1938,17 +1938,13 @@ func (p *Proxy) streamToClient(
 			onChunk(initialCommit.Release())
 		}
 		statusCode := statusCodeFromProviderStreamError(payload)
-		// Nothing has committed yet, so writeProviderStreamErrorBeforeCommit
-		// below replaces the body entirely with maskedUpstreamErrorBody --
-		// recomputed here (cheap, pure) just to record exactly what that call
-		// is about to write, rather than trusting the two to stay in sync by
-		// construction.
-		clientSaw := string(maskedUpstreamErrorBody(statusCode, logContextRequestID(logCtx), []byte(payload)))
-		markProxyProviderStreamError(logCtx, statusCode, payload, clientSaw)
+		clientBody := maskedUpstreamErrorBody(statusCode, logContextRequestID(logCtx), []byte(payload))
+		markProxyProviderStreamError(logCtx, statusCode, payload, string(clientBody))
 		if logCtx != nil {
 			logCtx.StreamOutcome = "stream_error"
 		}
-		writeProviderStreamErrorBeforeCommit(w, statusCode, logContextRequestID(logCtx), payload)
+		p.rememberImagePolicyRefusal(logCtx, statusCode, clientBody)
+		writeProviderStreamErrorBeforeCommit(w, statusCode, clientBody)
 		if onWriteErr != nil {
 			onWriteErr()
 		}
@@ -2300,6 +2296,7 @@ func (p *Proxy) handlePassthroughResponsesStreaming(
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(masked)))
 		dropRepresentationIntegrityHeaders(w.Header())
+		p.rememberImagePolicyRefusal(logCtx, resp.StatusCode, masked)
 		w.WriteHeader(resp.StatusCode)
 		_, writeErr := w.Write(masked)
 		if logCtx != nil {

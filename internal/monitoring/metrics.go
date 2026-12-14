@@ -408,6 +408,14 @@ var (
 		},
 	)
 
+	imagePolicyCacheLookups = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "auto_ai_router_image_policy_cache_lookups_total",
+			Help: "Image content-policy cache lookups by outcome (hit, miss, or error)",
+		},
+		[]string{"outcome"},
+	)
+
 	// Kafka publisher stats are snapshots of cumulative counters, so gauges avoid
 	// double-counting when the periodic updater publishes a new snapshot.
 	KafkaSpendLoggerQueuedTotal = promauto.NewGauge(
@@ -956,6 +964,12 @@ func (m *Metrics) RecordRedisFallback() {
 		return
 	}
 	RedisFallbackEventsTotal.Inc()
+}
+
+func (m *Metrics) RecordImagePolicyCacheLookup(outcome string) {
+	if m.isEnabled() {
+		imagePolicyCacheLookups.WithLabelValues(outcome).Inc()
+	}
 }
 
 // UpdateKafkaSpendLoggerStats publishes a kafkalog producer Stats snapshot
