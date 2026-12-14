@@ -237,14 +237,14 @@ func TestNormalizeSuccessfulResponseModelStreamPreservesErrorEventsAndFraming(t 
 
 func echoStream(t *testing.T, stream string, echo *responses.ResponsesMetadata) []string {
 	t.Helper()
-	request := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-	logCtx := &RequestLogContext{Request: request, responsesStreamEcho: echo}
-	result, err := io.ReadAll(normalizeSuccessfulResponseModelStream(strings.NewReader(stream), http.StatusOK, logCtx, ""))
-	require.NoError(t, err)
+	filter := responsesStreamEchoFilter{echo: echo}
+	body := []byte(stream)
+	midpoint := len(body) / 2
+	result := append(filter.filter(body[:midpoint], false), filter.filter(body[midpoint:], true)...)
 	return strings.Split(string(result), "\n")
 }
 
-func TestNormalizeSuccessfulResponseModelStreamEchoesRequestFields(t *testing.T) {
+func TestResponsesStreamEchoFilteresRequestFields(t *testing.T) {
 	echo := &responses.ResponsesMetadata{Store: true, PreviousResponseID: "resp_prev", Metadata: map[string]string{"job": "42"}}
 	for _, eventType := range []string{"response.created", "response.in_progress", "response.completed", "response.incomplete"} {
 		t.Run(eventType, func(t *testing.T) {
@@ -263,7 +263,7 @@ func TestNormalizeSuccessfulResponseModelStreamEchoesRequestFields(t *testing.T)
 	}
 }
 
-func TestNormalizeSuccessfulResponseModelStreamEchoFollowsJSONRule(t *testing.T) {
+func TestResponsesStreamEchoFilterFollowsJSONRule(t *testing.T) {
 	// applyResponsesMetadata: store always, previous_response_id and metadata only when the request set them.
 	line := `data: {"type":"response.completed","response":{"store":true,"metadata":{"provider":"x"},"previous_response_id":"resp_up"}}`
 	lines := echoStream(t, line+"\n\n", &responses.ResponsesMetadata{})
@@ -277,7 +277,7 @@ func TestNormalizeSuccessfulResponseModelStreamEchoFollowsJSONRule(t *testing.T)
 	assert.Equal(t, "resp_up", event.Response["previous_response_id"])
 }
 
-func TestNormalizeSuccessfulResponseModelStreamEchoLeavesOtherEventsAlone(t *testing.T) {
+func TestResponsesStreamEchoFilterLeavesOtherEventsAlone(t *testing.T) {
 	echo := &responses.ResponsesMetadata{Store: true, Metadata: map[string]string{"job": "42"}}
 	stream := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\n\n" +
 		"data: {\"type\":\"response.failed\",\"response\":{\"store\":false,\"metadata\":{}}}\n\n" +
@@ -291,12 +291,12 @@ func TestNormalizeSuccessfulResponseModelStreamEchoLeavesOtherEventsAlone(t *tes
 	assert.Equal(t, "data: [DONE]", lines[6])
 }
 
-func TestNormalizeSuccessfulResponseModelStreamWithoutEchoKeepsBytes(t *testing.T) {
+func TestResponsesStreamEchoFilterDisabledKeepsBytes(t *testing.T) {
 	line := `data: {"type":"response.completed","response":{"store":false,"metadata":{}}}`
 	assert.Equal(t, line, echoStream(t, line+"\n\n", nil)[0])
 }
 
-func TestNormalizeSuccessfulResponseModelStreamEchoAlreadyPresentKeepsBytes(t *testing.T) {
+func TestResponsesStreamEchoFilterAlreadyPresentKeepsBytes(t *testing.T) {
 	line := `data: {"type":"response.completed","response":{"store":true,"metadata":{"job":"42"}}}`
 	lines := echoStream(t, line+"\n\n", &responses.ResponsesMetadata{Store: true, Metadata: map[string]string{"job": "42"}})
 	assert.Equal(t, line, lines[0])

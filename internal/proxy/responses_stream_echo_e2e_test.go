@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
+	"github.com/mixaill76/auto_ai_router/internal/models"
 	compatlitellm "github.com/mixaill76/auto_ai_router/internal/responsecompat/litellm"
 	"github.com/mixaill76/auto_ai_router/internal/responsestore"
 )
@@ -134,6 +135,27 @@ func TestResponsesStreamEcho_DirectPassthrough(t *testing.T) {
 	assertStreamEcho(t, w)
 	assert.NotContains(t, upstream.received(), "metadata", "the router keeps metadata itself")
 	assert.Empty(t, w.Header().Get("Content-Digest"), "the provider's digest no longer covers the body")
+}
+
+func TestResponsesStreamEcho_PreservesSpendLogResponseIDAndTTFT(t *testing.T) {
+	upstream := &responsesEchoUpstream{}
+	server := newIPv4Server(t, upstream.handler(t))
+	defer server.Close()
+	prx := NewTestProxyBuilder().WithSingleCredential("openai", "openai", server.URL, "key").Build()
+	spendLog := &stubLiteLLMManager{}
+	prx.LiteLLMDB = spendLog
+	setTestModelPrice(prx, "gpt-4.1", &models.ModelPrice{InputCostPerToken: 0.000001, OutputCostPerToken: 0.000002})
+
+	// The echoed opening event exceeds both the response ID and TTFT scan limits.
+	note := strings.Repeat("x", clientResponseIDScanLimit+1024)
+	w := postResponses(t, prx, `{"model":"gpt-4.1","input":"hi","stream":true,"metadata":{"note":"`+note+`"}}`)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	created := streamedResponseObjects(t, w.Body.String())["response.created"]
+	require.NotNil(t, created)
+	assert.Equal(t, map[string]any{"note": note}, created["metadata"])
+	require.Len(t, spendLog.loggedEntries, 1)
+	assert.Equal(t, "resp_up", spendLog.loggedEntries[0].RequestID)
+	assert.NotNil(t, spendLog.loggedEntries[0].CompletionStartTime)
 }
 
 func TestResponsesStreamEcho_Transit(t *testing.T) {

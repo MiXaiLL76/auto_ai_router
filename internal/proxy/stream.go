@@ -1868,6 +1868,7 @@ func (p *Proxy) streamToClient(
 		statusCode = http.StatusOK
 	}
 	finishFilter := p.newChatPostFinishFilter(ctx, w.Header(), endpoint, statusCode, modelID, logCtx)
+	echoFilter := responsesStreamEchoFilter{echo: responsesStreamEchoFor(w.Header(), endpoint, statusCode, logCtx)}
 	preflightEnabled := statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices
 	committed := !preflightEnabled
 	if !preflightEnabled {
@@ -1986,7 +1987,8 @@ func (p *Proxy) streamToClient(
 				}
 			}
 			if committed {
-				if writeErr := writeStreamChunk(finishFilter.filter(cost.rewrite(chunk, false), false)); writeErr != nil {
+				out := finishFilter.filter(cost.rewrite(chunk, false), false)
+				if writeErr := writeStreamChunk(echoFilter.filter(out, false)); writeErr != nil {
 					return writeErr
 				}
 			}
@@ -2000,7 +2002,8 @@ func (p *Proxy) streamToClient(
 				w.WriteHeader(statusCode)
 				tail = initialCommit.Release()
 			}
-			if writeErr := writeStreamChunk(finishFilter.filter(cost.rewrite(tail, true), true)); writeErr != nil {
+			out := finishFilter.filter(cost.rewrite(tail, true), true)
+			if writeErr := writeStreamChunk(echoFilter.filter(out, true)); writeErr != nil {
 				return writeErr
 			}
 			if flushPending {
@@ -2426,11 +2429,6 @@ func (p *Proxy) handlePassthroughResponsesStreaming(
 		logCtx,
 		modelID,
 	)
-	if logCtx != nil && logCtx.responsesStreamEcho != nil {
-		// The request fields are written into the provider's events
-		// (normalizeSuccessfulResponseModelStream): its digests no longer hold.
-		dropRepresentationIntegrityHeaders(w.Header())
-	}
 	cost := p.newSSECostRewriter(logCtx, w.Header(), func([]byte) *converter.TokenUsage { return logCtx.streamUsageSoFar() }, nil)
 	if err := p.streamToClient(respCtx(resp), w, clientReader, credName, metricModelID(modelID, logCtx), endpointFromLogContext(logCtx), resp.StatusCode, onChunk, nil, cost, logCtx); err != nil {
 		p.logStreamHandlerError(respCtx(resp), "streamToClient error in handlePassthroughResponsesStreaming", err,

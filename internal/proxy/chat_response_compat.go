@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"net/http"
 
 	// goccy/go-json for every JSON call in this file: normalizeSuccessfulResponseModel
 	// full-body-decodes+remarshals every non-streaming response (benchmarked
@@ -111,9 +112,7 @@ func streamRouteReturnsModel(logCtx *RequestLogContext) bool {
 
 // normalizeSuccessfulResponseModelStream rewrites only JSON carried by SSE
 // data lines. Event names, blank-line framing, [DONE], malformed payloads and
-// provider error events are retained byte-for-byte. On a Responses stream the
-// client asked for, each nested response object also gets the request fields
-// the router took off before the provider, as the JSON path does.
+// provider error events are retained byte-for-byte.
 func normalizeSuccessfulResponseModelStream(
 	reader io.Reader,
 	statusCode int,
@@ -124,15 +123,13 @@ func normalizeSuccessfulResponseModelStream(
 		return reader
 	}
 	publicModel := clientVisibleResponseModel(logCtx, fallbackModel)
-	echo := logCtx.responsesStreamEcho
-	if publicModel == "" && echo == nil {
+	if publicModel == "" {
 		return reader
 	}
 	return &responseModelStreamReader{
 		source:                      bufio.NewReader(reader),
 		publicModel:                 publicModel,
 		preserveNestedResponseModel: responseCompatRequestFromContext(logCtx.Request.Context()) != nil,
-		echo:                        echo,
 		maxLineBytes:                maxSSEModelRewriteLineBytes,
 	}
 }
@@ -198,6 +195,61 @@ func (r *responseModelStreamReader) Read(dst []byte) (int, error) {
 	n := copy(dst, r.pending)
 	r.pending = r.pending[n:]
 	return n, nil
+}
+
+// responsesStreamEchoFor prepares the client-facing rewrite before headers are committed.
+func responsesStreamEchoFor(headers http.Header, endpoint string, status int, logCtx *RequestLogContext) *responses.ResponsesMetadata {
+	if endpoint != "/v1/responses" || status < http.StatusOK || status >= http.StatusMultipleChoices ||
+		logCtx == nil || logCtx.responsesStreamEcho == nil {
+		return nil
+	}
+	headers.Del("Content-Length")
+	dropRepresentationIntegrityHeaders(headers)
+	return logCtx.responsesStreamEcho
+}
+
+// responsesStreamEchoFilter rewrites complete data lines after the stream
+// observers have read them. It forwards oversized lines in pieces.
+type responsesStreamEchoFilter struct {
+	echo        *responses.ResponsesMetadata
+	pending     []byte
+	passthrough bool
+}
+
+func (f *responsesStreamEchoFilter) filter(chunk []byte, final bool) []byte {
+	if f.echo == nil {
+		return chunk
+	}
+	var output []byte
+	for len(chunk) > 0 {
+		newline := bytes.IndexByte(chunk, '\n')
+		end := len(chunk)
+		if newline >= 0 {
+			end = newline + 1
+		}
+		part := chunk[:end]
+		chunk = chunk[end:]
+		switch {
+		case f.passthrough || len(f.pending)+len(part) > maxSSEModelRewriteLineBytes:
+			output = append(output, f.pending...)
+			output = append(output, part...)
+			f.pending = nil
+			f.passthrough = newline < 0
+		case newline < 0:
+			f.pending = append(f.pending, part...)
+		default:
+			if len(f.pending) > 0 {
+				part = append(f.pending, part...)
+				f.pending = nil
+			}
+			output = append(output, normalizeSSEDataLine(part, "", true, f.echo)...)
+		}
+	}
+	if final && len(f.pending) > 0 {
+		output = append(output, normalizeSSEDataLine(f.pending, "", true, f.echo)...)
+		f.pending = nil
+	}
+	return output
 }
 
 func normalizeSSEDataLineModel(line []byte, publicModel string) []byte {
@@ -271,10 +323,9 @@ func normalizeSSEDataLine(line []byte, publicModel string, preserveNestedRespons
 	// ("model" is "model"). Such a chunk must be decoded, so the
 	// backslash check short-circuits the gate to "decode it" — the same
 	// guard the previous gate had.
-	if !bytes.Contains(payload, []byte(`model"`)) &&
-		!bytes.Contains(payload, []byte(`object"`)) &&
-		!bytes.Contains(payload, []byte(`response"`)) &&
-		bytes.IndexByte(payload, '\\') < 0 {
+	hasModelOrObject := publicModel != "" && (bytes.Contains(payload, []byte(`model"`)) ||
+		bytes.Contains(payload, []byte(`object"`)))
+	if !hasModelOrObject && !bytes.Contains(payload, []byte(`response"`)) && bytes.IndexByte(payload, '\\') < 0 {
 		return line
 	}
 	// Shallow decode: every field but "model" (and, on /v1/responses, the

@@ -502,8 +502,8 @@ func PrepareCodexPassthrough(body []byte, prevEntryHandled bool) []byte {
 
 	// 4. Normalize instructions: array → plain string.
 	if instArr, ok := small["instructions"].([]interface{}); ok {
-		if joined, ok := joinInstructionContents(instArr); ok {
-			if !replace("instructions", joined) {
+		if text := ExtractInstructionsText(instArr); text != "" {
+			if !replace("instructions", text) {
 				return prepareCodexPassthroughDecode(body, prevEntryHandled)
 			}
 		} else {
@@ -551,23 +551,6 @@ func PrepareCodexPassthrough(body []byte, prevEntryHandled bool) []byte {
 		return body
 	}
 	return top.Rewrite(edits...)
-}
-
-// joinInstructionContents is rule 4: the non-empty string contents of an
-// instructions array joined with newlines. ok=false when there is none.
-func joinInstructionContents(instArr []interface{}) (string, bool) {
-	var parts []string
-	for _, item := range instArr {
-		if m, ok := item.(map[string]interface{}); ok {
-			if content, ok := m["content"].(string); ok && content != "" {
-				parts = append(parts, content)
-			}
-		}
-	}
-	if len(parts) == 0 {
-		return "", false
-	}
-	return strings.Join(parts, "\n"), true
 }
 
 // flattenFunctionTools is rule 5 for a non-empty tools array: nested Chat
