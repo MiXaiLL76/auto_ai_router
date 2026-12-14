@@ -46,6 +46,34 @@ func TestImageBillingRequestFromBody_JSON(t *testing.T) {
 	assert.NotContains(t, generation.RequestParams, "user")
 }
 
+func TestImageBillingRequestFromBody_JSONDuplicateFields(t *testing.T) {
+	inline := `"data:image/png;base64,` + strings.Repeat("A", 64<<10) + `"`
+	body := realEscapes(`{"image":["discarded","discarded"],"im%u0061ge":[` + inline + `,null,{},42],"n":4,"%u006e":2}`)[0]
+	requested, details := imageRequestFromBody([]byte(body), "application/json", true)
+	assert.Equal(t, 2, requested)
+	assert.Equal(t, 2, details.InputImages)
+	assert.Equal(t, map[string]string{"n": "2"}, details.RequestParams)
+	requested, details = imageRequestFromBody([]byte(body+` {}`), "application/json", true)
+	assert.Equal(t, 1, requested)
+	assert.Zero(t, details.InputImages)
+}
+
+func TestImageBillingResponseScansInlineImageAndUsage(t *testing.T) {
+	inline := `"` + strings.Repeat("A", 64<<10) + `"`
+	body := realEscapes(`{"D%u0041TA":[{"B64_JSON":` + inline + `,"si%u007ae":"1024x2048"},{"error":{"message":"filtered"}},null],"USAGE":{"input_images":2}}`)[0]
+	facts := imageFactsFromResponseBody([]byte(body), 3)
+	assert.True(t, facts.CountKnown)
+	assert.Equal(t, 1, facts.Count)
+	assert.Equal(t, []int64{1024 * 2048}, facts.OutputPixels)
+	assert.True(t, facts.InputImagesKnown)
+	assert.Equal(t, 2, facts.InputImages)
+
+	facts = imageFactsFromResponseBody([]byte(`{"data":true,"DATA":[],"usage":{"generated_images":3}}`), 1)
+	assert.True(t, facts.CountKnown)
+	assert.Equal(t, 3, facts.Count)
+	assert.Empty(t, facts.OutputPixels)
+}
+
 func TestImageBillingRequestFromBody_Multipart(t *testing.T) {
 	var buf bytes.Buffer
 	form := multipart.NewWriter(&buf)

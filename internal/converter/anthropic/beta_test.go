@@ -8,6 +8,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestExtractBetaHeaderPreservesUnrelatedRawNumbers(t *testing.T) {
+	cleaned, betas := ExtractBetaHeader([]byte(`{"metadata":{"n":1e999},"anthropic_beta":"test-beta"}`))
+	if string(cleaned) != `{"metadata":{"n":1e999}}` || len(betas) != 1 || betas[0] != "test-beta" {
+		t.Fatalf("ExtractBetaHeader returned %s, %q", cleaned, betas)
+	}
+}
+
 func TestExtractBetaHeader(t *testing.T) {
 	tests := []struct {
 		name      string

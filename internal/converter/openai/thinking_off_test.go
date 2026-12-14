@@ -8,6 +8,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestSetThinkingDisabledPreservesRawConversation(t *testing.T) {
+	const message = `[{"content":"<keep>","id":9007199254740993,"score":1e999}]`
+	body := realEscapes(`{"messages":` + message + `,"reasoning_effort":"high","reason%u0069ng":{"eff%u006frt":"off"}}`)[0]
+	out := SetThinkingDisabled([]byte(body))
+	assert.Equal(t, `{"messages":`+message+`,"thinking":{"type":"disabled"}}`, string(out))
+
+	body = realEscapes(`{"messages":` + message + `,"reasoning_effort":"none","think%u0069ng":null}`)[0]
+	assert.Equal(t, body, string(SetThinkingDisabled([]byte(body))))
+}
+
 func TestSetThinkingDisabled(t *testing.T) {
 	tests := []struct {
 		name         string

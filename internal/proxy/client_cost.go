@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/mixaill76/auto_ai_router/internal/converter"
+	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 )
 
 // ==================== Client-facing cost exposure ====================
@@ -39,7 +40,7 @@ import (
 // price under usage.cost. The provider's other fields stay as they are. The provider's figure has already been read for
 // reconciliation (provider_reported_cost) from the bytes before the rewrite.
 //
-// Every rewrite splices the original bytes (see spliceBytesFrom) instead of
+// Every rewrite splices the original bytes at the scanned value offset instead of
 // decoding and remarshaling the document: a remarshal would re-sort keys and
 // re-escape "<", ">" and "&" anywhere in the response, not just in "usage".
 
@@ -87,115 +88,12 @@ func (p *Proxy) clientCost(logCtx *RequestLogContext, usage *converter.TokenUsag
 	return costs.TotalCost, true
 }
 
-// topLevelEntry is one key's value from topLevelEntries, plus where to start
-// searching for its exact byte occurrence (see topLevelEntries).
-type topLevelEntry struct {
-	value      json.RawMessage
-	searchFrom int
-}
-
-// topLevelEntries decodes a JSON object's own top-level key/value pairs
-// (never descending into a value to look for the same key again), recording
-// for each not just its raw bytes but the byte offset to search from to
-// find that exact occurrence back in objectRaw.
-//
-// Searching from that offset (via spliceBytesFrom), instead of from the
-// start of objectRaw (bytes.Index(objectRaw, value)), is what makes the
-// splice land on the right occurrence: a map[string]json.RawMessage decode
-// only gives the value's bytes, and a content-based search for those bytes
-// can match an earlier, byte-identical span instead -- a sibling object
-// with the same content (e.g. {"metadata":{"usage":{"prompt_tokens":10}},
-// "usage":{"prompt_tokens":10}}) or a duplicate key (the last one, which is
-// also what a standards-conforming decoder returns, since dec.Token()/
-// dec.Decode() walk keys in document order and a later entry overwrites an
-// earlier one here the same way). searchFrom is exactly where this decoder
-// started reading this key's value, so an identical span anywhere before it
-// can never be mistaken for it.
-//
-// ok=false if objectRaw isn't a well-formed JSON object.
-func topLevelEntries(objectRaw []byte) (map[string]topLevelEntry, bool) {
-	dec := json.NewDecoder(bytes.NewReader(objectRaw))
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, false
-	}
-	if delim, isDelim := tok.(json.Delim); !isDelim || delim != '{' {
-		return nil, false
-	}
-	entries := make(map[string]topLevelEntry)
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return nil, false
-		}
-		key, isString := keyTok.(string)
-		if !isString {
-			return nil, false
-		}
-		searchFrom := int(dec.InputOffset())
-		var raw json.RawMessage
-		if err := dec.Decode(&raw); err != nil {
-			return nil, false
-		}
-		entries[key] = topLevelEntry{value: raw, searchFrom: searchFrom}
-	}
-	if _, err := dec.Token(); err != nil { // closing '}'
-		return nil, false
-	}
-	return entries, true
-}
-
-// spliceBytesFrom replaces the first occurrence of old found at or after
-// byte offset from within frame, with replacement. Reports ok=false when
-// old cannot be found there (from out of range, or old genuinely absent
-// from frame[from:]).
-func spliceBytesFrom(frame []byte, from int, old, replacement []byte) ([]byte, bool) {
-	if from < 0 || from > len(frame) {
-		return nil, false
-	}
-	offset := bytes.Index(frame[from:], old)
-	if offset < 0 {
-		return nil, false
-	}
-	offset += from
-	result := make([]byte, 0, len(frame)+len(replacement)-len(old))
-	result = append(result, frame[:offset]...)
+// replaceJSONValue edits only the value at a byte offset supplied by jsonscan.
+func replaceJSONValue(body []byte, offset, length int, replacement []byte) []byte {
+	result := make([]byte, 0, len(body)-length+len(replacement))
+	result = append(result, body[:offset]...)
 	result = append(result, replacement...)
-	result = append(result, frame[offset+len(old):]...)
-	return result, true
-}
-
-// appendCostField sets "cost" on a JSON object's raw bytes to the given
-// value: replaced in place via topLevelEntries+spliceBytesFrom if the key
-// already exists (a provider-reported cost survives in non-compat mode --
-// only the LiteLLM compatibility transform strips it, see dropProviderCost
-// -- and an aggregator-style provider can send one), appended just before
-// the closing brace otherwise. Never writes a second, duplicate "cost" key,
-// which would be invalid JSON. Touches no other byte either way: no
-// remarshal, no key reordering, no re-escaping.
-func appendCostField(objectRaw []byte, field string, cost float64) ([]byte, bool) {
-	trimmed := bytes.TrimSpace(objectRaw)
-	entries, ok := topLevelEntries(trimmed)
-	if !ok {
-		return nil, false
-	}
-	costField := []byte(strconv.FormatFloat(cost, 'f', -1, 64))
-	if existing, has := entries[field]; has {
-		return spliceBytesFrom(trimmed, existing.searchFrom, existing.value, costField)
-	}
-	inner := bytes.TrimSpace(trimmed[1 : len(trimmed)-1])
-	result := make([]byte, 0, len(trimmed)+len(costField)+8)
-	if len(inner) == 0 {
-		result = append(result, trimmed[0])
-	} else {
-		result = append(result, trimmed[:len(trimmed)-1]...)
-		result = append(result, ',')
-	}
-	result = strconv.AppendQuote(result, field)
-	result = append(result, ':')
-	result = append(result, costField...)
-	result = append(result, '}')
-	return result, true
+	return append(result, body[offset+length:]...)
 }
 
 // withClientCost returns a successful JSON response body with the router's
@@ -209,141 +107,101 @@ func (p *Proxy) withClientCost(logCtx *RequestLogContext, body []byte, usage *co
 	return withCost
 }
 
-// withoutCostField returns a JSON object's raw bytes without any top-level
-// "cost" key, every occurrence of it: a repeated key would otherwise leave a
-// provider's figure in the document next to the router's. The other entries
-// keep their bytes. removed reports whether there was one; ok is false when
-// objectRaw isn't a well-formed JSON object.
-func withoutCostField(objectRaw []byte) (result []byte, removed bool, ok bool) {
-	dec := json.NewDecoder(bytes.NewReader(objectRaw))
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, false, false
-	}
-	if delim, isDelim := tok.(json.Delim); !isDelim || delim != '{' {
-		return nil, false, false
-	}
-	var kept [][]byte
-	prevEnd := int(dec.InputOffset())
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return nil, false, false
-		}
-		key, isString := keyTok.(string)
-		if !isString {
-			return nil, false, false
-		}
-		var raw json.RawMessage
-		if err := dec.Decode(&raw); err != nil {
-			return nil, false, false
-		}
-		end := int(dec.InputOffset())
-		// Between the previous value and this key there is only whitespace
-		// and a comma, so the first quote is where this entry starts.
-		start := prevEnd + bytes.IndexByte(objectRaw[prevEnd:end], '"')
-		prevEnd = end
-		if key == "cost" {
-			removed = true
-			continue
-		}
-		kept = append(kept, objectRaw[start:end])
-	}
-	if _, err := dec.Token(); err != nil { // closing '}'
-		return nil, false, false
-	}
-	if !removed {
-		return objectRaw, false, true
-	}
-	result = append(result, '{')
-	result = append(result, bytes.Join(kept, []byte{','})...)
-	result = append(result, '}')
-	return result, true, true
-}
-
-// setCostField makes the router's figure the only "cost" of a JSON object:
-// any existing one is removed, then cost is added when known. changed
-// reports whether the bytes differ from objectRaw.
-func setCostField(objectRaw []byte, field string, cost float64, known bool) (result []byte, changed bool) {
-	stripped, removed, ok := withoutCostField(bytes.TrimSpace(objectRaw))
+// setCostField removes every provider cost and optionally writes the router's
+// cost. Other members retain their original bytes and order, including duplicates.
+func setCostField(objectRaw []byte, field string, cost float64, known bool) ([]byte, bool) {
+	top, ok := jsonscan.ScanTop(objectRaw)
 	if !ok {
 		return objectRaw, false
 	}
-	if !known {
-		return stripped, removed
-	}
-	withCost, ok := appendCostField(stripped, field, cost)
-	if !ok {
+	hasProviderCost := top.Has("cost")
+	if !hasProviderCost && !known {
 		return objectRaw, false
 	}
-	return withCost, true
+
+	var result []byte
+	if hasProviderCost {
+		result = make([]byte, 0, len(objectRaw))
+		result = append(result, '{')
+		top.RangeMembers(func(name string, member []byte) {
+			if name == "cost" || (known && name == field) {
+				return
+			}
+			if len(result) > 1 {
+				result = append(result, ',')
+			}
+			result = append(result, member...)
+		})
+		if !known {
+			return append(result, '}'), true
+		}
+	} else {
+		if raw, offset, exists := top.RawSpan(field); exists {
+			value := strconv.AppendFloat(nil, cost, 'f', -1, 64)
+			return replaceJSONValue(objectRaw, offset, len(raw), value), true
+		}
+		// ScanTop verified the closing brace. Copy through the last member,
+		// preserving whitespace in the existing object.
+		trimmed := bytes.TrimSpace(objectRaw)
+		withoutBrace := trimmed[:len(trimmed)-1]
+		result = make([]byte, 0, len(trimmed)+len(field)+24)
+		if len(bytes.TrimSpace(withoutBrace[1:])) == 0 {
+			result = append(result, '{')
+		} else {
+			result = append(result, withoutBrace...)
+		}
+	}
+
+	if len(result) > 1 {
+		result = append(result, ',')
+	}
+	result = strconv.AppendQuote(result, field)
+	result = append(result, ':')
+	result = strconv.AppendFloat(result, cost, 'f', -1, 64)
+	return append(result, '}'), true
 }
 
-// isJSONObject reports whether raw is a JSON object (not null, not a scalar).
-func isJSONObject(raw json.RawMessage) bool {
-	trimmed := bytes.TrimSpace(raw)
-	return len(trimmed) > 0 && trimmed[0] == '{'
+func isJSONObject(raw []byte) bool {
+	return len(raw) > 0 && raw[0] == '{'
 }
 
-// setUsageCost sets the cost of the "usage" object of a JSON document: a
-// response body, or one SSE event's payload. A document without a usage
-// object is returned unchanged.
+// setUsageCost changes a buffered response's top-level usage object.
 func setUsageCost(document []byte, field string, cost float64, known bool) ([]byte, bool) {
-	entries, ok := topLevelEntries(document)
-	if !ok {
-		return document, false
-	}
-	usage, ok := entries["usage"]
-	if !ok || !isJSONObject(usage.value) {
-		return document, false
-	}
-	newUsage, changed := setCostField(usage.value, field, cost, known)
+	top, _ := jsonscan.ScanTop(document)
+	usage, offset, _ := top.RawSpan("usage")
+	return setUsageCostAt(document, usage, offset, field, cost, known)
+}
+
+func setUsageCostAt(document, usage []byte, offset int, field string, cost float64, known bool) ([]byte, bool) {
+	newUsage, changed := setCostField(usage, field, cost, known)
 	if !changed {
 		return document, false
 	}
-	result, ok := spliceBytesFrom(document, usage.searchFrom, usage.value, newUsage)
-	if !ok {
-		return document, false
-	}
-	return result, true
+	return replaceJSONValue(document, offset, len(usage), newUsage), true
 }
 
-// rewriteUsageCost sets usage.cost in one SSE event's payload, in whichever
-// place the protocol keeps its usage: top-level "usage" (Chat Completions,
-// Completions, Messages' message_delta), or response.usage (the Responses
-// API's events). message.usage (Messages' message_start) holds only the
-// opening counts, so it gets no cost; a provider's figure there is removed.
-// price is asked only when the payload has usage to price.
+// rewriteUsageCost handles top-level usage (Chat Completions, Completions
+// and Messages message_delta), response.usage (Responses), and message.usage
+// (Messages message_start). The opening Messages counts carry no cost.
 func rewriteUsageCost(payload []byte, field string, price func() (float64, bool)) ([]byte, bool) {
-	entries, ok := topLevelEntries(payload)
-	if !ok {
-		return payload, false
-	}
-	if usage, ok := entries["usage"]; ok && isJSONObject(usage.value) {
+	top, _ := jsonscan.ScanTop(payload)
+	if usage, offset, _ := top.RawSpan("usage"); isJSONObject(usage) {
 		cost, known := price()
-		return setUsageCost(payload, field, cost, known)
+		return setUsageCostAt(payload, usage, offset, field, cost, known)
 	}
 	for _, parent := range []string{"response", "message"} {
-		nested, ok := entries[parent]
-		if !ok || !isJSONObject(nested.value) {
+		nested, offset, _ := top.RawSpan(parent)
+		inner, _ := jsonscan.ScanTop(nested)
+		usage, usageOffset, _ := inner.RawSpan("usage")
+		if !isJSONObject(usage) {
 			continue
 		}
-		cost, known := 0.0, false
+		var cost float64
+		var known bool
 		if parent == "response" {
-			if inner, ok := topLevelEntries(nested.value); !ok || !isJSONObject(inner["usage"].value) {
-				continue
-			}
 			cost, known = price()
 		}
-		newNested, changed := setUsageCost(nested.value, field, cost, known)
-		if !changed {
-			return payload, false
-		}
-		result, ok := spliceBytesFrom(payload, nested.searchFrom, nested.value, newNested)
-		if !ok {
-			return payload, false
-		}
-		return result, true
+		return setUsageCostAt(payload, usage, offset+usageOffset, field, cost, known)
 	}
 	return payload, false
 }
@@ -461,7 +319,7 @@ func (r *sseCostRewriter) rewriteEvent(event []byte) []byte {
 	if !r.stopped && frameMayCarryStreamError(event) && extractStreamErrorEvent(event) != "" {
 		r.stopped = true
 	}
-	if !bytes.Contains(event, sseUsageNeedle) {
+	if !mayCarryUsageObject(event) {
 		return event
 	}
 	payload := sseEventData(event)
@@ -488,7 +346,7 @@ func (r *sseCostRewriter) rewriteEvent(event []byte) []byte {
 // mayNeedCostRewrite reports whether chunk could hold an event rewrite
 // changes or one that stops pricing.
 func mayNeedCostRewrite(chunk []byte) bool {
-	return bytes.Contains(chunk, sseUsageNeedle) || frameMayCarryStreamError(chunk)
+	return mayCarryUsageObject(chunk) || frameMayCarryStreamError(chunk)
 }
 
 func endsWithSSEFrame(chunk []byte) bool {

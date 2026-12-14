@@ -1,6 +1,10 @@
 package openai
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+)
 
 func IsGptImage1MiniModel(modelID string) bool {
 	return matchModelFamily(modelID, "gpt-image-1-mini")
@@ -37,47 +41,38 @@ func AddsImageWatermark(modelID string) bool {
 // bodies that are not a JSON object are returned unchanged — multipart edits get
 // the same opt-out from RewriteImageEditMultipart.
 func DisableImageWatermark(body []byte) []byte {
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(body, &fields) != nil || fields == nil {
+	top, ok := jsonscan.ScanTop(body)
+	if !ok {
 		return body
 	}
-	if current, exists := fields["watermark"]; exists && string(current) == "false" {
+	if current, _ := top.Raw("watermark"); string(current) == "false" {
 		return body
 	}
-	fields["watermark"] = json.RawMessage("false")
-	result, err := json.Marshal(fields)
-	if err != nil {
-		return body
-	}
-	return result
+	return top.Rewrite(jsonscan.Edit{Name: "watermark", Raw: []byte("false")})
 }
 
 func RewriteImageMiniJSON(body []byte, modelID string, edit bool) []byte {
 	if !IsGptImage1MiniModel(modelID) {
 		return body
 	}
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(body, &fields) != nil || fields == nil {
+	top, ok := jsonscan.ScanTop(body)
+	if !ok {
 		return body
 	}
-	changed := false
+	var edits []jsonscan.Edit
+	raw, _ := top.Raw("quality")
 	var quality string
-	if json.Unmarshal(fields["quality"], &quality) == nil {
+	if json.Unmarshal(raw, &quality) == nil {
 		if normalized := normalizeImageMiniQuality(quality); normalized != quality {
-			fields["quality"], _ = json.Marshal(normalized)
-			changed = true
+			value, _ := json.Marshal(normalized)
+			edits = append(edits, jsonscan.Edit{Name: "quality", Raw: value})
 		}
 	}
-	if _, exists := fields["input_fidelity"]; edit && exists {
-		delete(fields, "input_fidelity")
-		changed = true
+	if edit && top.Has("input_fidelity") {
+		edits = append(edits, jsonscan.Edit{Name: "input_fidelity"})
 	}
-	if !changed {
+	if len(edits) == 0 {
 		return body
 	}
-	result, err := json.Marshal(fields)
-	if err != nil {
-		return body
-	}
-	return result
+	return top.Rewrite(edits...)
 }

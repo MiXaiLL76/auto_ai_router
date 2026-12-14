@@ -560,6 +560,7 @@ func (p *Proxy) setPromptTokensEstimate(logCtx *RequestLogContext, body []byte, 
 	}
 	// Re-armed for another attempt's body: the memoized value is stale.
 	logCtx.promptTokensEstimateReady = false
+	logCtx.promptTokensEstimateVal = 0
 	logCtx.promptTokensEstimateFn = func() int {
 		tokens := estimatePromptTokensForModel(body, model)
 		tokens = addNativeWSHistoryTokens(logCtx.Context(), tokens)

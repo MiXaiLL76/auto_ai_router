@@ -237,6 +237,7 @@ func TestRequestLogContext_PromptTokensEstimate_MemoizedAfterFirstCall(t *testin
 	assert.Equal(t, 42, logCtx.promptTokensEstimate())
 	assert.Equal(t, 42, logCtx.promptTokensEstimate())
 	assert.Equal(t, 1, calls, "estimator closure must run at most once, memoized afterward")
+	assert.Nil(t, logCtx.promptTokensEstimateFn)
 }
 
 func TestRequestLogContext_PromptTokensEstimate_ZeroWhenUnarmed(t *testing.T) {

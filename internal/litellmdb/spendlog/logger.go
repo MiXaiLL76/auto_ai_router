@@ -495,13 +495,15 @@ func (sl *Logger) worker() {
 			// Check batch size
 			if len(batch) >= sl.config.LogBatchSize {
 				sl.flushBatch(batch)
-				batch = batch[:0] // Reset slice, keep capacity
+				clear(batch)
+				batch = batch[:0]
 			}
 
 		case <-ticker.C:
 			// Timer: write accumulated entries
 			if len(batch) > 0 {
 				sl.flushBatch(batch)
+				clear(batch)
 				batch = batch[:0]
 			}
 		}
