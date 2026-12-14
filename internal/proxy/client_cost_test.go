@@ -792,10 +792,13 @@ func TestProxyRequest_ResponseCostInBody(t *testing.T) {
 		for _, tc := range []struct {
 			credType                         config.ProviderType
 			path, request, contentType, body string
+			// rewrittenWithoutCost: the body changes without the cost too
+			// (a Responses stream gets the request's store echoed).
+			rewrittenWithoutCost bool
 		}{
-			{config.ProviderTypeOpenAI, "/v1/chat/completions", `{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`, "application/json", chatJSON},
-			{config.ProviderTypeOpenAI, "/v1/responses", `{"model":"test-model","stream":true,"input":"hi"}`, "text/event-stream", responsesStream},
-			{config.ProviderTypeAnthropic, "/v1/messages", `{"model":"test-model","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, "text/event-stream", messagesStream},
+			{config.ProviderTypeOpenAI, "/v1/chat/completions", `{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`, "application/json", chatJSON, false},
+			{config.ProviderTypeOpenAI, "/v1/responses", `{"model":"test-model","stream":true,"input":"hi"}`, "text/event-stream", responsesStream, true},
+			{config.ProviderTypeAnthropic, "/v1/messages", `{"model":"test-model","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, "text/event-stream", messagesStream, false},
 		} {
 			for _, enabled := range []bool{true, false} {
 				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -808,7 +811,8 @@ func TestProxyRequest_ResponseCostInBody(t *testing.T) {
 				prx.ProxyRequest(w, costInBodyRequest(tc.path, tc.request))
 				upstream.Close()
 				require.Equal(t, http.StatusOK, w.Code)
-				assert.Equal(t, !enabled, w.Header().Get("Content-Digest") != "", "%s enabled=%v", tc.path, enabled)
+				keepsDigest := !enabled && !tc.rewrittenWithoutCost
+				assert.Equal(t, keepsDigest, w.Header().Get("Content-Digest") != "", "%s enabled=%v", tc.path, enabled)
 			}
 		}
 	})

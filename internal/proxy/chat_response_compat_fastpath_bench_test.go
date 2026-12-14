@@ -37,7 +37,7 @@ func BenchmarkNormalizeSSEDataLineModel(b *testing.B) {
 		b.Run(c.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				_ = normalizeSSEDataLineModelWithOptions(c.line, "public-alias", true)
+				_ = normalizeSSEDataLine(c.line, "public-alias", true, nil)
 			}
 		})
 	}

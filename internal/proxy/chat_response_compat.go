@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"net/http"
 
 	// goccy/go-json for every JSON call in this file: normalizeSuccessfulResponseModel
 	// full-body-decodes+remarshals every non-streaming response (benchmarked
@@ -16,6 +17,8 @@ import (
 	// tiny typed-struct payloads; goccy measured ~1.5x faster here too
 	// (map[string]interface{} decode+encode, not just typed structs).
 	goccyjson "github.com/goccy/go-json"
+
+	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
 )
 
 const maxSSEModelRewriteLineBytes = 64 * 1024 * 1024
@@ -135,6 +138,7 @@ type responseModelStreamReader struct {
 	source                      *bufio.Reader
 	publicModel                 string
 	preserveNestedResponseModel bool
+	echo                        *responses.ResponsesMetadata
 	pending                     []byte
 	pendingErr                  error
 	line                        []byte
@@ -183,7 +187,7 @@ func (r *responseModelStreamReader) Read(dst []byte) (int, error) {
 		if errors.Is(err, bufio.ErrBufferFull) {
 			continue
 		}
-		r.pending = normalizeSSEDataLineModelWithOptions(r.line, r.publicModel, r.preserveNestedResponseModel)
+		r.pending = normalizeSSEDataLine(r.line, r.publicModel, r.preserveNestedResponseModel, r.echo)
 		r.line = nil
 		r.pendingErr = err
 	}
@@ -193,11 +197,69 @@ func (r *responseModelStreamReader) Read(dst []byte) (int, error) {
 	return n, nil
 }
 
-func normalizeSSEDataLineModel(line []byte, publicModel string) []byte {
-	return normalizeSSEDataLineModelWithOptions(line, publicModel, false)
+// responsesStreamEchoFor prepares the client-facing rewrite before headers are committed.
+func responsesStreamEchoFor(headers http.Header, endpoint string, status int, logCtx *RequestLogContext) *responses.ResponsesMetadata {
+	if endpoint != "/v1/responses" || status < http.StatusOK || status >= http.StatusMultipleChoices ||
+		logCtx == nil || logCtx.responsesStreamEcho == nil {
+		return nil
+	}
+	headers.Del("Content-Length")
+	dropRepresentationIntegrityHeaders(headers)
+	return logCtx.responsesStreamEcho
 }
 
-func normalizeSSEDataLineModelWithOptions(line []byte, publicModel string, preserveNestedResponseModel bool) []byte {
+// responsesStreamEchoFilter rewrites complete data lines after the stream
+// observers have read them. It forwards oversized lines in pieces.
+type responsesStreamEchoFilter struct {
+	echo        *responses.ResponsesMetadata
+	pending     []byte
+	passthrough bool
+}
+
+func (f *responsesStreamEchoFilter) filter(chunk []byte, final bool) []byte {
+	if f.echo == nil {
+		return chunk
+	}
+	var output []byte
+	for len(chunk) > 0 {
+		newline := bytes.IndexByte(chunk, '\n')
+		end := len(chunk)
+		if newline >= 0 {
+			end = newline + 1
+		}
+		part := chunk[:end]
+		chunk = chunk[end:]
+		switch {
+		case f.passthrough || len(f.pending)+len(part) > maxSSEModelRewriteLineBytes:
+			output = append(output, f.pending...)
+			output = append(output, part...)
+			f.pending = nil
+			f.passthrough = newline < 0
+		case newline < 0:
+			f.pending = append(f.pending, part...)
+		default:
+			if len(f.pending) > 0 {
+				part = append(f.pending, part...)
+				f.pending = nil
+			}
+			output = append(output, normalizeSSEDataLine(part, "", true, f.echo)...)
+		}
+	}
+	if final && len(f.pending) > 0 {
+		output = append(output, normalizeSSEDataLine(f.pending, "", true, f.echo)...)
+		f.pending = nil
+	}
+	return output
+}
+
+func normalizeSSEDataLineModel(line []byte, publicModel string) []byte {
+	return normalizeSSEDataLine(line, publicModel, false, nil)
+}
+
+// normalizeSSEDataLine gives one SSE data line the client-visible model (when
+// publicModel is set) and, with echo, writes the request fields into its nested
+// response object (rewriteNestedResponse).
+func normalizeSSEDataLine(line []byte, publicModel string, preserveNestedResponseModel bool, echo *responses.ResponsesMetadata) []byte {
 	newline := []byte(nil)
 	body := line
 	switch {
@@ -217,6 +279,22 @@ func normalizeSSEDataLineModelWithOptions(line []byte, publicModel string, prese
 	if len(payload) == 0 || payload[0] != '{' {
 		return line
 	}
+	normalized := rewriteResponseStreamEvent(payload, publicModel, preserveNestedResponseModel, echo)
+	if normalized == nil {
+		return line
+	}
+	prefixLen := len(rest) - len(bytes.TrimLeft(rest, " \t"))
+	result := make([]byte, 0, len(body)+len(newline))
+	result = append(result, []byte("data:")...)
+	result = append(result, rest[:prefixLen]...)
+	result = append(result, normalized...)
+	result = append(result, newline...)
+	return result
+}
+
+// rewriteResponseStreamEvent returns the rewritten JSON, or nil when the event
+// should be forwarded as received.
+func rewriteResponseStreamEvent(payload []byte, publicModel string, preserveNestedResponseModel bool, echo *responses.ResponsesMetadata) []byte {
 	// A chunk can only carry a model to rewrite if it has a "model" field of its
 	// own, or an "object" naming a shape the alias is ADDED to (a chunk
 	// without a model), or a nested "response" object (the /v1/responses
@@ -261,11 +339,10 @@ func normalizeSSEDataLineModelWithOptions(line []byte, publicModel string, prese
 	// ("model" is "model"). Such a chunk must be decoded, so the
 	// backslash check short-circuits the gate to "decode it" — the same
 	// guard the previous gate had.
-	if !bytes.Contains(payload, []byte(`model"`)) &&
-		!bytes.Contains(payload, []byte(`object"`)) &&
-		!bytes.Contains(payload, []byte(`response"`)) &&
-		bytes.IndexByte(payload, '\\') < 0 {
-		return line
+	hasModelOrObject := publicModel != "" && (bytes.Contains(payload, []byte(`model"`)) ||
+		bytes.Contains(payload, []byte(`object"`)))
+	if !hasModelOrObject && !bytes.Contains(payload, []byte(`response"`)) && bytes.IndexByte(payload, '\\') < 0 {
+		return nil
 	}
 	// Shallow decode: every field but "model" (and, on /v1/responses, the
 	// nested response object) is kept as opaque bytes so a multi-MB base64
@@ -273,45 +350,45 @@ func normalizeSSEDataLineModelWithOptions(line []byte, publicModel string, prese
 	// re-marshaled — same technique as normalizeSuccessfulResponseModel.
 	event, err := decodeShallowJSONObject(payload)
 	if err != nil || event == nil {
-		return line
+		return nil
 	}
 	rawError, hasError := event["error"]
 	eventType := rawMessageString(event["type"])
 	if isStreamErrorEvent(eventType, hasError && !isJSONNull(rawError)) {
-		return line
+		return nil
 	}
 
 	changed := false
-	if _, exists := event["model"]; exists {
-		if rawMessageString(event["model"]) != publicModel {
+	if publicModel != "" {
+		if _, exists := event["model"]; exists {
+			if rawMessageString(event["model"]) != publicModel {
+				event["model"] = marshalJSONString(publicModel)
+				changed = true
+			}
+		} else if object := rawMessageString(event["object"]); object == "chat.completion.chunk" || object == "text_completion" {
 			event["model"] = marshalJSONString(publicModel)
 			changed = true
 		}
-	} else if object := rawMessageString(event["object"]); object == "chat.completion.chunk" || object == "text_completion" {
-		event["model"] = marshalJSONString(publicModel)
-		changed = true
 	}
-	if rawResponse, ok := event["response"]; ok && !preserveNestedResponseModel {
-		if updated, nestedChanged := rewriteNestedResponseModel(rawResponse, publicModel); nestedChanged {
+	if rawResponse, ok := event["response"]; ok {
+		nestedModel := publicModel
+		if preserveNestedResponseModel {
+			nestedModel = ""
+		}
+		if updated, nestedChanged := rewriteNestedResponse(rawResponse, nestedModel, echo); nestedChanged {
 			event["response"] = updated
 			changed = true
 		}
 	}
 	if !changed {
-		return line
+		return nil
 	}
 
 	normalized, err := goccyjson.Marshal(event)
 	if err != nil {
-		return line
+		return nil
 	}
-	prefixLen := len(rest) - len(bytes.TrimLeft(rest, " \t"))
-	result := make([]byte, 0, len(body)+len(newline))
-	result = append(result, []byte("data:")...)
-	result = append(result, rest[:prefixLen]...)
-	result = append(result, normalized...)
-	result = append(result, newline...)
-	return result
+	return normalized
 }
 
 // decodeShallowJSONObject decodes exactly one JSON object, keeping each value as
@@ -336,18 +413,51 @@ func decodeShallowJSONObject(data []byte) (map[string]goccyjson.RawMessage, erro
 	return object, nil
 }
 
-// rewriteNestedResponseModel mirrors the /v1/responses handling of the old deep
+// rewriteNestedResponse mirrors the /v1/responses handling of the old deep
 // decode: if "response" is a JSON object it is given the client-visible model
-// (added when absent), touching only that one nested field.
-func rewriteNestedResponseModel(raw goccyjson.RawMessage, publicModel string) (goccyjson.RawMessage, bool) {
+// (when publicModel is set, added when absent) and, with echo, the request
+// fields the router took off before the provider, by applyResponsesMetadata's
+// rule: store always, previous_response_id and metadata when the request set
+// them. No other field changes.
+func rewriteNestedResponse(raw goccyjson.RawMessage, publicModel string, echo *responses.ResponsesMetadata) (goccyjson.RawMessage, bool) {
+	if publicModel == "" && echo == nil {
+		return raw, false
+	}
 	var nested map[string]goccyjson.RawMessage
 	if err := goccyjson.Unmarshal(raw, &nested); err != nil || nested == nil {
 		return raw, false
 	}
-	if _, ok := nested["model"]; ok && rawMessageString(nested["model"]) == publicModel {
+	changed := false
+	if publicModel != "" {
+		if _, ok := nested["model"]; !ok || rawMessageString(nested["model"]) != publicModel {
+			nested["model"] = marshalJSONString(publicModel)
+			changed = true
+		}
+	}
+	if echo != nil {
+		set := func(key string, value goccyjson.RawMessage) {
+			if !bytes.Equal(bytes.TrimSpace(nested[key]), value) {
+				nested[key] = value
+				changed = true
+			}
+		}
+		store := goccyjson.RawMessage("false")
+		if echo.Store {
+			store = goccyjson.RawMessage("true")
+		}
+		set("store", store)
+		if echo.PreviousResponseID != "" {
+			set("previous_response_id", marshalJSONString(echo.PreviousResponseID))
+		}
+		if echo.Metadata != nil {
+			if metadata, err := goccyjson.Marshal(echo.Metadata); err == nil {
+				set("metadata", metadata)
+			}
+		}
+	}
+	if !changed {
 		return raw, false
 	}
-	nested["model"] = marshalJSONString(publicModel)
 	updated, err := goccyjson.Marshal(nested)
 	if err != nil {
 		return raw, false

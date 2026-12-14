@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -774,9 +775,13 @@ func (p *Proxy) writeProxyStreamingResponseWithTokens(
 	// immediately.
 	finishFilter := p.newChatPostFinishFilter(clientReq.Context(), w.Header(), endpointFromRequest(clientReq), resp.StatusCode, modelID, logCtx)
 	cost := p.newSSECostRewriter(logCtx, w.Header(), nil, nil)
+	echo := responsesStreamEchoFor(w.Header(), endpointFromRequest(clientReq), resp.StatusCode, logCtx)
 	w.WriteHeader(resp.StatusCode)
 	var responseIDScanner clientResponseIDScanner
 	observedReader := io.TeeReader(newSSECostReader(clientReader, cost), clientResponseIDObserver{scanner: &responseIDScanner, logCtx: logCtx})
+	if echo != nil {
+		observedReader = &responseModelStreamReader{source: bufio.NewReader(observedReader), echo: echo}
+	}
 	var dst io.Writer = w
 	if finishFilter != nil {
 		dst = chatPostFinishWriter{dst: w, filter: finishFilter}

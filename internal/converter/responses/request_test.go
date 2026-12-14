@@ -184,6 +184,18 @@ func TestRequestToChat_DeveloperRoleNormalizedToSystem(t *testing.T) {
 	assert.Equal(t, "user", messages[1].(map[string]interface{})["role"])
 }
 
+func TestRequestToChat_InstructionsWithTextPart(t *testing.T) {
+	body := []byte(`{"model":"gpt-4.1","input":"hi","instructions":[{"role":"developer","content":[{"type":"text","text":"Be brief."}]}]}`)
+	converted, err := RequestToChat(body)
+	require.NoError(t, err)
+	var request struct {
+		Messages []json.RawMessage `json:"messages"`
+	}
+	require.NoError(t, json.Unmarshal(converted, &request))
+	require.Len(t, request.Messages, 2)
+	assert.JSONEq(t, `{"role":"system","content":[{"type":"text","text":"Be brief."}]}`, string(request.Messages[0]))
+}
+
 func TestRequestToChat_InstructionsArray(t *testing.T) {
 	body := `{
 		"model": "gpt-4o",
@@ -2109,4 +2121,50 @@ func TestOutputToInputItems_Reasoning_ContentOnly(t *testing.T) {
 	require.Len(t, content, 1)
 	assert.Equal(t, "reasoning_text", content[0].(map[string]interface{})["type"])
 	assert.Equal(t, "raw thoughts", content[0].(map[string]interface{})["text"])
+}
+
+func TestPrepareCodexPassthrough_InstructionsFromContentParts(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.4","input":"hi","instructions":[
+		{"role":"developer","content":[{"type":"input_text","text":"Answer in French."},{"type":"input_image","image_url":"https://x/y.png"}]},
+		{"role":"system","content":"Be brief."}
+	]}`)
+	var parsed map[string]interface{}
+	require.NoError(t, json.Unmarshal(PrepareCodexPassthrough(body, false), &parsed))
+	assert.Equal(t, "Answer in French.\nBe brief.", parsed["instructions"])
+}
+
+func TestPrepareCodexPassthrough_DropsInstructionsWithoutText(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.4","input":"hi","instructions":[{"role":"developer","content":[{"type":"input_image","image_url":"https://x/y.png"}]}]}`)
+	var parsed map[string]interface{}
+	require.NoError(t, json.Unmarshal(PrepareCodexPassthrough(body, false), &parsed))
+	assert.NotContains(t, parsed, "instructions")
+}
+
+func TestExtractInstructionsText(t *testing.T) {
+	tests := []struct {
+		name         string
+		instructions interface{}
+		want         string
+	}{
+		{"string", "Be brief.", "Be brief."},
+		{"string content", []interface{}{map[string]interface{}{"role": "system", "content": "A"}}, "A"},
+		{"text parts in order", []interface{}{map[string]interface{}{"role": "developer", "content": []interface{}{
+			map[string]interface{}{"type": "input_text", "text": "A"},
+			map[string]interface{}{"type": "text", "text": "B"},
+			map[string]interface{}{"type": "output_text", "text": "C"},
+		}}}, "A\nB\nC"},
+		{"mixed messages", []interface{}{
+			map[string]interface{}{"role": "system", "content": "A"},
+			map[string]interface{}{"role": "developer", "content": []interface{}{map[string]interface{}{"type": "input_text", "text": "B"}}},
+		}, "A\nB"},
+		{"only non-text parts", []interface{}{map[string]interface{}{"role": "developer", "content": []interface{}{
+			map[string]interface{}{"type": "input_image", "image_url": "https://x/y.png"},
+		}}}, ""},
+		{"nil", nil, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, ExtractInstructionsText(tt.instructions))
+		})
+	}
 }

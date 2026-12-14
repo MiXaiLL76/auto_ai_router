@@ -213,6 +213,40 @@ func TestNativeWebSocketSteeringAndBilling(t *testing.T) {
 	}
 }
 
+func TestNativeWebSocketEchoesTurnMetadata(t *testing.T) {
+	f := newNativeWSFixture(t, config.ProviderTypeOpenAI, "")
+	wsWrite(t, f.client, `{"type":"response.create","model":"astra","input":"first","store":true,"metadata":{"job":"1"}}`)
+	upstream := f.upstream(t)
+
+	for _, turn := range []struct {
+		id, previous, metadata string
+	}{
+		{"resp_1", "", `{"job":"1"}`},
+		{"resp_2", `"resp_1"`, `{"job":"2"}`},
+	} {
+		request := wsEvent(t, upstream, "response.create")
+		assert.NotContains(t, request, "metadata")
+		assert.Equal(t, "false", string(request["store"]))
+		assert.Equal(t, turn.previous, string(request["previous_response_id"]))
+
+		for _, event := range []struct{ kind, body string }{
+			{"response.created", wsCreated(turn.id)},
+			{"response.completed", wsCompleted(turn.id)},
+		} {
+			wsWrite(t, upstream, event.body)
+			got := wsEvent(t, f.client, event.kind)
+			var response map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(got["response"], &response))
+			assert.JSONEq(t, turn.metadata, string(response["metadata"]))
+			assert.Equal(t, "false", string(response["store"]))
+		}
+		assert.Equal(t, turn.id, f.entry(t).RequestID)
+		if turn.previous == "" {
+			wsWrite(t, f.client, `{"type":"response.create","previous_response_id":"resp_1","input":"second","metadata":{"job":"2"}}`)
+		}
+	}
+}
+
 func TestNativeWebSocketPendingToolSteer(t *testing.T) {
 	f := newNativeWSFixture(t, config.ProviderTypeOpenAI, "")
 	wsWrite(t, f.client, `{"type":"response.create","model":"astra","input":"lookup"}`)

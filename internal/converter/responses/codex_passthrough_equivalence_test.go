@@ -70,6 +70,7 @@ var codexPassthroughBodies = []string{
 	`{"model":"gpt-5","input":"a","input":[{"type":"compaction","encrypted_content":"last wins"}]}`,
 	`{"model":"gpt-5","input":"hi","instructions":"plain"}`, `{"model":"gpt-5","input":"hi","instructions":null}`,
 	`{"model":"gpt-5","input":"hi","instructions":[{"role":"system","content":"a"},{"role":"developer","content":"b"}]}`,
+	`{"model":"gpt-5","input":"hi","instructions":[{"role":"system","content":"a"},{"role":"developer","content":[{"type":"input_text","text":"b"}]}]}`,
 	`{"model":"gpt-5","input":"hi","instructions":[{"content":""},{"content":7},"x",{"other":1}]}`, `{"model":"gpt-5","input":"hi","instructions":[]}`,
 	`{"model":"gpt-4o-mini","input":"hi","reasoning":{"effort":"none"}}`, `{"model":"gpt-4o-mini","input":"hi","reasoning":{"effort":"low"}}`,
 	`{"model":"gpt-5.1","input":"hi","reasoning":{"effort":"none"}}`, `{"input":"hi","reasoning":{"effort":"none"}}`, `{"model":7,"input":"hi","reasoning":{"effort":"none","summary":"auto"}}`,

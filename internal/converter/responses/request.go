@@ -502,8 +502,8 @@ func PrepareCodexPassthrough(body []byte, prevEntryHandled bool) []byte {
 
 	// 4. Normalize instructions: array → plain string.
 	if instArr, ok := small["instructions"].([]interface{}); ok {
-		if joined, ok := joinInstructionContents(instArr); ok {
-			if !replace("instructions", joined) {
+		if text := ExtractInstructionsText(instArr); text != "" {
+			if !replace("instructions", text) {
 				return prepareCodexPassthroughDecode(body, prevEntryHandled)
 			}
 		} else {
@@ -551,23 +551,6 @@ func PrepareCodexPassthrough(body []byte, prevEntryHandled bool) []byte {
 		return body
 	}
 	return top.Rewrite(edits...)
-}
-
-// joinInstructionContents is rule 4: the non-empty string contents of an
-// instructions array joined with newlines. ok=false when there is none.
-func joinInstructionContents(instArr []interface{}) (string, bool) {
-	var parts []string
-	for _, item := range instArr {
-		if m, ok := item.(map[string]interface{}); ok {
-			if content, ok := m["content"].(string); ok && content != "" {
-				parts = append(parts, content)
-			}
-		}
-	}
-	if len(parts) == 0 {
-		return "", false
-	}
-	return strings.Join(parts, "\n"), true
 }
 
 // flattenFunctionTools is rule 5 for a non-empty tools array: nested Chat
@@ -772,16 +755,8 @@ func prepareCodexPassthroughDecode(body []byte, prevEntryHandled bool) []byte {
 	// 4. Normalize instructions: array → plain string (native API requires string).
 	if instVal, ok := raw["instructions"]; ok {
 		if instArr, ok := instVal.([]interface{}); ok {
-			var parts []string
-			for _, item := range instArr {
-				if m, ok := item.(map[string]interface{}); ok {
-					if content, ok := m["content"].(string); ok && content != "" {
-						parts = append(parts, content)
-					}
-				}
-			}
-			if len(parts) > 0 {
-				raw["instructions"] = strings.Join(parts, "\n")
+			if text := ExtractInstructionsText(instArr); text != "" {
+				raw["instructions"] = text
 			} else {
 				delete(raw, "instructions")
 			}
@@ -1387,7 +1362,7 @@ func convertContentParts(parts []interface{}) ([]interface{}, error) {
 
 		partType, _ := partMap["type"].(string)
 		switch partType {
-		case "output_text":
+		case "input_text", "output_text", "text":
 			result = append(result, map[string]interface{}{
 				"type": "text",
 				"text": partMap["text"],
@@ -1397,12 +1372,6 @@ func convertContentParts(parts []interface{}) ([]interface{}, error) {
 			result = append(result, map[string]interface{}{
 				"type": "text",
 				"text": partMap["refusal"],
-			})
-
-		case "input_text":
-			result = append(result, map[string]interface{}{
-				"type": "text",
-				"text": partMap["text"],
 			})
 
 		case "input_image":
