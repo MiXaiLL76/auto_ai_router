@@ -461,16 +461,8 @@ func PrepareCodexPassthrough(body []byte, prevEntryHandled bool) []byte {
 	// 4. Normalize instructions: array → plain string (native API requires string).
 	if instVal, ok := raw["instructions"]; ok {
 		if instArr, ok := instVal.([]interface{}); ok {
-			var parts []string
-			for _, item := range instArr {
-				if m, ok := item.(map[string]interface{}); ok {
-					if content, ok := m["content"].(string); ok && content != "" {
-						parts = append(parts, content)
-					}
-				}
-			}
-			if len(parts) > 0 {
-				raw["instructions"] = strings.Join(parts, "\n")
+			if text := ExtractInstructionsText(instArr); text != "" {
+				raw["instructions"] = text
 			} else {
 				delete(raw, "instructions")
 			}
