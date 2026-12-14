@@ -127,6 +127,19 @@ func TestShouldRetryWithFallback_ContentFiltersFieldIsNotARefusal(t *testing.T) 
 	assert.False(t, shouldRetry, "a refusal stated as a value must still stop the cascade")
 }
 
+// The retry policy scans at most maxRetryBodyScan bytes. A cut through the middle of a JSON key leaves the key's
+// opening quote and the marker with no closing quote (`..."content_filter`); it is still a key, not a value, or a
+// long body would restore the false refusal the guard exists to prevent.
+func TestShouldRetryWithFallback_TruncatedKeyIsStillAKey(t *testing.T) {
+	head := `{"pad":"`
+	mid := `","`
+	padLen := 8178 - len(head) - len(mid)
+	body := []byte(head + strings.Repeat("a", padLen) + mid + `content_filters":null}`)
+
+	shouldRetry, _ := ShouldRetryWithFallback(http.StatusBadRequest, body)
+	assert.True(t, shouldRetry, "a key cut by the 8 KiB scan boundary is a key, so the rate limit is retryable")
+}
+
 func TestShouldRetryWithFallback_ContentPolicyViolation(t *testing.T) {
 	// Content policy violations are NOT retried — they are provider-specific business logic errors
 	tests := []struct {

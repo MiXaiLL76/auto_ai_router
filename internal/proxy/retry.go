@@ -39,6 +39,10 @@ type AttemptCountKey struct{}
 const defaultMaxFallbackAttempts = 5
 
 // maxRetryBodyScan bounds how much of an upstream error body the retry markers scan.
+//
+// A cut through a JSON key leaves the key's opening quote and the marker with no closing quote
+// (`..."content_filter`); the marker guard reads that as a key rather than a value, so a long body cannot restore
+// the false refusal a short one no longer produces.
 const maxRetryBodyScan = 8 * 1024
 
 // retryPolicy is the compiled form of config.RetryConfig.

@@ -124,3 +124,65 @@ func TestIsContentPolicyRefusalIgnoresAFieldName(t *testing.T) {
 		})
 	}
 }
+
+// A marker that is part of a JSON key cut off by the end of the scanned body is still a key, not a value.
+// The retry policy scans at most maxRetryBodyScan bytes; a cut through `"content_filters":null` leaves
+// `"content_filter` with no closing quote, and reading it as a value restored the defect the guard exists for.
+func TestIsContentPolicyRefusalTreatsATruncatedKeyAsAKey(t *testing.T) {
+	// Ends right after the marker: `..."content_filter` with the rest of the key and the colon cut off.
+	body := []byte(`{"pad":"aaaa","content_filter`)
+	if IsContentPolicyRefusal(body) {
+		t.Error("a key cut by the end of the body is not a refusal")
+	}
+	// Ends mid-key: `..."content_filt`
+	if IsContentPolicyRefusal([]byte(`{"pad":"aaaa","content_filt`)) {
+		t.Error("a key cut mid-word by the end of the body is not a refusal")
+	}
+	// A value cut by the end is still a value.
+	if !IsContentPolicyRefusal([]byte(`{"error":{"code":"content_filter`)) {
+		t.Error("a value cut by the end of the body is still a refusal")
+	}
+}
+
+// A credential-scoped marker is matched by the same value guard as the retry policy, so the health worker and the
+// retry policy reach one verdict on one body. Before, a credential-scoped marker that appeared as a JSON KEY was
+// ignored by the retry policy and still honoured here - the two disagreed.
+func TestIsContentPolicyRefusalCredentialScopedMarkerAsKey(t *testing.T) {
+	body := []byte(`{"error":{"message":"This session is blocked by content policy","session_blocked_by_cyber_policy":false}}`)
+	if !IsContentPolicyRefusal(body) {
+		t.Error("a credential-scoped marker that is only a key must not suppress the refusal")
+	}
+	// The same marker as a value is still the credential's own session: not a content refusal.
+	real := []byte(`{"error":{"message":"This session is blocked by content policy","code":"session_blocked_by_cyber_policy"}}`)
+	if IsContentPolicyRefusal(real) {
+		t.Error("a real credential-scoped block is not a content refusal")
+	}
+}
+
+// JSON allows whitespace before the colon, a newline included; the key is still a key.
+func TestIsContentPolicyRefusalKeyWithNewlineBeforeColon(t *testing.T) {
+	body := []byte("{\"content_filters\"\n:null}")
+	if IsContentPolicyRefusal(body) {
+		t.Error("a key followed by a newline and a colon is still a key")
+	}
+}
+
+// A JSON key whose VALUE is the refusal word is not a refusal: the value is the name of a field (`content_filter: true`
+// in an error object is a provider saying a filter exists, not that it fired). The refusal is stated in the error's
+// message or code; those are values and still match. This pins the chosen behaviour for the shape that has no
+// occurrence in the fixtures.
+func TestIsContentPolicyRefusalIgnoresAKeyWhoseValueIsABoolean(t *testing.T) {
+	body := []byte(`{"error":{"code":"blocked","content_filter":true}}`)
+	if IsContentPolicyRefusal(body) {
+		t.Error("a key named content_filter with a boolean value is not a refusal by itself")
+	}
+}
+
+// The guard reads punctuation, not JSON: a non-JSON text that happens to quote a word before a colon is read as a
+// key too. The chosen behaviour is pinned here rather than promised as "non-JSON always matches".
+func TestIsContentPolicyRefusalQuotedWordInNonJSONText(t *testing.T) {
+	body := []byte(`warning: "content_filter": request refused`)
+	if IsContentPolicyRefusal(body) {
+		t.Error("a quoted word followed by a colon reads as a key even outside JSON")
+	}
+}

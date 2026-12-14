@@ -82,9 +82,9 @@ var ContentPolicyMarkers = []string{
 	// Both spellings are needed, for the reason every other entry here
 	// needed both: the marker is matched against a normalized signal, but
 	// the retry policy (config.DefaultNonRetryableMarkers, the same slice)
-	// matches the response body against it as a plain lowercase substring.
-	// The prose form ("rejected by the safety system") is what the
-	// providers actually write.
+	// matches the response body against it as a lowercase substring -- a
+	// substring of a VALUE, not of a JSON field name. The prose form
+	// ("rejected by the safety system") is what the providers actually write.
 	//
 	// "content safety system" is deliberately NOT here. The retry policy
 	// matches these markers against the response body for ANY status, not
@@ -124,9 +124,10 @@ var ContentPolicyMarkers = []string{
 //
 // ContentPolicyMarkers' own entries are left exactly as they are: the retry
 // policy (config.DefaultNonRetryableMarkers, the same slice) matches a
-// response body against them directly, as plain lowercase substrings with
-// no folding -- removing an existing spelling here would silently stop the
-// retry policy from recognizing it.
+// response body against them directly, as lowercase substrings with no
+// folding (and skips a marker that is only a JSON field name, the same way
+// this package does) -- removing an existing spelling here would silently
+// stop the retry policy from recognizing it.
 func IsContentPolicySignal(signal string) bool {
 	normalized := normalizeKeywordSignal(signal)
 	if normalized == "" {
@@ -168,10 +169,10 @@ func HasContentPolicySignal(signals []string) bool {
 //
 // The markers are looked for over the WHOLE body, the way the retry policy
 // looks for them (config.DefaultNonRetryableMarkers is the same slice, and it
-// matches a body as a plain substring). A narrower search would let the two
-// disagree about one body: a refusal whose wording sits in a field the signal
-// reader does not descend into ("description") is a refusal to the retry
-// policy and would not be one here.
+// matches a body as a lowercase substring, skipping a JSON field name). A
+// narrower search would let the two disagree about one body: a refusal whose
+// wording sits in a field the signal reader does not descend into
+// ("description") is a refusal to the retry policy and would not be one here.
 //
 // The order of the checks is the retry policy's, so the two reach the same
 // verdict on one body:
@@ -197,7 +198,7 @@ func IsContentPolicyRefusal(body []byte) bool {
 	// sit beside the refusal in a field the signal reader does not descend
 	// into.
 	for _, marker := range CredentialScopedMarkers {
-		if strings.Contains(bodyLower, strings.ToLower(marker)) {
+		if containsAsValue(bodyLower, strings.ToLower(marker)) {
 			return false
 		}
 	}
@@ -265,14 +266,38 @@ func isJSONFieldName(body string, start, length int) bool {
 	for after < len(body) && isKeyRune(body[after]) {
 		after++
 	}
-	if after >= len(body) || body[after] != '"' {
+	// The scanned body may END inside the key: the retry policy cuts the body at maxRetryBodyScan, and a cut
+	// through `"content_filters":null` leaves `"content_filter` with no closing quote. It is a key when what
+	// precedes the opening quote says so - a colon, a comma or an opening brace, the places a key starts - and not
+	// when it follows the colon that introduces a value (`"code":"content_filter` cut mid-value).
+	if after == len(body) {
+		return startsAKey(body, start-1)
+	}
+	if body[after] != '"' {
 		return false
 	}
 	after++
-	for after < len(body) && (body[after] == ' ' || body[after] == '\t') {
+	for after < len(body) && (body[after] == ' ' || body[after] == '\t' || body[after] == '\r' || body[after] == '\n') {
 		after++
 	}
 	return after < len(body) && body[after] == ':'
+}
+
+// startsAKey reports whether the opening quote at `quote` begins an object key: the previous non-space byte is a
+// comma (a following key) or an opening brace (the first key). A quote that follows a colon opens a VALUE, not a
+// key.
+func startsAKey(body string, quote int) bool {
+	for i := quote - 1; i >= 0; i-- {
+		switch body[i] {
+		case ' ', '\t', '\r', '\n':
+			continue
+		case ',', '{':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // isKeyRune reports whether c may continue a JSON object key, so a marker that
