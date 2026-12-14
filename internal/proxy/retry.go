@@ -80,9 +80,10 @@ var defaultRetryPolicy = newRetryPolicy(config.DefaultRetryConfig())
 func newRetryPolicy(cfg config.RetryConfig) *retryPolicy {
 	// Read the operator's own lists BEFORE WithDefaults merges the built-ins into them: the two are matched
 	// differently (the built-ins with the JSON-field-name guard, the operator's as plain substrings), and after the
-	// merge they cannot be told apart.
-	operatorNonRetryable := withoutMarkers(cfg.NonRetryableMarkers, upstreamerror.ContentPolicyMarkers)
-	operatorBadRequest := withoutMarkers(cfg.BadRequestMarkers, config.DefaultBadRequestMarkers)
+	// merge they cannot be told apart. Each marker is lowercased and trimmed here, as mergeMarkers did for every
+	// marker before the split: the body is lowercased, and docs/advanced/retry.md promises a case-insensitive match.
+	operatorNonRetryable := normalizeMarkers(withoutMarkers(cfg.NonRetryableMarkers, upstreamerror.ContentPolicyMarkers))
+	operatorBadRequest := normalizeMarkers(withoutMarkers(cfg.BadRequestMarkers, config.DefaultBadRequestMarkers))
 	cfg = cfg.WithDefaults()
 	rp := &retryPolicy{
 		statusCodes:              statusCodeSet(cfg.StatusCodes),
@@ -252,6 +253,20 @@ func withoutMarkers(markers, builtin []string) []string {
 	out := make([]string, 0, len(markers))
 	for _, m := range markers {
 		if _, dup := seen[strings.ToLower(strings.TrimSpace(m))]; dup {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// normalizeMarkers lowercases and trims every marker, and drops the empty ones - what mergeMarkers does for the
+// built-in and configured lists, so the operator's markers match the lowercased body as they always did.
+func normalizeMarkers(markers []string) []string {
+	out := make([]string, 0, len(markers))
+	for _, m := range markers {
+		m = strings.ToLower(strings.TrimSpace(m))
+		if m == "" {
 			continue
 		}
 		out = append(out, m)

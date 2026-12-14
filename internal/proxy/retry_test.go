@@ -140,6 +140,29 @@ func TestShouldRetryWithFallback_TruncatedKeyIsStillAKey(t *testing.T) {
 	assert.True(t, shouldRetry, "a key cut by the 8 KiB scan boundary is a key, so the rate limit is retryable")
 }
 
+// An operator's marker is matched case-insensitively against the lowercased body, as docs/advanced/retry.md says and
+// as mergeMarkers did before the built-in/operator split. The split reads the operator's list before WithDefaults, so
+// it has to lowercase it itself.
+func TestShouldRetryWithFallback_OperatorMarkersAreCaseInsensitive(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  config.RetryConfig
+		body string
+		code int
+	}{
+		{"non_retryable", config.RetryConfig{NonRetryableMarkers: []string{"Custom_Blocked_Reason"}},
+			`{"error":{"message":"custom_blocked_reason"}}`, http.StatusBadRequest},
+		{"bad_request", config.RetryConfig{BadRequestMarkers: []string{"Unsupported_Param"}},
+			`{"error":{"message":"unsupported_param"}}`, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rp := newRetryPolicy(tc.cfg)
+			shouldRetry, _ := rp.shouldRetry(nil, tc.code, []byte(tc.body))
+			assert.False(t, shouldRetry, "the operator's marker must match the lowercased body regardless of case")
+		})
+	}
+}
+
 func TestShouldRetryWithFallback_ContentPolicyViolation(t *testing.T) {
 	// Content policy violations are NOT retried — they are provider-specific business logic errors
 	tests := []struct {
