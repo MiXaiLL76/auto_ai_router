@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
@@ -50,6 +51,15 @@ type retryPolicy struct {
 	statusCodes         map[int]struct{}
 	providerOverrides   map[config.ProviderType]map[int]struct{}
 	credentialOverrides map[string]map[int]struct{}
+	// contentPolicyMarkers are the BUILT-IN refusal texts, matched with the field-name guard: Azure's
+	// `content_filters` is a field name, not a refusal (see upstreamerror.ContainsMarkerAsValue).
+	contentPolicyMarkers [][]byte
+	// builtinBadRequestMarkers are the BUILT-IN bad-request texts, matched with the same field-name guard.
+	builtinBadRequestMarkers [][]byte
+	// nonRetryableMarkers and badRequestMarkers hold what an operator configured. Those are matched as plain
+	// substrings over the whole body, as docs/advanced/retry.md states: an operator who names a marker meant that
+	// text, wherever it appears, and silently ignoring it because it also looks like a JSON key would leave a stop
+	// rule that does nothing.
 	nonRetryableMarkers [][]byte
 	badRequestMarkers   [][]byte
 	// credentialScopedMarkers are checked BEFORE nonRetryableMarkers: a
@@ -68,14 +78,21 @@ type retryPolicy struct {
 var defaultRetryPolicy = newRetryPolicy(config.DefaultRetryConfig())
 
 func newRetryPolicy(cfg config.RetryConfig) *retryPolicy {
+	// Read the operator's own lists BEFORE WithDefaults merges the built-ins into them: the two are matched
+	// differently (the built-ins with the JSON-field-name guard, the operator's as plain substrings), and after the
+	// merge they cannot be told apart.
+	operatorNonRetryable := withoutMarkers(cfg.NonRetryableMarkers, upstreamerror.ContentPolicyMarkers)
+	operatorBadRequest := withoutMarkers(cfg.BadRequestMarkers, config.DefaultBadRequestMarkers)
 	cfg = cfg.WithDefaults()
 	rp := &retryPolicy{
-		statusCodes:             statusCodeSet(cfg.StatusCodes),
-		providerOverrides:       make(map[config.ProviderType]map[int]struct{}, len(cfg.ProviderOverrides)),
-		credentialOverrides:     make(map[string]map[int]struct{}, len(cfg.CredentialOverrides)),
-		nonRetryableMarkers:     markerBytes(cfg.NonRetryableMarkers),
-		badRequestMarkers:       markerBytes(cfg.BadRequestMarkers),
-		credentialScopedMarkers: markerBytes(upstreamerror.CredentialScopedMarkers),
+		statusCodes:              statusCodeSet(cfg.StatusCodes),
+		providerOverrides:        make(map[config.ProviderType]map[int]struct{}, len(cfg.ProviderOverrides)),
+		credentialOverrides:      make(map[string]map[int]struct{}, len(cfg.CredentialOverrides)),
+		contentPolicyMarkers:     markerBytes(upstreamerror.ContentPolicyMarkers),
+		builtinBadRequestMarkers: markerBytes(config.DefaultBadRequestMarkers),
+		nonRetryableMarkers:      markerBytes(operatorNonRetryable),
+		badRequestMarkers:        markerBytes(operatorBadRequest),
+		credentialScopedMarkers:  markerBytes(upstreamerror.CredentialScopedMarkers),
 	}
 	for providerType, override := range cfg.ProviderOverrides {
 		rp.providerOverrides[providerType] = statusCodeSet(override.StatusCodes)
@@ -161,13 +178,21 @@ func (rp *retryPolicy) shouldRetry(cred *config.CredentialConfig, statusCode int
 	if containsAnyMarker(bodyLower, rp.credentialScopedMarkers) {
 		return true, retryReasonForStatus(statusCode)
 	}
-	// The provider refused the content itself; every other credential would too.
+	// The provider refused the content itself; every other credential would too. The built-in texts go through the
+	// field-name guard: `content_filter` is a prefix of Azure's `content_filters` field, and matching the field's
+	// name turned a rate limit into a refusal.
+	if containsAnyMarkerAsValue(bodyLower, rp.contentPolicyMarkers) {
+		return false, ""
+	}
+	// What an operator configured stops the retry wherever it appears, a JSON key included (docs/advanced/retry.md).
 	if containsAnyMarker(bodyLower, rp.nonRetryableMarkers) {
 		return false, ""
 	}
 	// A 400 that describes the request rather than the credential fails identically
-	// everywhere, so retrying it only multiplies the damage.
-	if statusCode == http.StatusBadRequest && containsAnyMarker(bodyLower, rp.badRequestMarkers) {
+	// everywhere, so retrying it only multiplies the damage. The built-in texts take the field-name guard; the
+	// operator's are plain substrings.
+	if statusCode == http.StatusBadRequest &&
+		(containsAnyMarkerAsValue(bodyLower, rp.builtinBadRequestMarkers) || containsAnyMarker(bodyLower, rp.badRequestMarkers)) {
 		return false, ""
 	}
 
@@ -203,9 +228,42 @@ func providerMessageRetryable(respBody []byte) (retryable bool, said bool) {
 // limit read as a content refusal, the cascade stopped although other credentials answer it, and 16 000 client errors
 // reached three models in one night. The same words as a VALUE are still a marker - Azure's 403 names
 // "content_filter" as its code - so a match that is a key is skipped rather than the marker dropped.
-func containsAnyMarker(bodyLower []byte, markers [][]byte) bool {
+// containsAnyMarkerAsValue is containsAnyMarker with the field-name guard: a marker that is only the name of a JSON
+// field is not a match. The built-in content-policy list uses it; operator-configured markers do not.
+func containsAnyMarkerAsValue(bodyLower []byte, markers [][]byte) bool {
 	for _, marker := range markers {
 		if upstreamerror.ContainsMarkerAsValue(bodyLower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// withoutMarkers is `markers` less the entries also in `builtin`: the built-in texts are matched by their own list,
+// with the field-name guard, so an operator's copy of one must not be matched again as a plain substring.
+func withoutMarkers(markers, builtin []string) []string {
+	if len(markers) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(builtin))
+	for _, m := range builtin {
+		seen[strings.ToLower(strings.TrimSpace(m))] = struct{}{}
+	}
+	out := make([]string, 0, len(markers))
+	for _, m := range markers {
+		if _, dup := seen[strings.ToLower(strings.TrimSpace(m))]; dup {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// containsAnyMarker matches a marker as a plain substring anywhere in the body. It is the operator's matcher:
+// docs/advanced/retry.md promises a marker stops the retry wherever that text appears, a JSON key included.
+func containsAnyMarker(bodyLower []byte, markers [][]byte) bool {
+	for _, marker := range markers {
+		if bytes.Contains(bodyLower, marker) {
 			return true
 		}
 	}

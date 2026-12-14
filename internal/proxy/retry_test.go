@@ -864,3 +864,22 @@ func TestRetryPolicy_GlobalStatusCodesReachVLLM(t *testing.T) {
 	retry, _ = rp.shouldRetry(vllm, http.StatusTooManyRequests, nil)
 	assert.False(t, retry, "explicit vllm override replaces status_codes")
 }
+
+// An operator's marker is a plain substring over the whole body, as docs/advanced/retry.md promises: naming a text
+// that also looks like a JSON key must still stop the retry. The built-in content-policy list is the opposite - it
+// takes the field-name guard, because `content_filter` is a prefix of Azure's `content_filters` field.
+func TestShouldRetryWithFallback_OperatorMarkersArePlainSubstrings(t *testing.T) {
+	operator := newRetryPolicy(config.RetryConfig{NonRetryableMarkers: []string{"content_filters"}})
+	body := []byte(`{"error":{"code":"rate_limit_exceeded","content_filters":null}}`)
+	shouldRetry, _ := operator.shouldRetry(nil, http.StatusTooManyRequests, body)
+	assert.False(t, shouldRetry, "an operator marker that is a field name still stops the retry")
+
+	operatorBad := newRetryPolicy(config.RetryConfig{BadRequestMarkers: []string{"unsupported_parameter"}})
+	shouldRetry, _ = operatorBad.shouldRetry(nil, http.StatusBadRequest, []byte(`{"error":{"unsupported_parameter":"max_tokens"}}`))
+	assert.False(t, shouldRetry, "an operator bad-request marker that is a field name still stops the retry of a 400")
+
+	// The built-in list keeps the guard: the same field name there is not a refusal.
+	builtin := newRetryPolicy(config.RetryConfig{})
+	shouldRetry, _ = builtin.shouldRetry(nil, http.StatusTooManyRequests, body)
+	assert.True(t, shouldRetry, "the built-in content_filter marker must not match the content_filters field")
+}
