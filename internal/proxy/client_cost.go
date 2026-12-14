@@ -319,7 +319,7 @@ func (r *sseCostRewriter) rewriteEvent(event []byte) []byte {
 	if !r.stopped && frameMayCarryStreamError(event) && extractStreamErrorEvent(event) != "" {
 		r.stopped = true
 	}
-	if !mayCarryCostUsage(event) {
+	if !mayCarryUsageObject(event) {
 		return event
 	}
 	payload := sseEventData(event)
@@ -346,11 +346,7 @@ func (r *sseCostRewriter) rewriteEvent(event []byte) []byte {
 // mayNeedCostRewrite reports whether chunk could hold an event rewrite
 // changes or one that stops pricing.
 func mayNeedCostRewrite(chunk []byte) bool {
-	return mayCarryCostUsage(chunk) || frameMayCarryStreamError(chunk)
-}
-
-func mayCarryCostUsage(data []byte) bool {
-	return bytes.Contains(data, sseUsageNeedle) || jsonscan.HasEscapedASCII(data)
+	return mayCarryUsageObject(chunk) || frameMayCarryStreamError(chunk)
 }
 
 func endsWithSSEFrame(chunk []byte) bool {

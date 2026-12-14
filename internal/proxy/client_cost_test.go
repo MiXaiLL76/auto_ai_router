@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -606,6 +607,36 @@ func costInBodyRequest(path, body string) *http.Request {
 	req.Header.Set("Authorization", "Bearer master-key")
 	req.Header.Set("Content-Type", "application/json")
 	return req
+}
+
+func TestProxyRequest_StreamCostUsesEscapedFinalUsage(t *testing.T) {
+	const running = `{"id":"c1","model":"test-model","choices":[{"index":0,"delta":{"content":"hi"}}],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}`
+	final := realEscapes(`{"id":"c1","model":"test-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"%u0075sage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"cost":9.99}}`)[0]
+	stream := "data: " + running + "\n\ndata: " + final + "\n\ndata: [DONE]\n\n"
+	for _, provider := range []config.ProviderType{config.ProviderTypeOpenAI, config.ProviderTypeAIR} {
+		t.Run(string(provider), func(t *testing.T) {
+			upstream := costInBodyUpstream(t, "text/event-stream", stream)
+			prx, db := costInBodyProxy(provider, upstream.URL, true)
+			w := httptest.NewRecorder()
+			prx.ProxyRequest(w, costInBodyRequest("/v1/chat/completions", `{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			var costs []float64
+			for _, payload := range splitSSEPayloads(w.Body.Bytes(), nil) {
+				var event struct {
+					Usage struct {
+						Cost *float64 `json:"cost"`
+					} `json:"usage"`
+				}
+				require.NoError(t, json.Unmarshal(payload, &event))
+				if event.Usage.Cost != nil {
+					costs = append(costs, *event.Usage.Cost)
+				}
+			}
+			assert.Equal(t, []float64{6, 10}, costs)
+			require.Len(t, db.loggedEntries, 1)
+			assert.Equal(t, 10.0, db.loggedEntries[0].Spend)
+		})
+	}
 }
 
 // The node's response_cost_in_body gives every client the billed cost: the
