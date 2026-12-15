@@ -239,6 +239,53 @@ func TestIsContentPolicyRefusalTracksJSONContainers(t *testing.T) {
 	}
 }
 
+func TestIsContentPolicyRefusalSSE(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"single event", "data: {\"content_filters\":null}\n\n", false},
+		{"multiple data lines", ": heartbeat\r\nevent: error\r\ndata: {\r\ndata: \"content_filters\":null}\r\n\r\n", false},
+		{"separate events", "data: {\"content_filters\":null}\n\ndata: {\"code\":\"content_filter\"}\n\n", true},
+		{"plain data", "event: error\ndata: rejected by the safety system\n\n", true},
+		{"truncated key", "data: {\"content_filter", false},
+		{"truncated array value", "data: [\"ok\",\"content_filter", true},
+		{"credential precedence across events", "data: {\"code\":\"content_filter\"}\n\ndata: session_blocked_by_cyber_policy\n\n", false},
+		{"credential precedence in one value", "data: {\"message\":\"content_filter: session_blocked_by_cyber_policy\"}\n\n", false},
+		{"plain text with event prefix", "event: rejected by the safety system", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsContentPolicyRefusal([]byte(tc.body)); got != tc.want {
+				t.Fatalf("IsContentPolicyRefusal(%q) = %v, want %v", tc.body, got, tc.want)
+			}
+		})
+	}
+}
+
+func BenchmarkIsContentPolicyRefusalLargeBody(b *testing.B) {
+	padding := strings.Repeat("x", 4<<20)
+	for _, tc := range []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"late_keys", `{"pad":"` + padding + `","content_filters":null,"safety_violation":null,"prompt_blocked":null,"data_inspection_failed":null}`, false},
+		{"early_value", `{"error":"content_filter ` + padding + `"}`, true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			body := []byte(tc.body)
+			b.SetBytes(int64(len(body)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if got := IsContentPolicyRefusal(body); got != tc.want {
+					b.Fatalf("IsContentPolicyRefusal = %v, want %v", got, tc.want)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkContainsMarkerAsValueRepeatedKey(b *testing.B) {
 	for _, count := range []int{64, 128, 256} {
 		b.Run(strconv.Itoa(count), func(b *testing.B) {
