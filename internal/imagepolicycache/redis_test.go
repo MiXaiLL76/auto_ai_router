@@ -13,10 +13,12 @@ import (
 
 func TestNewImageKey(t *testing.T) {
 	image := []byte{0, 1, 2}
-	key := NewImageKey("key-a-hash", image)
-	require.Equal(t, key, NewImageKey("key-a-hash", []byte{0, 1, 2}))
-	require.NotEqual(t, key, NewImageKey("key-b-hash", image))
-	require.NotEqual(t, key, NewImageKey("key-a-hash", []byte{0, 1, 3}))
+	key := NewImageKey("key-a-hash", "model-a", image)
+	require.Equal(t, key, NewImageKey("key-a-hash", "model-a", []byte{0, 1, 2}))
+	require.NotEqual(t, key, NewImageKey("key-b-hash", "model-a", image))
+	require.NotEqual(t, key, NewImageKey("key-a-hash", "model-b", image))
+	require.NotEqual(t, key, NewImageKey("key-a-hash", "model-a", []byte{0, 1, 3}))
+	require.NotEqual(t, key, NewRequestKey("key-a-hash", "image-bytes", "", image))
 	require.NotEqual(t, key, NewRequestKey("key-a-hash", "/v1/chat/completions", "application/json", image))
 
 	for _, prefix := range []string{"ru01", "ru02", "rl:"} {
@@ -25,7 +27,7 @@ func TestNewImageKey(t *testing.T) {
 	}
 }
 
-func TestRedisCacheStoresAndRefreshesRefusal(t *testing.T) {
+func TestRedisCacheRefusalKeepsInitialTTL(t *testing.T) {
 	t.Run("default TTL", func(t *testing.T) {
 		testRedisCacheRefusalTTL(t, 0, 5*time.Minute)
 	})
@@ -57,7 +59,7 @@ func testRedisCacheRefusalTTL(t *testing.T, configuredTTL, expectedTTL time.Dura
 	prefix := "test:" + uuid.NewString() + ":"
 	firstRouter := NewRedisWithTTL(client, prefix, configuredTTL)
 	secondRouter := NewRedisWithTTL(newClient(), prefix, configuredTTL)
-	key := NewImageKey("key-a-hash", []byte{0, 1, 2})
+	key := NewImageKey("key-a-hash", "model-a", []byte{0, 1, 2})
 	redisKey := firstRouter.redisKey(key)
 
 	checkFullTTL := func() {
@@ -68,25 +70,34 @@ func testRedisCacheRefusalTTL(t *testing.T, configuredTTL, expectedTTL time.Dura
 		require.LessOrEqual(t, ttl, expectedTTL.Milliseconds())
 	}
 
-	found, err := secondRouter.RefreshIfPresent(ctx, key)
+	found, err := secondRouter.Contains(ctx, key)
 	require.NoError(t, err)
 	require.False(t, found)
 	require.NoError(t, firstRouter.Remember(ctx, key))
 	checkFullTTL()
 
-	// Уменьшаем остаток TTL и проверяем, что попадание восстанавливает полный срок.
-	require.NoError(t, client.Do(ctx, client.B().Pexpire().Key(redisKey).Milliseconds(30000).Build()).Error())
-	found, err = secondRouter.RefreshIfPresent(ctx, key)
+	const remainingTTL = 30 * time.Second
+	require.NoError(t, client.Do(ctx, client.B().Pexpire().Key(redisKey).Milliseconds(remainingTTL.Milliseconds()).Build()).Error())
+	found, err = secondRouter.Contains(ctx, key)
 	require.NoError(t, err)
 	require.True(t, found)
-	checkFullTTL()
+	ttl, err := client.Do(ctx, client.B().Pttl().Key(redisKey).Build()).ToInt64()
+	require.NoError(t, err)
+	require.Positive(t, ttl)
+	require.LessOrEqual(t, ttl, remainingTTL.Milliseconds())
+
+	require.NoError(t, secondRouter.Remember(ctx, key))
+	ttlAfterWrite, err := client.Do(ctx, client.B().Pttl().Key(redisKey).Build()).ToInt64()
+	require.NoError(t, err)
+	require.Positive(t, ttlAfterWrite)
+	require.LessOrEqual(t, ttlAfterWrite, ttl)
 
 	require.NoError(t, client.Do(ctx, client.B().Pexpire().Key(redisKey).Milliseconds(20).Build()).Error())
 	require.Eventually(t, func() bool {
-		exists, existsErr := client.Do(ctx, client.B().Exists().Key(redisKey).Build()).ToInt64()
-		return existsErr == nil && exists == 0
+		found, err := secondRouter.Contains(ctx, key)
+		return err == nil && !found
 	}, time.Second, 10*time.Millisecond)
-	found, err = secondRouter.RefreshIfPresent(ctx, key)
-	require.NoError(t, err)
-	require.False(t, found)
+
+	require.NoError(t, secondRouter.Remember(ctx, key))
+	checkFullTTL()
 }

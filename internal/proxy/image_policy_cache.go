@@ -16,7 +16,7 @@ import (
 
 const imagePolicyCacheCommandTimeout = 100 * time.Millisecond
 
-func (p *Proxy) captureImagePolicyCacheKey(r *http.Request, logCtx *RequestLogContext, body []byte, sanitized sanitizedRequestBody) {
+func (p *Proxy) captureImagePolicyCacheKey(r *http.Request, logCtx *RequestLogContext, modelID string, body []byte, sanitized sanitizedRequestBody) {
 	if p.imagePolicyCache == nil || r.Method != http.MethodPost || logCtx.Token == "" || logCtx.IsProxyRequest || nativeWSRoutingFromContext(r.Context()) != nil {
 		return
 	}
@@ -32,7 +32,7 @@ func (p *Proxy) captureImagePolicyCacheKey(r *http.Request, logCtx *RequestLogCo
 		return
 	}
 	apiKeyHash := sha256.Sum256([]byte(logCtx.Token))
-	key := imagepolicycache.NewImageKey(hex.EncodeToString(apiKeyHash[:]), image)
+	key := imagepolicycache.NewImageKey(hex.EncodeToString(apiKeyHash[:]), modelID, image)
 	logCtx.imagePolicyCacheKey = &key
 }
 
@@ -42,7 +42,7 @@ func (p *Proxy) rejectCachedImagePolicyRequest(w http.ResponseWriter, r *http.Re
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), imagePolicyCacheCommandTimeout)
 	defer cancel()
-	found, err := p.imagePolicyCache.RefreshIfPresent(ctx, *logCtx.imagePolicyCacheKey)
+	found, err := p.imagePolicyCache.Contains(ctx, *logCtx.imagePolicyCacheKey)
 	if err != nil {
 		p.metrics.RecordImagePolicyCacheLookup("error")
 		return false

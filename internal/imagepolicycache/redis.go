@@ -34,9 +34,9 @@ func NewRequestKey(apiKeyHash, canonicalEndpoint, contentType string, body []byt
 	return RequestKey(hash.Sum(nil))
 }
 
-// NewImageKey scopes the hash of the image bytes to the authenticated API key.
-func NewImageKey(apiKeyHash string, image []byte) RequestKey {
-	return NewRequestKey(apiKeyHash, "image-bytes", "", image)
+// NewImageKey scopes the hash of the image bytes to the authenticated API key and resolved model.
+func NewImageKey(apiKeyHash, modelID string, image []byte) RequestKey {
+	return NewRequestKey(apiKeyHash, "image-bytes", modelID, image)
 }
 
 type RedisCache struct {
@@ -62,21 +62,20 @@ func (c *RedisCache) redisKey(key RequestKey) string {
 	return c.keyPrefix + hex.EncodeToString(key[:])
 }
 
-// Remember stores a refusal marker with its initial expiration.
+// Remember stores a refusal marker if one does not already exist.
 func (c *RedisCache) Remember(ctx context.Context, key RequestKey) error {
-	cmd := c.client.B().Set().Key(c.redisKey(key)).Value("1").Px(c.ttl).Build()
-	if err := c.client.Do(ctx, cmd).Error(); err != nil {
+	cmd := c.client.B().Set().Key(c.redisKey(key)).Value("1").Nx().Px(c.ttl).Build()
+	if err := c.client.Do(ctx, cmd).Error(); err != nil && !valkey.IsValkeyNil(err) {
 		return fmt.Errorf("image policy cache: store refusal: %w", err)
 	}
 	return nil
 }
 
-// RefreshIfPresent atomically checks for a refusal and resets its TTL.
-func (c *RedisCache) RefreshIfPresent(ctx context.Context, key RequestKey) (bool, error) {
-	cmd := c.client.B().Pexpire().Key(c.redisKey(key)).Milliseconds(c.ttl.Milliseconds()).Build()
-	refreshed, err := c.client.Do(ctx, cmd).AsBool()
+func (c *RedisCache) Contains(ctx context.Context, key RequestKey) (bool, error) {
+	cmd := c.client.B().Exists().Key(c.redisKey(key)).Build()
+	found, err := c.client.Do(ctx, cmd).AsBool()
 	if err != nil {
-		return false, fmt.Errorf("image policy cache: refresh refusal: %w", err)
+		return false, fmt.Errorf("image policy cache: check refusal: %w", err)
 	}
-	return refreshed, nil
+	return found, nil
 }

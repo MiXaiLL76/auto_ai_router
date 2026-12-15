@@ -1066,7 +1066,7 @@ type ServerConfig struct {
 	IdleTimeout                time.Duration         `yaml:"idle_timeout"`                      // HTTP server idle timeout (default: 2*write_timeout)
 	MaxProviderRetries         int                   `yaml:"max_provider_retries"`              // Max same-type credential retries on provider errors (default: 2, meaning 3 total attempts)
 	MaxFallbackAttempts        int                   `yaml:"max_fallback_attempts"`             // Max fallback proxy hops per request chain (default: 5)
-	ImagePolicyCacheTTL        time.Duration         `yaml:"image_policy_cache_ttl"`            // Срок хранения отказа после записи или попадания в кэш. Ноль означает 5m.
+	ImagePolicyCacheTTL        time.Duration         `yaml:"image_policy_cache_ttl"`            // Срок хранения отказа с момента первой записи. Ноль означает 5m.
 	AnthropicDefaultMaxTokens  int                   `yaml:"anthropic_default_max_tokens"`      // max_tokens sent to a Claude model when the client sends none (default: 32000, 0 = default)
 	DeepSeekTools              DeepSeekToolsConfig   `yaml:"deepseek_tools,omitempty"`          // The router-run DeepSeek Search/Fetch adapter (see DeepSeekToolsConfig)
 	MoonshotTools              MoonshotToolsConfig   `yaml:"moonshot_tools,omitempty"`          // The router-run Moonshot Search/Search Pro/Fetch adapter (see MoonshotToolsConfig)

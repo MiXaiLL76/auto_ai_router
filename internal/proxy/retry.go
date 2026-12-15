@@ -1,9 +1,12 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net/http"
 	"strings"
@@ -567,6 +570,7 @@ func (p *Proxy) writeFallbackResponse(
 	logCtx *RequestLogContext,
 	start time.Time,
 ) (bool, string) {
+	p.unwrapFallbackJSONRefusal(r.Context(), proxyResp)
 	// Validate native Messages before final status metrics and usage accounting.
 	// writeProxyResponse also guards this boundary when called directly.
 	if !proxyResp.IsStreaming && r.URL.Path == "/v1/messages" {
@@ -739,6 +743,45 @@ func (p *Proxy) writeFallbackResponse(
 	}
 
 	return true, ""
+}
+
+func (p *Proxy) unwrapFallbackJSONRefusal(ctx context.Context, resp *ProxyResponse) {
+	if !resp.IsStreaming || resp.StreamBody == nil || resp.StatusCode != http.StatusBadRequest ||
+		!strings.Contains(resp.Headers.Get("Content-Type"), "text/event-stream") {
+		return
+	}
+
+	reader := bufio.NewReader(resp.StreamBody)
+	resp.StreamBody = readerReadCloser{Reader: reader, Closer: resp.StreamBody}
+	// Only read to EOF for a possible JSON body. An SSE field or comment can
+	// start flowing as soon as its first byte is available.
+	for n := 1; ; n++ {
+		prefix, err := reader.Peek(n)
+		if err != nil {
+			return
+		}
+		first := prefix[n-1]
+		if strings.IndexByte(" \t\r\n", first) >= 0 {
+			continue
+		}
+		if first != '{' && first != '[' {
+			return
+		}
+		break
+	}
+
+	body, err := io.ReadAll(io.LimitReader(reader, p.maxResponseBodySize+1))
+	if err != nil || int64(len(body)) > p.maxResponseBodySize || !json.Valid(body) ||
+		upstreamerror.ClassifyBadRequest(body).Code != "content_policy_violation" {
+		resp.StreamBody = &replayReadCloser{prefix: body, err: err, rest: resp.StreamBody}
+		return
+	}
+	if err := resp.StreamBody.Close(); err != nil {
+		p.logger.WarnContext(ctx, "Failed to close fallback response body", "error", err)
+	}
+	resp.Body = body
+	resp.StreamBody = nil
+	resp.IsStreaming = false
 }
 
 // formatTriedCreds converts the tried credentials map to a readable string

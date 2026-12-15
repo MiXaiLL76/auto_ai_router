@@ -71,10 +71,12 @@ func TestProxyRequest_ImagePolicyCacheLookup(t *testing.T) {
 
 	const masterKey = "master-key"
 	newProxy := func(masterKey string) *Proxy {
-		prx := NewTestProxyBuilder().
+		builder := NewTestProxyBuilder().
 			WithMasterKey(masterKey).
 			WithSingleCredential("provider", config.ProviderTypeOpenAI, upstream.URL, "upstream-key").
-			WithSessionSticky(time.Minute).Build()
+			WithSessionSticky(time.Minute)
+		builder.config.ModelManager.SetModelAliases(map[string]string{"image-alias": "gpt-4o-mini"})
+		prx := builder.Build()
 		prx.imagePolicyCache = cache
 		return prx
 	}
@@ -84,7 +86,7 @@ func TestProxyRequest_ImagePolicyCacheLookup(t *testing.T) {
 	prx.setSessionBinding("image-retry", "gpt-4o-mini", "provider")
 
 	hash := sha256.Sum256([]byte(masterKey))
-	key := imagepolicycache.NewImageKey(hex.EncodeToString(hash[:]), []byte{0})
+	key := imagepolicycache.NewImageKey(hex.EncodeToString(hash[:]), "gpt-4o-mini", []byte{0})
 	require.NoError(t, cache.Remember(t.Context(), key))
 	request := func(prx *Proxy, path, contentType, body, token string, internal bool) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
@@ -118,7 +120,7 @@ func TestProxyRequest_ImagePolicyCacheLookup(t *testing.T) {
 
 	assertCached(chatPath, "application/json", chatBody)
 	assertCached(chatPath, "application/json", chatBody+"\n")
-	assertCached(chatPath, "application/json", `{"model":"gpt-4o","messages":[{"role":"user","content":[{"type":"text","text":"Different prompt"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA"}}]}]}`)
+	assertCached(chatPath, "application/json", `{"model":"image-alias","messages":[{"role":"user","content":[{"type":"text","text":"Different prompt"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA"}}]}]}`)
 	assertCached("/v1/responses", "application/json", `{"model":"gpt-4o-mini","input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}]}`)
 	assertCached("/v1/messages", "application/json", `{"model":"gpt-4o-mini","max_tokens":32,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]}]}`)
 	assertCached("/v1/images/edits", "application/json", `{"model":"gpt-4o-mini","prompt":"Edit","image":"data:image/png;base64,AA==","mask":"data:image/png;base64,AQ=="}`)
@@ -147,11 +149,13 @@ func TestProxyRequest_ImagePolicyCacheLookup(t *testing.T) {
 	const textBody = `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"image_url"}]}`
 	externalImage := strings.Replace(chatBody, "data:image/png;base64,AA==", "https://example.com/image.png", 1)
 	otherImage := strings.Replace(chatBody, "base64,AA==", "base64,AQ==", 1)
+	otherModel := strings.Replace(chatBody, "gpt-4o-mini", "gpt-4o", 1)
 	const multipleImages = `{"model":"gpt-4o-mini","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},{"type":"image_url","image_url":{"url":"data:image/png;base64,AQ=="}}]}]}`
 	misses := []*httptest.ResponseRecorder{
 		request(prx, chatPath, "application/json", textBody, masterKey, false),
 		request(prx, chatPath, "application/json", externalImage, masterKey, false),
 		request(prx, chatPath, "application/json", otherImage, masterKey, false),
+		request(prx, chatPath, "application/json", otherModel, masterKey, false),
 		request(prx, chatPath, "application/json", multipleImages, masterKey, false),
 		request(newProxy("another-key"), chatPath, "application/json", chatBody, "another-key", false),
 		request(prx, chatPath, "application/json", chatBody, masterKey, true),
@@ -185,7 +189,9 @@ func TestProxyRequest_RemembersFinalImagePolicyRefusal(t *testing.T) {
 		{name: "direct", request: imageRequest, contentType: jsonType, upstreamBody: refusal, upstreamStatus: 400, clientStatus: 400, wantCached: true},
 		{name: "proxy", request: imageRequest, contentType: jsonType, upstreamBody: refusal, upstreamStatus: 400, clientStatus: 400, proxy: true, wantCached: true},
 		{name: "fallback", request: imageRequest, contentType: jsonType, upstreamBody: refusal, upstreamStatus: 400, clientStatus: 400, fallback: true, wantCached: true},
-		{name: "fallback HTTP 400 labeled SSE", request: streamRequest, contentType: eventStream, upstreamBody: refusal, upstreamStatus: 400, clientStatus: 400, fallback: true},
+		{name: "fallback JSON refusal labeled SSE", request: streamRequest, contentType: eventStream, upstreamBody: "\n " + refusal, upstreamStatus: 400, clientStatus: 400, fallback: true, wantCached: true},
+		{name: "fallback HTTP 400 with SSE events", request: streamRequest, contentType: eventStream, upstreamBody: refusalEvent, upstreamStatus: 400, clientStatus: 400, fallback: true, afterCommit: true},
+		{name: "fallback ordinary JSON error labeled SSE", request: streamRequest, contentType: eventStream, upstreamBody: `{"error":{"message":"Invalid request"}}`, upstreamStatus: 400, clientStatus: 400, fallback: true},
 		{name: "stream refused before HTTP commit", request: streamRequest, contentType: eventStream, upstreamBody: refusalEvent, upstreamStatus: 200, clientStatus: 400, wantCached: true},
 		{name: "forced stream refused", request: imageRequest, contentType: eventStream, upstreamBody: refusalEvent, upstreamStatus: 200, clientStatus: 400, forceStream: true, wantCached: true},
 		{name: "stream refused after HTTP commit", request: streamRequest, contentType: eventStream, upstreamBody: refusalEvent, upstreamStatus: 200, clientStatus: 200, afterCommit: true},
@@ -237,10 +243,16 @@ func TestProxyRequest_RemembersFinalImagePolicyRefusal(t *testing.T) {
 				w := &firstByteRecorder{onFirst: func() { close(committed[attempt]) }}
 				prx.ProxyRequest(w, newRequestHeadersClientRequest("/v1/chat/completions", tc.request))
 				require.Equal(t, tc.clientStatus, w.status, w.body.String())
-				if tc.fallback && tc.contentType == eventStream {
-					require.JSONEq(t, tc.upstreamBody, w.body.String())
+				if tc.fallback && tc.contentType == eventStream && !tc.wantCached {
+					wantBody := tc.upstreamBody
+					if tc.afterCommit {
+						wantBody = firstStreamEvent + "\n\n" + wantBody
+					}
+					require.Equal(t, wantBody, w.body.String())
+					require.Equal(t, eventStream, w.Header().Get("Content-Type"))
 				}
 				if tc.wantCached {
+					require.Equal(t, jsonType, w.Header().Get("Content-Type"))
 					var response APIErrorResponse
 					require.NoError(t, json.Unmarshal(w.body.Bytes(), &response))
 					require.NotNil(t, response.Error.Code)

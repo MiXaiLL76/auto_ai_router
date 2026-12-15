@@ -1544,7 +1544,7 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 		}
 		return nil, "", "", false, false
 	}
-	p.captureImagePolicyCacheKey(r, logCtx, body, sanitized)
+	originalBody := body
 	body = sanitized.Body
 	logCtx.bodyScan = sanitized.scan
 	logCtx.clientServiceTiers = sanitized.ServiceTiers
@@ -1647,6 +1647,7 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 			return nil, "", "", false, false
 		}
 		if logCtx.OrganizationPolicy.HasCustomPricing() {
+			p.captureImagePolicyCacheKey(r, logCtx, policyModelID, originalBody, sanitized)
 			return policyBody, policyModelID, policyRealModelID, streaming, true
 		}
 	}
@@ -1729,6 +1730,7 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 		body = openai.ReplaceModelInBody(body, modelID, realName)
 		realModelID = realName
 	}
+	p.captureImagePolicyCacheKey(r, logCtx, modelID, originalBody, sanitized)
 	return body, modelID, realModelID, streaming, true
 }
 
