@@ -78,6 +78,39 @@ func TestHTTPErrorWithEventStreamContentTypeNonRetryableStaysError(t *testing.T)
 	assert.Equal(t, int32(0), secondaryHits.Load(), "a request-fault 400 is not retried (it fails identically everywhere)")
 }
 
+func TestFramedHTTPErrorRetryUsesPayloadValues(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		payload    string
+		wantStatus int
+		wantRetry  int32
+	}{
+		{"filter key", `{"error":{"message":"upstream overloaded","content_filters":null}}`, http.StatusOK, 1},
+		{"filter value", `{"error":{"code":"content_filter"}}`, http.StatusServiceUnavailable, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var primaryHits, secondaryHits atomic.Int32
+			body := "event: error\ndata: " + tc.payload + "\n\n"
+			primary := sseStatusServer(t, &primaryHits, http.StatusServiceUnavailable, body)
+			defer primary.Close()
+			secondary := sseServer(t, &secondaryHits, streamOKChunks)
+			defer secondary.Close()
+
+			prx := twoCredentialProxy(primary.URL, secondary.URL)
+			w := httptest.NewRecorder()
+			prx.ProxyRequest(w, newRequestHeadersClientRequest("/v1/chat/completions", streamChatRequestBody))
+			require.Equal(t, tc.wantStatus, w.Code, w.Body.String())
+			assert.Equal(t, int32(1), primaryHits.Load())
+			assert.Equal(t, tc.wantRetry, secondaryHits.Load())
+			healthStatus, classified := statusForHealthWorker(http.StatusServiceUnavailable, []byte(body))
+			assert.Equal(t, tc.wantRetry == 0, classified)
+			if classified {
+				assert.Equal(t, http.StatusBadRequest, healthStatus)
+			}
+		})
+	}
+}
+
 // A healthy streaming response (2xx under event-stream) must still be treated
 // as a stream and forwarded, unchanged by this fix.
 func TestSuccessfulEventStreamStillStreams(t *testing.T) {
