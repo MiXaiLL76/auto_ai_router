@@ -2631,3 +2631,69 @@ func TestIsTopPriorityForModel_ConfiguredModelPriority(t *testing.T) {
 	assert.False(t, bal.IsTopPriorityForModel("a", "gpt-4o", nil, scope.AdminContext()))
 	assert.True(t, bal.IsTopPriorityForModel("b", "gpt-4o", nil, scope.AdminContext()))
 }
+
+// TestNextRetry_ProxyTiers_LearnedScalarHidesLiveHigherTier reproduces the qodo finding on
+// #488: the retry cascade filtered a proxy credential by its last-polled scalar priority
+// (the best live tier at poll time, here 10) instead of expanding the learned breakdown.
+// When tier 10 is full in this router's own cumulative gate and tiers 20/30 are open, a
+// failure of the tier-20 direct provider must still find the proxy's tier 30 — the scalar
+// view only knows 10 and drops the credential outright.
+func TestNextRetry_ProxyTiers_LearnedScalarHidesLiveHigherTier(t *testing.T) {
+	f2b := fail2ban.New(3, 0, []int{500})
+	rl := ratelimit.New()
+
+	proxy := config.CredentialConfig{Name: "px", Type: config.ProviderTypeProxy, APIKey: "k1", BaseURL: "http://a.com", RPM: -1}
+	mid := config.CredentialConfig{Name: "mid", Type: config.ProviderTypeOpenAI, APIKey: "k2", BaseURL: "http://b.com", RPM: -1, Priority: 20}
+	credentials := []config.CredentialConfig{proxy, mid}
+	rl.AddCredential("px", -1)
+	rl.AddModelWithTPM("px", "m", -1, -1)
+	rl.AddModelWithTPM("mid", "m", -1, -1)
+
+	bal := New(credentials, f2b, rl)
+	mc := NewMockModelChecker(true)
+	mc.AddModel("px", "m")
+	mc.AddModel("mid", "m")
+	// Tier 10 is saturated (not banned) — this router's cumulative gate closes it; tiers
+	// 20 and 30 have room. The learned scalar still reports the best live tier as 10.
+	mc.SetModelPriority("m", "px", 10)
+	mc.SetModelTiers("m", "px", []httputil.ModelPriorityTier{
+		{Priority: 10, Weight: 1, LimitRPM: 100, CurrentRPM: 100},
+		{Priority: 20, Weight: 1, LimitRPM: 200, CurrentRPM: 0},
+		{Priority: 30, Weight: 1, LimitRPM: 400, CurrentRPM: 0},
+	})
+	bal.SetModelChecker(mc)
+
+	cred, err := bal.NextRetryForModelExcluding("m", &mid, map[string]bool{"mid": true}, map[string]bool{"mid": true})
+	require.NoError(t, err, "the proxy's higher learned tier was still available")
+	assert.Equal(t, "px", cred.Name)
+}
+
+// TestSplitPriorityRetryCandidates_ProxyTierExpansionKeepsMinTierFilter checks the
+// expansion does not smuggle a cheaper learned tier past the cascade's minPriority floor:
+// tiers strictly below it are dropped, tiers at or above it stay.
+func TestSplitPriorityRetryCandidates_ProxyTierExpansionKeepsMinTierFilter(t *testing.T) {
+	f2b := fail2ban.New(3, 0, []int{500})
+	rl := ratelimit.New()
+
+	proxy := config.CredentialConfig{Name: "px", Type: config.ProviderTypeProxy, APIKey: "k1", BaseURL: "http://a.com", RPM: -1}
+	bal := New([]config.CredentialConfig{proxy}, f2b, rl)
+	mc := NewMockModelChecker(true)
+	mc.AddModel("px", "m")
+	// A bound scalar keeps the credential on the prioritized path (0 means "default
+	// group" and would land in the unprioritized pool before tiers are consulted).
+	mc.SetModelPriority("m", "px", 5)
+	mc.SetModelTiers("m", "px", []httputil.ModelPriorityTier{
+		{Priority: 5, Weight: 1, LimitRPM: -1},
+		{Priority: 20, Weight: 1, LimitRPM: -1},
+		{Priority: 30, Weight: 1, LimitRPM: -1},
+	})
+	bal.SetModelChecker(mc)
+
+	bal.mu.Lock()
+	priorityCandidates, _ := bal.splitPriorityRetryCandidatesLocked("m", 20, nil, scope.AdminContext())
+	bal.mu.Unlock()
+
+	require.Len(t, priorityCandidates, 2)
+	assert.Equal(t, 20, priorityCandidates[0].tier.priority)
+	assert.Equal(t, 30, priorityCandidates[1].tier.priority)
+}

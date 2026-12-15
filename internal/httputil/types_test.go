@@ -35,6 +35,18 @@ func TestEffectiveHealthPriority(t *testing.T) {
 			want:       150,
 		},
 		{
+			name:       "published zero (PrioritySet) beats a positive credential priority",
+			modelStats: ModelHealthStats{Priority: 0, PrioritySet: true},
+			credStats:  CredentialHealthStats{Priority: 50},
+			want:       0,
+		},
+		{
+			name:       "an unpublished zero still falls back to the credential priority",
+			modelStats: ModelHealthStats{Priority: 0},
+			credStats:  CredentialHealthStats{Priority: 50},
+			want:       50,
+		},
+		{
 			name:       "fallback_priority is ignored — retry-only, must not reach primary grouping",
 			modelStats: ModelHealthStats{Priority: 0},
 			credStats:  CredentialHealthStats{FallbackPriority: 40},

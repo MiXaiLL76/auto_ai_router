@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 )
 
 const QueryProxyModelTable = `SELECT model_id, model_name, litellm_params, model_info FROM public."LiteLLM_ProxyModelTable"`
@@ -192,11 +193,26 @@ func (p *GenericLiteLLMParams) UnmarshalJSON(data []byte) error {
 	var raw struct {
 		plain
 		APIKey json.RawMessage `json:"api_key"`
+		// Decoded separately: one malformed optional route field must not fail the whole
+		// deployment (and, through pgx's strict JSON decode, the entire query — one bad row
+		// would drop every model). An unusable value leaves only that field unset.
+		AirWeight             json.RawMessage `json:"air_weight"`
+		AirPriority           json.RawMessage `json:"air_priority"`
+		AirServiceTier        json.RawMessage `json:"air_service_tier"`
+		AirSupportsVision     json.RawMessage `json:"air_supports_vision"`
+		AirWebSocketResponses json.RawMessage `json:"air_websocket_responses"`
+		AirDrainOnAbort       json.RawMessage `json:"air_drain_upstream_on_abort"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
 	*p = GenericLiteLLMParams(raw.plain)
+	p.AirWeight = lenientInt(raw.AirWeight)
+	p.AirPriority = lenientInt(raw.AirPriority)
+	p.AirSupportsVision = lenientBool(raw.AirSupportsVision)
+	p.AirWebSocketResponses = lenientBool(raw.AirWebSocketResponses)
+	p.AirDrainOnAbort = lenientBool(raw.AirDrainOnAbort)
+	p.AirServiceTier = lenientString(raw.AirServiceTier)
 
 	trimmed := bytes.TrimSpace(raw.APIKey)
 	switch {
@@ -226,6 +242,52 @@ func (p *GenericLiteLLMParams) UnmarshalJSON(data []byte) error {
 	default:
 		return fmt.Errorf("litellm_params.api_key: want a string or an object, got %s", trimmed)
 	}
+}
+
+// lenientInt decodes an optional route field into an *int, returning nil (unset) for an
+// absent, null, or unusable value. An integral float is accepted: JSON has one number type
+// and `20.0` is the same stated tier as `20`.
+func lenientInt(raw json.RawMessage) *int {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil
+	}
+	var n int
+	if err := json.Unmarshal(trimmed, &n); err == nil {
+		return &n
+	}
+	var f float64
+	if err := json.Unmarshal(trimmed, &f); err == nil && f == math.Trunc(f) && f >= math.MinInt32 && f <= math.MaxInt32 {
+		n = int(f)
+		return &n
+	}
+	return nil
+}
+
+// lenientBool is lenientInt for tri-state booleans.
+func lenientBool(raw json.RawMessage) *bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil
+	}
+	var b bool
+	if err := json.Unmarshal(trimmed, &b); err != nil {
+		return nil
+	}
+	return &b
+}
+
+// lenientString is lenientInt for optional strings.
+func lenientString(raw json.RawMessage) *string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return nil
+	}
+	return &s
 }
 
 // EffectiveCredentialName returns the credential this deployment is bound to,

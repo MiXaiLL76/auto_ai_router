@@ -937,6 +937,25 @@ func (r *RoundRobin) splitPriorityRetryCandidatesLocked(modelID string, minPrior
 			unprioritizedCandidates = append(unprioritizedCandidates, candidateEntry{absIdx: i, cred: cred})
 			continue
 		}
+		if cred.IsProxyLike() && r.modelChecker != nil && r.modelChecker.IsEnabled() {
+			if tiers := r.modelChecker.GetModelPriorityTiersForCredential(modelID, cred.Name); tiersRoutable(tiers) {
+				// A single scalar cannot describe a multi-tier proxy: its best learned
+				// tier is only the tier the upstream was serving from at the last poll,
+				// and this router's own cumulative gate may already have closed it while
+				// higher tiers stay open. Expanding here lets every learned tier be
+				// filtered and gated on its own priority (liveCandidates applies the same
+				// per-tier gate, headroom and ban checks the primary pool uses) instead of
+				// the cheaper tiers' load hiding a live pricier one from the cascade.
+				for _, e := range r.expandTierCandidates([]candidateEntry{{absIdx: i, cred: cred}}, modelID) {
+					if e.tier != nil && e.tier.priority < minPriority {
+						monitoring.CredentialSelectionRejected.WithLabelValues("fallback_not_available").Inc()
+						continue
+					}
+					priorityCandidates = append(priorityCandidates, e)
+				}
+				continue
+			}
+		}
 		if effPriority < minPriority {
 			monitoring.CredentialSelectionRejected.WithLabelValues("fallback_not_available").Inc()
 			continue

@@ -47,3 +47,54 @@ func TestDefaultRequestParams(t *testing.T) {
 		assert.Nil(t, nilParams.DefaultRequestParams())
 	})
 }
+
+// TestGenericLiteLLMParams_MalformedRouteFieldsStayUnset covers the lenient decode of the
+// air_* route fields: one bad value must not fail the whole deployment (which, through
+// pgx's strict JSON decoding, would abort the entire catalog query and drop every model).
+func TestGenericLiteLLMParams_MalformedRouteFieldsStayUnset(t *testing.T) {
+	var p GenericLiteLLMParams
+	err := json.Unmarshal([]byte(`{
+		"model": "gpt-4o",
+		"rpm": 100,
+		"air_priority": "high",
+		"air_weight": {},
+		"air_service_tier": 7,
+		"air_supports_vision": "yes",
+		"air_websocket_responses": [],
+		"air_drain_upstream_on_abort": "sometimes"
+	}`), &p)
+	require.NoError(t, err, "a malformed optional route field must not fail the deployment")
+
+	assert.Nil(t, p.AirPriority)
+	assert.Nil(t, p.AirWeight)
+	assert.Nil(t, p.AirServiceTier)
+	assert.Nil(t, p.AirSupportsVision)
+	assert.Nil(t, p.AirWebSocketResponses)
+	assert.Nil(t, p.AirDrainOnAbort)
+	if assert.NotNil(t, p.RPM) {
+		assert.Equal(t, 100, *p.RPM, "the rest of the deployment still decodes")
+	}
+}
+
+// TestGenericLiteLLMParams_RouteFieldShapes pins the accepted shapes and the
+// absent/zero/null distinction the pointer fields exist for.
+func TestGenericLiteLLMParams_RouteFieldShapes(t *testing.T) {
+	var p GenericLiteLLMParams
+	require.NoError(t, json.Unmarshal([]byte(`{
+		"air_priority": 0,
+		"air_weight": 20.0,
+		"air_service_tier": "priority",
+		"air_supports_vision": false,
+		"air_websocket_responses": null
+	}`), &p))
+
+	require.NotNil(t, p.AirPriority, "a stated 0 must not read as absent")
+	assert.Equal(t, 0, *p.AirPriority)
+	require.NotNil(t, p.AirWeight, "an integral float is the same stated weight")
+	assert.Equal(t, 20, *p.AirWeight)
+	require.NotNil(t, p.AirServiceTier)
+	assert.Equal(t, "priority", *p.AirServiceTier)
+	require.NotNil(t, p.AirSupportsVision)
+	assert.False(t, *p.AirSupportsVision)
+	assert.Nil(t, p.AirWebSocketResponses, "null stays unset")
+}
