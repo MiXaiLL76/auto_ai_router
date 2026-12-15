@@ -285,7 +285,9 @@ func main() {
 	var imagePolicyCache *imagepolicycache.RedisCache
 	if redisBackend != nil {
 		sessionStoreRedis = redisBackend.Client()
-		imagePolicyCache = imagepolicycache.NewRedisWithTTL(sessionStoreRedis, cfg.Redis.KeyPrefix, cfg.Server.ImagePolicyCacheTTL)
+		if cfg.Server.ImagePolicyCacheEnabled {
+			imagePolicyCache = imagepolicycache.NewRedisWithTTL(sessionStoreRedis, cfg.Redis.KeyPrefix, cfg.Server.ImagePolicyCacheTTL)
+		}
 	}
 
 	// ==================== Create Response Store ====================

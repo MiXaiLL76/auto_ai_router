@@ -1066,7 +1066,8 @@ type ServerConfig struct {
 	IdleTimeout                time.Duration         `yaml:"idle_timeout"`                      // HTTP server idle timeout (default: 2*write_timeout)
 	MaxProviderRetries         int                   `yaml:"max_provider_retries"`              // Max same-type credential retries on provider errors (default: 2, meaning 3 total attempts)
 	MaxFallbackAttempts        int                   `yaml:"max_fallback_attempts"`             // Max fallback proxy hops per request chain (default: 5)
-	ImagePolicyCacheTTL        time.Duration         `yaml:"image_policy_cache_ttl"`            // Срок хранения отказа с момента первой записи. Ноль означает 5m.
+	ImagePolicyCacheEnabled    bool                  `yaml:"image_policy_cache_enabled"`        // Cache image content-policy refusals in Redis (default: false)
+	ImagePolicyCacheTTL        time.Duration         `yaml:"image_policy_cache_ttl"`            // How long a cached refusal lives from its first write (default: 5m when unset)
 	AnthropicDefaultMaxTokens  int                   `yaml:"anthropic_default_max_tokens"`      // max_tokens sent to a Claude model when the client sends none (default: 32000, 0 = default)
 	DeepSeekTools              DeepSeekToolsConfig   `yaml:"deepseek_tools,omitempty"`          // The router-run DeepSeek Search/Fetch adapter (see DeepSeekToolsConfig)
 	MoonshotTools              MoonshotToolsConfig   `yaml:"moonshot_tools,omitempty"`          // The router-run Moonshot Search/Search Pro/Fetch adapter (see MoonshotToolsConfig)
@@ -1194,6 +1195,7 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 		IdleTimeout                string                `yaml:"idle_timeout"`
 		MaxProviderRetries         string                `yaml:"max_provider_retries"`
 		MaxFallbackAttempts        string                `yaml:"max_fallback_attempts"`
+		ImagePolicyCacheEnabled    string                `yaml:"image_policy_cache_enabled"`
 		ImagePolicyCacheTTL        string                `yaml:"image_policy_cache_ttl"`
 		AnthropicDefaultMaxTokens  string                `yaml:"anthropic_default_max_tokens"`
 		SessionStickyEnabled       string                `yaml:"session_sticky_enabled"`
@@ -1308,6 +1310,9 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 	}
 	// Max fallback proxy hops per request chain (default: 5)
 	if s.MaxFallbackAttempts, err = parseField(temp.MaxFallbackAttempts, 5, strconv.Atoi, "max_fallback_attempts"); err != nil {
+		return err
+	}
+	if s.ImagePolicyCacheEnabled, err = parseField(temp.ImagePolicyCacheEnabled, false, strconv.ParseBool, "image_policy_cache_enabled"); err != nil {
 		return err
 	}
 	if s.ImagePolicyCacheTTL, err = parseField(temp.ImagePolicyCacheTTL, 0, time.ParseDuration, "image_policy_cache_ttl"); err != nil {

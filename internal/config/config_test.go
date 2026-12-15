@@ -2866,3 +2866,30 @@ account_events:
 	assert.Equal(t, "account-events", cfg.AccountEvents.Topic)
 	assert.Equal(t, 750*time.Millisecond, cfg.AccountEvents.ReaderInterval)
 }
+
+func TestServerConfig_ImagePolicyCacheEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		name, line string
+		want       bool
+		wantErr    bool
+	}{
+		{name: "default off"},
+		{name: "enabled", line: "image_policy_cache_enabled: true", want: true},
+		{name: "explicitly disabled", line: "image_policy_cache_enabled: false"},
+		{name: "invalid", line: "image_policy_cache_enabled: maybe", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfg ServerConfig
+			err := yaml.Unmarshal([]byte("master_key: sk-test\n"+tc.line), &cfg)
+			if err == nil {
+				err = cfg.validate()
+			}
+			if tc.wantErr {
+				require.ErrorContains(t, err, "image_policy_cache_enabled")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.ImagePolicyCacheEnabled)
+		})
+	}
+}
