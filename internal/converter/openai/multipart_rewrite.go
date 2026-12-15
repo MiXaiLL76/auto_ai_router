@@ -44,14 +44,13 @@ func mimeTypeToExt(mimeType string) string {
 // isImageFieldName reports whether the multipart field name is an image field
 // (e.g. "image", "image[0]", "mask").
 func isImageFieldName(name string) bool {
-	if name == "image" || name == "mask" {
-		return true
-	}
-	// image[N] pattern
-	if strings.HasPrefix(name, "image[") && strings.HasSuffix(name, "]") {
-		return true
-	}
-	return false
+	return name == "mask" || IsImageUploadFieldName(name)
+}
+
+// IsImageUploadFieldName reports whether the OpenAI multipart field holds a
+// source image, including image[] and image[0].
+func IsImageUploadFieldName(name string) bool {
+	return name == "image" || (strings.HasPrefix(name, "image[") && strings.HasSuffix(name, "]"))
 }
 
 // collectedPart holds a fully-read multipart part so we can do two passes.

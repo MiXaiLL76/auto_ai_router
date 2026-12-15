@@ -335,19 +335,8 @@ func statusCodeFromProviderStreamError(payload string) int {
 	return upstreamerror.ClassifyProviderErrorInfo(info)
 }
 
-// writeProviderStreamErrorBeforeCommit writes the client-facing error for a
-// terminal stream error caught before any byte reached the client. payload is
-// the provider's own terminal error event; when present it is classified into
-// the same fixed message/code a non-streaming error of that status would get
-// (e.g. a content-policy refusal becomes a 400 "content policy" message),
-// without ever echoing the provider's free text.
-func writeProviderStreamErrorBeforeCommit(w http.ResponseWriter, statusCode int, requestID string, payload string) {
-	var body []byte
-	if payload != "" {
-		body = maskedUpstreamErrorBody(statusCode, requestID, []byte(payload))
-	} else {
-		body = maskedUpstreamErrorBody(statusCode, requestID)
-	}
+// writeProviderStreamErrorBeforeCommit sends the masked body of a terminal stream error.
+func writeProviderStreamErrorBeforeCommit(w http.ResponseWriter, statusCode int, body []byte) {
 	header := w.Header()
 	header.Set("Content-Type", "application/json")
 	header.Set("Content-Length", itoa(len(body)))
@@ -447,6 +436,7 @@ func (p *Proxy) writeProxyResponse(w http.ResponseWriter, resp *ProxyResponse, c
 		sanitizeProxyRefusalResponse(resp, logCtx)
 	}
 	responseBody, responseBodyChanged, responseBodyMasked := clientResponseBodyForCredential(resp.StatusCode, resp.Body, cred, modelID, logContextRequestID(logCtx))
+	p.rememberImagePolicyRefusal(logCtx, resp.StatusCode, resp.Body)
 	// writeProxyResponse serves both the primary proxy-credential path
 	// (proxy.go) and the fallback retry path (retry.go); both separately set
 	// logCtx.ErrorBodyRaw from the untouched resp.Body after this function

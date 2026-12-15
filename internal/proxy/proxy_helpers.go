@@ -309,6 +309,8 @@ const (
 	// every credential would refuse the same request the same way, so
 	// telling the client to retry only sends it around the pool again.
 	ErrorOriginProviderRequestRejected ErrorOrigin = "provider_request_rejected"
+	// ErrorOriginImagePolicyCache identifies a cached refusal before any provider attempt.
+	ErrorOriginImagePolicyCache ErrorOrigin = "image_policy_cache"
 	// ErrorOriginClientCanceled: the client disconnected (closed the
 	// connection, or its own request timeout fired) before any credential
 	// attempt produced a response — see isClientContextCanceled. Distinct

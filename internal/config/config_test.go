@@ -2053,6 +2053,35 @@ credentials:
 	}
 }
 
+func TestServerConfig_ImagePolicyCacheTTL(t *testing.T) {
+	for _, tc := range []struct {
+		name, line string
+		want       time.Duration
+		wantErr    bool
+	}{
+		{name: "default"},
+		{name: "explicit zero", line: "image_policy_cache_ttl: 0s"},
+		{name: "configured", line: "image_policy_cache_ttl: 2m30s", want: 150 * time.Second},
+		{name: "negative", line: "image_policy_cache_ttl: -1s", wantErr: true},
+		{name: "below Redis precision", line: "image_policy_cache_ttl: 500us", wantErr: true},
+		{name: "invalid syntax", line: "image_policy_cache_ttl: invalid", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfg ServerConfig
+			err := yaml.Unmarshal([]byte("master_key: sk-test\n"+tc.line), &cfg)
+			if err == nil {
+				err = cfg.validate()
+			}
+			if tc.wantErr {
+				require.ErrorContains(t, err, "image_policy_cache_ttl")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.ImagePolicyCacheTTL)
+		})
+	}
+}
+
 func TestLoad_SessionStickyDefaults(t *testing.T) {
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
@@ -2836,6 +2865,33 @@ account_events:
 	assert.True(t, cfg.AccountEvents.Enabled)
 	assert.Equal(t, "account-events", cfg.AccountEvents.Topic)
 	assert.Equal(t, 750*time.Millisecond, cfg.AccountEvents.ReaderInterval)
+}
+
+func TestServerConfig_ImagePolicyCacheEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		name, line string
+		want       bool
+		wantErr    bool
+	}{
+		{name: "default off"},
+		{name: "enabled", line: "image_policy_cache_enabled: true", want: true},
+		{name: "explicitly disabled", line: "image_policy_cache_enabled: false"},
+		{name: "invalid", line: "image_policy_cache_enabled: maybe", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfg ServerConfig
+			err := yaml.Unmarshal([]byte("master_key: sk-test\n"+tc.line), &cfg)
+			if err == nil {
+				err = cfg.validate()
+			}
+			if tc.wantErr {
+				require.ErrorContains(t, err, "image_policy_cache_enabled")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.ImagePolicyCacheEnabled)
+		})
+	}
 }
 
 func TestModelRPMConfig_UnmarshalYAML_Priority(t *testing.T) {

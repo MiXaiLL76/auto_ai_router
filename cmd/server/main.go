@@ -28,6 +28,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/fail2ban"
 	"github.com/mixaill76/auto_ai_router/internal/health"
 	"github.com/mixaill76/auto_ai_router/internal/httputil"
+	"github.com/mixaill76/auto_ai_router/internal/imagepolicycache"
 	"github.com/mixaill76/auto_ai_router/internal/kafkalog"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/budget"
@@ -279,10 +280,17 @@ func main() {
 		log.Info("LiteLLM DB initial health check passed (marked healthy)")
 	}
 
-	// Session-sticky bindings are shared between replicas through the same Redis.
+	// Session bindings and image-policy cache entries are shared between replicas.
 	var sessionStoreRedis valkey.Client
+	var imagePolicyCache *imagepolicycache.RedisCache
 	if redisBackend != nil {
 		sessionStoreRedis = redisBackend.Client()
+		if cfg.Server.ImagePolicyCacheEnabled {
+			imagePolicyCache = imagepolicycache.NewRedisWithTTL(sessionStoreRedis, cfg.Redis.KeyPrefix, cfg.Server.ImagePolicyCacheTTL)
+			log.Info("Image policy refusal cache: enabled", "key_prefix", cfg.Redis.KeyPrefix)
+		}
+	} else if cfg.Server.ImagePolicyCacheEnabled {
+		log.Warn("image_policy_cache_enabled is true but Redis is unavailable: the image policy refusal cache stays disabled")
 	}
 
 	// ==================== Create Response Store ====================
@@ -391,6 +399,7 @@ func main() {
 		DeepSeekToolsKeyPrefix:       cfg.Redis.KeyPrefix + "deepseektools:",
 		DeepSeekToolsRedisClient:     deepSeekToolsRedis,
 		ResponseStore:                respStore,
+		ImagePolicyCache:             imagePolicyCache,
 		SessionStickyEnabled:         cfg.Server.SessionStickyEnabled,
 		SessionStickyAutoCacheCtrl:   cfg.Server.SessionStickyAutoCacheCtrl,
 		SessionStickyPromptHash:      cfg.Server.SessionStickyPromptHash,

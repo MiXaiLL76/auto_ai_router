@@ -720,6 +720,7 @@ func (p *Proxy) finishSimulatedNonStream(
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(clientBody)))
 		applyCredentialResponseHeaders(w, cred)
+		p.rememberImagePolicyRefusal(logCtx, result.httpStatus, result.httpBody)
 		w.WriteHeader(result.httpStatus)
 		_, _ = w.Write(clientBody)
 		logCtx.Status = "failure"

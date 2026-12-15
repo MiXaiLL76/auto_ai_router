@@ -459,11 +459,13 @@ func stripClientControlledBillingParams(reqBody map[string]goccyjson.RawMessage)
 }
 
 type sanitizedRequestBody struct {
-	Body      []byte
-	ModelID   string
-	Streaming bool
-	SessionID string
-	ClientID  string
+	Body                []byte
+	ModelID             string
+	Streaming           bool
+	SessionID           string
+	ClientID            string
+	multipartImageCount int
+	multipartImage      []byte
 	// ClientIDSource is "safety_identifier" or "user_field", saying which of
 	// the two actually produced ClientID; "" when ClientID is empty. See
 	// clientIDWithSource's doc comment for why callers should keep these
@@ -792,6 +794,12 @@ func sanitizeMultipartRequestBody(body []byte, params map[string]string) (saniti
 			case "user":
 				result.ClientID = value
 				result.ClientIDSource = "user_field"
+			}
+		}
+		if openai.IsImageUploadFieldName(name) || name == "images" || name == "images[]" {
+			result.multipartImageCount++
+			if hasFilename && dispositionParams["filename"] != "" {
+				result.multipartImage = data
 			}
 		}
 

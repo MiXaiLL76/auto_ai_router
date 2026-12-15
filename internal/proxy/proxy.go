@@ -33,6 +33,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
 	"github.com/mixaill76/auto_ai_router/internal/deepseektools"
 	"github.com/mixaill76/auto_ai_router/internal/httputil"
+	"github.com/mixaill76/auto_ai_router/internal/imagepolicycache"
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 	"github.com/mixaill76/auto_ai_router/internal/kafkalog"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
@@ -461,6 +462,7 @@ type RequestLogContext struct {
 	UpstreamSendTime    time.Time     // Timestamp of the first request handed to an upstream provider (first attempt only; retries do not overwrite). Zero when the request never reached a provider (e.g. all credentials exhausted before send). Together with StartTime this breaks duration_ms into router processing time and upstream time.
 	Request             *http.Request // HTTP request
 	Token               string        // Auth token (raw, will be hashed)
+	imagePolicyCacheKey *imagepolicycache.RequestKey
 	// DeepSeekToolUsage is the router-run search/fetch loop's own usage: the
 	// summed tokens of its steps and its tool counters. It is applied to the
 	// request's usage after the streaming log has written its figures, so the
@@ -774,6 +776,7 @@ type Config struct {
 	MoonshotToolsKeyPrefix     string
 	Retry                      config.RetryConfig  // Which upstream errors are replayed on another credential (zero value = built-in policy)
 	ResponseStore              responsestore.Store // Optional: Responses API store (bbolt or Redis)
+	ImagePolicyCache           *imagepolicycache.RedisCache
 	SessionStickyEnabled       bool
 	SessionStickyAutoCacheCtrl bool // Auto-inject Anthropic cache_control markers when session is active (default: true)
 	SessionStickyPromptHash    bool // Bind requests with explicit cache_control and no session marker by a hash of the prompt prefix
@@ -922,6 +925,7 @@ type Proxy struct {
 	// instead of paying a fresh handshake each time.
 	moonshotToolsClients             *toolhttp.Cache
 	responseStore                    responsestore.Store // Optional: Responses API store (bbolt or Redis)
+	imagePolicyCache                 *imagepolicycache.RedisCache
 	sessionStore                     sessionBindingStore // Optional: session-sticky credential routing
 	stickyAutoCacheCtrl              bool                // Auto-inject Anthropic cache_control when session is active
 	stickyPromptHash                 bool                // Bind cache_control requests without a session marker by prompt prefix hash
@@ -1063,6 +1067,7 @@ func New(cfg *Config) *Proxy {
 		deepSeekToolsMaxRetries:          cfg.DeepSeekTools.MaxRetries,
 		retryPolicy:                      newRetryPolicy(cfg.Retry),
 		responseStore:                    cfg.ResponseStore,
+		imagePolicyCache:                 cfg.ImagePolicyCache,
 		sessionStore:                     sessionStore,
 		stickyAutoCacheCtrl:              cfg.SessionStickyAutoCacheCtrl,
 		stickyPromptHash:                 cfg.SessionStickyPromptHash,
@@ -1554,7 +1559,7 @@ func (p *Proxy) bindSessionAfterSuccess(logCtx *RequestLogContext, modelID, cred
 // bound credential, and a binding held while its credential was busy must
 // survive the failure of the substitute.
 func shouldClearSessionBindingOnFailure(ctx context.Context, logCtx *RequestLogContext) bool {
-	if logCtx.StickyHeldCredential != "" {
+	if logCtx.StickyHeldCredential != "" || logCtx.ErrorOrigin == ErrorOriginImagePolicyCache {
 		return false
 	}
 	if logCtx.HTTPStatus == StatusClientClosedRequest || logCtx.ErrorOrigin == ErrorOriginClientCanceled ||
@@ -3136,6 +3141,7 @@ dispatch:
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(masked)))
 				dropRepresentationIntegrityHeaders(w.Header())
+				p.rememberImagePolicyRefusal(logCtx, proxyResp.StatusCode, body)
 				w.WriteHeader(proxyResp.StatusCode)
 				_, _ = w.Write(masked)
 				logCtx.Status = "failure"
@@ -4135,6 +4141,7 @@ dispatch:
 				applyCredentialResponseHeaders(w, providerRequestRejectedCred)
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(clientBody)))
+				p.rememberImagePolicyRefusal(logCtx, statusCode, providerRequestRejectedBody)
 				w.WriteHeader(statusCode)
 				_, _ = w.Write(clientBody) //nolint:gosec // G705: clientBody is our own masked application/json (clientResponseBodyForCredential), not attacker-controlled HTML
 				break
@@ -5000,6 +5007,7 @@ func (p *Proxy) prepareDirectBufferedResponse(
 			dropRepresentationIntegrityHeaders(resp.Header)
 		}
 	}
+	p.rememberImagePolicyRefusal(logCtx, resp.StatusCode, rawErrorBody)
 	return finalResponseBody, outgoingAudioUsageContract, true
 }
 

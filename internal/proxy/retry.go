@@ -3,7 +3,10 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net/http"
 	"strings"
@@ -45,6 +48,8 @@ const defaultMaxFallbackAttempts = 5
 // (`..."content_filter`); the marker guard reads that as a key rather than a value, so a long body cannot restore
 // the false refusal a short one no longer produces.
 const maxRetryBodyScan = 8 * 1024
+
+const fallbackRefusalProbeTimeout = 50 * time.Millisecond
 
 // retryPolicy is the compiled form of config.RetryConfig.
 type retryPolicy struct {
@@ -567,6 +572,7 @@ func (p *Proxy) writeFallbackResponse(
 	logCtx *RequestLogContext,
 	start time.Time,
 ) (bool, string) {
+	p.unwrapFallbackJSONRefusal(r.Context(), proxyResp)
 	// Validate native Messages before final status metrics and usage accounting.
 	// writeProxyResponse also guards this boundary when called directly.
 	if !proxyResp.IsStreaming && r.URL.Path == "/v1/messages" {
@@ -739,6 +745,98 @@ func (p *Proxy) writeFallbackResponse(
 	}
 
 	return true, ""
+}
+
+func (p *Proxy) unwrapFallbackJSONRefusal(ctx context.Context, resp *ProxyResponse) {
+	if p.imagePolicyCache == nil || !resp.IsStreaming || resp.StreamBody == nil || resp.StatusCode != http.StatusBadRequest ||
+		!strings.Contains(resp.Headers.Get("Content-Type"), "text/event-stream") {
+		return
+	}
+
+	body, stream := probeFallbackJSONBody(ctx, resp.StreamBody, int(min(p.maxResponseBodySize, maxRetryBodyScan)))
+	resp.StreamBody = stream
+	if !json.Valid(body) || !upstreamerror.IsContentPolicyBadRequest(body) {
+		return
+	}
+	if err := resp.StreamBody.Close(); err != nil {
+		p.logger.WarnContext(ctx, "Failed to close fallback response body", "error", err)
+	}
+	resp.Body = body
+	resp.StreamBody = nil
+	resp.IsStreaming = false
+}
+
+type fallbackProbeRead struct {
+	data []byte
+	err  error
+}
+
+// fallbackProbeStream replays the prefix before joining an in-flight read.
+// Only after that read completes can the stream read from the upstream again.
+type fallbackProbeStream struct {
+	replayReadCloser
+	pending <-chan fallbackProbeRead
+}
+
+func (s *fallbackProbeStream) Read(p []byte) (int, error) {
+	if len(s.prefix) == 0 && s.pending != nil {
+		result := <-s.pending
+		s.prefix = result.data
+		s.err = result.err
+		s.pending = nil
+	}
+	return s.replayReadCloser.Read(p)
+}
+
+func probeFallbackJSONBody(ctx context.Context, source io.ReadCloser, maxSize int) ([]byte, io.ReadCloser) {
+	probeCtx, cancel := context.WithTimeout(ctx, fallbackRefusalProbeTimeout)
+	defer cancel()
+
+	buffers := make(chan []byte, 1)
+	results := make(chan fallbackProbeRead, 1)
+	defer close(buffers)
+	go func() {
+		for buffer := range buffers {
+			n, err := source.Read(buffer)
+			results <- fallbackProbeRead{data: buffer[:n], err: err}
+		}
+	}()
+
+	// One extra byte distinguishes an oversized body from one at the limit.
+	buffer := make([]byte, maxSize+1)
+	stream := &fallbackProbeStream{replayReadCloser: replayReadCloser{rest: source}}
+	jsonCandidate := false
+	for len(stream.prefix) < len(buffer) && probeCtx.Err() == nil {
+		buffers <- buffer[len(stream.prefix):]
+		select {
+		case <-probeCtx.Done():
+			stream.pending = results
+			return nil, stream
+		case result := <-results:
+			stream.prefix = buffer[:len(stream.prefix)+len(result.data)]
+			stream.err = result.err
+			if !jsonCandidate {
+				first := bytes.TrimLeft(result.data, " \t\r\n")
+				if len(first) > 0 {
+					jsonCandidate = first[0] == '{' || first[0] == '['
+					if !jsonCandidate {
+						return nil, stream
+					}
+				}
+			}
+			if result.err != nil {
+				// errors.Is, not ==: a body wrapped by a decompressor or another
+				// reader returns an error that wraps io.EOF, and a strict compare
+				// would read a complete short refusal to the end yet report it as
+				// unusable, leaving it out of the cache.
+				if errors.Is(result.err, io.EOF) && jsonCandidate && len(stream.prefix) <= maxSize && probeCtx.Err() == nil {
+					return stream.prefix, stream
+				}
+				return nil, stream
+			}
+		}
+	}
+	return nil, stream
 }
 
 // formatTriedCreds converts the tried credentials map to a readable string
