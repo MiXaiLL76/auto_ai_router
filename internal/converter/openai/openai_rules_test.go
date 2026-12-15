@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1165,6 +1166,152 @@ func TestIsOpenRouterHost(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, IsOpenRouterHost(tt.baseURL))
+		})
+	}
+}
+func TestIsMistralOpenAIEndpoint(t *testing.T) {
+	tests := []struct {
+		name    string
+		baseURL string
+		want    bool
+	}{
+		{"OpenAI-compatible endpoint", "https://api.mistral.ai/openai", true},
+		{"with version and slash", "https://api.mistral.ai/openai/v1/", true},
+		{"no scheme", "api.mistral.ai/openai", true},
+		{"native endpoint", "https://api.mistral.ai", false},
+		{"native endpoint with version", "https://api.mistral.ai/v1", false},
+		{"path merely starting with openai", "https://api.mistral.ai/openaix", false},
+		{"other Mistral host", "https://codestral.mistral.ai/openai", false},
+		{"other provider", "https://api.openai.com/v1", false},
+		{"lookalike host is not a real subdomain", "https://api.mistral.ai.evil.example.com", false},
+		{"empty", "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, IsMistralOpenAIEndpoint(tt.baseURL))
+		})
+	}
+}
+
+func TestReasoningToReasoningContent(t *testing.T) {
+	tests := []struct {
+		name      string
+		assistant string
+		want      map[string]any
+	}{
+		{
+			name:      "thinking_blocks text becomes reasoning_content",
+			assistant: `{"role":"assistant","content":"391","thinking_blocks":[{"type":"thinking","thinking":"17*23","signature":""},{"type":"redacted_thinking","data":"x"},{"type":"thinking","thinking":"=391"}]}`,
+			want:      map[string]any{"role": "assistant", "content": "391", "reasoning_content": "17*23\n\n=391"},
+		},
+		{
+			name:      "reasoning becomes reasoning_content",
+			assistant: `{"role":"assistant","content":"391","reasoning":"17*23=391"}`,
+			want:      map[string]any{"role": "assistant", "content": "391", "reasoning_content": "17*23=391"},
+		},
+		{
+			name:      "reasoning_content already set is kept",
+			assistant: `{"role":"assistant","content":"391","reasoning_content":"own","reasoning":"other","thinking_blocks":[{"type":"thinking","thinking":"other"}]}`,
+			want:      map[string]any{"role": "assistant", "content": "391", "reasoning_content": "own"},
+		},
+		{
+			name:      "key written with a JSON escape",
+			assistant: `{"role":"assistant","content":"391","\u0074hinking_blocks":[{"type":"thinking","thinking":"17*23=391"}]}`,
+			want:      map[string]any{"role": "assistant", "content": "391", "reasoning_content": "17*23=391"},
+		},
+		{
+			name:      "entry of another shape does not lose the others",
+			assistant: `{"role":"assistant","content":"391","thinking_blocks":[{"type":"thinking","thinking":"17*23=391"},{"type":"other","thinking":{"x":1}}]}`,
+			want:      map[string]any{"role": "assistant", "content": "391", "reasoning_content": "17*23=391"},
+		},
+		{
+			name:      "responses_reasoning summary becomes reasoning_content",
+			assistant: `{"role":"assistant","content":"391","thinking_blocks":[{"type":"responses_reasoning","id":"rs_1","encrypted_content":"opaque","summary":[{"type":"summary_text","text":"17*23"},{"type":"summary_text","text":"=391"}]}]}`,
+			want:      map[string]any{"role": "assistant", "content": "391", "reasoning_content": "17*23\n\n=391"},
+		},
+		{
+			name:      "thinking only becomes reasoning_content",
+			assistant: `{"role":"assistant","content":null,"thinking_blocks":[{"type":"thinking","thinking":"17*23=391"}]}`,
+			want:      map[string]any{"role": "assistant", "content": nil, "reasoning_content": "17*23=391"},
+		},
+		{
+			name:      "refusal keeps the message",
+			assistant: `{"role":"assistant","content":"","refusal":"No.","thinking_blocks":[{"type":"responses_reasoning","id":"rs_1","summary":[]}]}`,
+			want:      map[string]any{"role": "assistant", "content": "", "refusal": "No."},
+		},
+		{
+			name:      "tool calls keep the message",
+			assistant: `{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}],"thinking_blocks":[{"type":"redacted_thinking","data":"x"}]}`,
+			want: map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{map[string]any{
+				"id": "c1", "type": "function", "function": map[string]any{"name": "f", "arguments": "{}"},
+			}}},
+		},
+		{
+			name:      "legacy function call keeps the message",
+			assistant: `{"role":"assistant","content":null,"function_call":{"name":"f","arguments":"{}"},"thinking_blocks":[{"type":"redacted_thinking","data":"x"}]}`,
+			want: map[string]any{"role": "assistant", "content": nil, "function_call": map[string]any{
+				"name": "f", "arguments": "{}",
+			}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := []byte(`{"model":"mistral-large-4-0","messages":[{"role":"user","content":"17*23?"},` + tt.assistant + `]}`)
+			result := bodyToMap(t, ReasoningToReasoningContent(body))
+			messages := result["messages"].([]any)
+			assert.Equal(t, map[string]any{"role": "user", "content": "17*23?"}, messages[0])
+			assert.Equal(t, tt.want, messages[1])
+			assert.Equal(t, "mistral-large-4-0", result["model"])
+		})
+	}
+}
+
+// Mistral rejects an assistant message with no content, tool call or
+// reasoning; a turn whose thinking was redacted or empty is left out.
+func TestReasoningToReasoningContent_DropsEmptiedAssistantMessage(t *testing.T) {
+	for name, assistant := range map[string]string{
+		"redacted thinking": `{"role":"assistant","content":null,"thinking_blocks":[{"type":"redacted_thinking","data":"x"}]}`,
+		"empty thinking":    `{"role":"assistant","content":null,"thinking_blocks":[{"type":"thinking","thinking":"","signature":"s"}]}`,
+		"empty tool_calls":  `{"role":"assistant","content":null,"tool_calls":[ ],"thinking_blocks":[{"type":"redacted_thinking","data":"x"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"},` + assistant + `,{"role":"user","content":"again"}]}`)
+			assert.Equal(t, []any{
+				map[string]any{"role": "user", "content": "hi"},
+				map[string]any{"role": "user", "content": "again"},
+			}, bodyToMap(t, ReasoningToReasoningContent(body))["messages"])
+		})
+	}
+}
+
+// Only the changed message is written again: the others keep their bytes,
+// and a body that is not valid UTF-8 gets the move with its strings repaired.
+func TestReasoningToReasoningContent_RewritesOnlyChangedMessages(t *testing.T) {
+	user := `{ "role" : "user", "content" : "line 1\nline 2" }`
+	body := []byte(`{"model":"m","messages":[` + user + `,{"role":"assistant","content":"391","reasoning":"why"}]}`)
+	result := ReasoningToReasoningContent(body)
+	assert.Contains(t, string(result), user)
+	assert.Equal(t, map[string]any{"role": "assistant", "content": "391", "reasoning_content": "why"},
+		bodyToMap(t, result)["messages"].([]any)[1])
+
+	invalid := []byte("{\"model\":\"m\",\"seed\":9007199254740993,\"messages\":[{\"role\":\"user\",\"content\":\"\xff\"},{\"role\":\"assistant\",\"content\":\"391\",\"reasoning\":\"why\"}]}")
+	assert.Contains(t, string(ReasoningToReasoningContent(invalid)), `"reasoning_content":"why"`)
+	repaired := ReasoningToReasoningContent(invalid)
+	assert.True(t, utf8.Valid(repaired), "%q", repaired)
+	assert.NotContains(t, string(repaired), `"reasoning":`)
+	assert.Contains(t, string(repaired), `"seed":9007199254740993`)
+}
+
+func TestReasoningToReasoningContent_ReturnsOtherBodiesAsIs(t *testing.T) {
+	for name, body := range map[string]string{
+		"no reasoning fields":       `{"model":"m","messages":[{"role":"assistant","content":"391"}]}`,
+		"escaped text, no fields":   `{"model":"m","messages":[{"role":"assistant","content":"3\n91"}]}`,
+		"user message":              `{"model":"m","messages":[{"role":"user","content":"hi","reasoning":"not ours"}]}`,
+		"reasoning outside history": `{"model":"m","reasoning":{"effort":"low"},"messages":[{"role":"assistant","content":"391"}]}`,
+		"invalid JSON":              `{"messages":[{"role":"assistant","reasoning":`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, []byte(body), ReasoningToReasoningContent([]byte(body)))
 		})
 	}
 }

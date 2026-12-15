@@ -49,6 +49,33 @@ with the credential's API key as a Bearer token. See the
 [Azure WebSocket guide](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/websockets)
 and [router session limits](../advanced/responses.md#native-upstream-mode).
 
+## Mistral
+
+Use Mistral's OpenAI-compatible endpoint: it answers with a string `content` and the reasoning in
+`reasoning_content`, while the native `https://api.mistral.ai` endpoint sends a reasoning
+model's `content` as a list of parts.
+
+```yaml
+credentials:
+  - name: "mistral"
+    type: "openai"
+    api_key: "os.environ/MISTRAL_API_KEY"
+    base_url: "https://api.mistral.ai/openai"
+
+models:
+  - name: "mistral-large-4-0"
+    credential: "mistral"
+    passthrough_responses: false
+```
+
+Mistral rejects `thinking_blocks` and `reasoning` on an assistant message and takes earlier
+reasoning back only in `reasoning_content`. For a credential on this endpoint the router moves the
+reasoning of each assistant message there, so an Anthropic client such as Claude Code can replay
+its thinking on `/v1/messages`. The endpoint has no Responses API
+(`POST https://api.mistral.ai/openai/v1/responses` answers 404): set `passthrough_responses: false`
+for each Mistral model, since a `type: openai` credential forwards Responses requests natively by
+default, and leave `responses_only` off.
+
 ## Per-Model Configuration
 
 Use the `models` section to control per-model behavior:
@@ -60,30 +87,29 @@ models:
     tpm: 200000
 
   - model: "gpt-5.3-codex"
-    passthrough_responses: true   # forward Responses API requests natively (auto-detected for codex models)
+    passthrough_responses: true   # forward Responses API requests natively
 
   - model: "gpt-4o"
-    passthrough_responses: false  # force Chat Completions conversion even if model name contains "codex"
+    passthrough_responses: false  # convert Responses API requests to Chat Completions
 ```
 
 ### `passthrough_responses`
 
 Controls whether Responses API (`/v1/responses`) requests for this model are forwarded natively to the provider's `/v1/responses` endpoint instead of being converted to Chat Completions format.
 
-| Value   | Behavior                                                                 |
-| ------- | ------------------------------------------------------------------------ |
-| `true`  | Always forward as native Responses API (no Chat Completions conversion)  |
-| `false` | Always convert to Chat Completions (even if model name contains "codex") |
-| omitted | Auto-detect: `true` if model name contains `codex`, `false` otherwise    |
-
-This is useful when deploying non-codex models that natively support `/v1/responses`, or to force conversion for codex-named models behind a Chat Completions-only endpoint.
+| Value   | Behavior                                                                            |
+| ------- | ----------------------------------------------------------------------------------- |
+| `true`  | Forward to the provider's native Responses API                                      |
+| `false` | Use the router's conversion path                                                    |
+| omitted | `true` for `openai`, `vllm`, `proxy` and `air` credentials, `false` for other types |
 
 ## Responses API
 
-Requests to `/v1/responses` are automatically detected and handled:
-
-- **Standard models** (gpt-4o, gpt-4o-mini, o1, o3, etc.): converted to Chat Completions format internally, response converted back. Works with Azure OpenAI and all other OpenAI-compatible backends.
-- **Codex / passthrough models**: forwarded natively to the provider's `/v1/responses` endpoint without conversion.
+For OpenAI-compatible credentials, the router uses the selected credential's default unless the model sets
+`passthrough_responses` explicitly. For example, `gpt-4o-mini` on an `openai` credential uses native
+`/v1/responses` by default. If that model is served by a Chat Completions-only backend, set
+`passthrough_responses: false` for that deployment to convert the request to Chat Completions
+and return the answer in Responses format.
 
 See [Responses API documentation](../advanced/responses.md) for full details.
 

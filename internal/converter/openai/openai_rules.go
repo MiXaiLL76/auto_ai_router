@@ -866,19 +866,215 @@ func StripStreamOptions(body []byte) []byte {
 // these here, since AIR's provider Type field only records the wire
 // protocol, not who actually operates the endpoint.
 func IsOpenRouterHost(baseURL string) bool {
+	host, _, ok := parseBaseURL(baseURL)
+	return ok && (host == "openrouter.ai" || strings.HasSuffix(host, ".openrouter.ai"))
+}
+
+// IsMistralOpenAIEndpoint reports whether baseURL points at Mistral's
+// OpenAI-compatible endpoint, https://api.mistral.ai/openai, with or without
+// /v1. It validates the assistant messages of the history strictly (see
+// ReasoningToReasoningContent). Mistral's native endpoint, without /openai,
+// speaks its own format and is not matched.
+func IsMistralOpenAIEndpoint(baseURL string) bool {
+	host, path, ok := parseBaseURL(baseURL)
+	path = strings.TrimSuffix(path, "/")
+	return ok && host == "api.mistral.ai" && (path == "/openai" || path == "/openai/v1")
+}
+
+// parseBaseURL returns the lowercased host and the path of a credential's
+// base_url; one written without a scheme is read as https.
+func parseBaseURL(baseURL string) (host, path string, ok bool) {
 	trimmed := strings.TrimSpace(baseURL)
 	if trimmed == "" {
-		return false
+		return "", "", false
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil || u.Hostname() == "" {
 		u, err = url.Parse("https://" + trimmed)
 		if err != nil {
+			return "", "", false
+		}
+	}
+	return strings.TrimSuffix(strings.ToLower(u.Hostname()), "."), u.Path, true
+}
+
+// ReasoningToReasoningContent moves the reasoning of every assistant message
+// into reasoning_content and drops thinking_blocks and reasoning. Mistral
+// rejects both fields on a message ("Extra inputs are not permitted"; for
+// reasoning: "use reasoning_content"), yet the Messages conversion puts an
+// Anthropic client's earlier thinking into thinking_blocks. Mistral asks for
+// that reasoning to be replayed, not dropped, and its OpenAI-compatible
+// endpoint reads it from reasoning_content. A message that already has
+// reasoning_content keeps it. A message left with no content, tool call,
+// refusal or reasoning (its thinking was redacted or empty) is dropped:
+// Mistral rejects such an assistant message. Other fields and messages are left as they are.
+//
+// The body is scanned, not decoded, as in NormalizeDeveloperRole: only a
+// message that names one of the two fields (or has an escape that could spell
+// it) is decoded, and only a changed message is re-encoded.
+func ReasoningToReasoningContent(body []byte) []byte {
+	if !mayCarryReasoningFields(body) {
+		return body
+	}
+	obj, ok := jsonscan.ParseObject(body)
+	if !ok {
+		return body
+	}
+	messages, ok := jsonscan.ScanArray(obj.Fields["messages"])
+	if !ok {
+		return body // absent or not an array
+	}
+	changed := false
+	kept := messages[:0]
+	for _, raw := range messages {
+		if len(raw) == 0 || raw[0] != '{' || !mayCarryReasoningFields(raw) {
+			kept = append(kept, raw)
+			continue
+		}
+		var message map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &message); err != nil {
+			return body
+		}
+		if !moveReasoningToReasoningContent(message) {
+			kept = append(kept, raw)
+			continue
+		}
+		changed = true
+		if isEmptyAssistantMessage(message) {
+			continue
+		}
+		encoded, err := json.Marshal(message)
+		if err != nil {
+			return body
+		}
+		kept = append(kept, encoded)
+	}
+	if !changed {
+		return body
+	}
+	if !utf8.Valid(body) {
+		return reasoningToReasoningContentDecode(body) // see updateJSONFieldDecode
+	}
+	obj.Fields["messages"] = jsonscan.JoinArray(kept)
+	return obj.Encode()
+}
+
+var (
+	thinkingBlocksKey = []byte(`"thinking_blocks"`)
+	reasoningKey      = []byte(`"reasoning"`)
+)
+
+func mayCarryReasoningFields(data []byte) bool {
+	return bytes.Contains(data, thinkingBlocksKey) || bytes.Contains(data, reasoningKey) || jsonscan.HasEscapedASCII(data)
+}
+
+// reasoningToReasoningContentDecode applies the same move to body decoded
+// and encoded again, which replaces invalid UTF-8 in every string; numbers
+// keep their literals, as in StripServerToolCalls.
+func reasoningToReasoningContentDecode(body []byte) []byte {
+	var data any
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	if err := decoder.Decode(&data); err != nil {
+		return body
+	}
+	repaired, err := json.Marshal(data)
+	if err != nil {
+		return body
+	}
+	return ReasoningToReasoningContent(repaired)
+}
+
+// moveReasoningToReasoningContent applies the move to one message and reports
+// whether it changed it: an assistant message with thinking_blocks or
+// reasoning.
+func moveReasoningToReasoningContent(message map[string]json.RawMessage) bool {
+	var role string
+	_ = json.Unmarshal(message["role"], &role)
+	_, hasBlocks := message["thinking_blocks"]
+	_, hasReasoning := message["reasoning"]
+	if role != "assistant" || !hasBlocks && !hasReasoning {
+		return false
+	}
+	var current string
+	_ = json.Unmarshal(message["reasoning_content"], &current)
+	if current == "" {
+		if text := thinkingBlocksText(message["thinking_blocks"]); text != "" {
+			current = text
+		} else {
+			_ = json.Unmarshal(message["reasoning"], &current)
+		}
+		if current != "" {
+			message["reasoning_content"], _ = json.Marshal(current)
+		}
+	}
+	delete(message, "thinking_blocks")
+	delete(message, "reasoning")
+	return true
+}
+
+// thinkingBlocksText joins the text of a thinking_blocks field with a blank
+// line, as the Responses conversion joins separate reasoning items: the
+// thinking of an Anthropic entry and the summary of a responses_reasoning
+// entry (the Responses conversion's own). A redacted_thinking entry and an
+// encrypted reasoning carry no text, and an entry of another shape is skipped.
+func thinkingBlocksText(raw json.RawMessage) string {
+	var entries []json.RawMessage
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return ""
+	}
+	var texts []string
+	for _, entry := range entries {
+		var block struct {
+			Type     string `json:"type"`
+			Thinking string `json:"thinking"`
+			Summary  []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"summary"`
+		}
+		if json.Unmarshal(entry, &block) != nil {
+			continue
+		}
+		switch block.Type {
+		case "thinking":
+			if block.Thinking != "" {
+				texts = append(texts, block.Thinking)
+			}
+		case "responses_reasoning":
+			for _, part := range block.Summary {
+				if part.Type == "summary_text" && part.Text != "" {
+					texts = append(texts, part.Text)
+				}
+			}
+		}
+	}
+	return strings.Join(texts, "\n\n")
+}
+
+// isEmptyAssistantMessage reports whether message has no content, tool call,
+// refusal or reasoning left.
+func isEmptyAssistantMessage(message map[string]json.RawMessage) bool {
+	for _, field := range []string{"content", "tool_calls", "function_call", "refusal", "reasoning_content"} {
+		var value any
+		if json.Unmarshal(message[field], &value) != nil {
+			continue // absent
+		}
+		switch v := value.(type) {
+		case nil:
+		case string:
+			if v != "" {
+				return false
+			}
+		case []any:
+			if len(v) > 0 {
+				return false
+			}
+		default:
 			return false
 		}
 	}
-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	return host == "openrouter.ai" || strings.HasSuffix(host, ".openrouter.ai")
+	return true
 }
 
 // StripOpenRouterOnlyFields removes the `plugins` and `provider` fields from
