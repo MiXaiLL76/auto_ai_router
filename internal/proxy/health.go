@@ -383,10 +383,18 @@ func (p *Proxy) addModelHealthStats(
 	// Falls back to the owning credential's static priority: field when nothing has been
 	// learned yet (see LearnedModelPriorityForCredential — a learned 0 is authoritative
 	// and does not fall through). Keeps the dashboard's Priority in sync with the number
-	// the balancer actually routes on.
+	// the balancer actually routes on. The same resolution order as
+	// balancer.primaryPriority: learned proxy tier -> configured per-model override ->
+	// credential priority. The override is ignored for proxy/AIR credentials (learned
+	// tiers win) and for fallback credentials (pinned last), mirroring
+	// balancer.configuredModelPriority.
 	priority := credPriority
 	if hasLearnedPriority {
 		priority = modelPriority
+	} else if credFound && !isProxyLike && !cred.IsFallback {
+		if configured, ok := p.modelManager.GetConfiguredModelPriorityForCredential(modelID, credentialName); ok {
+			priority = configured
+		}
 	}
 	ms := stats[modelKey]
 	scopes, deniedScopes := expression.LegacyProjection()

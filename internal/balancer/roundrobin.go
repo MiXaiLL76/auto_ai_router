@@ -30,6 +30,12 @@ type ModelChecker interface {
 	// when nothing has been learned. A learned 0 (upstream's best group) is authoritative
 	// and must not fall through to the credential's static priority: field.
 	LearnedModelPriorityForCredential(modelID, credentialName string) (int, bool)
+	// GetConfiguredModelPriorityForCredential returns the static per-(model, credential)
+	// priority override from config.yaml (models[].priority) or the catalog's air_priority,
+	// plus a flag that is false when the model entry does not set one. Unlike the learned
+	// value above this is a local knob; it applies to non-proxy credentials only and is
+	// ignored for is_fallback credentials.
+	GetConfiguredModelPriorityForCredential(modelID, credentialName string) (int, bool)
 	// GetModelPriorityTiersForCredential returns the learned per-priority-tier breakdown
 	// for a proxy/AIR credential serving modelID (sorted ascending by priority), or nil
 	// when the credential is a single implicit tier. Design B (review_158 item 3): a
@@ -807,7 +813,7 @@ func (r *RoundRobin) NextRetryForModelExcludingScoped(modelID string, current *c
 	// No same-type-only step for an unprioritized current credential: nextPriorityRetry
 	// already is "every credential with an explicit priority tier, lowest tier first, any
 	// type, falling through to the unprioritized tail if none qualify" — passing 0 (which
-	// is exactly current.EffectivePriority() whenever current itself has none) covers the
+	// is exactly the resolved tier whenever current itself has none) covers the
 	// unprioritized case through the very same cascade used below for prioritized ones,
 	// instead of a separate same-type-only search. Trying same-type first and only
 	// widening on a dead end was its own source of confusion — the cascade order stopped
@@ -818,10 +824,13 @@ func (r *RoundRobin) NextRetryForModelExcludingScoped(modelID string, current *c
 	// priority tier (hasTriedPriorityCredential), a later unprioritized node must not pick
 	// up some unrelated credential's priority tier that this chain never cascaded through —
 	// narrow to the unprioritized pool instead of reopening the full priority search.
-	if current.EffectivePriority() <= 0 && r.hasTriedPriorityCredential(attempted) {
+	// The tier is resolved through effectivePriority so a per-model override groups the
+	// retry cascade exactly as it groups the primary pool.
+	currentPriority := r.effectivePriority(current, modelID)
+	if currentPriority <= 0 && r.hasTriedPriorityCredential(modelID, attempted) {
 		return r.nextUnprioritizedRetry(modelID, exclude, visibility)
 	}
-	return r.nextPriorityRetry(modelID, current.EffectivePriority(), exclude, attempted, visibility)
+	return r.nextPriorityRetry(modelID, currentPriority, exclude, attempted, visibility)
 }
 
 func (r *RoundRobin) nextPriorityRetry(modelID string, minPriority int, exclude, attempted map[string]bool, visibility scope.Context) (*config.CredentialConfig, error) {
@@ -923,7 +932,7 @@ func (r *RoundRobin) splitPriorityRetryCandidatesLocked(modelID string, minPrior
 				continue
 			}
 		}
-		effPriority := cred.EffectivePriority()
+		effPriority := r.effectivePriority(cred, modelID)
 		if effPriority <= 0 {
 			unprioritizedCandidates = append(unprioritizedCandidates, candidateEntry{absIdx: i, cred: cred})
 			continue
@@ -1077,7 +1086,7 @@ func (r *RoundRobin) credentialRateLimited(credentialName, modelID string) bool 
 // a different mechanism). Used by NextRetryForModelExcludingScoped to narrow a later
 // unprioritized node to the unprioritized pool instead of reopening the full priority
 // search and possibly landing on an unrelated tier this chain never cascaded through.
-func (r *RoundRobin) hasTriedPriorityCredential(attempted map[string]bool) bool {
+func (r *RoundRobin) hasTriedPriorityCredential(modelID string, attempted map[string]bool) bool {
 	if len(attempted) == 0 {
 		return false
 	}
@@ -1089,7 +1098,9 @@ func (r *RoundRobin) hasTriedPriorityCredential(attempted map[string]bool) bool 
 			continue
 		}
 		cred := r.getCredentialByName(name)
-		if cred != nil && cred.EffectivePriority() > 0 && !cred.IsFallback && !cred.IsProxyLike() {
+		// A per-model override can put an otherwise unprioritized credential into a real
+		// tier, so the resolved tier (not the credential's own field) decides here too.
+		if cred != nil && r.effectivePriority(cred, modelID) > 0 && !cred.IsFallback && !cred.IsProxyLike() {
 			return true
 		}
 	}

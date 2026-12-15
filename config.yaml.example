@@ -235,6 +235,9 @@ models:
     rpm: 100
     tpm: 50000
     weight: 200  # Optional: per-model weight override (falls back to credential weight, then 1)
+    # priority: 20  # Optional: per-model override of the credential's primary-selection tier
+                     # (0 is a real tier; unset inherits the credential's). Ignored for proxy/air
+                     # credentials (learned from /health) and for is_fallback credentials.
     # response_header_timeout: 2.5s  # Optional: per-model override of the credential's value.
                                      # Fractional durations/seconds are accepted (2.5s or 2.5).
                                      # -1s opts this model out; it must not exceed request_timeout.

@@ -17,22 +17,24 @@ import (
 
 // MockModelChecker implements ModelChecker interface for testing
 type MockModelChecker struct {
-	enabled            bool
-	credentialModels   map[string][]string       // credential -> models
-	modelToCredentials map[string][]string       // model -> credentials
-	modelWeights       map[string]map[string]int // model -> credential -> weight
-	modelPriorities    map[string]map[string]int // model -> credential -> priority
-	modelTiers         map[string]map[string][]httputil.ModelPriorityTier
+	enabled              bool
+	credentialModels     map[string][]string       // credential -> models
+	modelToCredentials   map[string][]string       // model -> credentials
+	modelWeights         map[string]map[string]int // model -> credential -> weight
+	modelPriorities      map[string]map[string]int // model -> credential -> learned priority
+	configuredPriorities map[string]map[string]int // model -> credential -> static override
+	modelTiers           map[string]map[string][]httputil.ModelPriorityTier
 }
 
 func NewMockModelChecker(enabled bool) *MockModelChecker {
 	return &MockModelChecker{
-		enabled:            enabled,
-		credentialModels:   make(map[string][]string),
-		modelToCredentials: make(map[string][]string),
-		modelWeights:       make(map[string]map[string]int),
-		modelPriorities:    make(map[string]map[string]int),
-		modelTiers:         make(map[string]map[string][]httputil.ModelPriorityTier),
+		enabled:              enabled,
+		credentialModels:     make(map[string][]string),
+		modelToCredentials:   make(map[string][]string),
+		modelWeights:         make(map[string]map[string]int),
+		modelPriorities:      make(map[string]map[string]int),
+		configuredPriorities: make(map[string]map[string]int),
+		modelTiers:           make(map[string]map[string][]httputil.ModelPriorityTier),
 	}
 }
 
@@ -84,6 +86,26 @@ func (m *MockModelChecker) SetModelPriority(modelID, credentialName string, prio
 		m.modelPriorities[modelID] = make(map[string]int)
 	}
 	m.modelPriorities[modelID][credentialName] = priority
+}
+
+// configuredPriorities: model -> credential -> static models[].priority override.
+func (m *MockModelChecker) GetConfiguredModelPriorityForCredential(modelID, credentialName string) (int, bool) {
+	if creds, ok := m.configuredPriorities[modelID]; ok {
+		if p, ok := creds[credentialName]; ok {
+			return p, true
+		}
+	}
+	return 0, false
+}
+
+func (m *MockModelChecker) SetConfiguredModelPriority(modelID, credentialName string, priority int) {
+	if m.configuredPriorities == nil {
+		m.configuredPriorities = make(map[string]map[string]int)
+	}
+	if m.configuredPriorities[modelID] == nil {
+		m.configuredPriorities[modelID] = make(map[string]int)
+	}
+	m.configuredPriorities[modelID][credentialName] = priority
 }
 
 func (m *MockModelChecker) GetModelPriorityTiersForCredential(modelID, credentialName string) []httputil.ModelPriorityTier {
@@ -2441,4 +2463,171 @@ func TestDefaultRetryAfterForModel_IgnoresExcludedAndOutOfScopeCredentials(t *te
 	remaining := bal.DefaultRetryAfterForModel("shared-model", exclude, scope.AdminContext())
 	assert.Equal(t, defaultRetryAfterFallback, remaining,
 		"once the only credentials are excluded or out of scope, must land on the hardcoded fallback, not a bogus rule from an ineligible credential")
+}
+
+// --- per-(model, credential) priority override (models[].priority) ---
+
+// TestNextForModel_ConfiguredModelPriority_MovesCredentialIntoLowerGroup verifies that a
+// model-level priority override moves a credential from its static group into a lower one
+// for that model only, and that the credential's other models keep the static grouping.
+func TestNextForModel_ConfiguredModelPriority_MovesCredentialIntoLowerGroup(t *testing.T) {
+	f2b := fail2ban.New(3, 0, []int{500})
+	rl := ratelimit.New()
+
+	credentials := []config.CredentialConfig{
+		{Name: "cheap", Type: config.ProviderTypeOpenAI, APIKey: "k1", BaseURL: "http://a.com", RPM: 100, Priority: 20},
+		{Name: "premium", Type: config.ProviderTypeOpenAI, APIKey: "k2", BaseURL: "http://b.com", RPM: 100, Priority: 50},
+	}
+	bal := New(credentials, f2b, rl)
+
+	mc := NewMockModelChecker(true)
+	mc.AddModel("cheap", "gpt-4o")
+	mc.AddModel("premium", "gpt-4o")
+	mc.AddModel("premium", "claude")
+	// On gpt-4o "premium" is overridden into group 20; on claude it stays in group 50.
+	mc.SetConfiguredModelPriority("gpt-4o", "premium", 20)
+	bal.SetModelChecker(mc)
+
+	// Only "premium" serves claude → static group 50 decides, override is model-scoped.
+	cred, err := bal.NextForModel("claude")
+	require.NoError(t, err)
+	assert.Equal(t, "premium", cred.Name)
+
+	seen := map[string]int{}
+	for range 10 {
+		cred, err := bal.NextForModel("gpt-4o")
+		require.NoError(t, err)
+		seen[cred.Name]++
+	}
+	assert.Equal(t, 5, seen["cheap"], "both credentials now share group 20 and split traffic by weight")
+	assert.Equal(t, 5, seen["premium"], "override moved premium into cheap's group")
+}
+
+// TestNextForModel_ConfiguredModelPriority_ExplicitZeroOverridesCredential verifies that a
+// stated 0 on the model is a real group, not "unset" — it beats the credential's priority.
+func TestNextForModel_ConfiguredModelPriority_ExplicitZeroOverridesCredential(t *testing.T) {
+	f2b := fail2ban.New(3, 0, []int{500})
+	rl := ratelimit.New()
+
+	credentials := []config.CredentialConfig{
+		{Name: "default-group", Type: config.ProviderTypeOpenAI, APIKey: "k1", BaseURL: "http://a.com", RPM: 100},
+		{Name: "priority-5", Type: config.ProviderTypeOpenAI, APIKey: "k2", BaseURL: "http://b.com", RPM: 100, Priority: 5},
+	}
+	bal := New(credentials, f2b, rl)
+
+	mc := NewMockModelChecker(true)
+	mc.AddModel("default-group", "gpt-4o")
+	mc.AddModel("priority-5", "gpt-4o")
+	mc.SetConfiguredModelPriority("gpt-4o", "priority-5", 0)
+	bal.SetModelChecker(mc)
+
+	seen := map[string]int{}
+	for range 6 {
+		cred, err := bal.NextForModel("gpt-4o")
+		require.NoError(t, err)
+		seen[cred.Name]++
+	}
+	assert.Equal(t, 3, seen["default-group"])
+	assert.Equal(t, 3, seen["priority-5"], "explicit priority: 0 is the default group, not 'inherit 5'")
+}
+
+// TestNextForModel_ConfiguredModelPriority_ProxyLearnedWins verifies that a proxy/AIR
+// credential's learned tier is authoritative: a configured model priority is ignored.
+func TestNextForModel_ConfiguredModelPriority_ProxyLearnedWins(t *testing.T) {
+	f2b := fail2ban.New(3, 0, []int{500})
+	rl := ratelimit.New()
+
+	credentials := []config.CredentialConfig{
+		{Name: "direct", Type: config.ProviderTypeOpenAI, APIKey: "k1", BaseURL: "http://a.com", RPM: 100, Priority: 30},
+		{Name: "proxy", Type: config.ProviderTypeProxy, APIKey: "k2", BaseURL: "http://b.com", RPM: 100, Priority: 40},
+	}
+	bal := New(credentials, f2b, rl)
+
+	mc := NewMockModelChecker(true)
+	mc.AddModel("direct", "gpt-4o")
+	mc.AddModel("proxy", "gpt-4o")
+	mc.SetConfiguredModelPriority("gpt-4o", "proxy", 10) // must be ignored
+	mc.SetModelPriority("gpt-4o", "proxy", 40)           // learned tier
+	bal.SetModelChecker(mc)
+
+	for range 5 {
+		cred, err := bal.NextForModel("gpt-4o")
+		require.NoError(t, err)
+		assert.Equal(t, "direct", cred.Name, "proxy override must not move it into group 10 ahead of tier 30")
+	}
+}
+
+// TestNextForModel_ConfiguredModelPriority_IgnoredForFallback verifies that a global model
+// entry never pulls a fallback credential out of the fallback group.
+func TestNextForModel_ConfiguredModelPriority_IgnoredForFallback(t *testing.T) {
+	f2b := fail2ban.New(3, 0, []int{500})
+	rl := ratelimit.New()
+
+	fallback := config.CredentialConfig{Name: "fb", Type: config.ProviderTypeOpenAI, APIKey: "k1", BaseURL: "http://a.com", RPM: 100, IsFallback: true}
+	fallback.Priority = config.FallbackPriorityGroup
+	credentials := []config.CredentialConfig{
+		{Name: "primary", Type: config.ProviderTypeOpenAI, APIKey: "k2", BaseURL: "http://b.com", RPM: 100, Priority: 50},
+		fallback,
+	}
+	bal := New(credentials, f2b, rl)
+
+	mc := NewMockModelChecker(true)
+	mc.AddModel("primary", "gpt-4o")
+	mc.AddModel("fb", "gpt-4o")
+	mc.SetConfiguredModelPriority("gpt-4o", "fb", 0)
+	bal.SetModelChecker(mc)
+
+	cred, err := bal.NextForModel("gpt-4o")
+	require.NoError(t, err)
+	assert.Equal(t, "primary", cred.Name, "fallback credential must stay out of the primary pool")
+}
+
+// TestNextRetry_ConfiguredModelPriority_GroupsCascade verifies the retry cascade resolves
+// tiers the same way the primary pool does: an override puts the next credential into the
+// overridden group, so the cascade visits it before a higher static group.
+func TestNextRetry_ConfiguredModelPriority_GroupsCascade(t *testing.T) {
+	f2b := fail2ban.New(3, 0, []int{500})
+	rl := ratelimit.New()
+
+	credentials := []config.CredentialConfig{
+		{Name: "start", Type: config.ProviderTypeOpenAI, APIKey: "k1", BaseURL: "http://a.com", RPM: 100, Priority: 20},
+		{Name: "moved", Type: config.ProviderTypeOpenAI, APIKey: "k2", BaseURL: "http://b.com", RPM: 100, Priority: 80},
+		{Name: "static-30", Type: config.ProviderTypeOpenAI, APIKey: "k3", BaseURL: "http://c.com", RPM: 100, Priority: 30},
+	}
+	bal := New(credentials, f2b, rl)
+
+	mc := NewMockModelChecker(true)
+	for _, name := range []string{"start", "moved", "static-30"} {
+		mc.AddModel(name, "gpt-4o")
+	}
+	mc.SetConfiguredModelPriority("gpt-4o", "moved", 25)
+	bal.SetModelChecker(mc)
+
+	current := &credentials[0]
+	exclude := map[string]bool{"start": true}
+	cred, err := bal.NextRetryForModelExcluding("gpt-4o", current, exclude, exclude)
+	require.NoError(t, err)
+	assert.Equal(t, "moved", cred.Name, "override puts 'moved' (tier 25) ahead of 'static-30' (tier 30)")
+}
+
+// TestIsTopPriorityForModel_ConfiguredModelPriority verifies the dashboard-facing
+// "is this the top group" predicate uses the model override too.
+func TestIsTopPriorityForModel_ConfiguredModelPriority(t *testing.T) {
+	f2b := fail2ban.New(3, 0, []int{500})
+	rl := ratelimit.New()
+
+	credentials := []config.CredentialConfig{
+		{Name: "a", Type: config.ProviderTypeOpenAI, APIKey: "k1", BaseURL: "http://a.com", RPM: 100, Priority: 10},
+		{Name: "b", Type: config.ProviderTypeOpenAI, APIKey: "k2", BaseURL: "http://b.com", RPM: 100, Priority: 50},
+	}
+	bal := New(credentials, f2b, rl)
+
+	mc := NewMockModelChecker(true)
+	mc.AddModel("a", "gpt-4o")
+	mc.AddModel("b", "gpt-4o")
+	mc.SetConfiguredModelPriority("gpt-4o", "b", 5)
+	bal.SetModelChecker(mc)
+
+	assert.False(t, bal.IsTopPriorityForModel("a", "gpt-4o", nil, scope.AdminContext()))
+	assert.True(t, bal.IsTopPriorityForModel("b", "gpt-4o", nil, scope.AdminContext()))
 }

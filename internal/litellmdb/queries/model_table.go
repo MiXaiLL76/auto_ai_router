@@ -141,7 +141,11 @@ type GenericLiteLLMParams struct {
 	// The catalog's route fields LiteLLM has no column for, carried in litellm_params beside the rest (a
 	// deployment's params ARE the route). `air_*`, as the credential's own additions are, so LiteLLM's UI shows
 	// them as foreign keys it does not edit. Pointers keep "absent" (inherit) distinct from a stated 0/false.
-	AirWeight      *int    `json:"air_weight,omitempty"`
+	AirWeight *int `json:"air_weight,omitempty"`
+	// AirPriority is the per-(model, credential) primary-selection priority group
+	// override, the catalog equivalent of config.yaml's models[].priority. Pointer: a
+	// stated 0 (the default group) must not read as "absent".
+	AirPriority    *int    `json:"air_priority,omitempty"`
 	AirServiceTier *string `json:"air_service_tier,omitempty"`
 	// Budgets: DurationField, not *string, so a row that holds the bare number of seconds (the contract's
 	// doc allows it) parses the same as the quoted string, and a shape that is neither one leaves the

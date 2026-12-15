@@ -145,6 +145,41 @@ For a `proxy`/`air` credential, the per-model priority learned from the upstream
 `priority` set here, so a proxy credential's tier reflects what the node it proxies to is
 actually configured with.
 
+### Per-model priority override
+
+`priority` can also be set on a model, exactly like `weight` can, to override the serving
+credential's tier for that one model:
+
+```yaml
+credentials:
+  - name: "premium"
+    priority: 50       # tier 50 everywhere else
+
+models:
+  - name: "gpt-4o"
+    credential: "premium"
+    priority: 20       # on gpt-4o only, "premium" joins tier 20
+```
+
+The override applies to both the initial selection and the retry cascade, so a retried
+request sees the same grouping a fresh one does. Resolution order for a
+(model, credential) pair is: learned proxy tier → `models[].priority` → the
+credential's `priority` → `0`.
+
+`0` is a real tier (the default group), so an unset field inherits the credential's
+priority while an explicit `priority: 0` moves the credential into the default group.
+
+The override is ignored where the credential's tier is not a local decision:
+
+- `proxy`/`air` credentials — the learned per-model tier from the upstream's `/health`
+  wins, because the upstream node is authoritative for what it serves (see above);
+- `is_fallback: true` credentials — they stay pinned to the last group; validation
+  rejects an explicit model entry pointing at a fallback credential, and a model entry
+  without a `credential` does not affect fallback credentials either.
+
+In the catalog (LiteLLM DB) the same knob is the deployment's `air_priority` field in
+`litellm_params`.
+
 When one upstream node serves the same model from several priority groups behind a single
 proxy credential, that credential **expands into one local candidate per tier**. Each tier
 becomes its own primary priority group (using the upstream's priority values), with the
