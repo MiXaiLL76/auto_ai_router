@@ -39,7 +39,7 @@ func flarePartMetadata(data []byte, header, filename string) (string, string) {
 
 	declared, _, err := mime.ParseMediaType(header)
 	if header != "" {
-		if err != nil || (declared != "application/octet-stream" && declared != "image/png" && declared != "image/jpeg") {
+		if err != nil || (declared != "application/octet-stream" && mimeTypeToExt(declared) == "") {
 			return header, filename
 		}
 		if declared == detected && filename != "" {
