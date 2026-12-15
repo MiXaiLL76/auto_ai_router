@@ -1240,11 +1240,18 @@ func TestReasoningToReasoningContent(t *testing.T) {
 			want:      map[string]any{"role": "assistant", "content": "", "refusal": "No."},
 		},
 		{
-			name:      "redacted thinking only is dropped",
+			name:      "tool calls keep the message",
 			assistant: `{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}],"thinking_blocks":[{"type":"redacted_thinking","data":"x"}]}`,
 			want: map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{map[string]any{
 				"id": "c1", "type": "function", "function": map[string]any{"name": "f", "arguments": "{}"},
 			}}},
+		},
+		{
+			name:      "legacy function call keeps the message",
+			assistant: `{"role":"assistant","content":null,"function_call":{"name":"f","arguments":"{}"},"thinking_blocks":[{"type":"redacted_thinking","data":"x"}]}`,
+			want: map[string]any{"role": "assistant", "content": nil, "function_call": map[string]any{
+				"name": "f", "arguments": "{}",
+			}},
 		},
 	}
 	for _, tt := range tests {

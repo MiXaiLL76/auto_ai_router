@@ -1055,7 +1055,7 @@ func thinkingBlocksText(raw json.RawMessage) string {
 // isEmptyAssistantMessage reports whether message has no content, tool call,
 // refusal or reasoning left.
 func isEmptyAssistantMessage(message map[string]json.RawMessage) bool {
-	for _, field := range []string{"content", "tool_calls", "refusal", "reasoning_content"} {
+	for _, field := range []string{"content", "tool_calls", "function_call", "refusal", "reasoning_content"} {
 		var value any
 		if json.Unmarshal(message[field], &value) != nil {
 			continue // absent
