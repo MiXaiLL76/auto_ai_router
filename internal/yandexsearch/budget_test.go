@@ -60,6 +60,22 @@ func TestBudgetLevelsForBuildsFullHierarchy(t *testing.T) {
 	// "user:" level is only added when TeamID == "" — here it's set, so a
 	// bare "user:" entity must NOT appear (matches budget_enforcement.go).
 	assert.NotContains(t, entities, "user:user1")
+
+	// unless the owner pays for the key (personal_organization_id), and never
+	// when its organization does
+	info.Payer = dbmodels.PayerOwner
+	assert.Contains(t, entitiesOf(budgetLevelsFor(info)), "user:user1")
+	info.Payer = dbmodels.PayerOrganization
+	info.TeamID = ""
+	assert.NotContains(t, entitiesOf(budgetLevelsFor(info)), "user:user1")
+}
+
+func entitiesOf(levels []budgetLevel) []string {
+	entities := make([]string, 0, len(levels))
+	for _, l := range levels {
+		entities = append(entities, l.entity)
+	}
+	return entities
 }
 
 func TestBudgetLevelsForPersonalKeyWithoutTeam(t *testing.T) {

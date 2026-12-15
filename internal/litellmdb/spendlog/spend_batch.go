@@ -15,6 +15,8 @@ import (
 type spendBatch struct {
 	tx    pgx.Tx
 	batch pgx.Batch
+	// checks[i] sees the command tag of statement i once it has run (execAndCheck).
+	checks map[int]func(pgconn.CommandTag)
 }
 
 // Exec queues the statement. Nothing has run yet, so the returned tag is empty and the statement's
@@ -24,16 +26,38 @@ func (b *spendBatch) Exec(_ context.Context, sql string, args ...any) (pgconn.Co
 	return pgconn.CommandTag{}, nil
 }
 
+// execAndCheck runs a statement and hands its command tag to check once it has
+// run: at once on a transaction, at flush in a spendBatch.
+func execAndCheck(ctx context.Context, exec spendUpdateExecer, check func(pgconn.CommandTag), sql string, args ...any) error {
+	if b, ok := exec.(*spendBatch); ok {
+		b.batch.Queue(sql, args...)
+		if b.checks == nil {
+			b.checks = make(map[int]func(pgconn.CommandTag))
+		}
+		b.checks[len(b.batch.QueuedQueries)-1] = check
+		return nil
+	}
+	tag, err := exec.Exec(ctx, sql, args...)
+	if err == nil {
+		check(tag)
+	}
+	return err
+}
+
 // flush runs the queued statements in their order and stops at the first error.
 func (b *spendBatch) flush(ctx context.Context) error {
-	statements := b.batch.QueuedQueries
+	statements, checks := b.batch.QueuedQueries, b.checks
 	if len(statements) == 0 {
 		return nil
 	}
-	b.batch = pgx.Batch{}
+	b.batch, b.checks = pgx.Batch{}, nil
 	results := b.tx.SendBatch(ctx, &pgx.Batch{QueuedQueries: statements})
 	for i, statement := range statements {
-		if _, err := results.Exec(); err != nil {
+		tag, err := results.Exec()
+		if err == nil && checks[i] != nil {
+			checks[i](tag)
+		}
+		if err != nil {
 			// A statement that fails to prepare fails the whole batch before any runs.
 			sql := statement.SQL
 			var prepare pgx.ErrPreprocessingBatch

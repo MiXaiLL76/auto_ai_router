@@ -43,7 +43,7 @@ func TestVideoPrincipalResolverUsesOrganizationPolicyPrice(t *testing.T) {
 	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{
 		"video-key": {
 			Token: "video-key-hash", UserID: "user-1", TeamID: "team-1",
-			DirectOrganizationID: "org-1", OrganizationID: "org-1",
+			DirectOrganizationID: "org-1", OrganizationID: "org-1", Payer: dbmodels.PayerOrganization,
 		},
 	}}
 	// Personal user limits do not apply to keys assigned to a team.
@@ -65,6 +65,7 @@ func TestVideoPrincipalResolverUsesOrganizationPolicyPrice(t *testing.T) {
 	require.Equal(t, "r8", principal.PriceProfileID)
 	require.Equal(t, "0.07", principal.RatePerSecond)
 	require.Equal(t, "USD", principal.Currency)
+	require.Equal(t, "organization", principal.Payer, "the payer is recorded at admission")
 
 	t.Run("team override sets the video rate", func(t *testing.T) {
 		originalRegistry := prx.priceRegistry
@@ -187,6 +188,7 @@ func TestVideoBillingUsesStableSpendIdentityAndOrganizationProfile(t *testing.T)
 			PriceProfileSHA256: "profile-sha",
 			RatePerSecond:      "0.07",
 			Currency:           "USD",
+			Payer:              "organization",
 		},
 	}
 
@@ -201,6 +203,7 @@ func TestVideoBillingUsesStableSpendIdentityAndOrganizationProfile(t *testing.T)
 		require.Equal(t, "org-1", entry.OrganizationID)
 		require.Equal(t, "key-hash", entry.APIKey)
 		require.Equal(t, "team-1", entry.BillingTeamID)
+		require.Equal(t, dbmodels.PayerOrganization, entry.Payer)
 		var metadata map[string]any
 		require.NoError(t, json.Unmarshal([]byte(entry.Metadata), &metadata))
 		require.Equal(t, float64(5), metadata["video_duration_seconds"])

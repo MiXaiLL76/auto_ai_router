@@ -135,6 +135,53 @@ func TestLogSpendToLiteLLMDB_NormalizesTokenUsageBeforePersisting(t *testing.T) 
 	assert.Equal(t, float64(2), ttlDetails["ephemeral_1h_input_tokens"])
 }
 
+func TestLogSpendToLiteLLMDB_CarriesThePayer(t *testing.T) {
+	for _, payer := range []dbmodels.Payer{"", dbmodels.PayerOwner, dbmodels.PayerOrganization} {
+		prx := NewTestProxyBuilder().Build()
+		dbStub := &stubLiteLLMManager{}
+		prx.LiteLLMDB = dbStub
+		setTestModelPrice(prx, "gpt-4o-mini", &routermodels.ModelPrice{
+			InputCostPerToken: 0.000001, OutputCostPerToken: 0.000002,
+		})
+
+		logCtx := testLogCtx(t)
+		logCtx.TokenInfo = &litellmdb.TokenInfo{UserID: "user-1", OrganizationID: "org-1", Payer: payer}
+
+		require.NoError(t, prx.logSpendToLiteLLMDB(logCtx))
+		require.Len(t, dbStub.loggedEntries, 1)
+		assert.Equal(t, payer, dbStub.loggedEntries[0].Payer)
+		assert.Equal(t, "user-1", dbStub.loggedEntries[0].UserID)
+	}
+}
+
+// The user an identity header names for an ownerless key is marked as such:
+// under a payer it is reported, never charged. A key's owner is never replaced.
+func TestLogSpendToLiteLLMDB_MarksAUserNamedByAHeader(t *testing.T) {
+	for _, owner := range []string{"", "user-1"} {
+		prx := NewTestProxyBuilder().Build()
+		dbStub := &stubLiteLLMManager{}
+		prx.LiteLLMDB = dbStub
+		setTestModelPrice(prx, "gpt-4o-mini", &routermodels.ModelPrice{
+			InputCostPerToken: 0.000001, OutputCostPerToken: 0.000002,
+		})
+
+		logCtx := testLogCtx(t)
+		logCtx.Request.Header.Set("X-AIR-User-Id", "named-user")
+		logCtx.TokenInfo = &litellmdb.TokenInfo{UserID: owner, TeamID: "team-1", Payer: dbmodels.PayerOwner}
+
+		require.NoError(t, prx.logSpendToLiteLLMDB(logCtx))
+		require.Len(t, dbStub.loggedEntries, 1)
+		entry := dbStub.loggedEntries[0]
+		if owner == "" {
+			assert.Equal(t, "named-user", entry.UserID)
+			assert.True(t, entry.UserIDFromHeader)
+		} else {
+			assert.Equal(t, owner, entry.UserID)
+			assert.False(t, entry.UserIDFromHeader)
+		}
+	}
+}
+
 // TestLogSpendToLiteLLMDB_PreservesTeamID also asserts BillingTeamID: it must
 // hold the token's real team only, never the credential-name substitution
 // used for log/DailyTeamSpend attribution — see BillingTeamID's doc comment

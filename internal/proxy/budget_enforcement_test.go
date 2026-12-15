@@ -116,6 +116,15 @@ func TestEnforceBudgetAndRateLimitsReservationRefusalNamesTheKeyLimit(t *testing
 			want: "Key 7d budget exceeded",
 		},
 		{
+			// A team key its owner pays for is reserved against the owner's budget.
+			name: "user budget of a team key its owner pays for",
+			info: &dbmodels.TokenInfo{
+				Token: "tok-owner-team", TeamID: "team-1", Payer: dbmodels.PayerOwner,
+				UserID: "user-3", UserMaxBudget: pointerTo(18.0), UserSpend: pointerTo(19.0),
+			},
+			want: "Budget exceeded",
+		},
+		{
 			// The key has room and is reserved first; the user level then refuses.
 			name: "user budget after the key is reserved",
 			info: &dbmodels.TokenInfo{
@@ -169,6 +178,51 @@ func TestBudgetLevelsUsePersonalUserLimitsWithoutTeam(t *testing.T) {
 	assert.Equal(t, "user:user-1", levels[1].entity)
 	assert.Equal(t, &rpm, levels[1].rpm)
 	assert.Equal(t, &tpm, levels[1].tpm)
+}
+
+// The user level, with the owner's budget, RPM and TPM, follows the payer: a
+// key its owner pays for has it, team or no team; with no payer
+// (personal_organization_id unset) only a key without a team, as LiteLLM; a key
+// its organization pays for never.
+func TestBudgetLevelsFollowThePayer(t *testing.T) {
+	rpm, tpm := int64(7), int64(800)
+	tests := []struct {
+		name   string
+		payer  dbmodels.Payer
+		teamID string
+		user   bool
+	}{
+		{"no payer, no team", "", "", true},
+		{"no payer, a team", "", "team-1", false},
+		{"owner, no team", dbmodels.PayerOwner, "", true},
+		{"owner, a team", dbmodels.PayerOwner, "team-1", true},
+		{"organization, no team", dbmodels.PayerOrganization, "", false},
+		{"organization, a team", dbmodels.PayerOrganization, "team-1", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			levels := budgetLevels(&dbmodels.TokenInfo{
+				Token: "token-hash", UserID: "user-1", TeamID: tt.teamID, Payer: tt.payer,
+				UserMaxBudget: pointerTo(18.0), UserSpend: pointerTo(19.0), UserRPMLimit: &rpm, UserTPMLimit: &tpm,
+			})
+			var user []budgetLevel
+			for _, level := range levels {
+				if level.level == dbmodels.BudgetLevelUser {
+					user = append(user, level)
+				}
+			}
+			if !tt.user {
+				assert.Empty(t, user)
+				return
+			}
+			require.Len(t, user, 1)
+			assert.Equal(t, "user:user-1", user[0].entity)
+			assert.Equal(t, 18.0, *user[0].maxBudget)
+			assert.Equal(t, 19.0, user[0].dbSpend)
+			assert.Equal(t, &rpm, user[0].rpm)
+			assert.Equal(t, &tpm, user[0].tpm)
+		})
+	}
 }
 
 func TestEstimateCompletionTokensUsesRequestLimitThenSafeDefault(t *testing.T) {

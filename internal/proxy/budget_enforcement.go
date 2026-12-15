@@ -67,7 +67,7 @@ func limitOrUnlimited(value *int64) int {
 	return int(*value)
 }
 
-// budgetLevels mirrors LiteLLM's independently enforced token, personal-user,
+// budgetLevels mirrors LiteLLM's independently enforced token, user (UserLimited),
 // team, organization, and membership hierarchy.
 func budgetLevels(info *dbmodels.TokenInfo) []budgetLevel {
 	if info == nil {
@@ -82,7 +82,7 @@ func budgetLevels(info *dbmodels.TokenInfo) []budgetLevel {
 		tpm:       info.TPMLimit,
 	}}
 	levels = append(levels, budgetWindowLevels(info)...)
-	if info.TeamID == "" && info.UserID != "" {
+	if info.UserLimited() && info.UserID != "" {
 		levels = append(levels, budgetLevel{
 			entity:    "user:" + info.UserID,
 			level:     dbmodels.BudgetLevelUser,

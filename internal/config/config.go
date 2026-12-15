@@ -1966,7 +1966,16 @@ type LiteLLMDBConfig struct {
 
 	// IncludeTeamSpendInUserSpend controls whether team-bound events update the
 	// user spend projections: cumulative LiteLLM_UserTable and LiteLLM_DailyUserSpend.
+	// LiteLLM_UserTable takes a key its owner pays for regardless (PersonalOrganizationID).
 	IncludeTeamSpendInUserSpend bool `yaml:"include_team_spend_in_user_spend"` // default: true
+
+	// PersonalOrganizationID names the organization whose keys their owner's own
+	// budget (LiteLLM_UserTable) pays for, team or no team, as for a key of no
+	// organization. A key of any other organization is paid for and limited by
+	// that organization alone: it neither adds to its owner's user spend nor is
+	// limited by it. It must name an existing organization, or the router does
+	// not start.
+	PersonalOrganizationID string `yaml:"personal_organization_id"` // default: "" (every key, as LiteLLM)
 
 	// EnforceBudgetReservation enables atomic Redis-backed budget pre-reservation
 	// (prevents the overspend race described in todo_auth_billing.md P1.4).
@@ -2345,6 +2354,7 @@ func (l *LiteLLMDBConfig) UnmarshalYAML(value *yaml.Node) error {
 		SpendUpdatesSingleRoundTrip string `yaml:"spend_updates_single_round_trip"`
 		DisableSpendLogsWrite       string `yaml:"disable_spend_logs_write"`
 		IncludeTeamSpendInUserSpend string `yaml:"include_team_spend_in_user_spend"`
+		PersonalOrganizationID      string `yaml:"personal_organization_id"`
 
 		EnforceBudgetReservation         string `yaml:"enforce_budget_reservation"`
 		BudgetReservationTTL             string `yaml:"budget_reservation_ttl"`
@@ -2365,6 +2375,11 @@ func (l *LiteLLMDBConfig) UnmarshalYAML(value *yaml.Node) error {
 	var err error
 
 	l.DatabaseURL = resolveEnvString(temp.DatabaseURL)
+	l.PersonalOrganizationID = strings.TrimSpace(resolveEnvString(temp.PersonalOrganizationID))
+	// An unset variable must not silently turn the setting off.
+	if strings.HasPrefix(temp.PersonalOrganizationID, "os.environ/") && l.PersonalOrganizationID == "" {
+		return fmt.Errorf("litellm_db.personal_organization_id: %s is unset or empty", temp.PersonalOrganizationID)
+	}
 
 	// Boolean fields
 	if l.Enabled, err = parseField(temp.Enabled, false, strconv.ParseBool, "litellm_db.enabled"); err != nil {

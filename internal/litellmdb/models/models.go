@@ -66,6 +66,32 @@ const (
 	BudgetLevelOrganizationMember BudgetLevel = "organization_member"
 )
 
+// Payer is who pays for and limits a key under Config.PersonalOrganizationID;
+// empty while that is unset, every key as LiteLLM.
+type Payer string
+
+const (
+	// PayerOwner: a key of the personal organization or of none, paid for and
+	// limited by its owner's LiteLLM_UserTable row, team or no team.
+	PayerOwner Payer = "owner"
+	// PayerOrganization: a key of any other organization, paid for and limited
+	// by that organization alone, never by its owner's user row.
+	PayerOrganization Payer = "organization"
+)
+
+// UserLimited reports whether the owner's user row limits the key (budget,
+// reservation, TPM and RPM): a key its owner pays for; while
+// PersonalOrganizationID is unset, as LiteLLM, a key without a team.
+func (t *TokenInfo) UserLimited() bool {
+	switch t.Payer {
+	case PayerOwner:
+		return true
+	case PayerOrganization:
+		return false
+	}
+	return t.TeamID == ""
+}
+
 // BudgetExceededError is ErrBudgetExceeded together with the level whose
 // budget refused, so a caller can tell the key's own limit from a limit of
 // the key's holder — LiteLLM likewise raises one BudgetExceededError with a
@@ -139,6 +165,10 @@ type Config struct {
 	// user spend projections: cumulative LiteLLM_UserTable and
 	// LiteLLM_DailyUserSpend. Nil defaults to true.
 	IncludeTeamSpendInUserSpend *bool
+
+	// PersonalOrganizationID is the organization whose keys their owner's own
+	// budget pays for. Set, every key has one payer (TokenInfo.Payer).
+	PersonalOrganizationID string
 
 	// DailySpendTimezone sets the calendar day the Daily* spend tables are
 	// grouped by. Nil means UTC. Stored timestamps are unaffected.
@@ -310,6 +340,9 @@ type TokenInfo struct {
 	UserSpend     *float64 // User's current spend
 	UserTPMLimit  *int64   // User's TPM limit
 	UserRPMLimit  *int64   // User's RPM limit
+	// Payer pays for and limits the key (Config.PersonalOrganizationID). For
+	// PayerOrganization the user fields above stay nil.
+	Payer Payer
 
 	// ==================== Team Level (embedded budget) ====================
 	TeamAlias     string   // Team alias (optional) - user-friendly name
@@ -755,10 +788,9 @@ func (t *TokenInfo) IsAnyModelAllowed(candidates []string) bool {
 	return false
 }
 
-// checkUserBudget checks user budget (personal key only - embedded, use >=)
+// checkUserBudget checks user budget (embedded, use >=)
 func (t *TokenInfo) checkUserBudget() bool {
-	// Only check user budget for personal keys (no team)
-	if t.TeamID != "" {
+	if !t.UserLimited() {
 		return false
 	}
 	if t.UserMaxBudget == nil || t.UserSpend == nil {
@@ -909,6 +941,13 @@ type SpendLogEntry struct {
 	// credential_name_as_team_id substitution in TeamID. Team and membership
 	// projections use this field so synthetic attribution cannot create a team.
 	BillingTeamID string
+
+	// Payer is TokenInfo.Payer: whether LiteLLM_UserTable is charged.
+	Payer Payer
+	// UserIDFromHeader: UserID is the person an identity header named for an
+	// ownerless key, not the key's owner. Under a Payer that user is reported,
+	// never charged.
+	UserIDFromHeader bool
 
 	// Status
 	Status string // "success" | "failure"

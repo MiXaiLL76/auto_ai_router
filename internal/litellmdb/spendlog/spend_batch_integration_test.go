@@ -1,8 +1,10 @@
 package spendlog
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"os"
 	"strings"
@@ -280,4 +282,101 @@ func TestSpendUpdatesSingleRoundTripFallsBackOnAnOlderSchemaInPostgres(t *testin
 		assert.False(t, schemaTeamMemberHasTotalSpend.Load(), name)
 	}
 	assert.Equal(t, dumpAccountingTables(t, oneByOne), dumpAccountingTables(t, batched))
+}
+
+// LiteLLM_UserTable follows the payer, here with team spend left out of user
+// spend: a key its organization pays for adds to the key, the organization and
+// the membership and leaves its owner's row as it was; a team key its owner pays
+// for adds to the owner's row all the same; a user an identity header names for
+// an ownerless key is never charged under a payer, and is as before with no
+// payer (the setting unset), as is a team key. LiteLLM_DailyUserSpend is usage
+// and follows the flag alone.
+func TestUserSpendFollowsThePayerInPostgres(t *testing.T) {
+	restoreSchemaFlags(t)
+	pool := accountingTestPool(t, false)
+	_, err := pool.Exec(t.Context(), `INSERT INTO "LiteLLM_UserTable" (user_id) VALUES ('user-3'), ('user-4')`)
+	require.NoError(t, err)
+	at := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	entry := func(id, key, user, team, org string, payer models.Payer, spend float64) *models.SpendLogEntry {
+		return &models.SpendLogEntry{
+			RequestID: id, AirEventID: id, StartTime: at, EndTime: at.Add(time.Second), CallType: "acompletion",
+			APIKey: key, UserID: user, TeamID: team, BillingTeamID: team, OrganizationID: org, Payer: payer,
+			Model: "gpt-5", Spend: spend, CustomLLMProvider: "openai", Status: "success", Metadata: "{}",
+		}
+	}
+	header := func(entry *models.SpendLogEntry) *models.SpendLogEntry {
+		entry.UserIDFromHeader = true
+		return entry
+	}
+	logger := accountingTestLogger(false, false)
+	include := false
+	logger.config.IncludeTeamSpendInUserSpend = &include
+	writeBatches(t, pool, logger, [][]*models.SpendLogEntry{{
+		entry("req-org", "key-0", "user-0", "", "org-0", models.PayerOrganization, 2),
+		entry("req-owner", "key-1", "user-1", "team-1", "org-1", models.PayerOwner, 3),
+		header(entry("req-header", "key-2", "user-2", "team-2", "", models.PayerOwner, 5)),
+		header(entry("req-header-unset", "key-3", "user-3", "", "", "", 7)),
+		entry("req-unset", "key-3", "user-4", "team-0", "", "", 11),
+	}})
+
+	spend := func(sql string, args ...any) float64 {
+		var value float64
+		require.NoError(t, pool.QueryRow(t.Context(), sql, args...).Scan(&value))
+		return value
+	}
+	user := func(id string) float64 {
+		return spend(`SELECT spend FROM "LiteLLM_UserTable" WHERE user_id = $1`, id)
+	}
+	daily := func(id string) float64 {
+		return spend(`SELECT coalesce(sum(spend), 0) FROM "LiteLLM_DailyUserSpend" WHERE user_id = $1`, id)
+	}
+	assert.Zero(t, user("user-0"))
+	assert.Equal(t, 2.0, spend(`SELECT spend FROM "LiteLLM_VerificationToken" WHERE token = 'key-0'`))
+	assert.Equal(t, 2.0, spend(`SELECT spend FROM "LiteLLM_OrganizationTable" WHERE organization_id = 'org-0'`))
+	assert.Equal(t, 2.0, spend(`SELECT spend FROM "LiteLLM_OrganizationMembership" WHERE user_id = 'user-0' AND organization_id = 'org-0'`))
+	assert.Equal(t, 2.0, daily("user-0"))
+	assert.Equal(t, 3.0, user("user-1"))
+	assert.Zero(t, daily("user-1"), "the daily table is usage and follows the flag")
+	assert.Equal(t, 3.0, spend(`SELECT spend FROM "LiteLLM_TeamTable" WHERE team_id = 'team-1'`))
+	assert.Zero(t, user("user-2"), "a header names no payer")
+	assert.Equal(t, 5.0, spend(`SELECT spend FROM "LiteLLM_TeamTable" WHERE team_id = 'team-2'`))
+	assert.Equal(t, 7.0, user("user-3"), "unset: as before")
+	assert.Zero(t, user("user-4"))
+	assert.Equal(t, 11.0, spend(`SELECT spend FROM "LiteLLM_TeamTable" WHERE team_id = 'team-0'`))
+}
+
+// The spend of an organization that pays for its keys but has no row any more
+// (deleted while the spend was in flight) debits nobody and is logged, in both
+// write modes; nothing is logged for an organization that exists, or for one
+// whose keys it does not pay for.
+func TestSpendOfAGonePayingOrganizationIsLoggedInPostgres(t *testing.T) {
+	for _, singleRoundTrip := range []bool{false, true} {
+		t.Run(fmt.Sprintf("single_round_trip=%v", singleRoundTrip), func(t *testing.T) {
+			restoreSchemaFlags(t)
+			pool := accountingTestPool(t, false)
+			at := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+			entry := func(id, org string, payer models.Payer, spend float64) *models.SpendLogEntry {
+				return &models.SpendLogEntry{
+					RequestID: id, AirEventID: id, StartTime: at, EndTime: at.Add(time.Second), CallType: "acompletion",
+					APIKey: "key-0", UserID: "user-0", OrganizationID: org, Payer: payer,
+					Model: "gpt-5", Spend: spend, CustomLLMProvider: "openai", Status: "success", Metadata: "{}",
+				}
+			}
+			var logs bytes.Buffer
+			logger := accountingTestLogger(singleRoundTrip, false)
+			logger.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+			writeBatches(t, pool, logger, [][]*models.SpendLogEntry{{
+				entry("req-gone", "org-gone", models.PayerOrganization, 0.25),
+				entry("req-there", "org-0", models.PayerOrganization, 1),
+				entry("req-unset", "org-ghost", "", 2),
+			}})
+
+			assert.Equal(t, 1, strings.Count(logs.String(), "debited nobody"), logs.String())
+			assert.Contains(t, logs.String(), "organization_id=org-gone")
+			assert.Contains(t, logs.String(), "amount=0.25")
+			var spend float64
+			require.NoError(t, pool.QueryRow(t.Context(), `SELECT spend FROM "LiteLLM_OrganizationTable" WHERE organization_id = 'org-0'`).Scan(&spend))
+			assert.Equal(t, 1.0, spend)
+		})
+	}
 }

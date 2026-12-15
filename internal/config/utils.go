@@ -349,6 +349,7 @@ func PrintConfig(logger *slog.Logger, cfg *Config) {
 			"spend_updates_single_round_trip", cfg.LiteLLMDB.SpendUpdatesSingleRoundTrip,
 			"disable_spend_logs_write", cfg.LiteLLMDB.DisableSpendLogsWrite,
 			"include_team_spend_in_user_spend", cfg.LiteLLMDB.IncludeTeamSpendInUserSpend,
+			"personal_organization_id", cfg.LiteLLMDB.PersonalOrganizationID,
 			"enforce_budget_reservation", cfg.LiteLLMDB.EnforceBudgetReservation,
 			"budget_reservation_ttl", cfg.LiteLLMDB.BudgetReservationTTL.String(),
 			"enforce_key_rate_limits", cfg.LiteLLMDB.EnforceKeyRateLimits,

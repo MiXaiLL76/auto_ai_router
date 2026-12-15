@@ -343,6 +343,8 @@ type Principal struct {
 	MarginPercent     string `json:"margin_percent,omitempty"`
 	MarginFixedAmount string `json:"margin_fixed_amount,omitempty"`
 	Currency          string `json:"currency"`
+	// Payer is the key's dbmodels.TokenInfo.Payer when the job was admitted.
+	Payer string `json:"payer,omitempty"`
 }
 
 // Scope owns the principal's jobs and uploads: its organization, or its key

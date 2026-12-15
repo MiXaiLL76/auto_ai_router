@@ -50,7 +50,7 @@ func budgetLevelsFor(info *dbmodels.TokenInfo) []budgetLevel {
 			dbSpend:   window.Spend,
 		})
 	}
-	if info.TeamID == "" && info.UserID != "" {
+	if info.UserLimited() && info.UserID != "" {
 		levels = append(levels, budgetLevel{
 			entity:    "user:" + info.UserID,
 			level:     dbmodels.BudgetLevelUser,
