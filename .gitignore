@@ -48,3 +48,4 @@ mock-go
 router-api-pytest-*
 AGENTS.md
 /REVIEW_JSON.md
+.idea
