@@ -1,6 +1,10 @@
 package upstreamerror
 
-import "testing"
+import (
+	"strconv"
+	"strings"
+	"testing"
+)
 
 // A provider that refuses content may answer with any status -- Azure
 // answers content_filter with a 403 -- and that status is the same one it
@@ -210,5 +214,91 @@ func TestIsContentPolicyRefusalQuotedWordInNonJSONText(t *testing.T) {
 	body := []byte(`warning: "content_filter": request refused`)
 	if !IsContentPolicyRefusal(body) {
 		t.Error("a non-JSON text whose quoted word is not an object key is read as a value")
+	}
+}
+
+func TestIsContentPolicyRefusalTracksJSONContainers(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"truncated array value", `{"details":["neutral","azure_content_filter`, true},
+		{"truncated nested object key", `{"details":["neutral",{"azure_content_filter`, false},
+		{"object key after nested array", `{"details":[{"neutral":true}],"azure_content_filter`, false},
+		{"key contains spaces and escaped quotes", `{"provider\" content_filter":null}`, false},
+		{"marker in a value after a matching key", `{"content_filter":null,"details":"content_filter"}`, true},
+		{"scan ends before the key colon", `{"content_filter" `, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsContentPolicyRefusal([]byte(tc.body)); got != tc.want {
+				t.Errorf("IsContentPolicyRefusal(%q) = %v, want %v", tc.body, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsContentPolicyRefusalSSE(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"single event", "data: {\"content_filters\":null}\n\n", false},
+		{"multiple data lines", ": heartbeat\r\nevent: error\r\ndata: {\r\ndata: \"content_filters\":null}\r\n\r\n", false},
+		{"separate events", "data: {\"content_filters\":null}\n\ndata: {\"code\":\"content_filter\"}\n\n", true},
+		{"plain data", "event: error\ndata: rejected by the safety system\n\n", true},
+		{"truncated key", "data: {\"content_filter", false},
+		{"truncated array value", "data: [\"ok\",\"content_filter", true},
+		{"credential precedence across events", "data: {\"code\":\"content_filter\"}\n\ndata: session_blocked_by_cyber_policy\n\n", false},
+		{"credential precedence in one value", "data: {\"message\":\"content_filter: session_blocked_by_cyber_policy\"}\n\n", false},
+		{"plain text with event prefix", "event: rejected by the safety system", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsContentPolicyRefusal([]byte(tc.body)); got != tc.want {
+				t.Fatalf("IsContentPolicyRefusal(%q) = %v, want %v", tc.body, got, tc.want)
+			}
+		})
+	}
+}
+
+func BenchmarkIsContentPolicyRefusalLargeBody(b *testing.B) {
+	padding := strings.Repeat("x", 4<<20)
+	for _, tc := range []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"late_keys", `{"pad":"` + padding + `","content_filters":null,"safety_violation":null,"prompt_blocked":null,"data_inspection_failed":null}`, false},
+		{"early_value", `{"error":"content_filter ` + padding + `"}`, true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			body := []byte(tc.body)
+			b.SetBytes(int64(len(body)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if got := IsContentPolicyRefusal(body); got != tc.want {
+					b.Fatalf("IsContentPolicyRefusal = %v, want %v", got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkContainsMarkerAsValueRepeatedKey(b *testing.B) {
+	for _, count := range []int{64, 128, 256} {
+		b.Run(strconv.Itoa(count), func(b *testing.B) {
+			body := []byte(`{"` + strings.Repeat("content_filter_", count) + `":null}`)
+			marker := []byte("content_filter")
+			b.SetBytes(int64(len(body)))
+			b.ReportAllocs()
+
+			for b.Loop() {
+				if ContainsMarkerAsValue(body, marker) {
+					b.Fatal("matched a JSON key")
+				}
+			}
+		})
 	}
 }

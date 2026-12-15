@@ -140,6 +140,16 @@ func TestShouldRetryWithFallback_TruncatedKeyIsStillAKey(t *testing.T) {
 	assert.True(t, shouldRetry, "a key cut by the 8 KiB scan boundary is a key, so the rate limit is retryable")
 }
 
+func TestShouldRetryWithFallback_TruncatedArrayValueIsStillARefusal(t *testing.T) {
+	head := `{"pad":"`
+	tail := `","details":["neutral","azure_content_filter`
+	padLen := maxRetryBodyScan - len(head) - len(tail)
+	body := []byte(head + strings.Repeat("a", padLen) + tail + `_continued"]}`)
+
+	shouldRetry, _ := ShouldRetryWithFallback(http.StatusForbidden, body)
+	assert.False(t, shouldRetry, "a refusal in an array value must stop the cascade at the scan boundary")
+}
+
 // An operator's marker is matched case-insensitively against the lowercased body, as docs/advanced/retry.md says and
 // as mergeMarkers did before the built-in/operator split. The split reads the operator's list before WithDefaults, so
 // it has to lowercase it itself.

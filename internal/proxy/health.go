@@ -347,6 +347,10 @@ func (p *Proxy) addModelHealthStats(
 	modelWeight := 0
 	modelPriority := 0
 	hasLearnedPriority := false
+	// Set when the resolved tier is a per-model override that may legitimately be 0 (the
+	// default group). It tells a downstream reader that Priority is authoritative even at
+	// zero; without it EffectiveHealthPriority would read a 0 as "not published".
+	prioritySet := false
 	var priorityTiers []httputil.ModelPriorityTier
 	realCredential := ""
 	locallyBanned := p.balancer.IsBanned(credentialName, modelID)
@@ -383,10 +387,27 @@ func (p *Proxy) addModelHealthStats(
 	// Falls back to the owning credential's static priority: field when nothing has been
 	// learned yet (see LearnedModelPriorityForCredential — a learned 0 is authoritative
 	// and does not fall through). Keeps the dashboard's Priority in sync with the number
-	// the balancer actually routes on.
+	// the balancer actually routes on. The same resolution order as
+	// balancer.primaryPriority: learned proxy tier -> configured per-model override ->
+	// credential priority. The override is ignored for proxy/AIR credentials (learned
+	// tiers win) and for fallback credentials (pinned last), mirroring
+	// balancer.configuredModelPriority. Gated on a non-nil model manager as well: the same
+	// method lives inside the `p.modelManager != nil` block above, and /health is served
+	// even when no model manager is wired, reaching this branch for a visible direct,
+	// non-fallback credential with no learned priority.
 	priority := credPriority
 	if hasLearnedPriority {
 		priority = modelPriority
+		// A learned 0 is authoritative too (learnedProxyPriority returns it as ok=true and
+		// never falls through to the credential's static field). Without the marker a
+		// second hop would read the published 0 as "no model priority" and promote the
+		// entry back to this credential's positive static priority.
+		prioritySet = modelPriority >= 0
+	} else if p.modelManager != nil && credFound && !isProxyLike && !cred.IsFallback {
+		if configured, ok := p.modelManager.GetConfiguredModelPriorityForCredential(modelID, credentialName); ok {
+			priority = configured
+			prioritySet = true
+		}
 	}
 	ms := stats[modelKey]
 	scopes, deniedScopes := expression.LegacyProjection()
@@ -397,6 +418,7 @@ func (p *Proxy) addModelHealthStats(
 		IsBanned:        locallyBanned,
 		Weight:          balancer.EffectiveWeight(modelWeight, credWeight),
 		Priority:        priority,
+		PrioritySet:     prioritySet,
 		PriorityTiers:   priorityTiers,
 		CurrentRPM:      ms.RPM,
 		CurrentTPM:      ms.TPM,

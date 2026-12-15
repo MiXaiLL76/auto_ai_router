@@ -332,6 +332,7 @@ func (h *Handler) commitSpend(ctx context.Context, tokenInfo *dbmodels.TokenInfo
 		TeamID:            tokenInfo.TeamID,
 		BillingTeamID:     tokenInfo.TeamID,
 		OrganizationID:    tokenInfo.OrganizationID,
+		Payer:             tokenInfo.Payer,
 		Status:            status,
 	}
 	if _, err := h.spend.CommitSpend(ctx, entry); err != nil {
@@ -418,6 +419,7 @@ func (h *Handler) commitIndeterminateSpend(ctx context.Context, tokenInfo *dbmod
 		TeamID:            tokenInfo.TeamID,
 		BillingTeamID:     tokenInfo.TeamID,
 		OrganizationID:    tokenInfo.OrganizationID,
+		Payer:             tokenInfo.Payer,
 		Status:            "failure",
 	}
 	if _, err := h.spend.CommitSpend(ctx, entry); err != nil {

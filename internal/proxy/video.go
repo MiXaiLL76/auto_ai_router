@@ -73,6 +73,7 @@ func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *ht
 		TeamID:        tokenInfo.TeamID,
 		BillingTeamID: tokenInfo.TeamID,
 		Currency:      "USD",
+		Payer:         string(tokenInfo.Payer),
 	}
 	if policy != nil {
 		principal.OrganizationID = policy.OrganizationID
@@ -200,12 +201,16 @@ func NewVideoBilling(committer litellmdb.SpendCommitter, db VideoTxBeginner, tok
 }
 
 // videoHoldsQuery sums the amounts other jobs hold, per budget level of the
-// key. User-level holds include the user's team jobs, which only overcounts.
-// An empty user, team or organization is NULL, so it matches no other job.
+// key. User-level holds leave out the jobs an organization pays for, by the
+// payer recorded at admission; a job admitted before the payer was recorded
+// has none and is counted, an overcount. They include the user's team jobs,
+// which only overcounts while personal_organization_id is unset. An empty
+// user, team or organization is NULL, so it matches no other job.
 const videoHoldsQuery = `
 SELECT
   COALESCE(SUM(amount) FILTER (WHERE principal->>'api_key_hash' = $2), 0)::float8,
-  COALESCE(SUM(amount) FILTER (WHERE principal->>'user_id' = $3), 0)::float8,
+  COALESCE(SUM(amount) FILTER (WHERE principal->>'user_id' = $3
+    AND principal->>'payer' IS DISTINCT FROM 'organization'), 0)::float8,
   COALESCE(SUM(amount) FILTER (WHERE principal->>'team_id' = $4), 0)::float8,
   COALESCE(SUM(amount) FILTER (WHERE organization_id = $5), 0)::float8,
   COALESCE(SUM(amount) FILTER (WHERE principal->>'team_id' = $4 AND principal->>'user_id' = $3), 0)::float8,
@@ -270,14 +275,15 @@ func (b *VideoBilling) Reserve(ctx context.Context, job *video.Job, _ string) (v
 	if err != nil {
 		return video.Reservation{}, err
 	}
-	// Locks, holds and limits must name the job's team, user and organization.
-	// A key moved since the job was created is refused, not checked against
-	// another team's budget.
+	// Locks, holds and limits must name the job's team, user, organization and
+	// payer. A key moved since the job was created is refused, not checked
+	// against another team's budget, and so is one whose payer changed: Settle
+	// charges the payer recorded at admission.
 	org := info.DirectOrganizationID
 	if org == "" {
 		org = info.TeamOrganizationID
 	}
-	if info.TeamID != p.TeamID || info.UserID != p.UserID || org != p.OrganizationID {
+	if info.TeamID != p.TeamID || info.UserID != p.UserID || org != p.OrganizationID || string(info.Payer) != p.Payer {
 		return video.Reservation{}, video.ErrQuota
 	}
 	info.OrganizationID = p.OrganizationID
@@ -371,6 +377,9 @@ func (b *VideoBilling) Settle(ctx context.Context, job *video.Job, _ string) err
 		return err
 	}
 	end := time.Now().UTC()
+	// The payer is the one recorded at admission. A job admitted before it was
+	// recorded has none and settles once by the old rules, as with
+	// personal_organization_id unset.
 	_, err = b.committer.CommitSpend(ctx, &dbmodels.SpendLogEntry{
 		RequestID:         job.ID,
 		AirEventID:        job.ID,
@@ -390,6 +399,7 @@ func (b *VideoBilling) Settle(ctx context.Context, job *video.Job, _ string) err
 		TeamID:            job.Principal.TeamID,
 		BillingTeamID:     job.Principal.BillingTeamID,
 		OrganizationID:    job.Principal.OrganizationID,
+		Payer:             dbmodels.Payer(job.Principal.Payer),
 		Status:            "success",
 	})
 	return err

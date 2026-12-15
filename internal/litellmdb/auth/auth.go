@@ -34,6 +34,9 @@ type Authenticator struct {
 
 	// budgetCalendar is where the key budget windows start
 	budgetCalendar models.BudgetCalendar
+
+	// personalOrganizationID is litellm_db.personal_organization_id
+	personalOrganizationID string
 }
 
 // NewAuthenticator creates a new authenticator
@@ -63,6 +66,14 @@ func (a *Authenticator) WithBudgetCalendar(calendar models.BudgetCalendar) *Auth
 // WithBudgetWindows enables key budget_limits enforcement. Disabled by default.
 func (a *Authenticator) WithBudgetWindows(enabled bool) *Authenticator {
 	a.budgetWindowsEnabled = enabled
+	return a
+}
+
+// WithPersonalOrganization names the organization whose keys their owner's
+// own budget pays for; every other organization pays for its keys
+// (models.TokenInfo.Payer). Empty by default: every key as LiteLLM.
+func (a *Authenticator) WithPersonalOrganization(organizationID string) *Authenticator {
+	a.personalOrganizationID = organizationID
 	return a
 }
 
@@ -432,10 +443,17 @@ func (a *Authenticator) tokenFromRow(row pgx.Row, hashedToken string) (*models.T
 	if userEmail != nil {
 		info.UserEmail = *userEmail
 	}
-	info.UserMaxBudget = userMaxBudget
-	info.UserSpend = userSpend
-	info.UserTPMLimit = userTPMLimit
-	info.UserRPMLimit = userRPMLimit
+	// A key its organization pays for carries none of its owner's limits.
+	info.Payer = keyPayer(a.personalOrganizationID, orgIDCheck)
+	if info.Payer == models.PayerOrganization {
+		// The payer is charged even where it is only the team's and has no policy.
+		info.OrganizationID = *orgIDCheck
+	} else {
+		info.UserMaxBudget = userMaxBudget
+		info.UserSpend = userSpend
+		info.UserTPMLimit = userTPMLimit
+		info.UserRPMLimit = userRPMLimit
+	}
 	info.UserModels = userModels
 
 	// Set Team fields (if team exists)
@@ -484,6 +502,20 @@ func (a *Authenticator) tokenFromRow(row pgx.Row, hashedToken string) (*models.T
 	)
 
 	return &info, nil
+}
+
+// keyPayer decides who pays for a key from its organization (the joined row,
+// the key's own else its team's): with the setting unset, none (every key as
+// LiteLLM); a known organization other than the personal one pays for its
+// keys; anything else is the owner's.
+func keyPayer(personalOrganizationID string, organizationID *string) models.Payer {
+	switch {
+	case personalOrganizationID == "":
+		return ""
+	case organizationID != nil && *organizationID != "" && *organizationID != personalOrganizationID:
+		return models.PayerOrganization
+	}
+	return models.PayerOwner
 }
 
 // budgetWindows reads the key's budget_limits. A budget_limits AIR cannot

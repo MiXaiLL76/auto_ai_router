@@ -75,11 +75,18 @@ type ModelHealthStats struct {
 	// learned from that upstream's own /health response. Empty when Credential
 	// already is the real one (not a proxy/AIR relay) — display code should
 	// fall back to Credential in that case. Display-only, never used for routing.
-	RealCredential  string            `json:"real_credential,omitempty"`
-	Model           string            `json:"model"`
-	IsBanned        bool              `json:"is_banned"`
-	Weight          int               `json:"weight"`
-	Priority        int               `json:"priority,omitempty"`
+	RealCredential string `json:"real_credential,omitempty"`
+	Model          string `json:"model"`
+	IsBanned       bool   `json:"is_banned"`
+	Weight         int    `json:"weight"`
+	Priority       int    `json:"priority,omitempty"`
+	// PrioritySet marks Priority as authoritative. Priority has to keep its `omitempty`
+	// (older peers ignore field presence of a 0 group, and 0 is the default group), so a
+	// resolved tier of 0 would otherwise be indistinguishable from "not published":
+	// EffectiveHealthPriority would then fall back to the credential's own — possibly
+	// higher — tier. A router that resolved a per-model override to 0 sets this, and a
+	// downstream reader must prefer Priority regardless of its value.
+	PrioritySet     bool              `json:"priority_set,omitempty"`
 	CurrentRPM      int               `json:"current_rpm"`
 	CurrentTPM      int               `json:"current_tpm"`
 	LimitRPM        int               `json:"limit_rpm"`
@@ -111,7 +118,16 @@ func EffectiveHealthWeight(modelStats ModelHealthStats, credStats CredentialHeal
 // field is consulted — never fallback_priority — so a value learned here can safely drive
 // a downstream proxy credential's primary-pool grouping (see balancer.primaryPriority);
 // folding fallback_priority in would turn a retry-only knob into hard primary tiers.
+//
+// PrioritySet makes a published 0 authoritative: a router that resolved a per-model
+// override to the default group reports priority: 0, and without the flag this would read
+// as "no model priority" and silently promote the entry to the credential's own tier. It
+// only distinguishes zero from absent — a negative value stays unset here rather than
+// becoming the cheapest group on a downstream router.
 func EffectiveHealthPriority(modelStats ModelHealthStats, credStats CredentialHealthStats) int {
+	if modelStats.PrioritySet && modelStats.Priority >= 0 {
+		return modelStats.Priority
+	}
 	if modelStats.Priority > 0 {
 		return modelStats.Priority
 	}

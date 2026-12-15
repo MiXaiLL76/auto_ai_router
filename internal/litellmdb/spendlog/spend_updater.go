@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -41,6 +42,7 @@ type SpendUpdates struct {
 	TeamMembers         map[teamMemberKey]float64         // team/user -> amount
 	OrganizationMembers map[organizationMemberKey]float64 // organization/user -> amount
 	EndUsers            map[string]float64                // endUserID -> amount
+	PayingOrgs          map[string]bool                   // orgIDs that pay for their keys (models.PayerOrganization)
 }
 
 type entityModelKey struct {
@@ -99,6 +101,25 @@ func compareOrganizationMemberKey(left, right organizationMemberKey) int {
 	return strings.Compare(left.UserID, right.UserID)
 }
 
+// chargesUserRow reports whether an event's spend is added to its user's
+// LiteLLM_UserTable row. With no payer (personal_organization_id unset), as
+// LiteLLM: team-bound events only when configured. Under a payer only the key's
+// own owner is charged: always for a key its owner pays for, and for a key its
+// organization pays for only when no organization is named, rather than nobody.
+func chargesUserRow(entry *models.SpendLogEntry, includeTeamSpendInUserSpend bool) bool {
+	switch {
+	case entry.UserID == "":
+		return false
+	case entry.Payer == "":
+		return includeTeamSpendInUserSpend || entry.BillingTeamID == ""
+	case entry.UserIDFromHeader:
+		return false
+	case entry.Payer == models.PayerOwner:
+		return true
+	}
+	return entry.OrganizationID == ""
+}
+
 // aggregateSpendUpdates groups spend updates by entity.
 // Instead of N UPDATE queries for N SpendLogEntry, aggregates them into ~5-10 operations.
 //
@@ -124,6 +145,7 @@ func aggregateSpendUpdates(batch []*models.SpendLogEntry, includeTeamSpendInUser
 		TeamMembers:         make(map[teamMemberKey]float64),
 		OrganizationMembers: make(map[organizationMemberKey]float64),
 		EndUsers:            make(map[string]float64),
+		PayingOrgs:          make(map[string]bool),
 	}
 
 	for _, entry := range batch {
@@ -135,8 +157,7 @@ func aggregateSpendUpdates(batch []*models.SpendLogEntry, includeTeamSpendInUser
 			updates.Tokens[entityModelKey{EntityID: entry.APIKey, Model: entry.Model}] += entry.Spend
 		}
 
-		// User spend includes team-bound events when configured.
-		if entry.UserID != "" && (includeTeamSpendInUserSpend || entry.BillingTeamID == "") {
+		if chargesUserRow(entry, includeTeamSpendInUserSpend) {
 			updates.Users[entityModelKey{EntityID: entry.UserID, Model: entry.Model}] += entry.Spend
 		}
 
@@ -148,6 +169,9 @@ func aggregateSpendUpdates(batch []*models.SpendLogEntry, includeTeamSpendInUser
 		// Organization (if present)
 		if entry.OrganizationID != "" {
 			updates.Orgs[entityModelKey{EntityID: entry.OrganizationID, Model: entry.Model}] += entry.Spend
+			if entry.Payer == models.PayerOrganization {
+				updates.PayingOrgs[entry.OrganizationID] = true
+			}
 		}
 
 		// TeamMembership (if User + Team)
@@ -172,7 +196,7 @@ func aggregateSpendUpdates(batch []*models.SpendLogEntry, includeTeamSpendInUser
 
 // executeSpendUpdates executes all UPDATE operations within the given transaction.
 // If any operation fails, the entire transaction rolls back (atomicity).
-func executeSpendUpdates(ctx context.Context, tx spendUpdateExecer, updates *SpendUpdates) error {
+func executeSpendUpdates(ctx context.Context, tx spendUpdateExecer, updates *SpendUpdates, logger *slog.Logger) error {
 	if updates == nil {
 		return nil
 	}
@@ -199,7 +223,7 @@ func executeSpendUpdates(ctx context.Context, tx spendUpdateExecer, updates *Spe
 		}
 	}
 	if len(updates.Orgs) > 0 {
-		if err := updateOrgs(ctx, tx, updates.Orgs); err != nil {
+		if err := updateOrgs(ctx, tx, updates.Orgs, updates.PayingOrgs, logger); err != nil {
 			return fmt.Errorf("update orgs: %w", err)
 		}
 	}
@@ -285,14 +309,28 @@ func updateTeams(ctx context.Context, tx spendUpdateExecer, teams map[entityMode
 	return nil
 }
 
-// updateOrgs updates LiteLLM_OrganizationTable.spend and model_spend.
-func updateOrgs(ctx context.Context, tx spendUpdateExecer, orgs map[entityModelKey]float64) error {
+// updateOrgs updates LiteLLM_OrganizationTable.spend and model_spend. The
+// spend of an organization that pays for its keys (paying) and has no row any
+// more, deleted while the spend was in flight, debits nobody: it is logged.
+func updateOrgs(
+	ctx context.Context, tx spendUpdateExecer, orgs map[entityModelKey]float64, paying map[string]bool, logger *slog.Logger,
+) error {
 	for _, key := range sortedSpendKeys(orgs, compareEntityModelKey) {
 		amount := orgs[key]
 		query, args := modelSpendUpdate(
 			`"LiteLLM_OrganizationTable"`, "organization_id", key, amount,
 		)
-		_, err := tx.Exec(ctx, query, args...)
+		var err error
+		if paying[key.EntityID] {
+			err = execAndCheck(ctx, tx, func(tag pgconn.CommandTag) {
+				if tag.RowsAffected() == 0 {
+					logger.Warn("[DB] Spend of an organization that pays for its keys matched no organization: debited nobody",
+						"organization_id", key.EntityID, "model", key.Model, "amount", amount)
+				}
+			}, query, args...)
+		} else {
+			_, err = tx.Exec(ctx, query, args...)
+		}
 		if err != nil {
 			return err
 		}

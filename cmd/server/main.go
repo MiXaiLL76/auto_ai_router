@@ -1271,6 +1271,7 @@ func initializeLiteLLMDB(cfg *config.Config, log *slog.Logger) litellmdb.Manager
 		SpendUpdatesSingleRoundTrip: cfg.LiteLLMDB.SpendUpdatesSingleRoundTrip,
 		DisableSpendLogsWrite:       cfg.LiteLLMDB.DisableSpendLogsWrite,
 		IncludeTeamSpendInUserSpend: &cfg.LiteLLMDB.IncludeTeamSpendInUserSpend,
+		PersonalOrganizationID:      cfg.LiteLLMDB.PersonalOrganizationID,
 		DailySpendTimezone:          cfg.LiteLLMDB.DailySpendTimezone,
 		EnforceKeyBudgetWindows:     cfg.LiteLLMDB.EnforceKeyBudgetWindows,
 		BudgetTimezone:              cfg.LiteLLMDB.BudgetTimezone,
@@ -1281,6 +1282,15 @@ func initializeLiteLLMDB(cfg *config.Config, log *slog.Logger) litellmdb.Manager
 
 	manager, err := litellmdb.New(litellmCfg)
 	if err != nil {
+		// A personal organization that does not exist would leave every personal
+		// balance unchecked, so it stops the router even where the DB is optional.
+		if errors.Is(err, litellmdb.ErrUnknownPersonalOrganization) {
+			log.Error("CRITICAL: litellm_db.personal_organization_id names no organization",
+				"error", err,
+				"action", "Set it to an existing LiteLLM_OrganizationTable.organization_id, or unset it",
+			)
+			os.Exit(1)
+		}
 		if cfg.LiteLLMDB.IsRequired {
 			log.Error("CRITICAL: Failed to initialize required LiteLLM DB integration",
 				"error", err,

@@ -19,38 +19,74 @@ litellm_db:
 
 ## Parameters
 
-| Parameter                          | Type     | Default | Description                                                                                |
-| ---------------------------------- | -------- | ------- | ------------------------------------------------------------------------------------------ |
-| `enabled`                          | bool     | false   | Enable LiteLLM DB integration                                                              |
-| `is_required`                      | bool     | false   | Fail startup if DB connection fails                                                        |
-| `database_url`                     | string   | —       | PostgreSQL connection string (supports env variables)                                      |
-| `load_db_models`                   | bool     | false   | Serve deployments from `LiteLLM_ProxyModelTable`                                           |
-| `db_model_sync_interval`           | duration | 1m      | How often DB models are reloaded                                                           |
-| `max_conns`                        | int      | 25      | Maximum database connections                                                               |
-| `min_conns`                        | int      | 5       | Minimum database connections                                                               |
-| `health_check_interval`            | duration | 10s     | DB health check interval                                                                   |
-| `connect_timeout`                  | duration | 5s      | Connection timeout                                                                         |
-| `auth_cache_ttl`                   | duration | 5s      | Auth cache TTL                                                                             |
-| `auth_cache_size`                  | int      | 10000   | Auth cache size                                                                            |
-| `log_queue_size`                   | int      | 5000    | Spend log queue size                                                                       |
-| `log_batch_size`                   | int      | 100     | Spend log batch size                                                                       |
-| `log_flush_interval`               | duration | 5s      | Spend log flush interval                                                                   |
-| `log_queue_full_timeout`           | duration | 5s      | Wait for room in a full spend queue before the row is dropped (`0`: drop at once)          |
-| `log_workers`                      | int      | 4       | Parallel spend log writer workers                                                          |
-| `spend_updates_single_round_trip`  | bool     | false   | Send a batch's counter, budget window and daily updates in one round trip (a pgx batch)    |
-| `disable_spend_logs_write`         | bool     | false   | Skip spend writes to Postgres ([Kafka](kafka_spend_log.md) as the only sink)               |
-| `include_team_spend_in_user_spend` | bool     | true    | Include team-bound events in user spend (`LiteLLM_UserTable` and `LiteLLM_DailyUserSpend`) |
-| `daily_spend_timezone`             | string   | UTC     | Timezone the daily spend tables are grouped by                                             |
-| `enforce_key_budget_windows`       | bool     | false   | Enforce key `budget_limits` and write window spend rows                                    |
-| `budget_timezone`                  | string   | UTC     | Calendar of the key budget windows (`budget_limits`)                                       |
-| `budget_reset_time`                | string   | 00:00   | Time of day the day, week and month key budget windows reset at                            |
-| `enable_cost_margin`               | bool     | false   | Apply `metadata.cost_margin_config` markup ([pricing](pricing.md#cost-margin))             |
+| Parameter                          | Type     | Default | Description                                                                                                                                        |
+| ---------------------------------- | -------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`                          | bool     | false   | Enable LiteLLM DB integration                                                                                                                      |
+| `is_required`                      | bool     | false   | Fail startup if DB connection fails                                                                                                                |
+| `database_url`                     | string   | —       | PostgreSQL connection string (supports env variables)                                                                                              |
+| `load_db_models`                   | bool     | false   | Serve deployments from `LiteLLM_ProxyModelTable`                                                                                                   |
+| `db_model_sync_interval`           | duration | 1m      | How often DB models are reloaded                                                                                                                   |
+| `max_conns`                        | int      | 25      | Maximum database connections                                                                                                                       |
+| `min_conns`                        | int      | 5       | Minimum database connections                                                                                                                       |
+| `health_check_interval`            | duration | 10s     | DB health check interval                                                                                                                           |
+| `connect_timeout`                  | duration | 5s      | Connection timeout                                                                                                                                 |
+| `auth_cache_ttl`                   | duration | 5s      | Auth cache TTL                                                                                                                                     |
+| `auth_cache_size`                  | int      | 10000   | Auth cache size                                                                                                                                    |
+| `log_queue_size`                   | int      | 5000    | Spend log queue size                                                                                                                               |
+| `log_batch_size`                   | int      | 100     | Spend log batch size                                                                                                                               |
+| `log_flush_interval`               | duration | 5s      | Spend log flush interval                                                                                                                           |
+| `log_queue_full_timeout`           | duration | 5s      | Wait for room in a full spend queue before the row is dropped (`0`: drop at once)                                                                  |
+| `log_workers`                      | int      | 4       | Parallel spend log writer workers                                                                                                                  |
+| `spend_updates_single_round_trip`  | bool     | false   | Send a batch's counter, budget window and daily updates in one round trip (a pgx batch)                                                            |
+| `disable_spend_logs_write`         | bool     | false   | Skip spend writes to Postgres ([Kafka](kafka_spend_log.md) as the only sink)                                                                       |
+| `include_team_spend_in_user_spend` | bool     | true    | Include team-bound events in user spend (`LiteLLM_UserTable` and `LiteLLM_DailyUserSpend`); the user row takes a key its owner pays for regardless |
+| `personal_organization_id`         | string   | —       | The organization whose keys their owner's own budget pays for; any other organization pays for its keys ([below](#personal-organization))          |
+| `daily_spend_timezone`             | string   | UTC     | Timezone the daily spend tables are grouped by                                                                                                     |
+| `enforce_key_budget_windows`       | bool     | false   | Enforce key `budget_limits` and write window spend rows                                                                                            |
+| `budget_timezone`                  | string   | UTC     | Calendar of the key budget windows (`budget_limits`)                                                                                               |
+| `budget_reset_time`                | string   | 00:00   | Time of day the day, week and month key budget windows reset at                                                                                    |
+| `enable_cost_margin`               | bool     | false   | Apply `metadata.cost_margin_config` markup ([pricing](pricing.md#cost-margin))                                                                     |
 
 ### Budget window timezone
 
 These settings apply only when `enforce_key_budget_windows: true`; the window mechanism is disabled by default.
 
 `budget_timezone` sets where the key budget windows ([`budget_limits`](litellm_auth.md#1a-key-budget-windows-budget_limits)) start and end: with `Europe/Moscow`, a `1d` window runs from 00:00 Moscow time (21:00 UTC), a `7d` window from Monday 00:00 and a `1mo` window from the 1st of the month 00:00. `budget_reset_time` (`"HH:MM"` or `"HH:MM:SS"`) moves those day, week and month boundaries to another time of day; hour and minute windows and `24h`/`daily` keep theirs, as in LiteLLM. Around a daylight saving change a window stretches or shrinks with the clock, as the day does (23 or 25 hours); every instant still falls into exactly one window. They are LiteLLM's `litellm_settings.timezone` and `budget_reset_time` for these windows, independent of `daily_spend_timezone`. Stored timestamps stay UTC.
+
+### Personal organization
+
+LiteLLM adds the spend of every key to its owner's `LiteLLM_UserTable` row and checks a key without a team against that row's `max_budget`, whichever organization the key belongs to. Where the user row is a person's own prepaid balance, their usage in an organization would be charged twice. `personal_organization_id` gives every key one payer, decided by the key's organization (its own, else its team's):
+
+| The key's organization              | Paid for and limited by                                                                 |
+| ----------------------------------- | --------------------------------------------------------------------------------------- |
+| `personal_organization_id`, or none | its owner's user row, team or no team                                                   |
+| any other organization              | that organization alone, with its team's, its member's and the key's own limits as caps |
+
+```yaml
+litellm_db:
+  personal_organization_id: "os.environ/PERSONAL_ORGANIZATION_ID" # or the id itself; ${...} is not expanded
+```
+
+A key its owner pays for:
+
+- is checked, reserved and rate-limited at the `user` level (budget, TPM, RPM) also when it has a team;
+- adds its spend to its owner's `LiteLLM_UserTable` also when it has a team: `include_team_spend_in_user_spend` does not apply to it there.
+
+Only a key's own owner is charged as its payer. On a key without an owner, the user an identity header names (`X-AIR-User-Id` and the like) is reported in the spend log and the daily tables, and its `LiteLLM_UserTable` row is never charged.
+
+A key its organization pays for:
+
+- carries none of its owner's limits: no user check, and no `user` level in budget reservation, rate limits and video holds;
+- does not add its spend to its owner's `LiteLLM_UserTable.spend` and `model_spend`;
+- is charged to its organization also when the organization is only its team's and has no `organization_policies` entry (without the setting such a key charges no organization, as before).
+
+The key, its team, organization, team and organization memberships, `LiteLLM_SpendLogs`, the daily tables and Kafka are written as before. `LiteLLM_DailyUserSpend` is usage, who used what, not billing: it follows `include_team_spend_in_user_spend` alone, whoever pays. An organization id with no organization row counts as none: the owner pays. The payer is decided once, when the key is loaded, from the organization row the token query already joins: no extra query, and a change follows `auth_cache_ttl`. A video job keeps the payer it was admitted with, and its reservation is refused if the key's payer has changed since.
+
+Spend in flight when an organization is deleted is recorded in the spend log and on the key but debits nobody; the router logs a warning with the organization and the amount. LiteLLM's foreign key then leaves that organization's keys with no organization, so their owners pay from then on.
+
+At start the router checks that `personal_organization_id` names a row of `LiteLLM_OrganizationTable` and exits if it does not, also with `is_required: false`: an id that names no organization would make every organization, the personal one included, pay for its own keys, and no personal balance would be charged or checked. An `os.environ/` reference to an unset or empty variable is a configuration error. If the database cannot be reached at start, or the check itself fails, `is_required` decides as for any start failure: `true` exits; `false` leaves the no-op manager, which refuses every virtual key until a restart.
+
+Unset (the default), every key is charged and limited as by LiteLLM: a key with a team skips the user check, and `include_team_spend_in_user_spend` decides whether its spend reaches the user.
 
 ## Features
 

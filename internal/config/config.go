@@ -189,6 +189,17 @@ type ModelRPMConfig struct {
 	Weight     int    `yaml:"weight"`               // Weighted round-robin weight (0 = use credential default / 1)
 	Credential string `yaml:"credential,omitempty"` // If set, model is only available for this credential
 
+	// Priority overrides the serving credential's primary-selection priority
+	// group for this (model, credential) pair, the same way Weight overrides
+	// its weight: lower groups are selected first, so e.g. a credential in
+	// group 50 moves to group 20 for this model. 0 is a real group (the
+	// default group every credential without an explicit priority shares), so
+	// a pointer keeps "unset" (inherit the credential's own priority) distinct
+	// from an explicit 0. Ignored for proxy/AIR credentials, whose per-model
+	// tier is learned from the upstream's /health (Design B), and for
+	// is_fallback credentials, which are always tried last.
+	Priority *int `yaml:"priority,omitempty"`
+
 	// ServiceTier is a top-level service_tier sent to an OpenAI-compatible Chat
 	// Completions or Responses upstream for this model and credential only.
 	ServiceTier string `yaml:"service_tier,omitempty"`
@@ -359,6 +370,7 @@ func (m *ModelRPMConfig) UnmarshalYAML(value *yaml.Node) error {
 		RPM                   string              `yaml:"rpm"`
 		TPM                   string              `yaml:"tpm"`
 		Weight                string              `yaml:"weight"`
+		Priority              string              `yaml:"priority,omitempty"`
 		Credential            string              `yaml:"credential,omitempty"`
 		ServiceTier           string              `yaml:"service_tier,omitempty"`
 		ResponseHeaderTimeout string              `yaml:"response_header_timeout,omitempty"`
@@ -407,6 +419,17 @@ func (m *ModelRPMConfig) UnmarshalYAML(value *yaml.Node) error {
 	}
 	if m.Weight, err = parseField(temp.Weight, 0, strconv.Atoi, "weight for model '"+m.Name+"'"); err != nil {
 		return err
+	}
+	// Priority is optional and 0 is a real group, so presence has to survive parsing:
+	// parseField would turn an unset field into 0, which would silently make every
+	// model override its credential's tier to the default group.
+	m.Priority = nil
+	if rawPriority := resolveEnvString(temp.Priority); rawPriority != "" {
+		priority, err := strconv.Atoi(rawPriority)
+		if err != nil {
+			return fmt.Errorf("invalid priority for model '%s': %w", m.Name, err)
+		}
+		m.Priority = &priority
 	}
 	if m.ResponseHeaderTimeout, err = parseField(temp.ResponseHeaderTimeout, 0, parseDurationOrSeconds, "response_header_timeout for model '"+m.Name+"'"); err != nil {
 		return err
@@ -1976,7 +1999,16 @@ type LiteLLMDBConfig struct {
 
 	// IncludeTeamSpendInUserSpend controls whether team-bound events update the
 	// user spend projections: cumulative LiteLLM_UserTable and LiteLLM_DailyUserSpend.
+	// LiteLLM_UserTable takes a key its owner pays for regardless (PersonalOrganizationID).
 	IncludeTeamSpendInUserSpend bool `yaml:"include_team_spend_in_user_spend"` // default: true
+
+	// PersonalOrganizationID names the organization whose keys their owner's own
+	// budget (LiteLLM_UserTable) pays for, team or no team, as for a key of no
+	// organization. A key of any other organization is paid for and limited by
+	// that organization alone: it neither adds to its owner's user spend nor is
+	// limited by it. It must name an existing organization, or the router does
+	// not start.
+	PersonalOrganizationID string `yaml:"personal_organization_id"` // default: "" (every key, as LiteLLM)
 
 	// EnforceBudgetReservation enables atomic Redis-backed budget pre-reservation
 	// (prevents the overspend race described in todo_auth_billing.md P1.4).
@@ -2355,6 +2387,7 @@ func (l *LiteLLMDBConfig) UnmarshalYAML(value *yaml.Node) error {
 		SpendUpdatesSingleRoundTrip string `yaml:"spend_updates_single_round_trip"`
 		DisableSpendLogsWrite       string `yaml:"disable_spend_logs_write"`
 		IncludeTeamSpendInUserSpend string `yaml:"include_team_spend_in_user_spend"`
+		PersonalOrganizationID      string `yaml:"personal_organization_id"`
 
 		EnforceBudgetReservation         string `yaml:"enforce_budget_reservation"`
 		BudgetReservationTTL             string `yaml:"budget_reservation_ttl"`
@@ -2375,6 +2408,11 @@ func (l *LiteLLMDBConfig) UnmarshalYAML(value *yaml.Node) error {
 	var err error
 
 	l.DatabaseURL = resolveEnvString(temp.DatabaseURL)
+	l.PersonalOrganizationID = strings.TrimSpace(resolveEnvString(temp.PersonalOrganizationID))
+	// An unset variable must not silently turn the setting off.
+	if strings.HasPrefix(temp.PersonalOrganizationID, "os.environ/") && l.PersonalOrganizationID == "" {
+		return fmt.Errorf("litellm_db.personal_organization_id: %s is unset or empty", temp.PersonalOrganizationID)
+	}
 
 	// Boolean fields
 	if l.Enabled, err = parseField(temp.Enabled, false, strconv.ParseBool, "litellm_db.enabled"); err != nil {

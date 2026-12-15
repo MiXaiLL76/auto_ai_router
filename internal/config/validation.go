@@ -450,6 +450,18 @@ func (c *Config) validateModels() error {
 		if model.Weight < 0 {
 			return fmt.Errorf("model %s: invalid weight: %d (must be 0 for default or positive number)", model.Name, model.Weight)
 		}
+		if model.Priority != nil {
+			if *model.Priority < 0 {
+				return fmt.Errorf("model %s: invalid priority: %d (must be >= 0)", model.Name, *model.Priority)
+			}
+			if model.Credential != "" {
+				for _, cred := range c.Credentials {
+					if cred.Name == model.Credential && cred.IsFallback {
+						return fmt.Errorf("model %s: invalid priority: fallback credential %s is always tried last and cannot set a priority", model.Name, model.Credential)
+					}
+				}
+			}
+		}
 		label := "model " + model.Name
 		if model.Credential != "" {
 			label += " on credential " + model.Credential

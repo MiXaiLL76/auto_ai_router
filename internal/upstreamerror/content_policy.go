@@ -193,135 +193,196 @@ func IsContentPolicyRefusal(body []byte) bool {
 	if len(body) == 0 {
 		return false
 	}
-	bodyLower := strings.ToLower(string(body))
-	// The credential-scoped markers first: a provider's own code, which may
-	// sit beside the refusal in a field the signal reader does not descend
-	// into.
-	for _, marker := range CredentialScopedMarkers {
-		if containsAsValue(bodyLower, strings.ToLower(marker)) {
+	var refusal bool
+	for payload := range providerErrorPayloads(strings.ToLower(string(body))) {
+		switch matchValueMarkers(payload, ContentPolicyMarkers, CredentialScopedMarkers) {
+		case credentialMarker:
 			return false
+		case refusalMarker:
+			refusal = true
 		}
 	}
-	// The refusal markers, over the whole body, for the same reason -- but a
-	// marker that appears only as the NAME of a JSON field is not a refusal.
-	//
-	// Azure's Responses API answers a rate limit with HTTP 200 and then an
-	// error event inside it, and that error object always carries the field
-	// `content_filters`. Read as a plain substring, "content_filter" matched
-	// that field's name and the rate limit became a content-policy refusal:
-	// the retry cascade stopped (a different credential answers a rate limit
-	// fine) and the health worker was told the credential was alive. 16 000
-	// client errors on three models in one night, on a pool with healthy
-	// fallbacks.
-	//
-	// The same words in a VALUE are still a refusal, which is what Azure's
-	// 403 says ("content_filter" as the code, "ResponsibleAIPolicyViolation"
-	// as the reason). So the search skips a match that is a key: quoted, and
-	// followed by a colon.
-	for _, marker := range ContentPolicyMarkers {
-		if containsAsValue(bodyLower, strings.ToLower(marker)) {
+	return refusal
+}
+
+// ContainsMarkerAsValue reports whether marker occurs outside a JSON object key.
+// It searches lowercased plain text, JSON and SSE data payloads.
+func ContainsMarkerAsValue(bodyLower, marker []byte) bool {
+	for payload := range providerErrorPayloads(string(bodyLower)) {
+		if matchValueMarkers(payload, []string{string(marker)}, nil) != noMarker {
 			return true
 		}
 	}
 	return false
 }
 
-// ContainsMarkerAsValue reports whether marker appears in a body somewhere other than as a JSON field name: not as
-// `"marker":`. It is the retry policy's matcher (internal/proxy/retry.go), so one body reaches one verdict whether it
-// is judged here or there.
-//
-// The body is not always JSON -- a gateway's HTML page, a bare provider code -- so a marker in a body that does not
-// parse as JSON is still a match: there is no field to be a name of.
-func ContainsMarkerAsValue(bodyLower, marker []byte) bool {
-	return containsAsValue(string(bodyLower), string(marker))
+type markerKind uint8
+
+const (
+	noMarker markerKind = iota
+	refusalMarker
+	credentialMarker
+)
+
+type markerMatch struct {
+	marker string
+	kind   markerKind
+	offset int
+	ready  bool
 }
 
-// containsAsValue is ContainsMarkerAsValue over strings.
-func containsAsValue(bodyLower, marker string) bool {
-	for offset := 0; ; {
-		index := strings.Index(bodyLower[offset:], marker)
-		if index < 0 {
-			return false
+// find searches possible match starts through limit. A later search resumes
+// at the first start that this one did not cover.
+func (m *markerMatch) find(body string, limit int) {
+	if m.ready || m.offset > limit {
+		return
+	}
+	end := min(limit+len(m.marker), len(body))
+	if offset := strings.Index(body[m.offset:end], m.marker); offset >= 0 {
+		m.offset += offset
+		m.ready = true
+	} else {
+		m.offset = limit + 1
+	}
+}
+
+func matchValueMarkers(body string, refusal, credential []string) markerKind {
+	var initial [24]markerMatch
+	matches := initial[:0]
+	for _, marker := range credential {
+		matches = append(matches, markerMatch{marker: strings.ToLower(marker), kind: credentialMarker})
+	}
+	for _, marker := range refusal {
+		matches = append(matches, markerMatch{marker: strings.ToLower(marker), kind: refusalMarker})
+	}
+
+	var nesting [16]byte
+	scan := jsonMarkerScanner{body: body, containers: nesting[:0], offset: len(body)}
+	trimmed := strings.TrimLeft(body, " \t\r\n")
+	if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
+		scan.offset = len(body) - len(trimmed)
+	}
+
+	var found markerKind
+	for {
+		next := len(body) + 1
+		for i := range matches {
+			match := &matches[i]
+			if match.kind > found {
+				match.find(body, min(next, len(body)))
+				if match.ready {
+					next = min(next, match.offset)
+				}
+			}
 		}
-		index += offset
-		if !isJSONFieldName(bodyLower, index, len(marker)) {
-			return true
+
+		if next > len(body) {
+			return found
 		}
-		offset = index + len(marker)
+		keyEnd := scan.keyEndAt(next)
+		for i := range matches {
+			match := &matches[i]
+			if match.kind <= found || !match.ready || match.offset != next {
+				continue
+			}
+			if keyEnd < 0 || next+len(match.marker) > keyEnd {
+				found = match.kind
+			}
+		}
+		if found == credentialMarker || (found == refusalMarker && len(credential) == 0) {
+			return found
+		}
+		if keyEnd >= 0 {
+			for i := range matches {
+				match := &matches[i]
+				// A marker that extends beyond the key is still visible.
+				if end := keyEnd - len(match.marker) + 1; match.offset < end {
+					match.offset = end
+					match.ready = false
+				}
+			}
+		}
 	}
 }
 
-// isJSONFieldName reports whether the marker at [start, start+length) is part
-// of a quoted JSON key: the key may start before the marker and end after it,
-// and the key's closing quote is followed by only spaces and a colon.
-//
-// The marker may sit anywhere inside the key: `content_filter` is a prefix of
-// Azure's `content_filters`, and `azure_content_filter` or `provider_content_filters`
-// are keys a provider could name. The key's opening quote is found by walking
-// back over key characters, so a marker in the middle or at the end of a key
-// is recognized as part of that key too.
-func isJSONFieldName(body string, start, length int) bool {
-	// The key's opening quote: the marker is inside a quoted string when the
-	// characters before it, back to a quote, are all key runes. The quote must
-	// be an opening one (a key starts there), not the closing quote of a value.
-	quote := start
-	for quote > 0 && isKeyRune(body[quote-1]) {
-		quote--
-	}
-	if quote == 0 || body[quote-1] != '"' {
-		return false
-	}
-	if quote == start && body[start-1] != '"' {
-		return false
-	}
-	// If the scan back stopped on a quote that closes a VALUE, the marker is in
-	// a value, not a key: the value's opening quote is preceded by a colon.
-	// `startsAKey` checks that the quote opens a key (after a comma, an opening
-	// brace, or at the start of the body).
-	if !startsAKey(body, quote-1) {
-		return false
-	}
-	after := start + length
-	for after < len(body) && isKeyRune(body[after]) {
-		after++
-	}
-	// The scanned body may END inside the key: the retry policy cuts the body at maxRetryBodyScan, and a cut
-	// through `"content_filters":null` leaves `"content_filter` with no closing quote. It is a key when what
-	// precedes the opening quote says so - a colon, a comma or an opening brace, the places a key starts - and not
-	// when it follows the colon that introduces a value (`"code":"content_filter` cut mid-value).
-	if after == len(body) {
-		return true
-	}
-	if body[after] != '"' {
-		return false
-	}
-	after++
-	for after < len(body) && (body[after] == ' ' || body[after] == '\t' || body[after] == '\r' || body[after] == '\n') {
-		after++
-	}
-	return after < len(body) && body[after] == ':'
+type jsonMarkerScanner struct {
+	body       string
+	offset     int
+	containers []byte
+	previous   byte
+	inValue    bool
 }
 
-// startsAKey reports whether the opening quote at `quote` begins an object key: the previous non-space byte is a
-// comma (a following key) or an opening brace (the first key). A quote that follows a colon opens a VALUE, not a
-// key.
-func startsAKey(body string, quote int) bool {
-	for i := quote - 1; i >= 0; i-- {
-		switch body[i] {
+// keyEndAt advances to the next candidate. A value only needs to be scanned
+// as far as that candidate. A key needs its closing quote and colon checked.
+func (s *jsonMarkerScanner) keyEndAt(match int) int {
+	for s.offset < match {
+		if s.inValue {
+			s.offset = jsonClosingQuote(s.body[:match], s.offset)
+			if s.offset == match {
+				return -1
+			}
+			s.inValue = false
+			s.previous = '"'
+			s.offset++
+			continue
+		}
+
+		ch := s.body[s.offset]
+		s.offset++
+		switch ch {
+		case '{', '[':
+			s.containers = append(s.containers, ch)
+		case '}', ']':
+			if len(s.containers) == 0 {
+				s.offset = len(s.body)
+				return -1
+			}
+			s.containers = s.containers[:len(s.containers)-1]
+		case '"':
+			inObject := len(s.containers) > 0 && s.containers[len(s.containers)-1] == '{'
+			if !inObject || (s.previous != '{' && s.previous != ',') {
+				s.inValue = true
+				continue
+			}
+			quote := jsonClosingQuote(s.body, s.offset)
+			s.offset = min(quote+1, len(s.body))
+			if match < quote && isJSONKeyEnd(s.body, quote) {
+				s.previous = ch
+				return quote
+			}
 		case ' ', '\t', '\r', '\n':
 			continue
-		case ',', '{':
-			return true
-		default:
-			return false
 		}
+		s.previous = ch
 	}
-	return false
+	return -1
 }
 
-// isKeyRune reports whether c may continue a JSON object key, so a marker that
-// is a prefix of a longer key is recognized as part of that key.
-func isKeyRune(c byte) bool {
-	return c == '_' || c == '-' || c == '.' ||
-		(c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+// jsonClosingQuote skips escaped quotes and returns len(body) if the scan
+// ends inside the string. It can resume inside a value after a marker match.
+func jsonClosingQuote(body string, start int) int {
+	for {
+		offset := strings.IndexByte(body[start:], '"')
+		if offset < 0 {
+			return len(body)
+		}
+		quote := start + offset
+		before := quote
+		for before > 0 && body[before-1] == '\\' {
+			before--
+		}
+		if (quote-before)%2 == 0 {
+			return quote
+		}
+		start = quote + 1
+	}
+}
+
+func isJSONKeyEnd(body string, quote int) bool {
+	if quote == len(body) {
+		return true
+	}
+	rest := strings.TrimLeft(body[quote+1:], " \t\r\n")
+	return len(rest) == 0 || rest[0] == ':'
 }
