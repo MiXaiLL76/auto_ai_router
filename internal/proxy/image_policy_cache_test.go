@@ -18,7 +18,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/imagepolicycache"
+	"github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/mixaill76/auto_ai_router/internal/requestid"
+	"github.com/mixaill76/auto_ai_router/internal/upstreamerror"
 	"github.com/stretchr/testify/require"
 	"github.com/valkey-io/valkey-go"
 )
@@ -124,19 +126,25 @@ func TestProxyRequest_ImagePolicyCacheLookup(t *testing.T) {
 	assertCached("/v1/responses", "application/json", `{"model":"gpt-4o-mini","input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}]}`)
 	assertCached("/v1/messages", "application/json", `{"model":"gpt-4o-mini","max_tokens":32,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]}]}`)
 	assertCached("/v1/images/edits", "application/json", `{"model":"gpt-4o-mini","prompt":"Edit","image":"data:image/png;base64,AA==","mask":"data:image/png;base64,AQ=="}`)
-	var body bytes.Buffer
-	form := multipart.NewWriter(&body)
-	require.NoError(t, form.WriteField("model", "gpt-4o-mini"))
-	image, err := form.CreateFormFile("image[]", "example.png")
-	require.NoError(t, err)
-	_, err = image.Write([]byte{0})
-	require.NoError(t, err)
-	mask, err := form.CreateFormFile("mask", "other-mask.png")
-	require.NoError(t, err)
-	_, err = mask.Write([]byte{2})
-	require.NoError(t, err)
-	require.NoError(t, form.Close())
-	assertCached("/v1/images/edits", form.FormDataContentType(), body.String())
+	const editPath = "/v1/images/edits"
+	multipartEdit := func(fields ...string) (contentType, body string) {
+		t.Helper()
+		var buffer bytes.Buffer
+		form := multipart.NewWriter(&buffer)
+		require.NoError(t, form.WriteField("model", "gpt-4o-mini"))
+		for i, field := range fields {
+			file, err := form.CreateFormFile(field, "example.png")
+			require.NoError(t, err)
+			_, err = file.Write([]byte{byte(i)})
+			require.NoError(t, err)
+		}
+		require.NoError(t, form.Close())
+		return form.FormDataContentType(), buffer.String()
+	}
+	contentType, body := multipartEdit("image[]", "mask")
+	assertCached(editPath, contentType, body)
+	contentType, body = multipartEdit("image[0]")
+	assertCached(editPath, contentType, body)
 
 	bound, ok := prx.sessionStore.Get("image-retry", "gpt-4o-mini")
 	require.True(t, ok)
@@ -160,6 +168,10 @@ func TestProxyRequest_ImagePolicyCacheLookup(t *testing.T) {
 		request(newProxy("another-key"), chatPath, "application/json", chatBody, "another-key", false),
 		request(prx, chatPath, "application/json", chatBody, masterKey, true),
 	}
+	for _, fields := range [][]string{{"image", "image[1]"}, {"image[0]", "image[1]"}} {
+		contentType, body := multipartEdit(fields...)
+		misses = append(misses, request(prx, editPath, contentType, body, masterKey, false))
+	}
 	for _, w := range misses {
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	}
@@ -171,10 +183,69 @@ func TestProxyRequest_ImagePolicyCacheLookup(t *testing.T) {
 	require.EqualValues(t, len(misses)+1, upstreamCalls.Load())
 }
 
+func TestProxyRequest_CachesImageReferences(t *testing.T) {
+	client := imagePolicyRedisTestClient(t)
+	const path = "/v1/responses"
+	for _, tc := range []struct {
+		name, field, reference, otherReference string
+	}{
+		{"external URL", "image_url", "https://example.com/image.png?version=1", "https://example.com/image.png?version=2"},
+		{"file ID", "file_id", "file-first", "file-second"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits atomic.Int32
+			upstream := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				if r.URL.Path != path {
+					t.Errorf("upstream path = %q, want %q", r.URL.Path, path)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"error":{"code":"content_filter","message":"Blocked by content policy"}}`)
+			}))
+			t.Cleanup(upstream.Close)
+			credential := config.CredentialConfig{Name: "provider", Type: config.ProviderTypeOpenAI, BaseURL: upstream.URL, APIKey: "upstream-key", RPM: -1, TPM: -1}
+			prx := NewTestProxyBuilder().WithCredentials(credential).WithMaxProviderRetries(0).Build()
+			prx.modelManager = models.New(prx.logger, 50, []config.ModelRPMConfig{
+				{Name: "gpt-5-pro", ResponsesOnly: true, Credential: credential.Name, RPM: -1, TPM: -1},
+			})
+			prx.modelManager.LoadModelsFromConfig([]config.CredentialConfig{credential})
+			prx.imagePolicyCache = imagepolicycache.NewRedis(client, "test:"+uuid.NewString()+":")
+
+			send := func(reference string) {
+				t.Helper()
+				body := `{"model":"gpt-5-pro","input":[{"role":"user","content":[{"type":"input_image","` + tc.field + `":"` + reference + `"}]}]}`
+				w := httptest.NewRecorder()
+				prx.ProxyRequest(w, newRequestHeadersClientRequest(path, body))
+				require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+				var response APIErrorResponse
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+				require.NotNil(t, response.Error.Code)
+				require.Equal(t, "content_policy_violation", *response.Error.Code)
+			}
+			send(tc.reference)
+			send(tc.reference)
+			require.EqualValues(t, 1, hits.Load())
+			send(tc.otherReference)
+			require.EqualValues(t, 2, hits.Load())
+		})
+	}
+}
+
 func TestProxyRequest_RemembersFinalImagePolicyRefusal(t *testing.T) {
 	client := imagePolicyRedisTestClient(t)
+	const ruleMessage = "The provider could not process the request"
+	t.Cleanup(func() { upstreamerror.SetProviderMessageRules(nil) })
+	upstreamerror.SetProviderMessageRules([]upstreamerror.ProviderMessageRule{{
+		ProviderCode: "InvalidParameter",
+		Code:         "content_policy_violation",
+		Message:      ruleMessage,
+		Status:       http.StatusBadRequest,
+	}})
 	const refusal = `{"error":{"code":"content_filter","message":"Blocked by content policy"}}`
 	const refusalEvent = "data: " + refusal + "\n\n"
+	const ruledError = `{"error":{"code":"InvalidParameter","message":"Unsupported parameter"}}`
+	const ruledErrorEvent = "data: " + ruledError + "\n\n"
 	const imageRequest = `{"model":"gpt-4o-mini","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]}`
 	const textRequest = `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"text only"}]}`
 	const jsonType, eventStream = "application/json", "text/event-stream"
@@ -182,20 +253,30 @@ func TestProxyRequest_RemembersFinalImagePolicyRefusal(t *testing.T) {
 	firstStreamEvent, _, _ := strings.Cut(streamOKChunks, "\n\n")
 
 	cases := []struct {
-		name, request, contentType, upstreamBody              string
-		upstreamStatus, clientStatus                          int
-		proxy, fallback, forceStream, afterCommit, wantCached bool
+		name, request, contentType, upstreamBody, upstreamPrefix string
+		upstreamStatus, clientStatus                             int
+		proxy, fallback, forceStream, wantCached, wantRule       bool
+		cacheDisabled                                            bool
 	}{
 		{name: "direct", request: imageRequest, contentType: jsonType, upstreamBody: refusal, upstreamStatus: 400, clientStatus: 400, wantCached: true},
 		{name: "proxy", request: imageRequest, contentType: jsonType, upstreamBody: refusal, upstreamStatus: 400, clientStatus: 400, proxy: true, wantCached: true},
 		{name: "fallback", request: imageRequest, contentType: jsonType, upstreamBody: refusal, upstreamStatus: 400, clientStatus: 400, fallback: true, wantCached: true},
 		{name: "fallback JSON refusal labeled SSE", request: streamRequest, contentType: eventStream, upstreamBody: "\n " + refusal, upstreamStatus: 400, clientStatus: 400, fallback: true, wantCached: true},
-		{name: "fallback HTTP 400 with SSE events", request: streamRequest, contentType: eventStream, upstreamBody: refusalEvent, upstreamStatus: 400, clientStatus: 400, fallback: true, afterCommit: true},
+		{name: "fallback HTTP 400 with SSE events", request: streamRequest, contentType: eventStream, upstreamBody: refusalEvent, upstreamPrefix: firstStreamEvent + "\n\n", upstreamStatus: 400, clientStatus: 400, fallback: true},
+		{name: "fallback slow JSON refusal labeled SSE", request: streamRequest, contentType: eventStream, upstreamBody: refusal[1:], upstreamPrefix: refusal[:1], upstreamStatus: 400, clientStatus: 400, fallback: true},
+		{name: "fallback oversized JSON refusal labeled SSE", request: streamRequest, contentType: eventStream, upstreamBody: refusal + strings.Repeat(" ", maxRetryBodyScan), upstreamStatus: 400, clientStatus: 400, fallback: true},
+		{name: "fallback JSON refusal labeled SSE with cache disabled", request: streamRequest, contentType: eventStream, upstreamBody: refusal, upstreamStatus: 400, clientStatus: 400, fallback: true, cacheDisabled: true},
 		{name: "fallback ordinary JSON error labeled SSE", request: streamRequest, contentType: eventStream, upstreamBody: `{"error":{"message":"Invalid request"}}`, upstreamStatus: 400, clientStatus: 400, fallback: true},
 		{name: "stream refused before HTTP commit", request: streamRequest, contentType: eventStream, upstreamBody: refusalEvent, upstreamStatus: 200, clientStatus: 400, wantCached: true},
 		{name: "forced stream refused", request: imageRequest, contentType: eventStream, upstreamBody: refusalEvent, upstreamStatus: 200, clientStatus: 400, forceStream: true, wantCached: true},
-		{name: "stream refused after HTTP commit", request: streamRequest, contentType: eventStream, upstreamBody: refusalEvent, upstreamStatus: 200, clientStatus: 200, afterCommit: true},
+		{name: "stream refused after HTTP commit", request: streamRequest, contentType: eventStream, upstreamBody: refusalEvent, upstreamPrefix: firstStreamEvent + "\n\n", upstreamStatus: 200, clientStatus: 200},
 		{name: "ordinary 400", request: imageRequest, contentType: jsonType, upstreamBody: `{"error":{"message":"Invalid request"}}`, upstreamStatus: 400, clientStatus: 400},
+		{name: "direct 400 with a provider message rule", request: imageRequest, contentType: jsonType, upstreamBody: ruledError, upstreamStatus: 400, clientStatus: 400, wantRule: true},
+		{name: "proxy 400 with a provider message rule", request: imageRequest, contentType: jsonType, upstreamBody: ruledError, upstreamStatus: 400, clientStatus: 400, proxy: true, wantRule: true},
+		{name: "fallback 400 with a provider message rule", request: imageRequest, contentType: jsonType, upstreamBody: ruledError, upstreamStatus: 400, clientStatus: 400, fallback: true, wantRule: true},
+		{name: "fallback 400 with a provider message rule labeled SSE", request: streamRequest, contentType: eventStream, upstreamBody: ruledError, upstreamStatus: 400, clientStatus: 400, fallback: true},
+		{name: "stream error with a provider message rule before HTTP commit", request: streamRequest, contentType: eventStream, upstreamBody: ruledErrorEvent, upstreamStatus: 200, clientStatus: 400, wantRule: true},
+		{name: "forced stream error with a provider message rule", request: imageRequest, contentType: eventStream, upstreamBody: ruledErrorEvent, upstreamStatus: 200, clientStatus: 400, forceStream: true, wantRule: true},
 		{name: "credential session block", request: imageRequest, contentType: jsonType, upstreamBody: `{"error":{"code":"session_blocked_by_cyber_policy","message":"This session is blocked by content policy"}}`, upstreamStatus: 400, clientStatus: 400},
 		{name: "text-only refusal", request: textRequest, contentType: jsonType, upstreamBody: refusal, upstreamStatus: 400, clientStatus: 400},
 	}
@@ -207,15 +288,15 @@ func TestProxyRequest_RemembersFinalImagePolicyRefusal(t *testing.T) {
 				hit := hits.Add(1)
 				w.Header().Set("Content-Type", tc.contentType)
 				w.WriteHeader(tc.upstreamStatus)
-				if tc.afterCommit {
-					_, _ = io.WriteString(w, firstStreamEvent+"\n\n")
+				if tc.upstreamPrefix != "" {
+					_, _ = io.WriteString(w, tc.upstreamPrefix)
 					w.(http.Flusher).Flush()
 					select {
 					case <-committed[hit-1]:
 					case <-r.Context().Done():
 						return
 					case <-time.After(2 * time.Second):
-						t.Error("router did not commit the first stream event")
+						t.Error("router did not forward the prefix while upstream was still open")
 						return
 					}
 				}
@@ -237,26 +318,27 @@ func TestProxyRequest_RemembersFinalImagePolicyRefusal(t *testing.T) {
 				builder.WithSingleCredential("provider", config.ProviderTypeOpenAI, upstream.URL, "upstream-key")
 			}
 			prx := builder.Build()
-			prx.imagePolicyCache = imagepolicycache.NewRedis(client, "test:"+uuid.NewString()+":")
+			if !tc.cacheDisabled {
+				prx.imagePolicyCache = imagepolicycache.NewRedis(client, "test:"+uuid.NewString()+":")
+			}
 
 			for attempt := range 2 {
 				w := &firstByteRecorder{onFirst: func() { close(committed[attempt]) }}
 				prx.ProxyRequest(w, newRequestHeadersClientRequest("/v1/chat/completions", tc.request))
 				require.Equal(t, tc.clientStatus, w.status, w.body.String())
 				if tc.fallback && tc.contentType == eventStream && !tc.wantCached {
-					wantBody := tc.upstreamBody
-					if tc.afterCommit {
-						wantBody = firstStreamEvent + "\n\n" + wantBody
-					}
-					require.Equal(t, wantBody, w.body.String())
+					require.Equal(t, tc.upstreamPrefix+tc.upstreamBody, w.body.String())
 					require.Equal(t, eventStream, w.Header().Get("Content-Type"))
 				}
-				if tc.wantCached {
+				if tc.wantCached || tc.wantRule {
 					require.Equal(t, jsonType, w.Header().Get("Content-Type"))
 					var response APIErrorResponse
 					require.NoError(t, json.Unmarshal(w.body.Bytes(), &response))
 					require.NotNil(t, response.Error.Code)
 					require.Equal(t, "content_policy_violation", *response.Error.Code)
+					if tc.wantRule {
+						require.Equal(t, ruleMessage, response.Error.Message)
+					}
 				}
 			}
 			wantCalls := 2

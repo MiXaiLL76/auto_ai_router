@@ -3141,7 +3141,7 @@ dispatch:
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(masked)))
 				dropRepresentationIntegrityHeaders(w.Header())
-				p.rememberImagePolicyRefusal(logCtx, proxyResp.StatusCode, masked)
+				p.rememberImagePolicyRefusal(logCtx, proxyResp.StatusCode, body)
 				w.WriteHeader(proxyResp.StatusCode)
 				_, _ = w.Write(masked)
 				logCtx.Status = "failure"
@@ -4141,7 +4141,7 @@ dispatch:
 				applyCredentialResponseHeaders(w, providerRequestRejectedCred)
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(clientBody)))
-				p.rememberImagePolicyRefusal(logCtx, statusCode, clientBody)
+				p.rememberImagePolicyRefusal(logCtx, statusCode, providerRequestRejectedBody)
 				w.WriteHeader(statusCode)
 				_, _ = w.Write(clientBody) //nolint:gosec // G705: clientBody is our own masked application/json (clientResponseBodyForCredential), not attacker-controlled HTML
 				break
@@ -5007,6 +5007,7 @@ func (p *Proxy) prepareDirectBufferedResponse(
 			dropRepresentationIntegrityHeaders(resp.Header)
 		}
 	}
+	p.rememberImagePolicyRefusal(logCtx, resp.StatusCode, rawErrorBody)
 	return finalResponseBody, outgoingAudioUsageContract, true
 }
 
@@ -5119,7 +5120,6 @@ func (p *Proxy) writeDirectBufferedResponse(
 	modelID string,
 	logCtx *RequestLogContext,
 ) {
-	p.rememberImagePolicyRefusal(logCtx, statusCode, body)
 	rc := http.NewResponseController(w)
 	acceptEncoding := r.Header.Get("Accept-Encoding")
 	acceptedEncodings := ParseAcceptEncoding(acceptEncoding)

@@ -39,6 +39,11 @@ func NewImageKey(apiKeyHash, modelID string, image []byte) RequestKey {
 	return NewRequestKey(apiKeyHash, "image-bytes", modelID, image)
 }
 
+// NewImageReferenceKey scopes a URL or file ID to the caller, model and API endpoint.
+func NewImageReferenceKey(apiKeyHash, modelID, endpoint, kind, reference string) RequestKey {
+	return NewRequestKey(apiKeyHash, "image-reference:"+kind+":"+endpoint, modelID, []byte(reference))
+}
+
 type RedisCache struct {
 	client    valkey.Client
 	keyPrefix string

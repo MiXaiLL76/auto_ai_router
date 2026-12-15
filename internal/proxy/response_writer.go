@@ -436,7 +436,7 @@ func (p *Proxy) writeProxyResponse(w http.ResponseWriter, resp *ProxyResponse, c
 		sanitizeProxyRefusalResponse(resp, logCtx)
 	}
 	responseBody, responseBodyChanged, responseBodyMasked := clientResponseBodyForCredential(resp.StatusCode, resp.Body, cred, modelID, logContextRequestID(logCtx))
-	p.rememberImagePolicyRefusal(logCtx, resp.StatusCode, responseBody)
+	p.rememberImagePolicyRefusal(logCtx, resp.StatusCode, resp.Body)
 	// writeProxyResponse serves both the primary proxy-credential path
 	// (proxy.go) and the fallback retry path (retry.go); both separately set
 	// logCtx.ErrorBodyRaw from the untouched resp.Body after this function

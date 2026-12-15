@@ -1943,7 +1943,7 @@ func (p *Proxy) streamToClient(
 		if logCtx != nil {
 			logCtx.StreamOutcome = "stream_error"
 		}
-		p.rememberImagePolicyRefusal(logCtx, statusCode, clientBody)
+		p.rememberImagePolicyRefusal(logCtx, statusCode, []byte(payload))
 		writeProviderStreamErrorBeforeCommit(w, statusCode, clientBody)
 		if onWriteErr != nil {
 			onWriteErr()
@@ -2296,7 +2296,7 @@ func (p *Proxy) handlePassthroughResponsesStreaming(
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(masked)))
 		dropRepresentationIntegrityHeaders(w.Header())
-		p.rememberImagePolicyRefusal(logCtx, resp.StatusCode, masked)
+		p.rememberImagePolicyRefusal(logCtx, resp.StatusCode, body)
 		w.WriteHeader(resp.StatusCode)
 		_, writeErr := w.Write(masked)
 		if logCtx != nil {

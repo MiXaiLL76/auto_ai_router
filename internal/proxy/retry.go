@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -48,6 +47,8 @@ const defaultMaxFallbackAttempts = 5
 // (`..."content_filter`); the marker guard reads that as a key rather than a value, so a long body cannot restore
 // the false refusal a short one no longer produces.
 const maxRetryBodyScan = 8 * 1024
+
+const fallbackRefusalProbeTimeout = 50 * time.Millisecond
 
 // retryPolicy is the compiled form of config.RetryConfig.
 type retryPolicy struct {
@@ -746,34 +747,14 @@ func (p *Proxy) writeFallbackResponse(
 }
 
 func (p *Proxy) unwrapFallbackJSONRefusal(ctx context.Context, resp *ProxyResponse) {
-	if !resp.IsStreaming || resp.StreamBody == nil || resp.StatusCode != http.StatusBadRequest ||
+	if p.imagePolicyCache == nil || !resp.IsStreaming || resp.StreamBody == nil || resp.StatusCode != http.StatusBadRequest ||
 		!strings.Contains(resp.Headers.Get("Content-Type"), "text/event-stream") {
 		return
 	}
 
-	reader := bufio.NewReader(resp.StreamBody)
-	resp.StreamBody = readerReadCloser{Reader: reader, Closer: resp.StreamBody}
-	// Only read to EOF for a possible JSON body. An SSE field or comment can
-	// start flowing as soon as its first byte is available.
-	for n := 1; ; n++ {
-		prefix, err := reader.Peek(n)
-		if err != nil {
-			return
-		}
-		first := prefix[n-1]
-		if strings.IndexByte(" \t\r\n", first) >= 0 {
-			continue
-		}
-		if first != '{' && first != '[' {
-			return
-		}
-		break
-	}
-
-	body, err := io.ReadAll(io.LimitReader(reader, p.maxResponseBodySize+1))
-	if err != nil || int64(len(body)) > p.maxResponseBodySize || !json.Valid(body) ||
-		upstreamerror.ClassifyBadRequest(body).Code != "content_policy_violation" {
-		resp.StreamBody = &replayReadCloser{prefix: body, err: err, rest: resp.StreamBody}
+	body, stream := probeFallbackJSONBody(ctx, resp.StreamBody, int(min(p.maxResponseBodySize, maxRetryBodyScan)))
+	resp.StreamBody = stream
+	if !json.Valid(body) || !upstreamerror.IsContentPolicyBadRequest(body) {
 		return
 	}
 	if err := resp.StreamBody.Close(); err != nil {
@@ -782,6 +763,75 @@ func (p *Proxy) unwrapFallbackJSONRefusal(ctx context.Context, resp *ProxyRespon
 	resp.Body = body
 	resp.StreamBody = nil
 	resp.IsStreaming = false
+}
+
+type fallbackProbeRead struct {
+	data []byte
+	err  error
+}
+
+// fallbackProbeStream replays the prefix before joining an in-flight read.
+// Only after that read completes can the stream read from the upstream again.
+type fallbackProbeStream struct {
+	replayReadCloser
+	pending <-chan fallbackProbeRead
+}
+
+func (s *fallbackProbeStream) Read(p []byte) (int, error) {
+	if len(s.prefix) == 0 && s.pending != nil {
+		result := <-s.pending
+		s.prefix = result.data
+		s.err = result.err
+		s.pending = nil
+	}
+	return s.replayReadCloser.Read(p)
+}
+
+func probeFallbackJSONBody(ctx context.Context, source io.ReadCloser, maxSize int) ([]byte, io.ReadCloser) {
+	probeCtx, cancel := context.WithTimeout(ctx, fallbackRefusalProbeTimeout)
+	defer cancel()
+
+	buffers := make(chan []byte, 1)
+	results := make(chan fallbackProbeRead, 1)
+	defer close(buffers)
+	go func() {
+		for buffer := range buffers {
+			n, err := source.Read(buffer)
+			results <- fallbackProbeRead{data: buffer[:n], err: err}
+		}
+	}()
+
+	// One extra byte distinguishes an oversized body from one at the limit.
+	buffer := make([]byte, maxSize+1)
+	stream := &fallbackProbeStream{replayReadCloser: replayReadCloser{rest: source}}
+	jsonCandidate := false
+	for len(stream.prefix) < len(buffer) && probeCtx.Err() == nil {
+		buffers <- buffer[len(stream.prefix):]
+		select {
+		case <-probeCtx.Done():
+			stream.pending = results
+			return nil, stream
+		case result := <-results:
+			stream.prefix = buffer[:len(stream.prefix)+len(result.data)]
+			stream.err = result.err
+			if !jsonCandidate {
+				first := bytes.TrimLeft(result.data, " \t\r\n")
+				if len(first) > 0 {
+					jsonCandidate = first[0] == '{' || first[0] == '['
+					if !jsonCandidate {
+						return nil, stream
+					}
+				}
+			}
+			if result.err != nil {
+				if result.err == io.EOF && jsonCandidate && len(stream.prefix) <= maxSize && probeCtx.Err() == nil {
+					return stream.prefix, stream
+				}
+				return nil, stream
+			}
+		}
+	}
+	return nil, stream
 }
 
 // formatTriedCreds converts the tried credentials map to a readable string

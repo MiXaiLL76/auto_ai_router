@@ -29,9 +29,21 @@ type BadRequest struct {
 // classified message/code/param. Returns the generic "Invalid request" /
 // "invalid_request" (Param nil) when nothing recognizable is found.
 func ClassifyBadRequest(rawBody []byte) BadRequest {
+	classified, _ := classifyBadRequest(rawBody)
+	return classified
+}
+
+// IsContentPolicyBadRequest reports whether the upstream body carries a
+// content-policy refusal independent of the client code assigned by a rule.
+func IsContentPolicyBadRequest(rawBody []byte) bool {
+	_, refusal := classifyBadRequest(rawBody)
+	return refusal
+}
+
+func classifyBadRequest(rawBody []byte) (BadRequest, bool) {
 	result := BadRequest{Message: fixedErrorMessages["invalid_request"], Code: "invalid_request"}
 	if len(rawBody) == 0 {
-		return result
+		return result, false
 	}
 
 	// A body this package's classifier already produced is returned as it
@@ -43,7 +55,10 @@ func ClassifyBadRequest(rawBody []byte) BadRequest {
 	// to the generic one on the second pass. Recognizing the shape makes
 	// the classifier idempotent by construction instead.
 	if classified, ok := extractRouterClassification(rawBody, "invalid_request_error"); ok {
-		return classified
+		refusal := classified.Code == "content_policy_violation" &&
+			classified.Message == fixedErrorMessages[classified.Code] &&
+			!isRouterProviderMessageWithParam(classified.Code, classified.Message, "invalid_request_error", classified.Param)
+		return classified, refusal
 	}
 
 	info := providerErrorInfoFromBody(rawBody)
@@ -66,7 +81,7 @@ func ClassifyBadRequest(rawBody []byte) BadRequest {
 		// The parameter the provider named comes with the answer: a client
 		// told "the request carries a parameter this model does not support"
 		// can act on it only if it is also told WHICH parameter.
-		return BadRequest{Message: classified.Message, Code: classified.Code, Param: classified.Param}
+		return BadRequest{Message: classified.Message, Code: classified.Code, Param: classified.Param}, false
 	}
 
 	// An unknown model is checked FIRST, before the keyword branches below.
@@ -84,7 +99,7 @@ func ClassifyBadRequest(rawBody []byte) BadRequest {
 		result.Code = "invalid_model"
 		result.Message = fixedErrorMessages[result.Code]
 		result.Param = &param
-		return result
+		return result, false
 	}
 
 	// A credential/session-level block is checked next, before
@@ -103,11 +118,11 @@ func ClassifyBadRequest(rawBody []byte) BadRequest {
 	if hasSignal(joined, sessionBlockedSignal) {
 		result.Message = sessionBlockedMessage
 		result.Code = sessionBlockedCode
-		return result
+		return result, false
 	}
 
 	if classified, ok := classifyValidationError(joined, providerParam, signals); ok {
-		return classified
+		return classified, classified.Code == "content_policy_violation"
 	}
 
 	// Context-window overflow is checked before the max_tokens branch: vLLM's
@@ -119,7 +134,7 @@ func ClassifyBadRequest(rawBody []byte) BadRequest {
 		result.Message = contextLengthMessage(joined)
 		result.Code = "context_length_exceeded"
 		result.Param = inferBadRequestParam(joined, providerParam)
-		return result
+		return result, false
 	}
 
 	switch {
@@ -309,7 +324,7 @@ func ClassifyBadRequest(rawBody []byte) BadRequest {
 		result.Param = providerParam
 	}
 
-	return result
+	return result, false
 }
 
 // contextLengthGenericMessage is used when the provider text carries no limit.

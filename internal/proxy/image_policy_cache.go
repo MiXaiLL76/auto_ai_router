@@ -7,11 +7,13 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	goccyjson "github.com/goccy/go-json"
 	"github.com/mixaill76/auto_ai_router/internal/imagepolicycache"
+	"github.com/mixaill76/auto_ai_router/internal/upstreamerror"
 )
 
 const imagePolicyCacheCommandTimeout = 100 * time.Millisecond
@@ -20,19 +22,38 @@ func (p *Proxy) captureImagePolicyCacheKey(r *http.Request, logCtx *RequestLogCo
 	if p.imagePolicyCache == nil || r.Method != http.MethodPost || logCtx.Token == "" || logCtx.IsProxyRequest || nativeWSRoutingFromContext(r.Context()) != nil {
 		return
 	}
-	var image []byte
-	if r.URL.Path == "/v1/images/edits" && sanitized.multipartImageCount > 0 {
-		if sanitized.multipartImageCount == 1 {
-			image = sanitized.multipartImage
+	endpoint := r.URL.Path
+	var imageBytes []byte
+	var reference, referenceKind string
+	if endpoint == "/v1/images/edits" && sanitized.multipartImageCount > 0 {
+		if sanitized.multipartImageCount != 1 {
+			return
 		}
-	} else if parts := requestImageParts(r.URL.Path, body); len(parts) == 1 {
-		image = inlineImageBytes(r.URL.Path, parts[0])
+		imageBytes = sanitized.multipartImage
+	} else if parts := requestImageParts(endpoint, body); len(parts) == 1 {
+		imageURL, fileID := imagePolicySource(endpoint, parts[0])
+		switch {
+		case fileID != "" && imageURL == "" && strings.TrimSpace(fileID) == fileID:
+			reference, referenceKind = fileID, "file-id"
+		case fileID != "":
+			return
+		case isHTTPImageURL(imageURL):
+			reference, referenceKind = imageURL, "url"
+		default:
+			imageBytes = inlineImageBytes(imageURL)
+		}
 	}
-	if len(image) == 0 {
+	if len(imageBytes) == 0 && reference == "" {
 		return
 	}
-	apiKeyHash := sha256.Sum256([]byte(logCtx.Token))
-	key := imagepolicycache.NewImageKey(hex.EncodeToString(apiKeyHash[:]), modelID, image)
+	tokenHash := sha256.Sum256([]byte(logCtx.Token))
+	apiKeyHash := hex.EncodeToString(tokenHash[:])
+	var key imagepolicycache.RequestKey
+	if reference != "" {
+		key = imagepolicycache.NewImageReferenceKey(apiKeyHash, modelID, endpoint, referenceKind, reference)
+	} else {
+		key = imagepolicycache.NewImageKey(apiKeyHash, modelID, imageBytes)
+	}
 	logCtx.imagePolicyCacheKey = &key
 }
 
@@ -63,13 +84,11 @@ func (p *Proxy) rejectCachedImagePolicyRequest(w http.ResponseWriter, r *http.Re
 	return true
 }
 
-// rememberImagePolicyRefusal takes the classified client body before it is sent or compressed.
-func (p *Proxy) rememberImagePolicyRefusal(logCtx *RequestLogContext, statusCode int, clientBody []byte) {
+func (p *Proxy) rememberImagePolicyRefusal(logCtx *RequestLogContext, statusCode int, upstreamBody []byte) {
 	if statusCode != http.StatusBadRequest || logCtx == nil || logCtx.imagePolicyCacheKey == nil {
 		return
 	}
-	var response APIErrorResponse
-	if goccyjson.Unmarshal(clientBody, &response) != nil || response.Error.Code == nil || *response.Error.Code != "content_policy_violation" {
+	if !upstreamerror.IsContentPolicyBadRequest(upstreamBody) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(logCtx.Context(), imagePolicyCacheCommandTimeout)
@@ -160,41 +179,58 @@ func collectImageContent(parts []goccyjson.RawMessage, raw goccyjson.RawMessage,
 	return parts
 }
 
-func inlineImageBytes(endpoint string, raw goccyjson.RawMessage) []byte {
-	var value string
+func imagePolicySource(endpoint string, raw goccyjson.RawMessage) (imageURL, fileID string) {
 	if endpoint == "/v1/images/edits" {
-		if goccyjson.Unmarshal(raw, &value) != nil {
-			var source struct {
-				URL      string `json:"url"`
-				ImageURL string `json:"image_url"`
-				FileID   string `json:"file_id"`
-			}
-			if goccyjson.Unmarshal(raw, &source) != nil || source.FileID != "" {
-				return nil
-			}
-			value = source.ImageURL
-			if value == "" {
-				value = source.URL
-			}
+		if goccyjson.Unmarshal(raw, &imageURL) == nil {
+			return imageURL, ""
 		}
-	} else {
-		var part map[string]any
-		if goccyjson.Unmarshal(raw, &part) != nil {
-			return nil
+		var source struct {
+			URL      string `json:"url"`
+			ImageURL string `json:"image_url"`
+			FileID   string `json:"file_id"`
 		}
-		if fileID, _ := part["file_id"].(string); fileID != "" {
-			return nil
+		if goccyjson.Unmarshal(raw, &source) != nil {
+			return "", ""
 		}
-		format := visionFormatChat
-		switch endpoint {
-		case "/v1/messages":
-			format = visionFormatMessages
-		case "/v1/responses":
-			format = visionFormatResponses
+		if source.ImageURL != "" {
+			return source.ImageURL, source.FileID
 		}
-		value, _ = visionImageURL(part, format)
+		return source.URL, source.FileID
 	}
 
+	var part map[string]any
+	if goccyjson.Unmarshal(raw, &part) != nil {
+		return "", ""
+	}
+	fileID, _ = part["file_id"].(string)
+	format := visionFormatChat
+	switch endpoint {
+	case "/v1/messages":
+		format = visionFormatMessages
+		if source, ok := part["source"].(map[string]any); ok && source["type"] == "file" {
+			if fileID == "" {
+				fileID, _ = source["file_id"].(string)
+			}
+			imageURL, _ = source["url"].(string)
+			return imageURL, fileID
+		}
+	case "/v1/responses":
+		format = visionFormatResponses
+	}
+	imageURL, _ = visionImageURL(part, format)
+	return imageURL, fileID
+}
+
+func isHTTPImageURL(value string) bool {
+	scheme, _, _ := strings.Cut(value, ":")
+	if !strings.EqualFold(scheme, "http") && !strings.EqualFold(scheme, "https") {
+		return false
+	}
+	parsed, err := url.Parse(value)
+	return err == nil && parsed.Hostname() != ""
+}
+
+func inlineImageBytes(value string) []byte {
 	metadata, encoded, ok := strings.Cut(strings.TrimSpace(value), ",")
 	metadata = strings.ToLower(metadata)
 	if !ok || !strings.HasPrefix(metadata, "data:image/") || !strings.HasSuffix(metadata, ";base64") {

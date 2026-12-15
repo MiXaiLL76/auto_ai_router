@@ -796,8 +796,7 @@ func sanitizeMultipartRequestBody(body []byte, params map[string]string) (saniti
 				result.ClientIDSource = "user_field"
 			}
 		}
-		switch strings.TrimSuffix(name, "[]") {
-		case "image", "images":
+		if openai.IsImageUploadFieldName(name) || name == "images" || name == "images[]" {
 			result.multipartImageCount++
 			if hasFilename && dispositionParams["filename"] != "" {
 				result.multipartImage = data
