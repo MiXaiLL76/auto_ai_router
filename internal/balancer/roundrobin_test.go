@@ -2668,10 +2668,10 @@ func TestNextRetry_ProxyTiers_LearnedScalarHidesLiveHigherTier(t *testing.T) {
 	assert.Equal(t, "px", cred.Name)
 }
 
-// TestSplitPriorityRetryCandidates_ProxyTierExpansionKeepsMinTierFilter checks the
-// expansion does not smuggle a cheaper learned tier past the cascade's minPriority floor:
-// tiers strictly below it are dropped, tiers at or above it stay.
-func TestSplitPriorityRetryCandidates_ProxyTierExpansionKeepsMinTierFilter(t *testing.T) {
+// TestSplitPriorityRetryCandidates_ProxyTierExpansionRestartsAtCheapestTier: a live cheaper
+// tier restarts the retry cascade (qodo finding 4 on #488) — all usable tiers at or above
+// the cheapest one are candidates; only saturated/banned tiers are filtered out.
+func TestSplitPriorityRetryCandidates_ProxyTierExpansionRestartsAtCheapestTier(t *testing.T) {
 	f2b := fail2ban.New(3, 0, []int{500})
 	rl := ratelimit.New()
 
@@ -2693,7 +2693,182 @@ func TestSplitPriorityRetryCandidates_ProxyTierExpansionKeepsMinTierFilter(t *te
 	priorityCandidates, _ := bal.splitPriorityRetryCandidatesLocked("m", 20, nil, scope.AdminContext())
 	bal.mu.Unlock()
 
-	require.Len(t, priorityCandidates, 2)
-	assert.Equal(t, 20, priorityCandidates[0].tier.priority)
+	require.Len(t, priorityCandidates, 3)
+	assert.Equal(t, 5, priorityCandidates[0].tier.priority)
+	assert.Equal(t, 20, priorityCandidates[1].tier.priority)
+	assert.Equal(t, 30, priorityCandidates[2].tier.priority)
+}
+
+// TestSplitPriorityRetryCandidates_TierZeroProxyGetsExpanded is qodo finding 3 on #488: a
+// proxy whose learned scalar is 0 (best group at the last poll) was sent to the
+// unprioritized pool before its tiers were looked at, so the retry selected it without any
+// per-tier cumulative-cap check and could not rank its higher tiers against direct
+// providers. The breakdown, not the scalar, decides the bucket.
+func TestSplitPriorityRetryCandidates_TierZeroProxyGetsExpanded(t *testing.T) {
+	f2b := fail2ban.New(3, 0, []int{500})
+	rl := ratelimit.New()
+
+	proxy := config.CredentialConfig{Name: "px", Type: config.ProviderTypeProxy, APIKey: "k1", BaseURL: "http://a.com", RPM: -1}
+	direct := config.CredentialConfig{Name: "mid", Type: config.ProviderTypeOpenAI, APIKey: "k2", BaseURL: "http://b.com", RPM: -1, Priority: 20}
+	bal := New([]config.CredentialConfig{proxy, direct}, f2b, rl)
+	mc := NewMockModelChecker(true)
+	mc.AddModel("px", "m")
+	mc.AddModel("mid", "m")
+	mc.SetModelPriority("m", "px", 0) // scalar: best group
+	mc.SetModelTiers("m", "px", []httputil.ModelPriorityTier{
+		{Priority: 0, Weight: 1, LimitRPM: 100, CurrentRPM: 100}, // full upstream-side
+		{Priority: 30, Weight: 1, LimitRPM: 400, CurrentRPM: 0},
+	})
+	bal.SetModelChecker(mc)
+
+	bal.mu.Lock()
+	priorityCandidates, unprioritized := bal.splitPriorityRetryCandidatesLocked("m", 0, nil, scope.AdminContext())
+	bal.mu.Unlock()
+
+	assert.Empty(t, unprioritized, "a proxy with a routable breakdown never lands in the unprioritized pool")
+	// Tier 0 is saturated in the upstream's own view, tier 30 is open: the credential is
+	// classified by its breakdown (never the unprioritized pool), and the cheapest usable
+	// tier leads the retry cascade.
+	require.Len(t, priorityCandidates, 2) // the direct provider (priority 20) plus the proxy tier
+	assert.Equal(t, "px", priorityCandidates[0].cred.Name)
+	require.NotNil(t, priorityCandidates[0].tier, "the proxy candidate carries its tier")
+	assert.Equal(t, 30, priorityCandidates[0].tier.priority, "the cheapest usable tier leads")
+	assert.Equal(t, "mid", priorityCandidates[1].cred.Name)
+	assert.Nil(t, priorityCandidates[1].tier)
+	assert.Equal(t, 20, priorityCandidates[1].cred.Priority)
+}
+
+// TestSplitPriorityRetryCandidates_FloorDoesNotDropLiveCheaperTier is qodo finding 4: the
+// retry floor is derived from the failed credential's tier. Dropping a cheaper tier that
+// has become usable again would book the retry against the pricier tier while the upstream
+// happily serves it from the cheaper one. A usable tier below the floor restarts the
+// cascade; only unusable tiers are filtered.
+func TestSplitPriorityRetryCandidates_FloorDoesNotDropLiveCheaperTier(t *testing.T) {
+	f2b := fail2ban.New(3, 0, []int{500})
+	rl := ratelimit.New()
+
+	proxy := config.CredentialConfig{Name: "px", Type: config.ProviderTypeProxy, APIKey: "k1", BaseURL: "http://a.com", RPM: -1}
+	bal := New([]config.CredentialConfig{proxy}, f2b, rl)
+	mc := NewMockModelChecker(true)
+	mc.AddModel("px", "m")
+	mc.SetModelPriority("m", "px", 10)
+	mc.SetModelTiers("m", "px", []httputil.ModelPriorityTier{
+		{Priority: 10, Weight: 1, LimitRPM: -1}, // recovered since the failure
+		{Priority: 30, Weight: 1, LimitRPM: -1},
+	})
+	bal.SetModelChecker(mc)
+
+	bal.mu.Lock()
+	priorityCandidates, _ := bal.splitPriorityRetryCandidatesLocked("m", 20, nil, scope.AdminContext())
+	bal.mu.Unlock()
+
+	require.Len(t, priorityCandidates, 2, "the recovered tier 10 must be available again")
+	assert.Equal(t, 10, priorityCandidates[0].tier.priority)
 	assert.Equal(t, 30, priorityCandidates[1].tier.priority)
+}
+
+// TestSplitPriorityRetryCandidates_SaturatedProxyTierIsDropped keeps the other direction:
+// a tier the upstream reports full cannot pull the floor down.
+func TestSplitPriorityRetryCandidates_SaturatedProxyTierIsDropped(t *testing.T) {
+	f2b := fail2ban.New(3, 0, []int{500})
+	rl := ratelimit.New()
+
+	proxy := config.CredentialConfig{Name: "px", Type: config.ProviderTypeProxy, APIKey: "k1", BaseURL: "http://a.com", RPM: -1}
+	bal := New([]config.CredentialConfig{proxy}, f2b, rl)
+	mc := NewMockModelChecker(true)
+	mc.AddModel("px", "m")
+	mc.SetModelPriority("m", "px", 10)
+	mc.SetModelTiers("m", "px", []httputil.ModelPriorityTier{
+		{Priority: 10, Weight: 1, LimitRPM: 100, CurrentRPM: 100}, // saturated
+		{Priority: 30, Weight: 1, LimitRPM: -1},
+	})
+	bal.SetModelChecker(mc)
+
+	bal.mu.Lock()
+	priorityCandidates, _ := bal.splitPriorityRetryCandidatesLocked("m", 20, nil, scope.AdminContext())
+	bal.mu.Unlock()
+
+	require.Len(t, priorityCandidates, 1)
+	assert.Equal(t, 30, priorityCandidates[0].tier.priority)
+}
+
+// TestSplitPriorityRetryCandidates_FloorAdvancesWhenCheapestTierGone is qodo finding 5's
+// sibling: once the chain has dispatched to tier 30 and that credential is excluded, the
+// floor must not keep demanding a tier the proxy no longer serves — the cascade continues
+// from the cheapest usable tier instead of dead-ending.
+func TestSplitPriorityRetryCandidates_FloorAdvancesWhenCheapestTierGone(t *testing.T) {
+	f2b := fail2ban.New(3, 0, []int{500})
+	rl := ratelimit.New()
+
+	proxy := config.CredentialConfig{Name: "px", Type: config.ProviderTypeProxy, APIKey: "k1", BaseURL: "http://a.com", RPM: -1}
+	bal := New([]config.CredentialConfig{proxy}, f2b, rl)
+	mc := NewMockModelChecker(true)
+	mc.AddModel("px", "m")
+	mc.SetModelPriority("m", "px", 10)
+	mc.SetModelTiers("m", "px", []httputil.ModelPriorityTier{
+		{Priority: 10, Weight: 1, LimitRPM: 100, CurrentRPM: 100}, // no longer usable
+		{Priority: 40, Weight: 1, LimitRPM: -1},
+	})
+	bal.SetModelChecker(mc)
+
+	bal.mu.Lock()
+	priorityCandidates, _ := bal.splitPriorityRetryCandidatesLocked("m", 20, nil, scope.AdminContext())
+	bal.mu.Unlock()
+
+	require.Len(t, priorityCandidates, 1)
+	assert.Equal(t, 40, priorityCandidates[0].tier.priority)
+}
+
+// raceModelChecker drops the tier breakdown on the second read, simulating a health poll
+// replacing a multi-tier proxy's breakdown with a single live tier between
+// splitPriorityRetryCandidatesLocked's routability check and expandTierCandidates' fetch.
+type raceModelChecker struct {
+	*MockModelChecker
+	tierCalls int
+}
+
+func (r *raceModelChecker) GetModelPriorityTiersForCredential(modelID, credentialName string) []httputil.ModelPriorityTier {
+	r.tierCalls++
+	if r.tierCalls > 1 {
+		return nil
+	}
+	return r.MockModelChecker.GetModelPriorityTiersForCredential(modelID, credentialName)
+}
+
+// TestSplitPriorityRetryCandidates_HealthPollRaceFallsBackToScalarFloor is qodo finding 6 on
+// #488: when the breakdown disappears between the two reads, the plain candidate must still
+// be classified and checked against the scalar floor — never appended unclassified.
+func TestSplitPriorityRetryCandidates_HealthPollRaceFallsBackToScalarFloor(t *testing.T) {
+	f2b := fail2ban.New(3, 0, []int{500})
+	rl := ratelimit.New()
+
+	proxy := config.CredentialConfig{Name: "px", Type: config.ProviderTypeProxy, APIKey: "k1", BaseURL: "http://a.com", RPM: -1}
+	bal := New([]config.CredentialConfig{proxy}, f2b, rl)
+	mc := NewMockModelChecker(true)
+	mc.AddModel("px", "m")
+	mc.SetModelPriority("m", "px", 10)
+	mc.SetModelTiers("m", "px", []httputil.ModelPriorityTier{
+		{Priority: 10, Weight: 1, LimitRPM: -1},
+		{Priority: 30, Weight: 1, LimitRPM: -1},
+	})
+	race := &raceModelChecker{MockModelChecker: mc}
+	bal.SetModelChecker(race)
+
+	bal.mu.Lock()
+	priorityCandidates, unprioritized := bal.splitPriorityRetryCandidatesLocked("m", 20, nil, scope.AdminContext())
+	bal.mu.Unlock()
+
+	assert.Empty(t, unprioritized)
+	assert.Empty(t, priorityCandidates, "the scalar floor (10 < 20) rejects the plain candidate instead of bypassing the floor")
+
+	// Same race, but the scalar tier clears the floor: the plain candidate is admitted.
+	race.tierCalls = 0
+	bal.mu.Lock()
+	priorityCandidates, unprioritized = bal.splitPriorityRetryCandidatesLocked("m", 5, nil, scope.AdminContext())
+	bal.mu.Unlock()
+
+	assert.Empty(t, unprioritized)
+	require.Len(t, priorityCandidates, 1)
+	assert.Nil(t, priorityCandidates[0].tier)
+	assert.Equal(t, "px", priorityCandidates[0].cred.Name)
 }

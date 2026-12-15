@@ -398,6 +398,11 @@ func (p *Proxy) addModelHealthStats(
 	priority := credPriority
 	if hasLearnedPriority {
 		priority = modelPriority
+		// A learned 0 is authoritative too (learnedProxyPriority returns it as ok=true and
+		// never falls through to the credential's static field). Without the marker a
+		// second hop would read the published 0 as "no model priority" and promote the
+		// entry back to this credential's positive static priority.
+		prioritySet = modelPriority >= 0
 	} else if p.modelManager != nil && credFound && !isProxyLike && !cred.IsFallback {
 		if configured, ok := p.modelManager.GetConfiguredModelPriorityForCredential(modelID, credentialName); ok {
 			priority = configured

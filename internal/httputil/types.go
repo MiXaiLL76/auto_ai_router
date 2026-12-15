@@ -121,9 +121,14 @@ func EffectiveHealthWeight(modelStats ModelHealthStats, credStats CredentialHeal
 //
 // PrioritySet makes a published 0 authoritative: a router that resolved a per-model
 // override to the default group reports priority: 0, and without the flag this would read
-// as "no model priority" and silently promote the entry to the credential's own tier.
+// as "no model priority" and silently promote the entry to the credential's own tier. It
+// only distinguishes zero from absent — a negative value stays unset here rather than
+// becoming the cheapest group on a downstream router.
 func EffectiveHealthPriority(modelStats ModelHealthStats, credStats CredentialHealthStats) int {
-	if modelStats.PrioritySet || modelStats.Priority > 0 {
+	if modelStats.PrioritySet && modelStats.Priority >= 0 {
+		return modelStats.Priority
+	}
+	if modelStats.Priority > 0 {
 		return modelStats.Priority
 	}
 	if credStats.Priority > 0 {

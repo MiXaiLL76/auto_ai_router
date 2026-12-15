@@ -76,6 +76,30 @@ func TestGenericLiteLLMParams_MalformedRouteFieldsStayUnset(t *testing.T) {
 	}
 }
 
+// TestGenericLiteLLMParams_FractionalRouteFieldsStayUnset guards qodo finding 2 on #488:
+// a fractional catalog value must be judged on the literal, not on its float64 rounding.
+// 20.0000000000000001 rounds to 20.0 and must still stay unset.
+func TestGenericLiteLLMParams_FractionalRouteFieldsStayUnset(t *testing.T) {
+	var p GenericLiteLLMParams
+	require.NoError(t, json.Unmarshal([]byte(`{
+		"air_priority": 20.0000000000000001,
+		"air_weight": 9007199254740993.5,
+		"air_tpm": 1e-1
+	}`), &p))
+	assert.Nil(t, p.AirPriority)
+	assert.Nil(t, p.AirWeight)
+	assert.Nil(t, p.TPM)
+
+	var q GenericLiteLLMParams
+	require.NoError(t, json.Unmarshal([]byte(`{"air_priority": 2e1, "air_weight": -0.0}`), &q))
+	if assert.NotNil(t, q.AirPriority) {
+		assert.Equal(t, 20, *q.AirPriority)
+	}
+	if assert.NotNil(t, q.AirWeight) {
+		assert.Equal(t, 0, *q.AirWeight)
+	}
+}
+
 // TestGenericLiteLLMParams_RouteFieldShapes pins the accepted shapes and the
 // absent/zero/null distinction the pointer fields exist for.
 func TestGenericLiteLLMParams_RouteFieldShapes(t *testing.T) {

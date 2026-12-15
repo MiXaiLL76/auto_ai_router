@@ -991,6 +991,51 @@ func TestHealthCheck_ModelHealthStats_ExplicitZeroOverrideIsPublished(t *testing
 	assert.Equal(t, 0, got, "the downstream must learn tier 0, not fall back to the credential's 50")
 }
 
+// TestHealthCheck_ModelHealthStats_LearnedZeroOnProxyIsPublished is qodo finding 7 on #488:
+// a proxy/AIR credential whose upstream served the model from the best group (learned
+// priority 0) overrides its own positive static priority:. That 0 must be published as
+// authoritative or a second hop reads it as "no model priority" and promotes the entry back
+// to the credential's static priority.
+func TestHealthCheck_ModelHealthStats_LearnedZeroOnProxyIsPublished(t *testing.T) {
+	logger := testhelpers.NewTestLogger()
+	f2b := fail2ban.New(3, 0, []int{401, 403, 500})
+	rl := ratelimit.New()
+
+	cred := config.CredentialConfig{
+		Name:     "px",
+		Type:     config.ProviderTypeProxy,
+		APIKey:   "sk-test",
+		BaseURL:  "http://px.example",
+		RPM:      100,
+		Priority: 50,
+	}
+	rl.AddCredential(cred.Name, 100)
+	rl.AddModelWithTPM(cred.Name, "gpt-4", 50, 500)
+
+	bal := balancer.New([]config.CredentialConfig{cred}, f2b, rl)
+	mm := models.New(logger, 50, []config.ModelRPMConfig{{Name: "gpt-4", Credential: "px"}})
+	mm.ReplaceModelPrioritiesForCredential("px", map[string]int{"gpt-4": 0})
+
+	prx := createProxyWithParams(bal, logger, 10, 30*time.Second, monitoring.New(false), "test-key", rl,
+		auth.NewVertexTokenManager(logger), mm, "test-version", "test-commit")
+
+	_, status := prx.HealthCheck()
+
+	stats, ok := status.Models["px:gpt-4"]
+	require.True(t, ok)
+	assert.Equal(t, 0, stats.Priority)
+	assert.True(t, stats.PrioritySet, "a learned 0 must stay authoritative across hops")
+
+	data, err := json.Marshal(stats)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"priority_set":true`)
+
+	var decoded httputil.ModelHealthStats
+	require.NoError(t, json.Unmarshal(data, &decoded))
+	got := httputil.EffectiveHealthPriority(decoded, httputil.CredentialHealthStats{Priority: 50})
+	assert.Equal(t, 0, got, "the second hop must learn tier 0, not the proxy's static 50")
+}
+
 // TestHealthCheck_NoModelManager verifies /health still serves model stats when the
 // router runs without a model manager (qodo finding on #488): the configured-priority
 // lookup must stay behind the nil guard and the credential's own tier is reported.

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/big"
+	"strconv"
 )
 
 const QueryProxyModelTable = `SELECT model_id, model_name, litellm_params, model_info FROM public."LiteLLM_ProxyModelTable"`
@@ -245,23 +247,35 @@ func (p *GenericLiteLLMParams) UnmarshalJSON(data []byte) error {
 }
 
 // lenientInt decodes an optional route field into an *int, returning nil (unset) for an
-// absent, null, or unusable value. An integral float is accepted: JSON has one number type
-// and `20.0` is the same stated tier as `20`.
+// absent, null, or unusable value. The decision is made on the JSON number literal, not on
+// its float64 rounding: `20.0` and `2e1` are the same stated tier as `20`, while
+// `20.0000000000000001` or `9007199254740993.5` are not integers and must stay unset
+// instead of rounding into one.
 func lenientInt(raw json.RawMessage) *int {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || string(trimmed) == "null" {
 		return nil
 	}
-	var n int
-	if err := json.Unmarshal(trimmed, &n); err == nil {
-		return &n
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	var num json.Number
+	if err := dec.Decode(&num); err != nil || dec.InputOffset() != int64(len(trimmed)) {
+		return nil
 	}
-	var f float64
-	if err := json.Unmarshal(trimmed, &f); err == nil && f == math.Trunc(f) && f >= math.MinInt32 && f <= math.MaxInt32 {
-		n = int(f)
-		return &n
+	var v int64
+	if i, err := strconv.ParseInt(num.String(), 10, 64); err == nil {
+		v = i
+	} else {
+		r, ok := new(big.Rat).SetString(num.String())
+		if !ok || !r.IsInt() || !r.Num().IsInt64() {
+			return nil
+		}
+		v = r.Num().Int64()
 	}
-	return nil
+	if v < math.MinInt32 || v > math.MaxInt32 {
+		return nil
+	}
+	n := int(v)
+	return &n
 }
 
 // lenientBool is lenientInt for tri-state booleans.

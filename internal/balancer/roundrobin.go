@@ -932,29 +932,19 @@ func (r *RoundRobin) splitPriorityRetryCandidatesLocked(modelID string, minPrior
 				continue
 			}
 		}
+		// The learned breakdown decides the bucket, the scalar does not. A proxy whose
+		// scalar is 0 (the upstream served the model from its best group at the last
+		// poll) still needs its tiers expanded: tier 0 is usually full in this router's
+		// own cumulative gate while higher tiers are open, and leaving the credential in
+		// the unprioritized pool would select it without any of those tier checks.
+		if tiersRoutable(r.learnedTiers(cred, modelID)) {
+			r.appendTierRetryCandidates(modelID, cred, i, minPriority, &priorityCandidates, &unprioritizedCandidates)
+			continue
+		}
 		effPriority := r.effectivePriority(cred, modelID)
 		if effPriority <= 0 {
 			unprioritizedCandidates = append(unprioritizedCandidates, candidateEntry{absIdx: i, cred: cred})
 			continue
-		}
-		if cred.IsProxyLike() && r.modelChecker != nil && r.modelChecker.IsEnabled() {
-			if tiers := r.modelChecker.GetModelPriorityTiersForCredential(modelID, cred.Name); tiersRoutable(tiers) {
-				// A single scalar cannot describe a multi-tier proxy: its best learned
-				// tier is only the tier the upstream was serving from at the last poll,
-				// and this router's own cumulative gate may already have closed it while
-				// higher tiers stay open. Expanding here lets every learned tier be
-				// filtered and gated on its own priority (liveCandidates applies the same
-				// per-tier gate, headroom and ban checks the primary pool uses) instead of
-				// the cheaper tiers' load hiding a live pricier one from the cascade.
-				for _, e := range r.expandTierCandidates([]candidateEntry{{absIdx: i, cred: cred}}, modelID) {
-					if e.tier != nil && e.tier.priority < minPriority {
-						monitoring.CredentialSelectionRejected.WithLabelValues("fallback_not_available").Inc()
-						continue
-					}
-					priorityCandidates = append(priorityCandidates, e)
-				}
-				continue
-			}
 		}
 		if effPriority < minPriority {
 			monitoring.CredentialSelectionRejected.WithLabelValues("fallback_not_available").Inc()
@@ -963,6 +953,105 @@ func (r *RoundRobin) splitPriorityRetryCandidatesLocked(modelID string, minPrior
 		priorityCandidates = append(priorityCandidates, candidateEntry{absIdx: i, cred: cred})
 	}
 	return priorityCandidates, unprioritizedCandidates
+}
+
+// learnedTiers returns the routable learned per-tier breakdown for a proxy/AIR credential,
+// or nil. Single-tier / direct credentials have none.
+func (r *RoundRobin) learnedTiers(cred *config.CredentialConfig, modelID string) []httputil.ModelPriorityTier {
+	if modelID == "" || !cred.IsProxyLike() || r.modelChecker == nil || !r.modelChecker.IsEnabled() {
+		return nil
+	}
+	return r.modelChecker.GetModelPriorityTiersForCredential(modelID, cred.Name)
+}
+
+// appendTierRetryCandidates expands one proxy/AIR credential into per-tier retry
+// candidates. A single scalar cannot describe a multi-tier proxy: at the last poll it is
+// only the tier the upstream was serving from then, and this router's own cumulative gate
+// may have closed it while higher tiers stay open — so every learned tier is classified on
+// its own priority rather than through the scalar (qodo findings on #488: tier-0 proxies
+// skipping retry limits, and the scalar hiding a live higher tier).
+//
+// The retry floor (minPriority) is the tier the chain last dispatched to. It must not
+// silently skip a cheaper tier the upstream serves again, and it must not dead-end on a
+// tier the upstream no longer serves — so the floor in force here is the cheapest usable
+// tier of this breakdown. Only a tier saturated in the upstream's own view or really
+// banned upstream is not usable; the local cumulative gate and the atomic rate-limit
+// check still happen in liveCandidates, which owns them.
+func (r *RoundRobin) appendTierRetryCandidates(modelID string, cred *config.CredentialConfig, absIdx int, minPriority int, priorityCandidates, unprioritizedCandidates *[]candidateEntry) {
+	expanded := r.expandTierCandidates([]candidateEntry{{absIdx: absIdx, cred: cred}}, modelID)
+	if len(expanded) == 1 && expanded[0].tier == nil {
+		// A health poll replaced the breakdown between the caller's read and this one:
+		// fall back to the scalar classification the non-tier path uses, never to an
+		// unclassified candidate that would bypass the floor.
+		effPriority := r.effectivePriority(cred, modelID)
+		if effPriority <= 0 {
+			*unprioritizedCandidates = append(*unprioritizedCandidates, expanded[0])
+			return
+		}
+		if effPriority < minPriority {
+			monitoring.CredentialSelectionRejected.WithLabelValues("fallback_not_available").Inc()
+			return
+		}
+		*priorityCandidates = append(*priorityCandidates, expanded[0])
+		return
+	}
+
+	floor := -1
+	for _, e := range expanded {
+		if e.tier != nil && proxyTierUsable(e.tier) && (floor < 0 || e.tier.priority < floor) {
+			floor = e.tier.priority
+		}
+	}
+	if floor < 0 {
+		// proxyTierUsable only covers the upstream's own view: every tier may look closed
+		// there (the upstream has cascaded past them) while this router's cumulative gate
+		// still admits the cheapest one. Keep all tiers and let liveCandidates — which owns
+		// that gate — decide; dropping them here would end the retry early.
+		*priorityCandidates = append(*priorityCandidates, expanded...)
+		return
+	}
+	if floor != minPriority {
+		// The cheapest usable tier is not the floor the chain arrived with: either the tier
+		// it moved past recovered (floor below) or the cheap tiers it demanded are gone
+		// upstream (floor above). Restart the cascade at the cheapest usable tier — a stale
+		// floor would either skip a cheaper tier the upstream serves again or dead-end on
+		// one it no longer serves. Tiers below it that are usable stay out of this hop; the
+		// next retry in the chain re-evaluates them from the new floor.
+		minPriority = floor
+	}
+
+	for _, e := range expanded {
+		if e.tier == nil {
+			*priorityCandidates = append(*priorityCandidates, e)
+			continue
+		}
+		if !proxyTierUsable(e.tier) {
+			monitoring.CredentialSelectionRejected.WithLabelValues("rate_limit").Inc()
+			continue
+		}
+		if e.tier.priority < minPriority {
+			monitoring.CredentialSelectionRejected.WithLabelValues("fallback_not_available").Inc()
+			continue
+		}
+		*priorityCandidates = append(*priorityCandidates, e)
+	}
+}
+
+// proxyTierUsable mirrors the availability checks liveCandidates applies to a tier
+// candidate (real upstream ban and the upstream's own saturation view), without the
+// local rate-limit gate: this only decides how to classify the candidate for the cascade,
+// the actual admission still happens in liveCandidates.
+func proxyTierUsable(tc *tierCandidate) bool {
+	if tc.banned {
+		return false
+	}
+	if tc.ownLimitRPM > 0 && tc.ownCurrentRPM >= tc.ownLimitRPM {
+		return false
+	}
+	if tc.ownLimitTPM > 0 && tc.ownCurrentTPM >= tc.ownLimitTPM {
+		return false
+	}
+	return true
 }
 
 func (r *RoundRobin) hasModel(credentialName, modelID string, visibility scope.Context) bool {
