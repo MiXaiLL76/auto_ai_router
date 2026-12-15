@@ -526,6 +526,49 @@ func TestAggregateSpendUpdatesCanExcludeTeamSpendFromUserSpend(t *testing.T) {
 	assert.Equal(t, 4.0, result.TeamMembers[teamMemberKey{TeamID: "team-1", UserID: "user-1"}])
 }
 
+// The spend of a key its organization pays for reaches its key, team,
+// organization and memberships as before and its owner's LiteLLM_UserTable row
+// no longer. Should no organization be named to charge, the owner is charged
+// rather than nobody. A key its owner pays for charges its owner, team or no
+// team, whatever include_team_spend_in_user_spend says; with no payer (the
+// setting unset) the flag decides for a team key, as before. A user an identity
+// header names for an ownerless key is never charged under a payer.
+func TestAggregateSpendUpdatesFollowsThePayer(t *testing.T) {
+	for _, includeTeam := range []bool{true, false} {
+		batch := []*models.SpendLogEntry{
+			{APIKey: "token-course", UserID: "user-1", OrganizationID: "org-course", Payer: models.PayerOrganization, Model: "m", Spend: 3},
+			{APIKey: "token-course-team", UserID: "user-1", TeamID: "team-1", BillingTeamID: "team-1",
+				OrganizationID: "org-course", Payer: models.PayerOrganization, Model: "m", Spend: 5},
+			{APIKey: "token-orphan", UserID: "user-1", Payer: models.PayerOrganization, Model: "m", Spend: 7},
+			{APIKey: "token-personal", UserID: "user-1", OrganizationID: "org-personal", Payer: models.PayerOwner, Model: "m", Spend: 11},
+			{APIKey: "token-personal-team", UserID: "user-1", TeamID: "team-2", BillingTeamID: "team-2",
+				OrganizationID: "org-personal", Payer: models.PayerOwner, Model: "m", Spend: 13},
+			{APIKey: "token-unset-team", UserID: "user-2", TeamID: "team-3", BillingTeamID: "team-3", Model: "m", Spend: 17},
+			// an ownerless key: the user an identity header names is charged
+			// only with no payer, as before
+			{APIKey: "token-shared-team", UserID: "user-3", UserIDFromHeader: true, TeamID: "team-4", BillingTeamID: "team-4",
+				Payer: models.PayerOwner, Model: "m", Spend: 19},
+			{APIKey: "token-shared", UserID: "user-4", UserIDFromHeader: true, Payer: models.PayerOrganization,
+				Model: "m", Spend: 23},
+			{APIKey: "token-shared-unset", UserID: "user-5", UserIDFromHeader: true, Model: "m", Spend: 29},
+		}
+
+		result := aggregateSpendUpdates(batch, includeTeam)
+
+		users := map[entityModelKey]float64{{EntityID: "user-1", Model: "m"}: 31, {EntityID: "user-5", Model: "m"}: 29}
+		if includeTeam {
+			users[entityModelKey{EntityID: "user-2", Model: "m"}] = 17
+		}
+		assert.Equal(t, users, result.Users, "include_team_spend_in_user_spend=%v", includeTeam)
+		assert.Len(t, result.Tokens, 9)
+		assert.Equal(t, 5.0, result.Teams[entityModelKey{EntityID: "team-1", Model: "m"}])
+		assert.Equal(t, 5.0, result.TeamMembers[teamMemberKey{TeamID: "team-1", UserID: "user-1"}])
+		assert.Equal(t, 8.0, result.Orgs[entityModelKey{EntityID: "org-course", Model: "m"}])
+		assert.Equal(t, 8.0, result.OrganizationMembers[organizationMemberKey{OrganizationID: "org-course", UserID: "user-1"}])
+		assert.Equal(t, 24.0, result.Orgs[entityModelKey{EntityID: "org-personal", Model: "m"}])
+	}
+}
+
 func hasEntityModelKey(updates map[entityModelKey]float64, key entityModelKey) bool {
 	_, ok := updates[key]
 	return ok
@@ -581,7 +624,7 @@ func TestEntityUpdatesPersistSpendAndNumericModelSpendTogether(t *testing.T) {
 			runUpdate: func(execer *recordingSpendUpdateExecer) error {
 				return updateOrgs(context.Background(), execer, map[entityModelKey]float64{
 					{EntityID: entity, Model: model}: 0,
-				})
+				}, nil, nil)
 			},
 		},
 	}

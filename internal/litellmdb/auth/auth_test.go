@@ -1028,6 +1028,121 @@ func TestAuthenticator_TokenFromRow_ReadsEachColumnIntoItsField(t *testing.T) {
 	}, info)
 }
 
+// Only a known organization other than the personal one pays for its keys;
+// anything unknown is the owner's, and with the setting unset nobody is.
+func TestKeyPayer(t *testing.T) {
+	course, personal, empty := "org-course", "org-personal", ""
+	tests := []struct {
+		name     string
+		personal string
+		org      *string
+		want     models.Payer
+	}{
+		{"setting unset", "", &course, ""},
+		{"another organization", personal, &course, models.PayerOrganization},
+		{"the personal organization", personal, &personal, models.PayerOwner},
+		{"no organization, or a dangling one", personal, nil, models.PayerOwner},
+		{"an empty organization id", personal, &empty, models.PayerOwner},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, keyPayer(tt.personal, tt.org))
+		})
+	}
+}
+
+// nullColumns is a columnRow whose named columns are NULL.
+type nullColumns struct {
+	columnRow
+	null map[string]bool
+}
+
+func (r nullColumns) Scan(dest ...any) error {
+	if err := r.columnRow.Scan(dest...); err != nil {
+		return err
+	}
+	for i, column := range r.columnRow {
+		if !r.null[column] {
+			continue
+		}
+		target := reflect.ValueOf(dest[i]).Elem()
+		if target.Kind() != reflect.Pointer {
+			return fmt.Errorf("column %s is not nullable", column)
+		}
+		target.Set(reflect.Zero(target.Type()))
+	}
+	return nil
+}
+
+// The payer is decided from the organization row the token query joins
+// (org_id_check, the key's own else its team's). The token row is a team key
+// (team_id "team_id"). Its owner's spent budget refuses it when the owner pays
+// for it, team or no team; with the setting unset only without a team, as
+// LiteLLM. A key its organization pays for carries none of its owner's limits,
+// passes Validate with its owner's budget spent, and names that organization,
+// also when only its team has one.
+func TestAuthenticator_TokenFromRow_Payer(t *testing.T) {
+	columns := tokenQueryColumns(t)
+	load := func(t *testing.T, personal string, row pgx.Row) *models.TokenInfo {
+		t.Helper()
+		info, err := NewAuthenticator(nil, nil, slog.Default()).WithPersonalOrganization(personal).tokenFromRow(row, "hash")
+		require.NoError(t, err)
+		return info
+	}
+	// ownerSpent is the key with only its team, payer and owner's limits, the
+	// owner's set over (where it carries them): Validate sees only them.
+	ownerSpent := func(info *models.TokenInfo, teamID string) error {
+		limit, spend := 18.0, 19.0
+		key := &models.TokenInfo{UserID: info.UserID, TeamID: teamID, Payer: info.Payer}
+		if info.UserMaxBudget != nil {
+			key.UserMaxBudget, key.UserSpend = &limit, &spend
+		}
+		return key.Validate("")
+	}
+	refused := &models.BudgetExceededError{Level: models.BudgetLevelUser}
+
+	info := load(t, "", columnRow(columns))
+	assert.Empty(t, info.Payer)
+	assert.Equal(t, "organization_id", info.OrganizationID)
+	assert.NotNil(t, info.UserMaxBudget)
+	assert.NotNil(t, info.UserTPMLimit)
+	assert.NoError(t, ownerSpent(info, info.TeamID), "unset: a team key skips the user check")
+	assert.Equal(t, refused, ownerSpent(info, ""))
+
+	info = load(t, "org_id_check", columnRow(columns))
+	assert.Equal(t, models.PayerOwner, info.Payer)
+	assert.Equal(t, "organization_id", info.OrganizationID)
+	assert.NotNil(t, info.UserMaxBudget)
+	assert.NotNil(t, info.UserTPMLimit)
+	assert.Equal(t, refused, ownerSpent(info, info.TeamID), "the owner pays: their team key is checked")
+	assert.Equal(t, refused, ownerSpent(info, ""))
+
+	info = load(t, "org-personal", columnRow(columns))
+	assert.Equal(t, models.PayerOrganization, info.Payer)
+	assert.Equal(t, "org_id_check", info.OrganizationID)
+	assert.Nil(t, info.UserMaxBudget)
+	assert.Nil(t, info.UserSpend)
+	assert.Nil(t, info.UserTPMLimit)
+	assert.Nil(t, info.UserRPMLimit)
+	assert.Equal(t, "user_id", info.UserID)
+	assert.NoError(t, ownerSpent(info, info.TeamID))
+	assert.NoError(t, ownerSpent(info, ""))
+
+	// a team key whose organization is only its team's
+	teamOnly := nullColumns{columnRow(columns), map[string]bool{"organization_id": true}}
+	info = load(t, "", teamOnly)
+	assert.Empty(t, info.OrganizationID, "unset: as before, the policy step alone names a team's organization")
+	info = load(t, "org-personal", teamOnly)
+	assert.Equal(t, models.PayerOrganization, info.Payer)
+	assert.Equal(t, "org_id_check", info.OrganizationID)
+
+	// no organization row joined (none, or a dangling id): the owner pays
+	info = load(t, "org-personal", nullColumns{columnRow(columns), map[string]bool{"org_id_check": true}})
+	assert.Equal(t, models.PayerOwner, info.Payer)
+	assert.NotNil(t, info.UserMaxBudget)
+	assert.Equal(t, refused, ownerSpent(info, info.TeamID))
+}
+
 func TestAuthenticator_TokenFromRow_IgnoresBudgetLimitsWhenDisabled(t *testing.T) {
 	info, err := NewAuthenticator(nil, nil, slog.Default()).tokenFromRow(columnRow(tokenQueryColumns(t)), "hash")
 	require.NoError(t, err)

@@ -322,8 +322,9 @@ func (sl *Logger) runAggregators(aggCtx context.Context, tx dailySpendExecer, sc
 			continue
 		}
 		dailyRecords = append(dailyRecords, record)
-		// Same policy as LiteLLM_UserTable in aggregateSpendUpdates: team-billed
-		// spend stays out of the user projection when the flag is off.
+		// LiteLLM_DailyUserSpend is usage, who used what, not billing: team-billed
+		// spend stays out of it when the flag is off, whoever pays for the key
+		// (LiteLLM_UserTable follows the payer, chargesUserRow).
 		if includeTeamSpendInUserSpend || record.BillingTeamID == "" {
 			userRecords = append(userRecords, record)
 		}

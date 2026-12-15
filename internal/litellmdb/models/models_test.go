@@ -760,6 +760,37 @@ func TestTokenInfo_Validate_BudgetRefusalNamesItsLevel(t *testing.T) {
 	}
 }
 
+// A key its owner pays for is checked against the owner's budget, team or no
+// team; with no payer (personal_organization_id unset) only a key without a
+// team, as LiteLLM; a key its organization pays for never.
+func TestTokenInfo_Validate_UserBudgetFollowsThePayer(t *testing.T) {
+	limit, spend := 18.0, 19.0
+	tests := []struct {
+		name    string
+		payer   Payer
+		teamID  string
+		refused bool
+	}{
+		{"no payer, no team", "", "", true},
+		{"no payer, a team", "", "team-1", false},
+		{"owner, no team", PayerOwner, "", true},
+		{"owner, a team", PayerOwner, "team-1", true},
+		{"organization, no team", PayerOrganization, "", false},
+		{"organization, a team", PayerOrganization, "team-1", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			token := TokenInfo{UserID: "u", TeamID: tt.teamID, Payer: tt.payer, UserMaxBudget: &limit, UserSpend: &spend}
+			err := token.Validate("")
+			if tt.refused {
+				assert.Equal(t, &BudgetExceededError{Level: BudgetLevelUser}, err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestAsBudgetExceeded_NotABudgetRefusal(t *testing.T) {
 	for _, err := range []error{nil, ErrTokenBlocked, ErrBudgetExceeded, &BudgetExceededError{}} {
 		_, ok := AsBudgetExceeded(err)

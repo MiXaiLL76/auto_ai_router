@@ -419,10 +419,12 @@ func (p *Proxy) logSpendToLiteLLMDB(logCtx *RequestLogContext) error {
 
 	// Extract user info from tokenInfo (or use empty strings as fallback)
 	var userID, teamID, organizationID string
+	var payer dbmodels.Payer
 	if logCtx.TokenInfo != nil {
 		userID = logCtx.TokenInfo.UserID
 		teamID = logCtx.TokenInfo.TeamID
 		organizationID = logCtx.TokenInfo.OrganizationID
+		payer = logCtx.TokenInfo.Payer
 	}
 	// billingTeamID captures the token's real team assignment before the
 	// credential-name substitution below. That substitution exists only to
@@ -450,9 +452,11 @@ func (p *Proxy) logSpendToLiteLLMDB(logCtx *RequestLogContext) error {
 	// not metadata.service_account_id: personal keys carry service_account_id too,
 	// whereas the shared keys fronted by OpenWebUI/AirClaw are exactly the ones with
 	// no owner, and those are the only callers that need to name the person.
+	userIDFromHeader := false
 	if userID == "" {
 		if headerUserID := extractUserID(logCtx.Request); headerUserID != "" {
 			userID = headerUserID
+			userIDFromHeader = true
 		}
 	}
 
@@ -644,6 +648,8 @@ func (p *Proxy) logSpendToLiteLLMDB(logCtx *RequestLogContext) error {
 			TeamID:              teamID,
 			BillingTeamID:       billingTeamID,
 			OrganizationID:      organizationID,
+			Payer:               payer,
+			UserIDFromHeader:    userIDFromHeader,
 			EndUser:             endUser,
 			RequesterIP:         requesterIP,
 			Status:              status,

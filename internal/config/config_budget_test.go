@@ -33,6 +33,31 @@ func TestLiteLLMDBTeamSpendProjectionParsesExplicitSetting(t *testing.T) {
 	assert.False(t, cfg.IncludeTeamSpendInUserSpend)
 }
 
+func TestLiteLLMDBPersonalOrganizationIsOptIn(t *testing.T) {
+	var cfg LiteLLMDBConfig
+	require.NoError(t, yaml.Unmarshal([]byte("enabled: false\n"), &cfg))
+	assert.Empty(t, cfg.PersonalOrganizationID)
+
+	require.NoError(t, yaml.Unmarshal([]byte("personal_organization_id: ' org-personal '\n"), &cfg))
+	assert.Equal(t, "org-personal", cfg.PersonalOrganizationID)
+
+	t.Setenv("AIR_TEST_PERSONAL_ORGANIZATION_ID", "org-from-env")
+	require.NoError(t, yaml.Unmarshal([]byte("personal_organization_id: os.environ/AIR_TEST_PERSONAL_ORGANIZATION_ID\n"), &cfg))
+	assert.Equal(t, "org-from-env", cfg.PersonalOrganizationID)
+
+	// A reference to an unset or empty variable is an error, not the setting off.
+	t.Setenv("AIR_TEST_PERSONAL_ORGANIZATION_ID", " ")
+	err := yaml.Unmarshal([]byte("personal_organization_id: os.environ/AIR_TEST_PERSONAL_ORGANIZATION_ID\n"), &cfg)
+	require.ErrorContains(t, err, "litellm_db.personal_organization_id: os.environ/AIR_TEST_PERSONAL_ORGANIZATION_ID is unset or empty")
+	err = yaml.Unmarshal([]byte("personal_organization_id: os.environ/AIR_TEST_UNSET_PERSONAL_ORGANIZATION_ID\n"), &cfg)
+	require.ErrorContains(t, err, "is unset or empty")
+
+	// Only os.environ/ is a reference: ${...} stays a literal id, which names no
+	// organization, so the router refuses to start (litellmdb.New).
+	require.NoError(t, yaml.Unmarshal([]byte("personal_organization_id: ${AIR_TEST_PERSONAL_ORGANIZATION_ID}\n"), &cfg))
+	assert.Equal(t, "${AIR_TEST_PERSONAL_ORGANIZATION_ID}", cfg.PersonalOrganizationID)
+}
+
 func TestServerCredentialNameAsTeamIDParsesExplicitSetting(t *testing.T) {
 	var cfg ServerConfig
 	require.NoError(t, yaml.Unmarshal([]byte("credential_name_as_team_id: true\n"), &cfg))

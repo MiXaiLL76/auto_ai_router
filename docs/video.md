@@ -79,7 +79,8 @@ A request whose hold does not fit is rejected with `insufficient_quota`.
 The hold lasts until the job ends: a completed job turns it into spend, a failed or cancelled job frees it.
 Chat requests do not see video holds yet, so chat and video together can still pass a budget.
 Creating a video job counts as one request against the applicable RPM limits; TPM limits do not apply to video.
-Personal user limits do not apply to team keys, matching normal AIR admission.
+Personal user limits do not apply to team keys, matching normal AIR admission; with `litellm_db.personal_organization_id` set, they apply to every key its owner pays for and to no key of another organization ([LiteLLM DB](litellm-integration/litellm_db.md#personal-organization)).
+A job records its payer when it is created; the owner's personal budget holds only the jobs its owner pays for, and a job whose key changed payer before its hold is refused. Jobs created before the payer was recorded are held against it too, and settle by the rules they were admitted under.
 
 ## Database migrations
 

@@ -711,7 +711,7 @@ func (sl *Logger) writeBatchInTransaction(ctx context.Context, tx pgx.Tx, batch 
 	if sl.config.SpendUpdatesSingleRoundTrip {
 		exec = &spendBatch{tx: tx}
 	}
-	if err := executeSpendUpdates(ctx, exec, spendUpdates); err != nil {
+	if err := executeSpendUpdates(ctx, exec, spendUpdates, sl.logger); err != nil {
 		return nil, fmt.Errorf("spend updates: %w", err)
 	}
 	if err := sl.updateKeyBudgetWindows(ctx, tx, exec, insertedEntries(accountingBatch)); err != nil {

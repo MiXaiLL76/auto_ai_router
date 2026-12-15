@@ -2,7 +2,10 @@ package litellmdb
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/mixaill76/auto_ai_router/internal/config"
@@ -174,6 +177,10 @@ func New(cfg *models.Config) (Manager, error) {
 		}
 	}()
 
+	if err = checkPersonalOrganization(pool.Pool(), cfg.PersonalOrganizationID, cfg.ConnectTimeout); err != nil {
+		return nil, err
+	}
+
 	// Create auth cache
 	cache, err := auth.NewCache(cfg.AuthCacheSize, cfg.AuthCacheTTL)
 	if err != nil {
@@ -184,7 +191,8 @@ func New(cfg *models.Config) (Manager, error) {
 	authenticator := auth.NewAuthenticator(pool, cache, cfg.Logger).
 		WithCostMargin(cfg.EnableCostMargin).
 		WithBudgetWindows(cfg.EnforceKeyBudgetWindows).
-		WithBudgetCalendar(cfg.BudgetCalendar())
+		WithBudgetCalendar(cfg.BudgetCalendar()).
+		WithPersonalOrganization(cfg.PersonalOrganizationID)
 	var logger *spendlog.Logger
 	if !cfg.DisableSpendLogging {
 		logger = spendlog.NewLogger(pool, cfg)
@@ -211,6 +219,29 @@ func New(cfg *models.Config) (Manager, error) {
 	)
 
 	return m, err
+}
+
+// ErrUnknownPersonalOrganization: litellm_db.personal_organization_id names no
+// organization, so every key would be its organization's and no personal
+// balance would be charged or checked. The router refuses to start.
+var ErrUnknownPersonalOrganization = errors.New("litellm_db.personal_organization_id names no organization")
+
+func checkPersonalOrganization(pool *pgxpool.Pool, organizationID string, timeout time.Duration) error {
+	if organizationID == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	var known bool
+	err := pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM "LiteLLM_OrganizationTable" WHERE organization_id = $1)`, organizationID).Scan(&known)
+	if err != nil {
+		return fmt.Errorf("litellmdb: read personal organization %q: %w", organizationID, err)
+	}
+	if !known {
+		return fmt.Errorf("%w: %q", ErrUnknownPersonalOrganization, organizationID)
+	}
+	return nil
 }
 
 // FetchMasterKey validates a token
