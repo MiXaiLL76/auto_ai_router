@@ -100,6 +100,23 @@ func TestGenericLiteLLMParams_FractionalRouteFieldsStayUnset(t *testing.T) {
 	}
 }
 
+// TestGenericLiteLLMParams_QuotedNumericRouteFieldsStayUnset guards the third-round qodo
+// finding: json.Number has an underlying string kind and the decoder fills it from a JSON
+// string too, so "0" / "500" used to become real overrides while "high" was ignored.
+func TestGenericLiteLLMParams_QuotedNumericRouteFieldsStayUnset(t *testing.T) {
+	var p GenericLiteLLMParams
+	require.NoError(t, json.Unmarshal([]byte(`{
+		"air_priority": "0",
+		"air_weight": "500",
+		"rpm": 100
+	}`), &p))
+	assert.Nil(t, p.AirPriority)
+	assert.Nil(t, p.AirWeight)
+	if assert.NotNil(t, p.RPM) {
+		assert.Equal(t, 100, *p.RPM)
+	}
+}
+
 // TestGenericLiteLLMParams_RouteFieldShapes pins the accepted shapes and the
 // absent/zero/null distinction the pointer fields exist for.
 func TestGenericLiteLLMParams_RouteFieldShapes(t *testing.T) {

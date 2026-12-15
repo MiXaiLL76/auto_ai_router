@@ -906,11 +906,23 @@ func (r *RoundRobin) nextUnprioritizedRetry(modelID string, exclude map[string]b
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	_, candidates := r.splitPriorityRetryCandidatesLocked(modelID, 1, exclude, visibility)
+	_, candidates := r.splitRetryCandidatesLocked(modelID, 1, true, exclude, visibility)
 	return r.selectUnprioritizedRetryCandidateLocked(modelID, candidates, false)
 }
 
 func (r *RoundRobin) splitPriorityRetryCandidatesLocked(modelID string, minPriority int, exclude map[string]bool, visibility scope.Context) ([]candidateEntry, []candidateEntry) {
+	return r.splitRetryCandidatesLocked(modelID, minPriority, false, exclude, visibility)
+}
+
+// splitRetryCandidatesLocked classifies retry candidates into priority-tier candidates and
+// the unprioritized pool. With unprioritizedOnly set (nextUnprioritizedRetry) the priority
+// candidates are never populated: only credentials whose resolved tier is the default
+// group (0) are returned, including a proxy's tier-0 candidates from its learned
+// breakdown. A multi-tier proxy must still be reachable there: its breakdown normally
+// expands entirely into priority candidates, and if the narrowing dropped those, a chain
+// that has already tried a real tier would lose a live default-group proxy entirely
+// (second qodo round / critical review finding on #488).
+func (r *RoundRobin) splitRetryCandidatesLocked(modelID string, minPriority int, unprioritizedOnly bool, exclude map[string]bool, visibility scope.Context) ([]candidateEntry, []candidateEntry) {
 	priorityCandidates := make([]candidateEntry, 0, len(r.credentials))
 	unprioritizedCandidates := make([]candidateEntry, 0, len(r.credentials))
 	for i := range r.credentials {
@@ -938,12 +950,31 @@ func (r *RoundRobin) splitPriorityRetryCandidatesLocked(modelID string, minPrior
 		// own cumulative gate while higher tiers are open, and leaving the credential in
 		// the unprioritized pool would select it without any of those tier checks.
 		if tiersRoutable(r.learnedTiers(cred, modelID)) {
+			if unprioritizedOnly {
+				for _, e := range r.expandTierCandidates([]candidateEntry{{absIdx: i, cred: cred}}, modelID) {
+					if e.tier == nil {
+						// Breakdown replaced between reads: same scalar fallback as the
+						// general path.
+						if r.effectivePriority(cred, modelID) <= 0 {
+							unprioritizedCandidates = append(unprioritizedCandidates, e)
+						}
+						continue
+					}
+					if e.tier.priority <= 0 && proxyTierUsable(e.tier) {
+						unprioritizedCandidates = append(unprioritizedCandidates, e)
+					}
+				}
+				continue
+			}
 			r.appendTierRetryCandidates(modelID, cred, i, minPriority, &priorityCandidates, &unprioritizedCandidates)
 			continue
 		}
 		effPriority := r.effectivePriority(cred, modelID)
 		if effPriority <= 0 {
 			unprioritizedCandidates = append(unprioritizedCandidates, candidateEntry{absIdx: i, cred: cred})
+			continue
+		}
+		if unprioritizedOnly {
 			continue
 		}
 		if effPriority < minPriority {

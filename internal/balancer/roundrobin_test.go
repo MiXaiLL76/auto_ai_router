@@ -2872,3 +2872,66 @@ func TestSplitPriorityRetryCandidates_HealthPollRaceFallsBackToScalarFloor(t *te
 	assert.Nil(t, priorityCandidates[0].tier)
 	assert.Equal(t, "px", priorityCandidates[0].cred.Name)
 }
+
+// TestNextRetry_UnprioritizedOnly_KeepsLiveTierZeroProxy is the third-round qodo finding:
+// once the chain has tried a real tier and narrows to nextUnprioritizedRetry, a multi-tier
+// proxy's tier-0 candidate must remain reachable. Its breakdown expands entirely into
+// priority candidates in the general path, so without an explicit tier-0 branch the
+// unprioritized pool would be empty and the retry would report "no credentials available"
+// even though the live tier-0 proxy was never tried.
+func TestNextRetry_UnprioritizedOnly_KeepsLiveTierZeroProxy(t *testing.T) {
+	f2b := fail2ban.New(3, 0, []int{500})
+	rl := ratelimit.New()
+
+	hi := config.CredentialConfig{Name: "hi", Type: config.ProviderTypeOpenAI, APIKey: "k", BaseURL: "http://hi.example", RPM: -1, Priority: 20}
+	def := config.CredentialConfig{Name: "def", Type: config.ProviderTypeOpenAI, APIKey: "k", BaseURL: "http://def.example", RPM: -1}
+	px := config.CredentialConfig{Name: "px", Type: config.ProviderTypeProxy, APIKey: "k", BaseURL: "http://px.example", RPM: -1}
+	bal := New([]config.CredentialConfig{hi, def, px}, f2b, rl)
+	mc := NewMockModelChecker(true)
+	mc.AddModel("hi", "m")
+	mc.AddModel("def", "m")
+	mc.AddModel("px", "m")
+	mc.SetModelPriority("m", "px", 0)
+	mc.SetModelTiers("m", "px", []httputil.ModelPriorityTier{
+		{Priority: 0, Weight: 1, LimitRPM: -1},
+		{Priority: 50, Weight: 1, LimitRPM: -1},
+	})
+	bal.SetModelChecker(mc)
+
+	exclude := map[string]bool{"hi": true, "def": true}
+	attempted := map[string]bool{"hi": true, "def": true}
+
+	cred, err := bal.NextRetryForModelExcludingScoped("m", &def, exclude, attempted, scope.AdminContext())
+	require.NoError(t, err)
+	require.NotNil(t, cred)
+	assert.Equal(t, "px", cred.Name, "the live tier-0 proxy must remain reachable in the unprioritized tail")
+}
+
+// TestNextRetry_UnprioritizedOnly_SkipsHigherProxyTier keeps the narrowing intact: only
+// tier 0 belongs to the unprioritized pool, a pricier tier never reopens the cascade there.
+func TestNextRetry_UnprioritizedOnly_SkipsHigherProxyTier(t *testing.T) {
+	f2b := fail2ban.New(3, 0, []int{500})
+	rl := ratelimit.New()
+
+	hi := config.CredentialConfig{Name: "hi", Type: config.ProviderTypeOpenAI, APIKey: "k", BaseURL: "http://hi.example", RPM: -1, Priority: 20}
+	def := config.CredentialConfig{Name: "def", Type: config.ProviderTypeOpenAI, APIKey: "k", BaseURL: "http://def.example", RPM: -1}
+	px := config.CredentialConfig{Name: "px", Type: config.ProviderTypeProxy, APIKey: "k", BaseURL: "http://px.example", RPM: -1}
+	bal := New([]config.CredentialConfig{hi, def, px}, f2b, rl)
+	mc := NewMockModelChecker(true)
+	mc.AddModel("hi", "m")
+	mc.AddModel("def", "m")
+	mc.AddModel("px", "m")
+	mc.SetModelPriority("m", "px", 0)
+	mc.SetModelTiers("m", "px", []httputil.ModelPriorityTier{
+		{Priority: 0, Weight: 1, LimitRPM: 100, CurrentRPM: 100}, // saturated upstream-side
+		{Priority: 50, Weight: 1, LimitRPM: -1},
+	})
+	bal.SetModelChecker(mc)
+
+	exclude := map[string]bool{"hi": true, "def": true}
+	attempted := map[string]bool{"hi": true, "def": true}
+
+	cred, err := bal.NextRetryForModelExcludingScoped("m", &def, exclude, attempted, scope.AdminContext())
+	assert.Nil(t, cred)
+	assert.ErrorIs(t, err, ErrNoCredentialsAvailable)
+}

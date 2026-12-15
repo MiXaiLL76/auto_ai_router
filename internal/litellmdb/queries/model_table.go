@@ -256,6 +256,13 @@ func lenientInt(raw json.RawMessage) *int {
 	if len(trimmed) == 0 || string(trimmed) == "null" {
 		return nil
 	}
+	// Reject quoted numeric strings up front: json.Number has an underlying string kind
+	// and the decoder happily fills it from a JSON string, which would turn "0" / "500"
+	// into real overrides while any other string type is ignored. A JSON number starts
+	// with '-' or a digit.
+	if trimmed[0] != '-' && (trimmed[0] < '0' || trimmed[0] > '9') {
+		return nil
+	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	var num json.Number
 	if err := dec.Decode(&num); err != nil || dec.InputOffset() != int64(len(trimmed)) {
