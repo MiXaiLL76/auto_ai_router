@@ -287,7 +287,10 @@ func main() {
 		sessionStoreRedis = redisBackend.Client()
 		if cfg.Server.ImagePolicyCacheEnabled {
 			imagePolicyCache = imagepolicycache.NewRedisWithTTL(sessionStoreRedis, cfg.Redis.KeyPrefix, cfg.Server.ImagePolicyCacheTTL)
+			log.Info("Image policy refusal cache: enabled", "key_prefix", cfg.Redis.KeyPrefix)
 		}
+	} else if cfg.Server.ImagePolicyCacheEnabled {
+		log.Warn("image_policy_cache_enabled is true but Redis is unavailable: the image policy refusal cache stays disabled")
 	}
 
 	// ==================== Create Response Store ====================

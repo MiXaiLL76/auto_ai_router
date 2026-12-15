@@ -25,7 +25,7 @@ import (
 	"github.com/valkey-io/valkey-go"
 )
 
-func TestRequestHasImageInput(t *testing.T) {
+func TestRequestImageParts(t *testing.T) {
 	cases := []struct {
 		name, path, body string
 		want             bool
@@ -42,7 +42,7 @@ func TestRequestHasImageInput(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, requestHasImageInput(tc.path, []byte(tc.body), false))
+			require.Equal(t, tc.want, len(requestImageParts(tc.path, []byte(tc.body))) > 0)
 		})
 	}
 }

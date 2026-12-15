@@ -98,10 +98,6 @@ func (p *Proxy) rememberImagePolicyRefusal(logCtx *RequestLogContext, statusCode
 	}
 }
 
-func requestHasImageInput(endpoint string, body []byte, multipartImage bool) bool {
-	return (endpoint == "/v1/images/edits" && multipartImage) || len(requestImageParts(endpoint, body)) > 0
-}
-
 func requestImageParts(endpoint string, body []byte) []goccyjson.RawMessage {
 	var inputField, imageType string
 	switch endpoint {

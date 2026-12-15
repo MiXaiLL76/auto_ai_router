@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -824,7 +825,11 @@ func probeFallbackJSONBody(ctx context.Context, source io.ReadCloser, maxSize in
 				}
 			}
 			if result.err != nil {
-				if result.err == io.EOF && jsonCandidate && len(stream.prefix) <= maxSize && probeCtx.Err() == nil {
+				// errors.Is, not ==: a body wrapped by a decompressor or another
+				// reader returns an error that wraps io.EOF, and a strict compare
+				// would read a complete short refusal to the end yet report it as
+				// unusable, leaving it out of the cache.
+				if errors.Is(result.err, io.EOF) && jsonCandidate && len(stream.prefix) <= maxSize && probeCtx.Err() == nil {
 					return stream.prefix, stream
 				}
 				return nil, stream
