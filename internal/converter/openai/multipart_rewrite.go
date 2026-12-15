@@ -29,8 +29,8 @@ func detectImageMIME(data []byte) (string, bool) {
 	return "", false
 }
 
-// flarePartMetadata checks the file header before repairing missing or
-// conflicting PNG/JPEG metadata. Never decode pixels or change the file.
+// flarePartMetadata repairs only PNG and JPEG metadata after DecodeConfig.
+// Leave WebP content untouched: its signature alone cannot validate a conflicting type.
 func flarePartMetadata(data []byte, header, filename string) (string, string) {
 	detected, _ := detectImageMIME(data)
 	if detected != "image/png" && detected != "image/jpeg" {

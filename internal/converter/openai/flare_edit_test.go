@@ -43,7 +43,7 @@ func TestFlareEditPartMetadata(t *testing.T) {
 		{"JPEG labeled WebP", flare, "image[]", "image/webp", "a.webp", photo.Bytes(), "image/jpeg", "a.webp"},
 		{"truncated PNG labeled WebP", flare, "image", "image/webp", "", makePNG(), "image/webp", ""},
 		{"WebP label on another model", "gpt-image-2", "image", "image/webp", "", pic.Bytes(), "image/webp", ""},
-		{"webp conflict", flare, "image", "image/png", "a.png", makeWEBP(), "image/png", "a.png"},
+		{"WebP content intentionally keeps its declared PNG type", flare, "image", "image/png", "a.png", makeWEBP(), "image/png", "a.png"},
 		{"malformed MIME", flare, "image", "image/jpeg; broken", "a.png", pic.Bytes(), "image/jpeg; broken", "a.png"},
 		{"wrong JPEG type", flare, "image", "image/png", "a.jpg", photo.Bytes(), "image/jpeg", "a.jpg"},
 		{"control generic", flare, "image", "application/octet-stream", "", pic.Bytes(), "image/png", "image.png"},
