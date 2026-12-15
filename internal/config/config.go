@@ -189,6 +189,17 @@ type ModelRPMConfig struct {
 	Weight     int    `yaml:"weight"`               // Weighted round-robin weight (0 = use credential default / 1)
 	Credential string `yaml:"credential,omitempty"` // If set, model is only available for this credential
 
+	// Priority overrides the serving credential's primary-selection priority
+	// group for this (model, credential) pair, the same way Weight overrides
+	// its weight: lower groups are selected first, so e.g. a credential in
+	// group 50 moves to group 20 for this model. 0 is a real group (the
+	// default group every credential without an explicit priority shares), so
+	// a pointer keeps "unset" (inherit the credential's own priority) distinct
+	// from an explicit 0. Ignored for proxy/AIR credentials, whose per-model
+	// tier is learned from the upstream's /health (Design B), and for
+	// is_fallback credentials, which are always tried last.
+	Priority *int `yaml:"priority,omitempty"`
+
 	// ServiceTier is a top-level service_tier sent to an OpenAI-compatible Chat
 	// Completions or Responses upstream for this model and credential only.
 	ServiceTier string `yaml:"service_tier,omitempty"`
@@ -359,6 +370,7 @@ func (m *ModelRPMConfig) UnmarshalYAML(value *yaml.Node) error {
 		RPM                   string              `yaml:"rpm"`
 		TPM                   string              `yaml:"tpm"`
 		Weight                string              `yaml:"weight"`
+		Priority              string              `yaml:"priority,omitempty"`
 		Credential            string              `yaml:"credential,omitempty"`
 		ServiceTier           string              `yaml:"service_tier,omitempty"`
 		ResponseHeaderTimeout string              `yaml:"response_header_timeout,omitempty"`
@@ -407,6 +419,17 @@ func (m *ModelRPMConfig) UnmarshalYAML(value *yaml.Node) error {
 	}
 	if m.Weight, err = parseField(temp.Weight, 0, strconv.Atoi, "weight for model '"+m.Name+"'"); err != nil {
 		return err
+	}
+	// Priority is optional and 0 is a real group, so presence has to survive parsing:
+	// parseField would turn an unset field into 0, which would silently make every
+	// model override its credential's tier to the default group.
+	m.Priority = nil
+	if rawPriority := resolveEnvString(temp.Priority); rawPriority != "" {
+		priority, err := strconv.Atoi(rawPriority)
+		if err != nil {
+			return fmt.Errorf("invalid priority for model '%s': %w", m.Name, err)
+		}
+		m.Priority = &priority
 	}
 	if m.ResponseHeaderTimeout, err = parseField(temp.ResponseHeaderTimeout, 0, parseDurationOrSeconds, "response_header_timeout for model '"+m.Name+"'"); err != nil {
 		return err

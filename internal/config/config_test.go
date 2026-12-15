@@ -2837,3 +2837,109 @@ account_events:
 	assert.Equal(t, "account-events", cfg.AccountEvents.Topic)
 	assert.Equal(t, 750*time.Millisecond, cfg.AccountEvents.ReaderInterval)
 }
+
+func TestModelRPMConfig_UnmarshalYAML_Priority(t *testing.T) {
+	t.Setenv("TEST_MODEL_PRIORITY", "30")
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(cfgPath, []byte(`
+server:
+  master_key: sk-test
+credentials:
+  - name: ours
+    type: openai
+    api_key: key
+    base_url: http://ours.com
+    rpm: 100
+models:
+  - name: explicit
+    credential: ours
+    priority: 20
+  - name: zero
+    credential: ours
+    priority: 0
+  - name: from-env
+    credential: ours
+    priority: os.environ/TEST_MODEL_PRIORITY
+  - name: unset
+    credential: ours
+    weight: 5
+`), 0600))
+
+	cfg, err := Load(cfgPath)
+	require.NoError(t, err)
+	require.Len(t, cfg.Models, 4)
+
+	require.NotNil(t, cfg.Models[0].Priority, "explicit priority parses")
+	assert.Equal(t, 20, *cfg.Models[0].Priority)
+
+	require.NotNil(t, cfg.Models[1].Priority, "priority: 0 is a real group, not 'unset'")
+	assert.Equal(t, 0, *cfg.Models[1].Priority)
+
+	require.NotNil(t, cfg.Models[2].Priority, "priority from env parses")
+	assert.Equal(t, 30, *cfg.Models[2].Priority)
+
+	assert.Nil(t, cfg.Models[3].Priority, "an unset priority must stay nil so it inherits the credential's")
+}
+
+func TestModelRPMConfig_UnmarshalYAML_PriorityInvalid(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(cfgPath, []byte(`
+server:
+  master_key: sk-test
+credentials:
+  - name: ours
+    type: openai
+    api_key: key
+    base_url: http://ours.com
+    rpm: 100
+models:
+  - name: broken
+    credential: ours
+    priority: high
+`), 0600))
+
+	_, err := Load(cfgPath)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid priority")
+}
+
+func TestConfig_Validate_ModelPriority(t *testing.T) {
+	valid := func() *Config {
+		return &Config{
+			Server: ServerConfig{
+				Port:           8080,
+				MaxBodySizeMB:  10,
+				MasterKey:      "test-key",
+				RequestTimeout: 30 * time.Second,
+			},
+			Credentials: []CredentialConfig{
+				{Name: "test", Type: "openai", APIKey: "key", BaseURL: "http://test.com", RPM: 10},
+			},
+			Models:   []ModelRPMConfig{{Name: "gpt-4o", Credential: "test"}},
+			Fail2Ban: Fail2BanConfig{MaxAttempts: 3},
+		}
+	}
+	intPtr := func(v int) *int { return &v }
+
+	cfg := valid()
+	cfg.Models[0].Priority = intPtr(0)
+	assert.NoError(t, cfg.Validate(), "priority 0 is valid")
+
+	cfg = valid()
+	cfg.Models[0].Priority = intPtr(20)
+	assert.NoError(t, cfg.Validate())
+
+	cfg = valid()
+	cfg.Models[0].Priority = intPtr(-1)
+	err := cfg.Validate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid priority")
+
+	cfg = valid()
+	cfg.Credentials[0].IsFallback = true
+	cfg.Models[0].Priority = intPtr(10)
+	err = cfg.Validate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "fallback credential")
+}

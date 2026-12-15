@@ -2075,3 +2075,60 @@ func TestDBPublicModelAlias_SyncReplacesTheSet(t *testing.T) {
 	_, _, err = manager.ResolvePublicModelAlias("qwen-turbo")
 	assert.Error(t, err)
 }
+
+func TestManager_GetConfiguredModelPriorityForCredential(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+
+	zero, twenty, thirty := 0, 20, 30
+	staticModels := []config.ModelRPMConfig{
+		{Name: "gpt-4o", Credential: "ours", Priority: &twenty},
+		{Name: "gpt-4o", Credential: "azure"}, // unset → inherit credential priority
+		{Name: "zero-group", Credential: "ours", Priority: &zero},
+		{Name: "shared", Priority: &thirty}, // global entry (no credential)
+		{Name: "shared", Credential: "ours"},
+	}
+	m := New(logger, 50, staticModels)
+
+	p, ok := m.GetConfiguredModelPriorityForCredential("gpt-4o", "ours")
+	assert.True(t, ok)
+	assert.Equal(t, 20, p)
+
+	_, ok = m.GetConfiguredModelPriorityForCredential("gpt-4o", "azure")
+	assert.False(t, ok, "unset model priority stays unset — the credential's own priority decides")
+
+	p, ok = m.GetConfiguredModelPriorityForCredential("zero-group", "ours")
+	assert.True(t, ok, "explicit 0 is a real group")
+	assert.Equal(t, 0, p)
+
+	p, ok = m.GetConfiguredModelPriorityForCredential("shared", "ours")
+	assert.True(t, ok, "credential-specific unset entry falls through to the global one")
+	assert.Equal(t, 30, p)
+
+	p, ok = m.GetConfiguredModelPriorityForCredential("shared", "anyone")
+	assert.True(t, ok)
+	assert.Equal(t, 30, p, "global entry applies to any credential")
+
+	_, ok = m.GetConfiguredModelPriorityForCredential("unknown-model", "ours")
+	assert.False(t, ok)
+}
+
+func TestManager_GetConfiguredModelPriorityForCredential_FromDB(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	m := New(logger, 50, nil)
+
+	twenty := 20
+	m.UpdateDBModels(
+		[]config.ModelRPMConfig{{Name: "gpt-4o", Credential: "db-cred", Priority: &twenty}},
+		nil,
+		[]config.CredentialConfig{{Name: "db-cred"}},
+	)
+
+	p, ok := m.GetConfiguredModelPriorityForCredential("gpt-4o", "db-cred")
+	assert.True(t, ok)
+	assert.Equal(t, 20, p)
+
+	// Dropping the DB model clears the override with it.
+	m.UpdateDBModels(nil, nil, nil)
+	_, ok = m.GetConfiguredModelPriorityForCredential("gpt-4o", "db-cred")
+	assert.False(t, ok)
+}

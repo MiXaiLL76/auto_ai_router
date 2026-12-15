@@ -12,6 +12,7 @@ import (
 // A deployment's catalog fields live in litellm_params as `air_*`; each must land where the router reads it.
 func TestApplyAirModelParams(t *testing.T) {
 	weight := 70
+	priority := 20
 	tier := "priority"
 	header, first, commit, reserve, drain, ban := queries.DurationField("2.5s"), queries.DurationField("5s"),
 		queries.DurationField("30s"), queries.DurationField("1s"), queries.DurationField("450s"), queries.DurationField("30s")
@@ -20,6 +21,7 @@ func TestApplyAirModelParams(t *testing.T) {
 	cfg := config.ModelRPMConfig{}
 	applyAirModelParams(&cfg, &queries.GenericLiteLLMParams{
 		AirWeight:                &weight,
+		AirPriority:              &priority,
 		AirServiceTier:           &tier,
 		AirResponseHeaderTimeout: &header,
 		AirFirstTokenTimeout:     &first,
@@ -36,6 +38,9 @@ func TestApplyAirModelParams(t *testing.T) {
 	})
 
 	assert.Equal(t, weight, cfg.Weight)
+	if assert.NotNil(t, cfg.Priority) {
+		assert.Equal(t, priority, *cfg.Priority)
+	}
 	assert.Equal(t, tier, cfg.ServiceTier)
 	assert.Equal(t, 2500*time.Millisecond, cfg.ResponseHeaderTimeout)
 	assert.Equal(t, 5*time.Second, cfg.FirstTokenTimeout)
@@ -67,9 +72,25 @@ func TestApplyAirModelParamsLeavesAbsentAtDefaults(t *testing.T) {
 	cfg := config.ModelRPMConfig{}
 	applyAirModelParams(&cfg, &queries.GenericLiteLLMParams{})
 	assert.Zero(t, cfg.Weight)
+	assert.Nil(t, cfg.Priority, "absent air_priority inherits the credential's priority")
 	assert.Zero(t, cfg.ServiceTier)
 	assert.Nil(t, cfg.PassthroughResponses)
 	assert.Zero(t, cfg.ResponseHeaderTimeout)
 	assert.False(t, cfg.DrainUpstreamOnAbortSet)
 	assert.Nil(t, cfg.ReasoningEffortMap)
+}
+
+// A stated air_priority of 0 is the default group, not "unset"; a negative one is rejected as invalid.
+func TestApplyAirModelParamsPriority(t *testing.T) {
+	zero := 0
+	cfg := config.ModelRPMConfig{}
+	applyAirModelParams(&cfg, &queries.GenericLiteLLMParams{AirPriority: &zero})
+	if assert.NotNil(t, cfg.Priority) {
+		assert.Equal(t, 0, *cfg.Priority)
+	}
+
+	negative := -1
+	cfg = config.ModelRPMConfig{}
+	applyAirModelParams(&cfg, &queries.GenericLiteLLMParams{AirPriority: &negative})
+	assert.Nil(t, cfg.Priority)
 }

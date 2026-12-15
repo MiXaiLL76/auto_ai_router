@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -489,6 +490,49 @@ func TestHealthCheck_ModelHealthStats_PriorityIgnoresDynamicWhenModelCheckerDisa
 	assert.Equal(t, 200, stats.Priority, "must show the static priority the balancer routes on, not the inert learned value")
 }
 
+// TestHealthCheck_ModelHealthStats_PriorityUsesConfiguredModelOverride verifies /health
+// reports the same tier the balancer's primary pool routes on: a models[].priority
+// override replaces the credential's static priority for a non-proxy credential, and is
+// ignored for proxy/AIR credentials (learned tier wins) and for fallback credentials.
+func TestHealthCheck_ModelHealthStats_PriorityUsesConfiguredModelOverride(t *testing.T) {
+	logger := testhelpers.NewTestLogger()
+	f2b := fail2ban.New(3, 0, []int{401, 403, 500})
+	rl := ratelimit.New()
+
+	twenty := 20
+	configModels := []config.ModelRPMConfig{
+		{Name: "gpt-4", Credential: "direct", Priority: &twenty},
+		{Name: "claude", Credential: "direct"},
+	}
+
+	credentials := []config.CredentialConfig{
+		{Name: "direct", Type: config.ProviderTypeOpenAI, APIKey: "sk-1", BaseURL: "http://direct.example", RPM: 100, Priority: 50},
+		{Name: "proxy", Type: config.ProviderTypeProxy, APIKey: "sk-2", BaseURL: "http://proxy.example", RPM: 100, Priority: 50},
+		{Name: "fb", Type: config.ProviderTypeOpenAI, APIKey: "sk-3", BaseURL: "http://fb.example", RPM: 100, Priority: config.FallbackPriorityGroup, IsFallback: true, FallbackPriority: config.FallbackPriorityGroup},
+	}
+	for _, cred := range credentials {
+		rl.AddCredential(cred.Name, 100)
+		rl.AddModelWithTPM(cred.Name, "gpt-4", 50, 500)
+		rl.AddModelWithTPM(cred.Name, "claude", 50, 500)
+	}
+
+	bal := balancer.New(credentials, f2b, rl)
+	mm := models.New(logger, 50, configModels)
+	mm.ReplaceModelsForCredential("proxy", []string{"gpt-4"})
+	mm.ReplaceModelsForCredential("fb", []string{"gpt-4"})
+	mm.ReplaceModelPrioritiesForCredential("proxy", map[string]int{"gpt-4": 30})
+
+	prx := createProxyWithParams(bal, logger, 10, 30*time.Second, monitoring.New(false), "test-key", rl,
+		auth.NewVertexTokenManager(logger), mm, "test-version", "test-commit")
+
+	_, status := prx.HealthCheck()
+
+	assert.Equal(t, 20, status.Models["direct:gpt-4"].Priority, "model override replaces the credential's tier 50")
+	assert.Equal(t, 50, status.Models["direct:claude"].Priority, "a model entry without a priority keeps the credential's tier")
+	assert.Equal(t, 30, status.Models["proxy:gpt-4"].Priority, "learned proxy tier wins over a configured override")
+	assert.Equal(t, config.FallbackPriorityGroup, status.Models["fb:gpt-4"].Priority, "fallback credentials stay pinned last")
+}
+
 func TestHealthCheck_ModelProviderErrorAndBanUntil(t *testing.T) {
 	logger := testhelpers.NewTestLogger()
 	f2b := fail2ban.New(100, 0, []int{429})
@@ -900,4 +944,126 @@ func TestApplyBansToModels_ExpiredExactBanWithoutWildcardStaysVisible(t *testing
 	require.Empty(t, ms.BanOrigin)
 	require.Equal(t, "upstream 500", ms.ProviderError)
 	require.Equal(t, map[int]int{500: 3}, ms.ErrorCodeCounts)
+}
+
+// TestHealthCheck_ModelHealthStats_ExplicitZeroOverrideIsPublished is the wire-format
+// counterpart of the per-model override: a model that pins a credential with priority 50
+// to the default group reports priority 0, and that 0 must survive the JSON round trip as
+// authoritative rather than reading as "no model priority" downstream (which would promote
+// the entry back to tier 50).
+func TestHealthCheck_ModelHealthStats_ExplicitZeroOverrideIsPublished(t *testing.T) {
+	logger := testhelpers.NewTestLogger()
+	f2b := fail2ban.New(3, 0, []int{401, 403, 500})
+	rl := ratelimit.New()
+
+	zero := 0
+	cred := config.CredentialConfig{
+		Name:     "premium",
+		Type:     config.ProviderTypeOpenAI,
+		APIKey:   "sk-test",
+		BaseURL:  "http://premium.example",
+		RPM:      100,
+		Priority: 50,
+	}
+	rl.AddCredential(cred.Name, 100)
+	rl.AddModelWithTPM(cred.Name, "gpt-4", 50, 500)
+
+	bal := balancer.New([]config.CredentialConfig{cred}, f2b, rl)
+	mm := models.New(logger, 50, []config.ModelRPMConfig{{Name: "gpt-4", Credential: "premium", Priority: &zero}})
+
+	prx := createProxyWithParams(bal, logger, 10, 30*time.Second, monitoring.New(false), "test-key", rl,
+		auth.NewVertexTokenManager(logger), mm, "test-version", "test-commit")
+
+	_, status := prx.HealthCheck()
+
+	stats, ok := status.Models["premium:gpt-4"]
+	require.True(t, ok)
+	assert.Equal(t, 0, stats.Priority)
+	assert.True(t, stats.PrioritySet, "a resolved 0 must be marked authoritative for downstream routers")
+
+	data, err := json.Marshal(stats)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"priority_set":true`)
+
+	var decoded httputil.ModelHealthStats
+	require.NoError(t, json.Unmarshal(data, &decoded))
+	got := httputil.EffectiveHealthPriority(decoded, httputil.CredentialHealthStats{Priority: 50})
+	assert.Equal(t, 0, got, "the downstream must learn tier 0, not fall back to the credential's 50")
+}
+
+// TestHealthCheck_ModelHealthStats_LearnedZeroOnProxyIsPublished is qodo finding 7 on #488:
+// a proxy/AIR credential whose upstream served the model from the best group (learned
+// priority 0) overrides its own positive static priority:. That 0 must be published as
+// authoritative or a second hop reads it as "no model priority" and promotes the entry back
+// to the credential's static priority.
+func TestHealthCheck_ModelHealthStats_LearnedZeroOnProxyIsPublished(t *testing.T) {
+	logger := testhelpers.NewTestLogger()
+	f2b := fail2ban.New(3, 0, []int{401, 403, 500})
+	rl := ratelimit.New()
+
+	cred := config.CredentialConfig{
+		Name:     "px",
+		Type:     config.ProviderTypeProxy,
+		APIKey:   "sk-test",
+		BaseURL:  "http://px.example",
+		RPM:      100,
+		Priority: 50,
+	}
+	rl.AddCredential(cred.Name, 100)
+	rl.AddModelWithTPM(cred.Name, "gpt-4", 50, 500)
+
+	bal := balancer.New([]config.CredentialConfig{cred}, f2b, rl)
+	mm := models.New(logger, 50, []config.ModelRPMConfig{{Name: "gpt-4", Credential: "px"}})
+	mm.ReplaceModelPrioritiesForCredential("px", map[string]int{"gpt-4": 0})
+
+	prx := createProxyWithParams(bal, logger, 10, 30*time.Second, monitoring.New(false), "test-key", rl,
+		auth.NewVertexTokenManager(logger), mm, "test-version", "test-commit")
+
+	_, status := prx.HealthCheck()
+
+	stats, ok := status.Models["px:gpt-4"]
+	require.True(t, ok)
+	assert.Equal(t, 0, stats.Priority)
+	assert.True(t, stats.PrioritySet, "a learned 0 must stay authoritative across hops")
+
+	data, err := json.Marshal(stats)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"priority_set":true`)
+
+	var decoded httputil.ModelHealthStats
+	require.NoError(t, json.Unmarshal(data, &decoded))
+	got := httputil.EffectiveHealthPriority(decoded, httputil.CredentialHealthStats{Priority: 50})
+	assert.Equal(t, 0, got, "the second hop must learn tier 0, not the proxy's static 50")
+}
+
+// TestHealthCheck_NoModelManager verifies /health still serves model stats when the
+// router runs without a model manager (qodo finding on #488): the configured-priority
+// lookup must stay behind the nil guard and the credential's own tier is reported.
+func TestHealthCheck_NoModelManager(t *testing.T) {
+	logger := testhelpers.NewTestLogger()
+	f2b := fail2ban.New(3, 0, []int{401, 403, 500})
+	rl := ratelimit.New()
+
+	cred := config.CredentialConfig{
+		Name:     "direct",
+		Type:     config.ProviderTypeOpenAI,
+		APIKey:   "sk-test",
+		BaseURL:  "http://direct.example",
+		RPM:      100,
+		Priority: 40,
+	}
+	rl.AddCredential(cred.Name, 100)
+	rl.AddModelWithTPM(cred.Name, "gpt-4", 50, 500)
+
+	bal := balancer.New([]config.CredentialConfig{cred}, f2b, rl)
+	prx := createProxyWithParams(bal, logger, 10, 30*time.Second, monitoring.New(false), "test-key", rl,
+		auth.NewVertexTokenManager(logger), nil, "test-version", "test-commit")
+
+	var status *httputil.ProxyHealthResponse
+	require.NotPanics(t, func() { _, status = prx.HealthCheck() })
+
+	stats, ok := status.Models["direct:gpt-4"]
+	require.True(t, ok)
+	assert.Equal(t, 40, stats.Priority, "without a model manager the credential's tier is the resolved one")
+	assert.False(t, stats.PrioritySet)
 }

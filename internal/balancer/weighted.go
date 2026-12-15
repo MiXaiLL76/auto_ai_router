@@ -156,8 +156,27 @@ func (r *RoundRobin) learnedProxyPriority(cred *config.CredentialConfig, modelID
 	return 0, false
 }
 
+// configuredModelPriority returns the static per-(model, credential) priority override
+// (models[].priority / air_priority). ok is false when unset, when the model checker is
+// off, or when the override must not apply:
+//   - proxy/AIR credentials: their per-model tier is learned from the upstream's /health
+//     (Design B) and the upstream node is authoritative;
+//   - is_fallback credentials: they are pinned to FallbackPriorityGroup and must stay
+//     last. Config.Validate rejects the combination for an explicit credential, but a
+//     global model entry (no credential) would otherwise reach fallback credentials.
+func (r *RoundRobin) configuredModelPriority(cred *config.CredentialConfig, modelID string) (int, bool) {
+	if modelID == "" || cred.IsProxyLike() || cred.IsFallback {
+		return 0, false
+	}
+	if r.modelChecker == nil || !r.modelChecker.IsEnabled() {
+		return 0, false
+	}
+	return r.modelChecker.GetConfiguredModelPriorityForCredential(modelID, cred.Name)
+}
+
 // primaryPriority resolves the primary-pool priority group for cred: the learned
-// per-model proxy priority if any, else the explicit `priority:` field (Priority).
+// per-model proxy priority if any, else a per-model override, else the explicit
+// `priority:` field (Priority).
 // Unlike effectivePriority it never falls back to fallback_priority — that field is a
 // retry-only ordering knob (docs/advanced/balancing.md "fallback_priority"), and folding
 // it into primary-pool grouping silently turns every existing fallback_priority config
@@ -167,15 +186,21 @@ func (r *RoundRobin) primaryPriority(cred *config.CredentialConfig, modelID stri
 	if p, ok := r.learnedProxyPriority(cred, modelID); ok {
 		return p
 	}
+	if p, ok := r.configuredModelPriority(cred, modelID); ok {
+		return p
+	}
 	return cred.Priority
 }
 
 // effectivePriority resolves the priority tier for the retry cascade: the learned
-// per-model proxy priority if any, else the credential's static EffectivePriority()
-// (which does include fallback_priority — retry ordering is exactly what that field was
-// always for).
+// per-model proxy priority if any, else a per-model override, else the credential's
+// static EffectivePriority() (which does include fallback_priority — retry ordering is
+// exactly what that field was always for).
 func (r *RoundRobin) effectivePriority(cred *config.CredentialConfig, modelID string) int {
 	if p, ok := r.learnedProxyPriority(cred, modelID); ok {
+		return p
+	}
+	if p, ok := r.configuredModelPriority(cred, modelID); ok {
 		return p
 	}
 	return cred.EffectivePriority()

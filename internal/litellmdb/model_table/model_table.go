@@ -893,6 +893,12 @@ func applyAirModelParams(cfg *config.ModelRPMConfig, params *queries.GenericLite
 	if params.AirWeight != nil {
 		cfg.Weight = *params.AirWeight
 	}
+	// Same pointer semantics as config.yaml's models[].priority: a stated 0 is a real
+	// group (the default), nil inherits the credential's priority.
+	if params.AirPriority != nil && *params.AirPriority >= 0 {
+		priority := *params.AirPriority
+		cfg.Priority = &priority
+	}
 	if params.AirServiceTier != nil {
 		cfg.ServiceTier = *params.AirServiceTier
 	}

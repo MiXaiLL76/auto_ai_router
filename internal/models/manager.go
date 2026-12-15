@@ -404,9 +404,14 @@ type ModelsResponse struct {
 
 // ModelLimits stores RPM and TPM limits for a model
 type ModelLimits struct {
-	RPM        int
-	TPM        int
-	Weight     int    // Weighted round-robin weight (0 = unset, falls back to credential default / 1)
+	RPM    int
+	TPM    int
+	Weight int // Weighted round-robin weight (0 = unset, falls back to credential default / 1)
+	// Priority is the per-(model, credential) primary-selection priority group
+	// override (models[].priority / air_priority). nil = unset, inherit the
+	// credential's priority. A pointer because 0 is a real group (the default),
+	// not a sentinel for "unset".
+	Priority   *int
 	Credential string // If set, limits apply only to this credential
 }
 
@@ -729,6 +734,7 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 				RPM:        staticModel.RPM,
 				TPM:        staticModel.TPM,
 				Weight:     staticModel.Weight,
+				Priority:   staticModel.Priority,
 				Credential: staticModel.Credential,
 			})
 			// Register real model name mapping if Model field differs from Name.
@@ -1868,6 +1874,7 @@ func (m *Manager) UpdateDBModels(dbModels []config.ModelRPMConfig, staticCreds [
 			RPM:        dm.RPM,
 			TPM:        dm.TPM,
 			Weight:     dm.Weight,
+			Priority:   dm.Priority,
 			Credential: dm.Credential,
 		})
 		// Only apply DB real name if not already defined in static config.
@@ -2860,11 +2867,11 @@ func (m *Manager) replaceModelWeightsForCredentialLocked(credentialName string, 
 
 // SetModelPriorityForCredential stores a dynamic model-level priority learned from a
 // proxy upstream's /health response (see EffectiveHealthPriority /
-// updateModelLimits in internal/proxy/remote.go). There is no static
-// config/DB per-model priority override to take precedence over (mirrors the
-// T1 decision against a per-model Priority override in config), so unlike
-// GetModelWeightForCredential this dynamic map is the sole source for a
-// learned per-(model, credential) priority.
+// updateModelLimits in internal/proxy/remote.go). The static config/DB override for the
+// same pair is a separate channel (GetConfiguredModelPriorityForCredential, read from
+// ModelLimits), and the balancer applies the learned value first — a proxy/AIR
+// credential's tier reflects the upstream node it fronts, so a configured model priority
+// is ignored for proxy/AIR credentials.
 func (m *Manager) SetModelPriorityForCredential(modelID, credentialName string, priority int) {
 	if modelID == "" || credentialName == "" {
 		return
@@ -3386,6 +3393,37 @@ func findWeightLimit(limits []ModelLimits, credentialName string) (int, bool) {
 	return 0, false
 }
 
+// findPriorityLimit searches for a configured per-(model, credential) priority group
+// override, mirroring findWeightLimit's resolution order: explicit (model, credential)
+// entry, then a global model entry (Credential == ""), then any entry when the caller
+// did not name a credential. nil means unset (0 is a real group, so it cannot be the
+// sentinel).
+func findPriorityLimit(limits []ModelLimits, credentialName string) (int, bool) {
+	if credentialName != "" {
+		for i := range limits {
+			if limits[i].Credential == credentialName && limits[i].Priority != nil {
+				return *limits[i].Priority, true
+			}
+		}
+	}
+
+	for i := range limits {
+		if limits[i].Credential == "" && limits[i].Priority != nil {
+			return *limits[i].Priority, true
+		}
+	}
+
+	if credentialName == "" {
+		for i := range limits {
+			if limits[i].Priority != nil {
+				return *limits[i].Priority, true
+			}
+		}
+	}
+
+	return 0, false
+}
+
 // GetModelWeightForCredential returns the configured weight for a (model, credential) pair.
 // Returns 0 when no model-level weight is configured.
 func (m *Manager) GetModelWeightForCredential(modelID, credentialName string) int {
@@ -3405,6 +3443,25 @@ func (m *Manager) GetModelWeightForCredential(modelID, credentialName string) in
 	}
 
 	return 0
+}
+
+// GetConfiguredModelPriorityForCredential returns the configured per-(model, credential)
+// primary-selection priority group override (models[].priority in config.yaml,
+// air_priority from the catalog), plus a flag that is false when the model entry does not
+// set one. This is the static override, not the upstream-learned priority of a proxy/AIR
+// credential (see LearnedModelPriorityForCredential); the balancer resolves the full
+// chain: learned proxy tier -> this override -> the credential's own priority.
+func (m *Manager) GetConfiguredModelPriorityForCredential(modelID, credentialName string) (int, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	if limits, ok := m.modelLimits[modelID]; ok {
+		if priority, found := findPriorityLimit(limits, credentialName); found {
+			return priority, true
+		}
+	}
+
+	return 0, false
 }
 
 // GetModelPriorityForCredential returns the dynamic (health-derived) priority for a
