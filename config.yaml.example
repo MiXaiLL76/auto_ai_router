@@ -477,6 +477,12 @@ yandex_search:
   enabled: false
   api_key: "os.environ/YANDEX_SEARCH_API_KEY"
   folder_id: "os.environ/YANDEX_SEARCH_FOLDER_ID"
+  # Attribution only: the provider credential these search calls are booked
+  # against (Kafka credential_name and the spend row's metadata). The key and
+  # folder above still come from the deployment's own Vault reference; leaving
+  # this empty keeps the historical rows with an empty credential, which the
+  # Grants/provider dashboards cannot attribute.
+  # credential_name: "gr_yandex-search_aleron"
   base_url: "https://searchapi.api.cloud.yandex.net"
   # proxy_url: "os.environ/YANDEX_SEARCH_PROXY_URL"  # Optional: route the router's own outbound call through an upstream HTTP/HTTPS proxy
   rpm: 60              # Per-key request-per-minute limit for this endpoint (independent of model RPM)

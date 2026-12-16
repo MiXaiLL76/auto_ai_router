@@ -485,3 +485,61 @@ func TestHandlerMintsDistinctAirEventIDPerCall(t *testing.T) {
 		})
 	}
 }
+
+const testCredentialName = "gr_yandex-search_aleron"
+
+func TestHandlerAttributesSuccessfulSpendToCredentialName(t *testing.T) {
+	spend := &fakeSpend{}
+	kafka := &fakeKafka{}
+	cfg := baseHandlerConfig(allowedAuth("k1"), fakeSearcher{status: http.StatusOK, body: []byte(`{}`)}, spend)
+	cfg.Kafka = kafka
+	cfg.CredentialName = testCredentialName
+	handler := NewHandler(cfg)
+
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, newRequest(validSearchBody))
+
+	require.Equal(t, http.StatusOK, resp.Code)
+	require.Len(t, spend.calls, 1)
+	assert.Contains(t, spend.calls[0].Metadata, `"credential_name":"`+testCredentialName+`"`,
+		"the Postgres row's metadata must carry the credential for the Grants/provider views")
+	require.Len(t, kafka.events, 1)
+	assert.Equal(t, testCredentialName, kafka.events[0].CredentialName,
+		"the ClickHouse projection must carry the credential too")
+}
+
+func TestHandlerAttributesIndeterminateSpendToCredentialName(t *testing.T) {
+	spend := &fakeSpend{}
+	kafka := &fakeKafka{}
+	cfg := baseHandlerConfig(allowedAuth("k1"), fakeSearcher{err: context.DeadlineExceeded}, spend)
+	cfg.Kafka = kafka
+	cfg.CredentialName = testCredentialName
+	handler := NewHandler(cfg)
+
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, newRequest(validSearchBody))
+
+	require.Equal(t, http.StatusGatewayTimeout, resp.Code)
+	require.Len(t, spend.calls, 1, "the $0 audit row must still be attributed")
+	assert.Contains(t, spend.calls[0].Metadata, `"credential_name":"`+testCredentialName+`"`)
+	require.Len(t, kafka.events, 1)
+	assert.Equal(t, testCredentialName, kafka.events[0].CredentialName)
+}
+
+func TestHandlerOmitsCredentialNameWhenUnset(t *testing.T) {
+	spend := &fakeSpend{}
+	kafka := &fakeKafka{}
+	cfg := baseHandlerConfig(allowedAuth("k1"), fakeSearcher{status: http.StatusOK, body: []byte(`{}`)}, spend)
+	cfg.Kafka = kafka
+	handler := NewHandler(cfg)
+
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, newRequest(validSearchBody))
+
+	require.Equal(t, http.StatusOK, resp.Code)
+	require.Len(t, spend.calls, 1)
+	assert.NotContains(t, spend.calls[0].Metadata, "credential_name",
+		"without yandex_search.credential_name the row shape stays as before")
+	require.Len(t, kafka.events, 1)
+	assert.Empty(t, kafka.events[0].CredentialName)
+}
