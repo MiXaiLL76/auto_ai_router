@@ -109,39 +109,7 @@ func convertContentToParts(content interface{}) ([]*genai.Part, error) {
 					},
 				}, nil
 			},
-			"video_url": func(block map[string]interface{}) (*genai.Part, error) {
-				videoURL, ok := block["video_url"].(map[string]interface{})
-				if !ok {
-					return nil, nil
-				}
-				url, ok := videoURL["url"].(string)
-				if !ok {
-					return nil, nil
-				}
-				if strings.HasPrefix(url, "data:") {
-					return inlineDataURLPart(url, "video_url.url", "video")
-				}
-
-				// Determine MIME type from format field or URL extension
-				mimeType := ""
-				if format, ok := videoURL["format"].(string); ok && format != "" {
-					mimeType = format
-				} else {
-					mimeType = getMimeTypeFromURL(url)
-				}
-
-				if mimeType == "" {
-					// Default to mp4 if we can't determine
-					mimeType = "video/mp4"
-				}
-
-				return &genai.Part{
-					FileData: &genai.FileData{
-						MIMEType: mimeType,
-						FileURI:  url,
-					},
-				}, nil
-			},
+			"video_url": videoURLPart,
 			"file": func(block map[string]interface{}) (*genai.Part, error) {
 				fileObj, ok := block["file"].(map[string]interface{})
 				if !ok {
@@ -170,9 +138,15 @@ func convertContentToParts(content interface{}) ([]*genai.Part, error) {
 				if fileData, ok := fileObj["file_data"].(string); ok {
 					return FileDataPart(fileData, "file.file_data")
 				}
-				// Preserve the existing handling of URLs without a known MIME type.
-				// A bare ID or base64 string cannot be resolved by this converter.
-				if fileID != "" && !strings.Contains(fileID, "://") {
+				// Only reject a link without a usable MIME type after trying file_data.
+				if strings.HasPrefix(fileID, "https://") || strings.HasPrefix(fileID, "http://") || strings.HasPrefix(fileID, "gs://") {
+					return nil, &converterutil.RequestValidationError{
+						Param:   "file.file_id",
+						Code:    "missing_file_mime_type",
+						Message: converterutil.MissingFileMIMEMessage,
+					}
+				}
+				if fileID != "" {
 					return nil, &converterutil.RequestValidationError{
 						Param:   "file.file_id",
 						Code:    "invalid_file_id",

@@ -89,7 +89,7 @@ func TestConvertContentToParts_VideoURL(t *testing.T) {
 			"url": "data:video/mp4;base64," + encoded,
 		}},
 		map[string]interface{}{"type": "video_url", "video_url": map[string]interface{}{
-			"url": "https://example.org/clip.mp4",
+			"url": "https://93.184.216.34/clip.mp4",
 		}},
 		map[string]interface{}{"type": "video_url", "video_url": map[string]interface{}{
 			"url": "data:Video/WebM;base64," + encoded,
@@ -103,7 +103,7 @@ func TestConvertContentToParts_VideoURL(t *testing.T) {
 	assert.Equal(t, "video/mp4", parts[0].InlineData.MIMEType)
 	assert.Equal(t, video, parts[0].InlineData.Data)
 	require.NotNil(t, parts[1].FileData)
-	assert.Equal(t, "https://example.org/clip.mp4", parts[1].FileData.FileURI)
+	assert.Equal(t, "https://93.184.216.34/clip.mp4", parts[1].FileData.FileURI)
 	require.NotNil(t, parts[2].InlineData)
 	assert.Equal(t, video, parts[2].InlineData.Data)
 }
@@ -122,6 +122,9 @@ func TestConvertContentToParts_InvalidInlineVideo(t *testing.T) {
 		{"data:video/mp4;base64,!!!", 0},
 		{"data:video/mp4;base64,", 0},
 		{"data:video/mp4;base64,AAAAAAAAAAAA", http.StatusRequestEntityTooLarge},
+		{"DaTa:video/mp4;base64,AAAAAAAAAAAA", http.StatusRequestEntityTooLarge},
+		{"DATA:image/png;base64,AAAA", 0},
+		{"DATA:video/mp4;base64,!!!", 0},
 	} {
 		parts, err := convertContentToParts([]interface{}{
 			map[string]interface{}{"type": "video_url", "video_url": map[string]interface{}{
@@ -163,9 +166,6 @@ func TestConvertContentToParts_NonStringFileDataIsAbsent(t *testing.T) {
 		map[string]interface{}{"type": "text", "text": "hi"},
 		map[string]interface{}{"type": "file", "file": map[string]interface{}{"file_data": nil, "filename": nil}},
 		map[string]interface{}{"type": "file", "file": map[string]interface{}{"file_data": 42}},
-		map[string]interface{}{"type": "file", "file": map[string]interface{}{
-			"file_id": "https://93.184.216.34/download?id=42", "file_data": nil,
-		}},
 	})
 
 	require.NoError(t, err)
@@ -259,4 +259,89 @@ func TestConvertContentToParts_DocumentRejected(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+func TestChatVideoSources(t *testing.T) {
+	for _, tc := range []struct{ url, format, wantMIME string }{
+		{"https://93.184.216.34/clip.MOV?download=photo.png#preview", "", "video/quicktime"},
+		{"https://93.184.216.34/download?id=42", "", "video/mp4"},
+		{"gs://bucket/clip", "video/webm", "video/webm"},
+		{"https://93.184.216.34/clip", "mp4", "video/mp4"},
+		{"https://93.184.216.34/movie.bin?id=1", "Video/WebM", "video/webm"},
+	} {
+		parts, err := convertContentToParts([]any{
+			map[string]any{"type": "video_url", "video_url": map[string]any{"url": tc.url, "format": tc.format}},
+		})
+		require.NoError(t, err)
+		require.Len(t, parts, 1)
+		require.NotNil(t, parts[0].FileData)
+		assert.Equal(t, tc.url, parts[0].FileData.FileURI)
+		assert.Equal(t, tc.wantMIME, parts[0].FileData.MIMEType)
+	}
+
+	parts, err := convertContentToParts([]any{
+		map[string]any{"type": "video_url", "video_url": map[string]any{"url": "DaTa:video/mp4;BASE64,AaBb"}},
+	})
+	require.NoError(t, err)
+	require.Len(t, parts, 1)
+	require.NotNil(t, parts[0].InlineData)
+	assert.Equal(t, "AaBb", base64.StdEncoding.EncodeToString(parts[0].InlineData.Data))
+}
+
+func TestChatRejectsInvalidVideoSources(t *testing.T) {
+	for _, v := range []any{
+		nil, "bad", map[string]any{}, map[string]any{"url": 42}, map[string]any{"url": "  "},
+		map[string]any{"url": "https://example.org/photo.PNG?x=1"},
+		map[string]any{"url": "gs://bucket/photo.png#frame"},
+		map[string]any{"url": "https://93.184.216.34/clip.mp4", "format": "image/png"},
+		map[string]any{"url": "https://example.org/audio.wav"},
+		map[string]any{"url": "https://93.184.216.34/audio.mp3", "format": "video/mp4"},
+		map[string]any{"url": "https://example.org/clip", "format": "video/*"},
+		map[string]any{"url": "https://example.org/clip", "format": "video/"},
+		map[string]any{"url": "not-a-url"},
+		map[string]any{"url": "ftp://example.org/clip.mp4"},
+		map[string]any{"url": "https://127.0.0.1/clip.mp4"},
+		map[string]any{"url": "https://example.org/file.mp4", "format": 42},
+		map[string]any{"url": "https://example.org/photo.png", "format": "video/mp4"},
+		map[string]any{"url": "https://example.org/photo.svg"},
+		map[string]any{"url": "https://example.org/photo%3Ffoo.png"},
+	} {
+		parts, err := convertContentToParts([]any{
+			map[string]any{"type": "text", "text": "describe"},
+			map[string]any{"type": "video_url", "video_url": v},
+		})
+		var validationErr *converterutil.RequestValidationError
+		require.ErrorAs(t, err, &validationErr, "%v", v)
+		require.Nil(t, parts)
+		assert.Contains(t, validationErr.Param, "video_url.")
+	}
+}
+
+func TestChatFileLinkWithoutType(t *testing.T) {
+	const link = "https://93.184.216.34/download?id=42"
+	for _, fileData := range []any{nil, 42, "data:video/mp4;base64,AAAA"} {
+		parts, err := convertContentToParts([]any{
+			map[string]any{"type": "file", "file": map[string]any{"file_id": link, "file_data": fileData}},
+		})
+		if _, ok := fileData.(string); ok {
+			require.NoError(t, err)
+			require.Len(t, parts, 1)
+			require.NotNil(t, parts[0].InlineData)
+			assert.Equal(t, "video/mp4", parts[0].InlineData.MIMEType)
+			continue
+		}
+		var validationErr *converterutil.RequestValidationError
+		require.ErrorAs(t, err, &validationErr)
+		assert.Equal(t, "file.file_id", validationErr.Param)
+		assert.Contains(t, err.Error(), "file.format")
+		assert.NotContains(t, err.Error(), link)
+	}
+	parts, err := convertContentToParts([]any{
+		map[string]any{"type": "file", "file": map[string]any{"file_id": link, "format": "video/mp4", "file_data": "ignored"}},
+	})
+	require.NoError(t, err)
+	require.Len(t, parts, 1)
+	require.NotNil(t, parts[0].FileData)
+	assert.Equal(t, link, parts[0].FileData.FileURI)
+	assert.Equal(t, "video/mp4", parts[0].FileData.MIMEType)
 }

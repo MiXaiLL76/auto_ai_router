@@ -46,6 +46,8 @@ var fixedErrorMessages = map[string]string{ //nolint:gosec // G101: these are th
 	"content_policy_violation":   "The prompt was blocked by the provider's content policy",
 	"invalid_image_size":         "Invalid image size",
 	"invalid_file_id":            converterutil.InvalidFileIDMessage,
+	"missing_file_mime_type":     converterutil.MissingFileMIMEMessage,
+	"missing_video_mime_type":    converterutil.MissingVideoMIMEMessage,
 	"invalid_image":              "Invalid image data",
 	"missing_required_parameter": "Missing required parameter",
 	"invalid_type":               "Invalid parameter type",

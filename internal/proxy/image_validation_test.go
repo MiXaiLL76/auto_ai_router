@@ -22,28 +22,42 @@ func (tr unexpectedImageTransport) RoundTrip(*http.Request) (*http.Response, err
 	return nil, http.ErrNotSupported
 }
 
-func TestChatRejectsBareBase64FileIDBeforeForwarding(t *testing.T) {
-	const body = `{"model":"gemini-3.1-flash-lite","messages":[{"role":"user","content":[
-		{"type":"text","text":"Describe this video"},
-		{"type":"file","file":{"filename":"clip.mp4","file_id":"AAAAIGZ0eXBpc29t"}}
-	]}]}`
-	for _, provider := range []config.ProviderType{config.ProviderTypeGemini, config.ProviderTypeVertexAI} {
-		for _, mode := range []string{"native", "litellm"} {
-			t.Run(string(provider)+"/"+mode, func(t *testing.T) {
-				prx := NewTestProxyBuilder().WithSingleCredential("provider", provider, "http://provider.internal", "key").Build()
-				prx.client.Transport = unexpectedImageTransport{t}
-				if mode == "litellm" {
-					prx.responseCompat = compatlitellm.New()
-				}
-				req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
-				req.Header.Set("Authorization", "Bearer master-key")
-				req.Header.Set("Content-Type", "application/json")
-				w := httptest.NewRecorder()
-				prx.ProxyRequest(w, req)
-				assertImageClientError(t, w, "file.file_id", "invalid_file_id")
-				assert.Contains(t, w.Body.String(), "file.file_data")
-				assert.NotContains(t, w.Body.String(), "AAAAIGZ0eXBpc29t")
-			})
+func TestChatRejectsInvalidAttachmentsBeforeForwarding(t *testing.T) {
+	for _, tc := range []struct{ name, part, param, code, hint string }{
+		{"bare ID", `{"type":"file","file":{"filename":"clip.mp4","file_id":"AAAAIGZ0eXBpc29t"}}`,
+			"file.file_id", "invalid_file_id", "file.file_data"},
+		{"untyped link", `{"type":"file","file":{"file_id":"https://93.184.216.34/download?signature=private-test-value"}}`,
+			"file.file_id", "missing_file_mime_type", "file.format"},
+		{"unknown extension", `{"type":"video_url","video_url":{"url":"https://93.184.216.34/movie.bin?signature=private-test-value"}}`,
+			"video_url.url", "missing_video_mime_type", "video_url.format"},
+		{"missing video", `{"type":"video_url","video_url":{}}`,
+			"video_url.url", "invalid_value", ""},
+		{"image in video", `{"type":"video_url","video_url":{"url":"https://example.org/photo.png?signature=private-test-value"}}`,
+			"video_url.url", "invalid_value", ""},
+	} {
+		body := `{"model":"gemini-3.1-flash-lite","messages":[{"role":"user","content":[
+			{"type":"text","text":"Describe this video"},` + tc.part + `]}]}`
+		for _, provider := range []config.ProviderType{config.ProviderTypeGemini, config.ProviderTypeVertexAI} {
+			for _, mode := range []string{"native", "litellm"} {
+				t.Run(tc.name+"/"+string(provider)+"/"+mode, func(t *testing.T) {
+					prx := NewTestProxyBuilder().WithSingleCredential("provider", provider, "http://provider.internal", "key").Build()
+					prx.client.Transport = unexpectedImageTransport{t}
+					if mode == "litellm" {
+						prx.responseCompat = compatlitellm.New()
+					}
+					req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+					req.Header.Set("Authorization", "Bearer master-key")
+					req.Header.Set("Content-Type", "application/json")
+					w := httptest.NewRecorder()
+					prx.ProxyRequest(w, req)
+					assertImageClientError(t, w, tc.param, tc.code)
+					if tc.hint != "" {
+						assert.Contains(t, w.Body.String(), tc.hint)
+					}
+					assert.NotContains(t, w.Body.String(), "AAAAIGZ0eXBpc29t")
+					assert.NotContains(t, w.Body.String(), "private-test-value")
+				})
+			}
 		}
 	}
 }
