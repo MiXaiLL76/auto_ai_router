@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	converterutil "github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"google.golang.org/genai"
@@ -117,6 +118,9 @@ func convertContentToParts(content interface{}) ([]*genai.Part, error) {
 				if !ok {
 					return nil, nil
 				}
+				if strings.HasPrefix(url, "data:") {
+					return FileDataPart(url, "video_url.url")
+				}
 
 				// Determine MIME type from format field or URL extension
 				mimeType := ""
@@ -144,7 +148,8 @@ func convertContentToParts(content interface{}) ([]*genai.Part, error) {
 					return nil, nil
 				}
 				// A usable file_id wins over file_data.
-				if fileID, _ := fileObj["file_id"].(string); fileID != "" {
+				fileID, _ := fileObj["file_id"].(string)
+				if fileID != "" {
 					// Try to parse as data URL first, then as regular URL
 					part, err := parseDataURLToPart(fileID)
 					if err != nil {
@@ -164,6 +169,15 @@ func convertContentToParts(content interface{}) ([]*genai.Part, error) {
 				// OpenAI reads a file_data that is not a string, null included, as absent.
 				if fileData, ok := fileObj["file_data"].(string); ok {
 					return FileDataPart(fileData, "file.file_data")
+				}
+				// Preserve the existing handling of URLs without a known MIME type.
+				// A bare ID or base64 string cannot be resolved by this converter.
+				if fileID != "" && !strings.Contains(fileID, "://") {
+					return nil, &converterutil.RequestValidationError{
+						Param:   "file.file_id",
+						Code:    "invalid_file_id",
+						Message: converterutil.InvalidFileIDMessage,
+					}
 				}
 				return nil, nil
 			},
