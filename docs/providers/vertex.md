@@ -406,6 +406,9 @@ The router supports multi-modal input:
 | File (link)    | `{"type": "file", "file": {"file_id": "gs://bucket/path"}}`                                       | Cloud Storage or URLs; used before `file_data` when both are set              |
 | PDF document   | `{"type": "document", "source": {"type": "url", "url": "https://..."}}`                           | [PDF `document` part](../getting-started/api.md#pdf-documents), base64 or URL |
 
+Inline `video_url.url` values must declare a video MIME type such as `video/mp4`.
+An image, audio or document MIME type in this field returns HTTP 400.
+
 For inline files, send a data URL in `file.file_data`. If `file.file_id` contains bare
 base64 or an opaque ID and no usable `file_data` is supplied, the converter returns
 HTTP 400 (`invalid_file_id`) before forwarding the request.

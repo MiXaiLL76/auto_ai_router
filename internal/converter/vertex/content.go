@@ -119,7 +119,7 @@ func convertContentToParts(content interface{}) ([]*genai.Part, error) {
 					return nil, nil
 				}
 				if strings.HasPrefix(url, "data:") {
-					return FileDataPart(url, "video_url.url")
+					return inlineDataURLPart(url, "video_url.url", "video")
 				}
 
 				// Determine MIME type from format field or URL extension

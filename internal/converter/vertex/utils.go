@@ -89,16 +89,25 @@ func parseDataURLToPart(dataURL string) (*genai.Part, error) {
 	}, nil
 }
 
-// FileDataPart converts a base64 data URL from file_data or video_url into an inline part.
+// FileDataPart accepts any MIME type for a file_data attachment.
 func FileDataPart(fileData, param string) (*genai.Part, error) {
+	return inlineDataURLPart(fileData, param, "")
+}
+
+func inlineDataURLPart(dataURL, param, requiredType string) (*genai.Part, error) {
 	const invalid = "expected a base64 data URL with a MIME type"
-	header, payload, found := strings.Cut(fileData, ",")
+	header, payload, found := strings.Cut(dataURL, ",")
 	if !found || !strings.HasPrefix(header, "data:") || !strings.HasSuffix(strings.ToLower(header), ";base64") {
 		return nil, converterutil.NewRequestValidationError(param, invalid)
 	}
 	mimeType := extractMimeType(header)
-	if mediaType, _, err := mime.ParseMediaType(mimeType); err != nil || !strings.Contains(mediaType, "/") {
+	mediaType, _, err := mime.ParseMediaType(mimeType)
+	topLevel, subtype, ok := strings.Cut(mediaType, "/")
+	if err != nil || !ok {
 		return nil, converterutil.NewRequestValidationError(param, invalid)
+	}
+	if requiredType != "" && (topLevel != requiredType || subtype == "*") {
+		return nil, converterutil.NewRequestValidationError(param, "expected a "+requiredType+" MIME type")
 	}
 	return inlineBase64Part(payload, mimeType, param)
 }

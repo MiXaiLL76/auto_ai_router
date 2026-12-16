@@ -91,16 +91,21 @@ func TestConvertContentToParts_VideoURL(t *testing.T) {
 		map[string]interface{}{"type": "video_url", "video_url": map[string]interface{}{
 			"url": "https://example.org/clip.mp4",
 		}},
+		map[string]interface{}{"type": "video_url", "video_url": map[string]interface{}{
+			"url": "data:Video/WebM;base64," + encoded,
+		}},
 	})
 
 	require.NoError(t, err)
-	require.Len(t, parts, 2)
+	require.Len(t, parts, 3)
 	require.NotNil(t, parts[0].InlineData)
 	assert.Nil(t, parts[0].FileData)
 	assert.Equal(t, "video/mp4", parts[0].InlineData.MIMEType)
 	assert.Equal(t, video, parts[0].InlineData.Data)
 	require.NotNil(t, parts[1].FileData)
 	assert.Equal(t, "https://example.org/clip.mp4", parts[1].FileData.FileURI)
+	require.NotNil(t, parts[2].InlineData)
+	assert.Equal(t, video, parts[2].InlineData.Data)
 }
 
 func TestConvertContentToParts_InvalidInlineVideo(t *testing.T) {
@@ -110,6 +115,10 @@ func TestConvertContentToParts_InvalidInlineVideo(t *testing.T) {
 		status int
 	}{
 		{"data:video/mp4,AAAA", 0}, // Default validation status is 400.
+		{"data:image/png;base64,AAAA", 0},
+		{"data:audio/mp4;base64,AAAA", 0},
+		{"data:application/pdf;base64,AAAA", 0},
+		{"data:video/*;base64,AAAA", 0},
 		{"data:video/mp4;base64,!!!", 0},
 		{"data:video/mp4;base64,", 0},
 		{"data:video/mp4;base64,AAAAAAAAAAAA", http.StatusRequestEntityTooLarge},
