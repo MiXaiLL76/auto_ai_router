@@ -100,6 +100,7 @@ func initializeYandexSearchOrExit(cfg *config.Config, prx *proxy.Proxy, db litel
 		Quota:          quota,
 		Pricing:        cfg.YandexSearch.Pricing, // config.YandexSearchPricing satisfies yandexsearch.PricingTable structurally
 		Budget:         budgetReserver,
+		CredentialName: cfg.YandexSearch.CredentialName,
 		RPM:            cfg.YandexSearch.RPM,
 		MaxBodyBytes:   cfg.YandexSearch.MaxBodyBytes,
 		RequestTimeout: cfg.YandexSearch.RequestTimeout,

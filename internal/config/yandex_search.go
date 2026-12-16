@@ -66,9 +66,17 @@ var knownYandexSearchOperations = map[string]bool{
 // every router replica — verify the catalog's actual numbers before launch
 // rather than trusting these defaults.
 type YandexSearchConfig struct {
-	Enabled        bool                `yaml:"enabled"`
-	APIKey         string              `yaml:"api_key"`
-	FolderID       string              `yaml:"folder_id"`
+	Enabled  bool   `yaml:"enabled"`
+	APIKey   string `yaml:"api_key"`
+	FolderID string `yaml:"folder_id"`
+	// CredentialName is the provider credential these search calls are booked
+	// against in the spend ledger (Kafka credential_name and the Postgres row's
+	// metadata). The endpoint has no balancer credential of its own: api_key and
+	// folder_id come straight from the deployment's Vault reference, so without
+	// this name the rows land with an empty credential and drop out of the
+	// Grants/provider dashboards. Attribution only — it does not select or
+	// validate a credential (the key stays the mounted one).
+	CredentialName string              `yaml:"credential_name,omitempty"`
 	BaseURL        string              `yaml:"base_url"`
 	ProxyURL       string              `yaml:"proxy_url,omitempty"`
 	RPM            int                 `yaml:"rpm"`
@@ -162,6 +170,7 @@ func (c *YandexSearchConfig) UnmarshalYAML(value *yaml.Node) error {
 		Enabled        string     `yaml:"enabled"`
 		APIKey         string     `yaml:"api_key"`
 		FolderID       string     `yaml:"folder_id"`
+		CredentialName string     `yaml:"credential_name,omitempty"`
 		BaseURL        string     `yaml:"base_url"`
 		ProxyURL       string     `yaml:"proxy_url,omitempty"`
 		RPM            string     `yaml:"rpm"`
@@ -194,6 +203,7 @@ func (c *YandexSearchConfig) UnmarshalYAML(value *yaml.Node) error {
 	if c.RequestTimeout, err = parseField(raw.RequestTimeout, defaultYandexSearchRequestTimeout, time.ParseDuration, "yandex_search.request_timeout"); err != nil {
 		return err
 	}
+	c.CredentialName = strings.TrimSpace(raw.CredentialName)
 	if c.MaxBodyBytes, err = parseField(raw.MaxBodyBytes, defaultYandexSearchMaxBodyBytes, func(v string) (int64, error) {
 		return strconv.ParseInt(v, 10, 64)
 	}, "yandex_search.max_body_bytes"); err != nil {

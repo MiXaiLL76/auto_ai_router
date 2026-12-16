@@ -130,7 +130,11 @@ type HandlerConfig struct {
 	// nil-receiver no-op) — pass nil when budget reservation is disabled
 	// system-wide or Redis is unavailable; the handler degrades to
 	// always-allow/no-op settle with no special-casing.
-	Budget         *budget.Reserver
+	Budget *budget.Reserver
+	// CredentialName is the provider credential the spend rows and Kafka
+	// events are attributed to (config yandex_search.credential_name). Empty
+	// keeps the historical behaviour: no credential_name on either write.
+	CredentialName string
 	RPM            int
 	MaxBodyBytes   int64
 	RequestTimeout time.Duration
@@ -147,6 +151,7 @@ type Handler struct {
 	quota          QuotaChecker
 	pricing        PricingTable
 	budget         *budget.Reserver
+	credentialName string
 	rpm            int
 	maxBodyBytes   int64
 	requestTimeout time.Duration
@@ -179,6 +184,7 @@ func NewHandler(cfg HandlerConfig) *Handler {
 		quota:          cfg.Quota,
 		pricing:        cfg.Pricing,
 		budget:         cfg.Budget,
+		credentialName: cfg.CredentialName,
 		rpm:            cfg.RPM,
 		maxBodyBytes:   cfg.MaxBodyBytes,
 		requestTimeout: cfg.RequestTimeout,
@@ -303,13 +309,19 @@ func (h *Handler) handleUpstreamError(w http.ResponseWriter, r *http.Request, to
 
 func (h *Handler) commitSpend(ctx context.Context, tokenInfo *dbmodels.TokenInfo, start time.Time, duration time.Duration, spendUSD float64, period string, upstreamStatus int, status string) {
 	requestID := requestIDFor(ctx)
-	metadata, err := json.Marshal(map[string]any{
+	meta := map[string]any{
 		"air_event_id":    requestID,
 		"operation":       operation,
 		"pricing_period":  period,
 		"upstream_status": upstreamStatus,
 		"request_count":   1,
-	})
+	}
+	// Same key the LLM path writes (addRequestSpendMetadata), so a search
+	// row joins the credential-based Grants/provider views like a model row.
+	if h.credentialName != "" {
+		meta["credential_name"] = h.credentialName
+	}
+	metadata, err := json.Marshal(meta)
 	if err != nil {
 		h.logger.ErrorContext(ctx, "Yandex search: failed to encode spend metadata", "error", err)
 		metadata = []byte("{}")
@@ -372,6 +384,7 @@ func (h *Handler) publishSpendEvent(entry *dbmodels.SpendLogEntry, upstreamStatu
 		UserID:         entry.UserID,
 		TeamID:         entry.TeamID,
 		OrganizationID: entry.OrganizationID,
+		CredentialName: h.credentialName,
 		TotalCost:      entry.Spend,
 	}
 	if h.identity != nil {
@@ -393,12 +406,16 @@ func (h *Handler) publishSpendEvent(entry *dbmodels.SpendLogEntry, upstreamStatu
 // ignored.
 func (h *Handler) commitIndeterminateSpend(ctx context.Context, tokenInfo *dbmodels.TokenInfo, start, sendTime time.Time, duration time.Duration) {
 	requestID := requestIDFor(ctx)
-	metadata, err := json.Marshal(map[string]any{
+	meta := map[string]any{
 		"air_event_id": requestID,
 		"operation":    operation,
 		"outcome":      "indeterminate_timeout",
 		"sent_at":      sendTime.UTC().Format(time.RFC3339Nano),
-	})
+	}
+	if h.credentialName != "" {
+		meta["credential_name"] = h.credentialName
+	}
+	metadata, err := json.Marshal(meta)
 	if err != nil {
 		metadata = []byte(`{"outcome":"indeterminate_timeout"}`)
 	}

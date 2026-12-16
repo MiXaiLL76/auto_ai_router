@@ -340,3 +340,34 @@ func TestInNightWindowWraparound(t *testing.T) {
 	assert.False(t, inNightWindow(12*60, 22*60, 6*60))
 	assert.False(t, inNightWindow(0, 0, 0)) // zero window never matches
 }
+
+func TestYandexSearchConfigCredentialNameParsesAndTrims(t *testing.T) {
+	var cfg YandexSearchConfig
+	require.NoError(t, yaml.Unmarshal([]byte(`
+enabled: true
+api_key: yandex-secret
+folder_id: b1gfolder0000000000
+credential_name: "  gr_yandex-search_aleron  "
+rpm: "60"
+pricing:
+  exchange_rate_rub_per_usd: "85"
+  rate: "1.3"
+  enabled_operations: ["web_sync"]
+  pricing_timezone: "Europe/Moscow"
+  night_start: "00:00"
+  night_end: "08:00"
+  cost_per_query:
+    web_sync:
+      day: "0.007463529412"
+      night: "0.005597647059"
+`), &cfg))
+	require.NoError(t, cfg.Validate())
+	assert.Equal(t, "gr_yandex-search_aleron", cfg.CredentialName)
+}
+
+func TestYandexSearchConfigCredentialNameIsOptional(t *testing.T) {
+	var cfg YandexSearchConfig
+	require.NoError(t, yaml.Unmarshal([]byte(validYandexSearchYAML()), &cfg))
+	require.NoError(t, cfg.Validate())
+	assert.Empty(t, cfg.CredentialName, "an unset credential_name keeps the historical, unattributed rows")
+}

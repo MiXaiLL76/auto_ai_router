@@ -102,6 +102,7 @@ yandex_search:
   enabled: true
   api_key: "os.environ/YANDEX_SEARCH_API_KEY"
   folder_id: "os.environ/YANDEX_SEARCH_FOLDER_ID"
+  credential_name: "gr_yandex-search_aleron"  # attribution for the spend ledger only
   rpm: 60          # per client key
   rps: 1           # Yandex's own quota for the whole folder_id — verify before launch
   hourly_limit: 10000
