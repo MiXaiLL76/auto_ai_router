@@ -3,6 +3,8 @@ package openai
 
 import (
 	"bytes"
+	"image/jpeg"
+	"image/png"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -25,6 +27,41 @@ func detectImageMIME(data []byte) (string, bool) {
 		return "image/webp", true
 	}
 	return "", false
+}
+
+// flarePartMetadata repairs only PNG and JPEG metadata after DecodeConfig.
+// Leave WebP content untouched: its signature alone cannot validate a conflicting type.
+func flarePartMetadata(data []byte, header, filename string) (string, string) {
+	detected, _ := detectImageMIME(data)
+	if detected != "image/png" && detected != "image/jpeg" {
+		return header, filename
+	}
+
+	declared, _, err := mime.ParseMediaType(header)
+	if header != "" {
+		if err != nil || (declared != "application/octet-stream" && mimeTypeToExt(declared) == "") {
+			return header, filename
+		}
+		if declared == detected && filename != "" {
+			return header, filename
+		}
+	}
+
+	if detected == "image/png" {
+		_, err = png.DecodeConfig(bytes.NewReader(data))
+	} else {
+		_, err = jpeg.DecodeConfig(bytes.NewReader(data))
+	}
+	if err != nil {
+		return header, filename
+	}
+	if filename == "" {
+		filename = "image" + mimeTypeToExt(detected)
+	}
+	if declared == detected {
+		return header, filename
+	}
+	return detected, filename
 }
 
 // mimeTypeToExt maps image MIME types to file extensions.
@@ -66,6 +103,7 @@ type collectedPart struct {
 //  2. Fixes image parts whose Content-Type is "application/octet-stream" by
 //     detecting the actual image format from magic bytes and setting the correct
 //     Content-Type (image/png, image/jpeg, or image/webp) and filename.
+//     Flare also handles missing and conflicting PNG/JPEG metadata.
 //  3. Strips the "response_format" field when stripResponseFormat is true
 //     (used for gpt-image-1 which rejects that parameter).
 //  4. Renames multiple "image" fields to "image[]" — when the client sends
@@ -126,6 +164,7 @@ func RewriteImageEditMultipart(body []byte, contentType, modelID string, stripRe
 	var buf bytes.Buffer
 	writer := multipart.NewWriter(&buf)
 	disableWatermark := AddsImageWatermark(modelID)
+	flare := matchModelFamily(modelID, "gpt-image-2.5-flare")
 
 	for _, p := range parts {
 		fieldName := p.fieldName
@@ -161,13 +200,16 @@ func RewriteImageEditMultipart(body []byte, contentType, modelID string, stripRe
 
 		// Fix octet-stream MIME type for image fields.
 		partContentType := p.header.Get("Content-Type")
-		if isImageFieldName(fieldName) && strings.EqualFold(strings.TrimSpace(partContentType), "application/octet-stream") {
+		imageField := isImageFieldName(fieldName)
+		if imageField && strings.EqualFold(strings.TrimSpace(partContentType), "application/octet-stream") {
 			if detected, ok := detectImageMIME(partData); ok {
 				partContentType = detected
 				if filename == "" {
 					filename = "image" + mimeTypeToExt(detected)
 				}
 			}
+		} else if flare && imageField {
+			partContentType, filename = flarePartMetadata(partData, partContentType, filename)
 		}
 
 		// Build the new part header.
