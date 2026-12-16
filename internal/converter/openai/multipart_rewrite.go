@@ -165,7 +165,7 @@ func RewriteImageEditMultipart(body []byte, contentType, modelID string, stripRe
 	var buf bytes.Buffer
 	writer := multipart.NewWriter(&buf)
 	disableWatermark := AddsImageWatermark(modelID)
-	flare := extractBaseModelName(modelID) == "gpt-image-2.5-flare"
+	flare := matchModelFamily(modelID, "gpt-image-2.5-flare")
 
 	for _, p := range parts {
 		fieldName := p.fieldName

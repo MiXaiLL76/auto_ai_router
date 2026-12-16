@@ -30,6 +30,8 @@ func TestFlareEditPartMetadata(t *testing.T) {
 	}{
 		{"missing type", flare, "image", "", "a.png", pic.Bytes(), "image/png", "a.png"},
 		{"generic with parameters", "openai/" + flare, "image[]", generic, "b.jpg", photo.Bytes(), "image/jpeg", "b.jpg"},
+		{"dated snapshot suffix", flare + "-2026-01-15", "image", "", "a.png", pic.Bytes(), "image/png", "a.png"},
+		{"preview suffix with provider prefix", "openai/" + flare + "-preview", "image", "image/jpeg", "a.png", pic.Bytes(), "image/png", "a.png"},
 		{"missing filename", flare, "mask", "image/png", "", pic.Bytes(), "image/png", "image.png"},
 		{"wrong image type", flare, "image[0]", "image/jpeg", "a.png", pic.Bytes(), "image/png", "a.png"},
 		{"preserve provided filename", flare, "image", "image/jpeg", "a.jpg", pic.Bytes(), "image/png", "a.jpg"},
