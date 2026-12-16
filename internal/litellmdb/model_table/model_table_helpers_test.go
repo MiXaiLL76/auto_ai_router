@@ -434,3 +434,33 @@ func TestConvertCredentialTableToConfigKeepsInlineVertexJSONWithoutAFile(t *test
 }
 
 func ptrTo[T any](v T) *T { return &v }
+
+// A group projected by account-service: air_group + air_group_policy land on the CredentialConfig the router
+// reads its timeout precedence and group ban from.
+func TestConvertCredentialTableToConfigCarriesGroupPolicy(t *testing.T) {
+	provider := "openai"
+	group := "lithos"
+	first, header, ban := queries.DurationField("2s"), queries.DurationField("3s"), queries.DurationField("5m")
+	name := "c"
+	cfg, err := convertCredentialTableToConfig(queries.CredentialTable{
+		CredentialName: &name,
+		CredentialInfo: &queries.CredentialLiteLLMInfo{
+			CustomLLMProvider: &provider,
+			AirGroup:          &group,
+			AirGroupPolicy: &queries.AirGroupPolicy{
+				FirstTokenTimeout:     &first,
+				ResponseHeaderTimeout: &header,
+				AttemptTimeoutBan:     &ban,
+				BanScope:              "all",
+			},
+		},
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, "lithos", cfg.Group)
+	if assert.NotNil(t, cfg.GroupPolicy) {
+		assert.Equal(t, 2*time.Second, cfg.GroupPolicy.FirstTokenTimeout)
+		assert.Equal(t, 3*time.Second, cfg.GroupPolicy.ResponseHeaderTimeout)
+		assert.Equal(t, 5*time.Minute, cfg.GroupPolicy.AttemptTimeoutBan)
+		assert.Equal(t, "all", cfg.GroupPolicy.BanScope)
+	}
+}

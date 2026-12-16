@@ -1406,6 +1406,53 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 	return nil
 }
 
+type GroupPolicy struct {
+	FirstTokenTimeout     time.Duration `yaml:"first_token_timeout,omitempty"`
+	ResponseHeaderTimeout time.Duration `yaml:"response_header_timeout,omitempty"`
+	AttemptTimeoutBan     time.Duration `yaml:"attempt_timeout_ban,omitempty"`
+	BanScope              string        `yaml:"ban_scope,omitempty"`
+}
+
+// UnmarshalYAML parses the group's budgets with the same duration syntax as
+// the credential and model levels ("2s", "500ms", "-1s", or bare seconds).
+func (g *GroupPolicy) UnmarshalYAML(value *yaml.Node) error {
+	type tempGroupPolicy struct {
+		FirstTokenTimeout     string `yaml:"first_token_timeout,omitempty"`
+		ResponseHeaderTimeout string `yaml:"response_header_timeout,omitempty"`
+		AttemptTimeoutBan     string `yaml:"attempt_timeout_ban,omitempty"`
+		BanScope              string `yaml:"ban_scope,omitempty"`
+	}
+	var temp tempGroupPolicy
+	if err := value.Decode(&temp); err != nil {
+		return err
+	}
+	var err error
+	if g.FirstTokenTimeout, err = parseField(temp.FirstTokenTimeout, 0, parseDurationOrSeconds, "group_policy.first_token_timeout"); err != nil {
+		return err
+	}
+	if g.ResponseHeaderTimeout, err = parseField(temp.ResponseHeaderTimeout, 0, parseDurationOrSeconds, "group_policy.response_header_timeout"); err != nil {
+		return err
+	}
+	if g.AttemptTimeoutBan, err = parseField(temp.AttemptTimeoutBan, 0, parseDurationOrSeconds, "group_policy.attempt_timeout_ban"); err != nil {
+		return err
+	}
+	g.BanScope = strings.ToLower(strings.TrimSpace(temp.BanScope))
+	if g.BanScope == "" {
+		g.BanScope = "model"
+	}
+	if g.BanScope != "model" && g.BanScope != "all" {
+		return fmt.Errorf("group_policy.ban_scope: expected model or all, got %q", temp.BanScope)
+	}
+	return nil
+}
+
+// HasTimeoutLimit reports whether this policy configures a TTFT or latency
+// limit. Such a group is a shared failure domain: a timeout on one member
+// bans the whole group.
+func (g *GroupPolicy) HasTimeoutLimit() bool {
+	return g != nil && (g.FirstTokenTimeout != 0 || g.ResponseHeaderTimeout != 0)
+}
+
 type CredentialConfig struct {
 	Name     string       `yaml:"name"`
 	Type     ProviderType `yaml:"type"`
@@ -1415,6 +1462,11 @@ type CredentialConfig struct {
 	AuthType string       `yaml:"auth_type,omitempty"`
 	// RoutingID is the provider-neutral reference used in LiteLLM metadata.
 	RoutingID string `yaml:"routing_id,omitempty" json:"-"`
+	// Group links this credential to an account group (CatalogGroup in
+	// account-service). GroupPolicy carries the group's shared timeout rule;
+	// when one member times out, health-service bans the whole group.
+	Group       string       `yaml:"group,omitempty" json:"-"`
+	GroupPolicy *GroupPolicy `yaml:"group_policy,omitempty" json:"-"`
 	// OpenAIProtocol switches a cometapi credential from CometAPI's
 	// Anthropic-compatible wire protocol (/v1/messages) to its
 	// OpenAI-compatible one (/v1/chat/completions). Only valid when
@@ -1679,6 +1731,8 @@ func (c *CredentialConfig) UnmarshalYAML(value *yaml.Node) error {
 	type tempConfig struct {
 		Name                  string           `yaml:"name"`
 		RoutingID             string           `yaml:"routing_id,omitempty"`
+		Group                 string           `yaml:"group,omitempty"`
+		GroupPolicy           *GroupPolicy     `yaml:"group_policy,omitempty"`
 		Type                  string           `yaml:"type"`
 		APIKey                string           `yaml:"api_key"`
 		BaseURL               string           `yaml:"base_url"`
@@ -1732,6 +1786,8 @@ func (c *CredentialConfig) UnmarshalYAML(value *yaml.Node) error {
 	// Resolve string fields
 	c.Name = resolveEnvString(temp.Name)
 	c.RoutingID = temp.RoutingID
+	c.Group = resolveEnvString(temp.Group)
+	c.GroupPolicy = temp.GroupPolicy
 	c.Type = normalizeProviderType(resolveEnvString(temp.Type))
 	c.APIKey = resolveEnvString(temp.APIKey)
 	c.BaseURL = resolveEnvString(temp.BaseURL)

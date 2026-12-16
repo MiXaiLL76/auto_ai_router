@@ -34,6 +34,22 @@ var (
 	)
 )
 
+// GroupMember is one credential of an account group, with the provider
+// namespace the health worker writes the ban into.
+type GroupMember struct {
+	Credential string `json:"credential"`
+	Provider   string `json:"provider,omitempty"`
+}
+
+// GroupInfo is the group metadata attached to an attempt-timeout event: the
+// worker expands the ban to every member of the group.
+type GroupInfo struct {
+	Name       string
+	Members    []GroupMember
+	BanAll     bool
+	BanSeconds int64
+}
+
 // Event is one upstream outcome for the health worker. Keyed by credential
 // so the worker sees all events of one account in one partition.
 type Event struct {
@@ -62,8 +78,19 @@ type Event struct {
 	// unknown members), and a newer one can match new values without a router
 	// release.
 	ThrottleKind string `json:"throttle_kind,omitempty"`
-	EventID      string `json:"event_id,omitempty"`
-	Timestamp    int64  `json:"timestamp"`
+	// Group, GroupMembers and GroupBanAll are set on an attempt-timeout event
+	// for a credential in an account group: the worker bans the whole group
+	// (same model, or every model when GroupBanAll) for the same cooldown.
+	Group        string        `json:"group,omitempty"`
+	GroupMembers []GroupMember `json:"group_members,omitempty"`
+	GroupBanAll  bool          `json:"group_ban_all,omitempty"`
+	// GroupAttemptTimeoutBanSeconds is the group-level cooldown (the
+	// air_group_policy.attempt_timeout_ban the router resolved). It is
+	// optional so an older router's events still expand at retry_after; the
+	// health worker prefers it when set.
+	GroupAttemptTimeoutBanSeconds int64  `json:"group_attempt_timeout_ban_seconds,omitempty"`
+	EventID                       string `json:"event_id,omitempty"`
+	Timestamp                     int64  `json:"timestamp"`
 }
 
 // Key implements kafkalog.Keyed (partitioning by credential).
@@ -72,8 +99,8 @@ func (e *Event) Key() []byte { return []byte(e.Credential) }
 // NewEvent builds one outcome event. It is separate from Report so the wire
 // format (the JSON keys the health worker decodes) can be built and asserted
 // without a broker, and so every field is set in one place.
-func NewEvent(credential, provider, model string, statusCode, retryAfterSeconds int, reason string, providerStatusCode int, throttleKind string) *Event {
-	return &Event{
+func NewEvent(credential, provider, model string, statusCode, retryAfterSeconds int, reason string, providerStatusCode int, throttleKind string, group ...GroupInfo) *Event {
+	ev := &Event{
 		Credential:         credential,
 		Provider:           provider,
 		Model:              model,
@@ -85,6 +112,13 @@ func NewEvent(credential, provider, model string, statusCode, retryAfterSeconds 
 		EventID:            newEventID(),
 		Timestamp:          time.Now().UTC().Unix(),
 	}
+	if len(group) > 0 && group[0].Name != "" {
+		ev.Group = group[0].Name
+		ev.GroupMembers = append([]GroupMember(nil), group[0].Members...)
+		ev.GroupBanAll = group[0].BanAll
+		ev.GroupAttemptTimeoutBanSeconds = group[0].BanSeconds
+	}
+	return ev
 }
 
 // Publisher wraps the kafkalog producer for account events.
@@ -127,11 +161,11 @@ func New(cfg *config.AccountEventsConfig, kafkaCfg *config.KafkaConfig, log *slo
 // differs from statusCode (the caller reclassified it) -- see Event.
 // throttleKind is the 429 subtype the router read out of the provider's body
 // ("" for every other status) -- see Event.
-func (p *Publisher) Report(credential, provider, model string, statusCode int, retryAfterSeconds int, reason string, providerStatusCode int, throttleKind string) {
+func (p *Publisher) Report(credential, provider, model string, statusCode int, retryAfterSeconds int, reason string, providerStatusCode int, throttleKind string, group ...GroupInfo) {
 	if p == nil {
 		return
 	}
-	ev := NewEvent(credential, provider, model, statusCode, retryAfterSeconds, reason, providerStatusCode, throttleKind)
+	ev := NewEvent(credential, provider, model, statusCode, retryAfterSeconds, reason, providerStatusCode, throttleKind, group...)
 	if err := p.logger.Log(ev); err != nil {
 		EventsDropped.Inc()
 		return

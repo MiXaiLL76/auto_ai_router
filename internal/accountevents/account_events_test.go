@@ -112,3 +112,30 @@ func TestNewEventRetryAfterOmittedWhenZero(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(raw), `"retry_after_seconds":3`)
 }
+
+func TestNewEventGroupFields(t *testing.T) {
+	ev := NewEvent("cred", "openai", "gpt-4o", 408, 30, "attempt_timeout", 408, "",
+		GroupInfo{
+			Name:       "lithos",
+			Members:    []GroupMember{{Credential: "cred", Provider: "openai"}, {Credential: "cred-2", Provider: "anthropic"}},
+			BanAll:     true,
+			BanSeconds: 300,
+		})
+	raw, err := json.Marshal(ev)
+	require.NoError(t, err)
+	for _, fragment := range []string{
+		`"group":"lithos"`,
+		`"group_members":[{"credential":"cred","provider":"openai"},{"credential":"cred-2","provider":"anthropic"}]`,
+		`"group_ban_all":true`,
+		`"group_attempt_timeout_ban_seconds":300`,
+	} {
+		assert.Contains(t, string(raw), fragment)
+	}
+
+	// An ungrouped event must not grow group keys: older workers ignore unknown
+	// fields, but an empty group object would be a new case for them.
+	plain := NewEvent("cred", "openai", "gpt-4o", 408, 30, "attempt_timeout", 408, "")
+	raw, err = json.Marshal(plain)
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "group")
+}

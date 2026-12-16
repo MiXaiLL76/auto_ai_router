@@ -50,6 +50,13 @@ var (
 	ErrRateLimitExceeded      = errors.New("rate limit exceeded")
 )
 
+// GroupMember is one credential of an account group, with its provider
+// namespace (the credential type the health worker keys bans by).
+type GroupMember struct {
+	Credential string
+	Provider   string
+}
+
 type candidateEntry struct {
 	absIdx int
 	cred   *config.CredentialConfig
@@ -1314,6 +1321,21 @@ func (r *RoundRobin) AdminUnban(credentialName, modelID string) int {
 // GetActiveBans returns the currently active bans ordered by credential and model.
 func (r *RoundRobin) GetActiveBans() []fail2ban.BanPair {
 	return r.fail2ban.GetActiveBans()
+}
+
+// GroupMembers returns every configured credential whose account group is
+// group, in configuration order. Unknown groups return nil.
+func (r *RoundRobin) GroupMembers(group string) []GroupMember {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var members []GroupMember
+	for i := range r.credentials {
+		cred := &r.credentials[i]
+		if cred.Group == group {
+			members = append(members, GroupMember{Credential: cred.Name, Provider: string(cred.Type)})
+		}
+	}
+	return members
 }
 
 func (r *RoundRobin) GetCredentialsSnapshot() []config.CredentialConfig {

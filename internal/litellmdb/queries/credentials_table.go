@@ -36,12 +36,17 @@ type CredentialLiteLLMInfo struct {
 	AirIsFallback       *bool   `json:"air_is_fallback,omitempty"`
 	AirRPM              *int    `json:"air_rpm,omitempty"`
 	AirTPM              *int    `json:"air_tpm,omitempty"`
-	AirSystemOne        *bool   `json:"air_system_one,omitempty"`
-	AirDeepseekTools    *bool   `json:"air_deepseek_tools,omitempty"`
-	AirMoonshotTools    *bool   `json:"air_moonshot_tools,omitempty"`
-	AirGoogleProto      *bool   `json:"air_google_proto,omitempty"`
-	AirOpenAIProto      *bool   `json:"air_openai_proto,omitempty"`
-	AirProbeMaxTokens   *int    `json:"air_probe_max_tokens,omitempty"`
+	// AirGroup is the catalog account's group (CatalogGroup.id) and AirGroupPolicy the shared timeout rule projected
+	// from account-service. They travel in credential_info because a group is an account-level entity LiteLLM has no
+	// row for.
+	AirGroup          *string         `json:"air_group,omitempty"`
+	AirGroupPolicy    *AirGroupPolicy `json:"air_group_policy,omitempty"`
+	AirSystemOne      *bool           `json:"air_system_one,omitempty"`
+	AirDeepseekTools  *bool           `json:"air_deepseek_tools,omitempty"`
+	AirMoonshotTools  *bool           `json:"air_moonshot_tools,omitempty"`
+	AirGoogleProto    *bool           `json:"air_google_proto,omitempty"`
+	AirOpenAIProto    *bool           `json:"air_openai_proto,omitempty"`
+	AirProbeMaxTokens *int            `json:"air_probe_max_tokens,omitempty"`
 	// AirCredentialsFile is a Vertex service account's path, as config.yaml's `credentials_file` states it (the
 	// router reads the file, it does not hold the JSON). LiteLLM's `vertex_credentials` is the JSON inline; a
 	// catalog that keeps the key in a mounted file uses this instead, so a Vertex route is identical to infra's.
@@ -67,6 +72,15 @@ type CredentialLiteLLMInfo struct {
 	AirDisabledUntil  *string `json:"air_disabled_until,omitempty"`
 	AirNote           *string `json:"air_note,omitempty"`
 	AirPosition       *int    `json:"air_position,omitempty"`
+}
+
+// AirGroupPolicy is the `air_group_policy` object account-service writes into credential_info. Budgets use
+// DurationField so a quoted duration or a bare seconds number both parse, as on the credential itself.
+type AirGroupPolicy struct {
+	FirstTokenTimeout     *DurationField `json:"first_token_timeout,omitempty"`
+	ResponseHeaderTimeout *DurationField `json:"response_header_timeout,omitempty"`
+	AttemptTimeoutBan     *DurationField `json:"attempt_timeout_ban,omitempty"`
+	BanScope              string         `json:"ban_scope,omitempty"`
 }
 
 type CredentialTable struct {

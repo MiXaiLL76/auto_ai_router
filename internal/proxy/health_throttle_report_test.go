@@ -26,12 +26,13 @@ type reportedEvent struct {
 	statusCode, providerStatusCode int
 	retryAfterSeconds              int
 	reason, throttleKind           string
+	group                          *accountevents.GroupInfo
 }
 
 type fakeAccountEvents struct{ reported []reportedEvent }
 
-func (f *fakeAccountEvents) Report(credential, provider, model string, statusCode int, retryAfterSeconds int, reason string, providerStatusCode int, throttleKind string) {
-	f.reported = append(f.reported, reportedEvent{
+func (f *fakeAccountEvents) Report(credential, provider, model string, statusCode int, retryAfterSeconds int, reason string, providerStatusCode int, throttleKind string, group ...accountevents.GroupInfo) {
+	ev := reportedEvent{
 		credential:         credential,
 		provider:           provider,
 		model:              model,
@@ -40,7 +41,11 @@ func (f *fakeAccountEvents) Report(credential, provider, model string, statusCod
 		retryAfterSeconds:  retryAfterSeconds,
 		reason:             reason,
 		throttleKind:       throttleKind,
-	})
+	}
+	if len(group) > 0 {
+		ev.group = &group[0]
+	}
+	f.reported = append(f.reported, ev)
 }
 
 // reportHealth is where every provider outcome that reaches the worker is

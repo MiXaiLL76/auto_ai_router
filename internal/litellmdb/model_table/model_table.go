@@ -845,6 +845,36 @@ func applyAirCredentialInfo(cfg *config.CredentialConfig, info *queries.Credenti
 	if info.AirRequestHeaders != nil {
 		cfg.RequestHeaders = info.AirRequestHeaders
 	}
+	if info.AirGroup != nil {
+		cfg.Group = strings.TrimSpace(*info.AirGroup)
+	}
+	if info.AirGroupPolicy != nil {
+		policy := &config.GroupPolicy{BanScope: strings.ToLower(strings.TrimSpace(info.AirGroupPolicy.BanScope))}
+		if policy.BanScope == "" {
+			policy.BanScope = "model"
+		}
+		if policy.BanScope != "model" && policy.BanScope != "all" {
+			policy.BanScope = "model"
+		}
+		for _, d := range []struct {
+			src *queries.DurationField
+			dst *time.Duration
+		}{
+			{info.AirGroupPolicy.FirstTokenTimeout, &policy.FirstTokenTimeout},
+			{info.AirGroupPolicy.ResponseHeaderTimeout, &policy.ResponseHeaderTimeout},
+			{info.AirGroupPolicy.AttemptTimeoutBan, &policy.AttemptTimeoutBan},
+		} {
+			if d.src == nil || *d.src == "" {
+				continue
+			}
+			if parsed, err := config.ParseDurationOrSeconds(string(*d.src)); err == nil {
+				*d.dst = parsed
+			}
+		}
+		if policy.HasTimeoutLimit() || policy.AttemptTimeoutBan != 0 || cfg.Group != "" {
+			cfg.GroupPolicy = policy
+		}
+	}
 	for _, d := range []struct {
 		src   *queries.DurationField
 		dst   *time.Duration
