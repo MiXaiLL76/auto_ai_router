@@ -203,7 +203,6 @@ func (c *YandexSearchConfig) UnmarshalYAML(value *yaml.Node) error {
 	if c.RequestTimeout, err = parseField(raw.RequestTimeout, defaultYandexSearchRequestTimeout, time.ParseDuration, "yandex_search.request_timeout"); err != nil {
 		return err
 	}
-	c.CredentialName = strings.TrimSpace(raw.CredentialName)
 	if c.MaxBodyBytes, err = parseField(raw.MaxBodyBytes, defaultYandexSearchMaxBodyBytes, func(v string) (int64, error) {
 		return strconv.ParseInt(v, 10, 64)
 	}, "yandex_search.max_body_bytes"); err != nil {
@@ -212,6 +211,9 @@ func (c *YandexSearchConfig) UnmarshalYAML(value *yaml.Node) error {
 
 	c.APIKey = resolveEnvString(raw.APIKey)
 	c.FolderID = resolveEnvString(raw.FolderID)
+	// Resolved like every other string here: an "os.environ/VAR" reference must
+	// not reach the spend rows as a literal credential name.
+	c.CredentialName = strings.TrimSpace(resolveEnvString(raw.CredentialName))
 	c.BaseURL = valueOrDefault(resolveEnvString(raw.BaseURL), defaultYandexSearchBaseURL)
 	c.ProxyURL = resolveEnvString(raw.ProxyURL)
 	c.RedisKeyPrefix = valueOrDefault(resolveEnvString(raw.RedisKeyPrefix), defaultYandexSearchRedisKeyPrefix)

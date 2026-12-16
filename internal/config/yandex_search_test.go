@@ -371,3 +371,56 @@ func TestYandexSearchConfigCredentialNameIsOptional(t *testing.T) {
 	require.NoError(t, cfg.Validate())
 	assert.Empty(t, cfg.CredentialName, "an unset credential_name keeps the historical, unattributed rows")
 }
+
+func TestYandexSearchConfigCredentialNameResolvesEnvReference(t *testing.T) {
+	t.Setenv("YANDEX_SEARCH_CREDENTIAL", "gr_yandex-search_aleron")
+
+	var cfg YandexSearchConfig
+	require.NoError(t, yaml.Unmarshal([]byte(`
+enabled: true
+api_key: yandex-secret
+folder_id: b1gfolder0000000000
+credential_name: "os.environ/YANDEX_SEARCH_CREDENTIAL"
+rpm: "60"
+pricing:
+  exchange_rate_rub_per_usd: "85"
+  rate: "1.3"
+  enabled_operations: ["web_sync"]
+  pricing_timezone: "Europe/Moscow"
+  night_start: "00:00"
+  night_end: "08:00"
+  cost_per_query:
+    web_sync:
+      day: "0.007463529412"
+      night: "0.005597647059"
+`), &cfg))
+	require.NoError(t, cfg.Validate())
+	assert.Equal(t, "gr_yandex-search_aleron", cfg.CredentialName,
+		"credential_name follows the os.environ/VAR convention of every other string in this block")
+}
+
+func TestYandexSearchConfigCredentialNameUnsetEnvReferenceIsEmpty(t *testing.T) {
+	t.Setenv("YANDEX_SEARCH_CREDENTIAL_UNSET", "")
+
+	var cfg YandexSearchConfig
+	require.NoError(t, yaml.Unmarshal([]byte(`
+enabled: true
+api_key: yandex-secret
+folder_id: b1gfolder0000000000
+credential_name: "os.environ/YANDEX_SEARCH_CREDENTIAL_UNSET"
+rpm: "60"
+pricing:
+  exchange_rate_rub_per_usd: "85"
+  rate: "1.3"
+  enabled_operations: ["web_sync"]
+  pricing_timezone: "Europe/Moscow"
+  night_start: "00:00"
+  night_end: "08:00"
+  cost_per_query:
+    web_sync:
+      day: "0.007463529412"
+      night: "0.005597647059"
+`), &cfg))
+	require.NoError(t, cfg.Validate())
+	assert.Empty(t, cfg.CredentialName, "an unset variable must not leak the literal reference into the spend rows")
+}
