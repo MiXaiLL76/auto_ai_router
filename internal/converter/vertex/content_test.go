@@ -81,6 +81,62 @@ func TestConvertContentToParts_FileData(t *testing.T) {
 	}
 }
 
+func TestConvertContentToParts_VideoURL(t *testing.T) {
+	video := []byte("synthetic video")
+	encoded := base64.StdEncoding.EncodeToString(video)
+	parts, err := convertContentToParts([]interface{}{
+		map[string]interface{}{"type": "video_url", "video_url": map[string]interface{}{
+			"url": "data:video/mp4;base64," + encoded,
+		}},
+		map[string]interface{}{"type": "video_url", "video_url": map[string]interface{}{
+			"url": "https://example.org/clip.mp4",
+		}},
+		map[string]interface{}{"type": "video_url", "video_url": map[string]interface{}{
+			"url": "data:Video/WebM;base64," + encoded,
+		}},
+	})
+
+	require.NoError(t, err)
+	require.Len(t, parts, 3)
+	require.NotNil(t, parts[0].InlineData)
+	assert.Nil(t, parts[0].FileData)
+	assert.Equal(t, "video/mp4", parts[0].InlineData.MIMEType)
+	assert.Equal(t, video, parts[0].InlineData.Data)
+	require.NotNil(t, parts[1].FileData)
+	assert.Equal(t, "https://example.org/clip.mp4", parts[1].FileData.FileURI)
+	require.NotNil(t, parts[2].InlineData)
+	assert.Equal(t, video, parts[2].InlineData.Data)
+}
+
+func TestConvertContentToParts_InvalidInlineVideo(t *testing.T) {
+	withMaxBase64Size(t, 8)
+	for _, tc := range []struct {
+		url    string
+		status int
+	}{
+		{"data:video/mp4,AAAA", 0}, // Default validation status is 400.
+		{"data:image/png;base64,AAAA", 0},
+		{"data:audio/mp4;base64,AAAA", 0},
+		{"data:application/pdf;base64,AAAA", 0},
+		{"data:video/*;base64,AAAA", 0},
+		{"data:video/mp4;base64,!!!", 0},
+		{"data:video/mp4;base64,", 0},
+		{"data:video/mp4;base64,AAAAAAAAAAAA", http.StatusRequestEntityTooLarge},
+	} {
+		parts, err := convertContentToParts([]interface{}{
+			map[string]interface{}{"type": "video_url", "video_url": map[string]interface{}{
+				"url": tc.url,
+			}},
+		})
+		var validationErr *converterutil.RequestValidationError
+		require.ErrorAs(t, err, &validationErr)
+		require.Nil(t, parts)
+		assert.Equal(t, "video_url.url", validationErr.Param)
+		assert.Equal(t, 1, strings.Count(err.Error(), "video_url.url"))
+		assert.Equal(t, tc.status, validationErr.StatusCode)
+	}
+}
+
 func TestConvertContentToParts_FileIDBeforeFileData(t *testing.T) {
 	pdf := []byte("%PDF-1.4")
 	encoded := base64.StdEncoding.EncodeToString(pdf)

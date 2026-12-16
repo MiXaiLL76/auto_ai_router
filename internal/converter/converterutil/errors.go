@@ -67,6 +67,9 @@ func (e *RequestValidationError) LogValue() slog.Value {
 	)
 }
 
+// InvalidFileIDMessage is also recognized by the LiteLLM error normalizer.
+const InvalidFileIDMessage = "Unsupported file ID. Send inline content in file.file_data as a base64 data URL with a MIME type."
+
 func NewRequestValidationError(param, message string) error {
 	return &RequestValidationError{Param: param, Message: message}
 }

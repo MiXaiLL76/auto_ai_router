@@ -89,26 +89,27 @@ func parseDataURLToPart(dataURL string) (*genai.Part, error) {
 	}, nil
 }
 
-// FileDataPart converts an OpenAI file_data value, a base64 data: URL, into an
-// inline part. The URL has to name a type/subtype MIME type and be marked
-// ;base64: nothing else in file_data types or encodes the bytes.
+// FileDataPart accepts any MIME type for a file_data attachment.
 func FileDataPart(fileData, param string) (*genai.Part, error) {
-	const invalid = "file_data must be a base64 data: URL with a MIME type"
-	header, _, found := strings.Cut(fileData, ",")
+	return inlineDataURLPart(fileData, param, "")
+}
+
+func inlineDataURLPart(dataURL, param, requiredType string) (*genai.Part, error) {
+	const invalid = "expected a base64 data URL with a MIME type"
+	header, payload, found := strings.Cut(dataURL, ",")
 	if !found || !strings.HasPrefix(header, "data:") || !strings.HasSuffix(strings.ToLower(header), ";base64") {
 		return nil, converterutil.NewRequestValidationError(param, invalid)
 	}
-	if mediaType, _, err := mime.ParseMediaType(extractMimeType(header)); err != nil || !strings.Contains(mediaType, "/") {
+	mimeType := extractMimeType(header)
+	mediaType, _, err := mime.ParseMediaType(mimeType)
+	topLevel, subtype, ok := strings.Cut(mediaType, "/")
+	if err != nil || !ok {
 		return nil, converterutil.NewRequestValidationError(param, invalid)
 	}
-	part, err := parseDataURLToPart(fileData)
-	if err != nil {
-		return nil, err
+	if requiredType != "" && (topLevel != requiredType || subtype == "*") {
+		return nil, converterutil.NewRequestValidationError(param, "expected a "+requiredType+" MIME type")
 	}
-	if part == nil {
-		return nil, converterutil.NewRequestValidationError(param, "invalid or empty base64 data URL")
-	}
-	return part, nil
+	return inlineBase64Part(payload, mimeType, param)
 }
 
 // extractMimeType extracts MIME type from data URL header
