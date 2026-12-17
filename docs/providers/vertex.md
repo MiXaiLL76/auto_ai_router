@@ -403,11 +403,20 @@ The router supports multi-modal input:
 | Video          | `{"type": "video_url", "video_url": {"url": "https://..."}}`                                      | HTTP, HTTPS, `gs://` URLs                                                     |
 | Video (inline) | `{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,..."}}`                        | Base64 data URL with a MIME type                                              |
 | File (inline)  | `{"type": "file", "file": {"file_data": "data:application/pdf;base64,...", "filename": "a.pdf"}}` | base64 `data:` URL                                                            |
-| File (link)    | `{"type": "file", "file": {"file_id": "gs://bucket/path"}}`                                       | Cloud Storage or URLs; used before `file_data` when both are set              |
+| File (link)    | `{"type": "file", "file": {"file_id": "gs://bucket/a.pdf"}}`                                      | Cloud Storage or URLs; used before `file_data` when both are set              |
 | PDF document   | `{"type": "document", "source": {"type": "url", "url": "https://..."}}`                           | [PDF `document` part](../getting-started/api.md#pdf-documents), base64 or URL |
 
-Inline `video_url.url` values must declare a video MIME type such as `video/mp4`.
-An image, audio or document MIME type in this field returns HTTP 400.
+A `video_url` block requires a non-empty `video_url.url`. Inline data URLs must
+declare a video MIME type such as `video/mp4`. The scheme is case-insensitive.
+For hosted videos, use a public HTTP(S) URL or a Cloud Storage URI. The router
+rejects recognized non-video extensions. For an unknown extension such as
+`.bin`, set `video_url.format` to the actual video MIME type. A link without
+an extension defaults to `video/mp4` unless you specify a format.
+
+For a generic file link without a recognizable extension, provide the MIME type
+in `file.format`, for example `{"type":"file","file":{"file_id":"gs://bucket/clip","format":"video/mp4"}}`.
+If the router cannot determine the file type, it tries `file.file_data` before
+returning HTTP 400 (`missing_file_mime_type`).
 
 For inline files, send a data URL in `file.file_data`. If `file.file_id` contains bare
 base64 or an opaque ID and no usable `file_data` is supplied, the converter returns

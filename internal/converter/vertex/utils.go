@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"math"
 	"mime"
+	"net/url"
+	"path"
 	"strings"
 
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
@@ -89,22 +91,87 @@ func parseDataURLToPart(dataURL string) (*genai.Part, error) {
 	}, nil
 }
 
-// FileDataPart accepts any MIME type for a file_data attachment.
-func FileDataPart(fileData, param string) (*genai.Part, error) {
-	return inlineDataURLPart(fileData, param, "")
+// videoURLPart handles a Chat video block before it can be counted as an image.
+func videoURLPart(block map[string]interface{}) (*genai.Part, error) {
+	const param = "video_url.url"
+	video, _ := block["video_url"].(map[string]interface{})
+	raw, _ := video["url"].(string)
+	scheme, data, found := strings.Cut(raw, ":")
+	if found && strings.EqualFold(scheme, "data") {
+		return inlineDataURLPart(data, param, "video")
+	}
+
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http" && u.Scheme != "gs") {
+		return nil, converterutil.NewInvalidValueError(param)
+	}
+
+	// Inspect the decoded path only. Keep the original URL, including any signature.
+	mimeType, err := hostedVideoMIME(u.Path, video["format"])
+	if err != nil {
+		return nil, err
+	}
+	if u.Scheme != "gs" && IsPrivateURL(raw) {
+		return nil, converterutil.NewInvalidValueError(param)
+	}
+	return &genai.Part{FileData: &genai.FileData{MIMEType: mimeType, FileURI: raw}}, nil
 }
 
-func inlineDataURLPart(dataURL, param, requiredType string) (*genai.Part, error) {
-	const invalid = "expected a base64 data URL with a MIME type"
-	header, payload, found := strings.Cut(dataURL, ",")
-	if !found || !strings.HasPrefix(header, "data:") || !strings.HasSuffix(strings.ToLower(header), ";base64") {
-		return nil, converterutil.NewRequestValidationError(param, invalid)
+func hostedVideoMIME(urlPath string, format any) (string, error) {
+	ext := strings.ToLower(strings.TrimPrefix(path.Ext(urlPath), "."))
+	inferred := mimeTypeFromName("file." + ext)
+	if inferred != "" && !strings.HasPrefix(inferred, "video/") {
+		return "", converterutil.NewInvalidValueError("video_url.url")
 	}
-	mimeType := extractMimeType(header)
+	value, ok := format.(string)
+	if format != nil && !ok {
+		return "", converterutil.NewInvalidTypeError("video_url.format")
+	}
+	if value = strings.TrimSpace(value); value != "" {
+		if mapped := mimeTypeMap[strings.ToLower(value)]; mapped != "" {
+			value = mapped
+		}
+		mediaType, _, err := mime.ParseMediaType(value)
+		if err != nil || !strings.HasPrefix(mediaType, "video/") || mediaType == "video/*" {
+			return "", converterutil.NewInvalidValueError("video_url.format")
+		}
+		return mediaType, nil
+	}
+	if ext == "" {
+		return "video/mp4", nil
+	}
+	if inferred == "" {
+		return "", &converterutil.RequestValidationError{
+			Param:   "video_url.url",
+			Code:    "missing_video_mime_type",
+			Message: converterutil.MissingVideoMIMEMessage,
+		}
+	}
+	return inferred, nil
+}
+
+const invalidInlineData = "expected a base64 data URL with a MIME type"
+
+// FileDataPart accepts any MIME type for a file_data attachment.
+func FileDataPart(fileData, param string) (*genai.Part, error) {
+	data, ok := strings.CutPrefix(fileData, "data:")
+	if !ok {
+		return nil, converterutil.NewRequestValidationError(param, invalidInlineData)
+	}
+	return inlineDataURLPart(data, param, "")
+}
+
+// inlineDataURLPart parses the portion after the data: scheme.
+func inlineDataURLPart(data, param, requiredType string) (*genai.Part, error) {
+	header, payload, found := strings.Cut(data, ",")
+	if !found || !strings.HasSuffix(strings.ToLower(header), ";base64") {
+		return nil, converterutil.NewRequestValidationError(param, invalidInlineData)
+	}
+	mimeType, _, _ := strings.Cut(header, ";")
 	mediaType, _, err := mime.ParseMediaType(mimeType)
 	topLevel, subtype, ok := strings.Cut(mediaType, "/")
 	if err != nil || !ok {
-		return nil, converterutil.NewRequestValidationError(param, invalid)
+		return nil, converterutil.NewRequestValidationError(param, invalidInlineData)
 	}
 	if requiredType != "" && (topLevel != requiredType || subtype == "*") {
 		return nil, converterutil.NewRequestValidationError(param, "expected a "+requiredType+" MIME type")

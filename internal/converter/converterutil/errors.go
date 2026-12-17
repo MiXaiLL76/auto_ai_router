@@ -70,6 +70,12 @@ func (e *RequestValidationError) LogValue() slog.Value {
 // InvalidFileIDMessage is also recognized by the LiteLLM error normalizer.
 const InvalidFileIDMessage = "Unsupported file ID. Send inline content in file.file_data as a base64 data URL with a MIME type."
 
+// Keep these messages stable across native and LiteLLM responses.
+const (
+	MissingFileMIMEMessage  = "Cannot determine the file type from the URL. Set file.format to a MIME type or provide a data URL in file.file_data."
+	MissingVideoMIMEMessage = "Unknown video extension. Set video_url.format to the video MIME type."
+)
+
 func NewRequestValidationError(param, message string) error {
 	return &RequestValidationError{Param: param, Message: message}
 }
