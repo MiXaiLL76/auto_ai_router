@@ -86,6 +86,14 @@ func ApplyGenerationConstraints(cfg *genai.GenerationConfig, model string) {
 	}
 }
 
+// LimitsConcurrentImageGenerations reports whether model's requests should
+// count against server.max_concurrent_image_generations (see
+// proxy.imageGenerationLimit): currently just Nano Banana 3.
+func LimitsConcurrentImageGenerations(model string) bool {
+	profile := lookupGeminiModelProfile(model)
+	return profile != nil && profile.limitsConcurrentGenerations
+}
+
 // SkipsForceStreamForTTFT reports whether model opts out of force_stream_for_ttft
 // (see proxy.applyForceStream): its image responses can be large enough (8K) that
 // the simulated-non-stream reassembly's extra in-memory copies are worth avoiding.

@@ -31,6 +31,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
 	promanutils "github.com/mixaill76/auto_ai_router/internal/converter/proman/utils"
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
+	"github.com/mixaill76/auto_ai_router/internal/converter/vertex"
 	"github.com/mixaill76/auto_ai_router/internal/deepseektools"
 	"github.com/mixaill76/auto_ai_router/internal/httputil"
 	"github.com/mixaill76/auto_ai_router/internal/imagepolicycache"
@@ -751,14 +752,21 @@ type Config struct {
 	// BanDecisionsExternal gates the local fail2ban counters: true only
 	// when an external ban source (the worker's reader) is actually wired,
 	// so a misconfigured publisher alone never disables local bans.
-	BanDecisionsExternal      bool
-	PriceRegistry             *models.ModelPriceRegistry // Model pricing information (optional)
-	OrganizationPolicies      *models.OrganizationPolicyRegistry
-	MaxProviderRetries        int                        // Max same-type credential retries (default: 2)
-	ImageDownload             config.ImageDownloadConfig // Limits on the images the router fetches for a client
-	MaxFallbackAttempts       int                        // Max fallback proxy hops per request chain (default: 5)
-	AnthropicDefaultMaxTokens int                        // max_tokens sent to a Claude model when the client sends none (default: 32000)
-	DeepSeekTools             config.DeepSeekToolsConfig // The router-run DeepSeek Search/Fetch adapter's settings
+	BanDecisionsExternal bool
+	PriceRegistry        *models.ModelPriceRegistry // Model pricing information (optional)
+	OrganizationPolicies *models.OrganizationPolicyRegistry
+	MaxProviderRetries   int                        // Max same-type credential retries (default: 2)
+	ImageDownload        config.ImageDownloadConfig // Limits on the images the router fetches for a client
+	// MaxConcurrentImageGenerations caps, per pod, the requests in flight at once
+	// for a model whose profile asks for it (vertex.LimitsConcurrentImageGenerations
+	// — currently just Nano Banana 3, whose 8K images are large enough that an
+	// unbounded burst risks the pod's memory). 0 is no cap. Checked once per
+	// client request, covering every retry attempt inside it; a request over
+	// the cap is answered 429 with Retry-After before any credential is tried.
+	MaxConcurrentImageGenerations int
+	MaxFallbackAttempts           int                        // Max fallback proxy hops per request chain (default: 5)
+	AnthropicDefaultMaxTokens     int                        // max_tokens sent to a Claude model when the client sends none (default: 32000)
+	DeepSeekTools                 config.DeepSeekToolsConfig // The router-run DeepSeek Search/Fetch adapter's settings
 	// DeepSeekToolsRedisClient, when set, backs the adapter's per-account QPS
 	// pools so the limit is shared by the router's replicas and platforms. A
 	// nil client keeps the pools in-process.
@@ -926,14 +934,15 @@ type Proxy struct {
 	moonshotToolsClients             *toolhttp.Cache
 	responseStore                    responsestore.Store // Optional: Responses API store (bbolt or Redis)
 	imagePolicyCache                 *imagepolicycache.RedisCache
-	sessionStore                     sessionBindingStore // Optional: session-sticky credential routing
-	stickyAutoCacheCtrl              bool                // Auto-inject Anthropic cache_control when session is active
-	stickyPromptHash                 bool                // Bind cache_control requests without a session marker by prompt prefix hash
-	drainUpstreamOnAbort             bool                // Keep reading upstream after client disconnect to get real usage chunk
-	drainTimeout                     time.Duration       // How long a drain may keep reading upstream after a client disconnect; resolved per model/credential, StreamDrainTimeout when unset
-	forceStreamForTTFT               bool                // Force stream:true upstream for non-streaming chat requests and reassemble the response back to non-stream JSON (TTFT on every request)
-	responseCostInBody               bool                // Add usage.cost to every client response of the text endpoints
-	tiktokenEnabled                  bool                // Local tiktoken-based prompt/completion token fallback estimation
+	sessionStore                     sessionBindingStore  // Optional: session-sticky credential routing
+	stickyAutoCacheCtrl              bool                 // Auto-inject Anthropic cache_control when session is active
+	stickyPromptHash                 bool                 // Bind cache_control requests without a session marker by prompt prefix hash
+	drainUpstreamOnAbort             bool                 // Keep reading upstream after client disconnect to get real usage chunk
+	drainTimeout                     time.Duration        // How long a drain may keep reading upstream after a client disconnect; resolved per model/credential, StreamDrainTimeout when unset
+	forceStreamForTTFT               bool                 // Force stream:true upstream for non-streaming chat requests and reassemble the response back to non-stream JSON (TTFT on every request)
+	imageGenerationLimit             imageGenerationLimit // Caps concurrent requests to a model whose profile asks for it (see Config.MaxConcurrentImageGenerations)
+	responseCostInBody               bool                 // Add usage.cost to every client response of the text endpoints
+	tiktokenEnabled                  bool                 // Local tiktoken-based prompt/completion token fallback estimation
 	strictAllTeamModelsACL           bool
 	responseHeaderMode               config.ResponseHeaderMode
 	credentialNameAsTeamID           bool
@@ -1073,6 +1082,7 @@ func New(cfg *Config) *Proxy {
 		stickyPromptHash:                 cfg.SessionStickyPromptHash,
 		drainUpstreamOnAbort:             cfg.DrainUpstreamOnAbort,
 		forceStreamForTTFT:               cfg.ForceStreamForTTFT,
+		imageGenerationLimit:             imageGenerationLimit{max: int64(cfg.MaxConcurrentImageGenerations)},
 		responseCostInBody:               cfg.ResponseCostInBody,
 		tiktokenEnabled:                  cfg.TiktokenEnabled,
 		strictAllTeamModelsACL:           cfg.StrictAllTeamModelsACL,
@@ -2748,6 +2758,23 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 	cred := prepared.cred
 	logCtx.IsResponsesAPI = prepared.isResponsesAPI
 	logCtx.RealModelID = realModelID
+
+	// Nano Banana 3 (and any future model whose profile asks for it): cap
+	// concurrent requests per pod before any credential is tried — see
+	// imageGenerationLimit and Config.MaxConcurrentImageGenerations. One slot
+	// per client request, released when this function returns, covers every
+	// retry attempt inside it.
+	if vertex.LimitsConcurrentImageGenerations(realModelID) {
+		if !p.imageGenerationLimit.acquire() {
+			w.Header().Set("Retry-After", "1")
+			logCtx.Status = "failure"
+			logCtx.HTTPStatus = http.StatusTooManyRequests
+			logCtx.ErrorMsg = "Too many concurrent image generations for this model, retry shortly"
+			WriteErrorRateLimit(w, logCtx.ErrorMsg)
+			return
+		}
+		defer p.imageGenerationLimit.release()
+	}
 
 	// Build a callback that saves the completed Responses API response if store=true.
 	// Captured by streaming handlers and called when the stream completes.

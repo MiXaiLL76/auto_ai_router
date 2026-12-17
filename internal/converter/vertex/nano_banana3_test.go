@@ -181,6 +181,16 @@ func TestNanoBanana3SkipsForceStreamForTTFT(t *testing.T) {
 	assert.False(t, SkipsForceStreamForTTFT("gemini-3.1-flash-image"))
 }
 
+// TestNanoBanana3LimitsConcurrentGenerations confirms only this model's
+// requests count against server.max_concurrent_image_generations (see
+// proxy.imageGenerationLimit); 2.1 and other image models are unaffected.
+func TestNanoBanana3LimitsConcurrentGenerations(t *testing.T) {
+	assert.True(t, LimitsConcurrentImageGenerations(nanoBanana3))
+	assert.True(t, LimitsConcurrentImageGenerations("google/gemini-nano-banana-3"), "provider prefix stripped")
+	assert.False(t, LimitsConcurrentImageGenerations(nanoBanana21))
+	assert.False(t, LimitsConcurrentImageGenerations("gemini-3.1-flash-image"))
+}
+
 func nano3Chat(t *testing.T, params string) map[string]interface{} {
 	t.Helper()
 	return nano3ChatForCredential(t, params, false)

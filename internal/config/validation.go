@@ -225,6 +225,9 @@ func (s *ServerConfig) validate() error {
 	if s.MaxInFlightRequests < 0 {
 		return fmt.Errorf("invalid max_in_flight_requests: %d (must be >= 0, 0 = no cap)", s.MaxInFlightRequests)
 	}
+	if s.MaxConcurrentImageGenerations < 0 {
+		return fmt.Errorf("invalid max_concurrent_image_generations: %d (must be >= 0, 0 = no cap)", s.MaxConcurrentImageGenerations)
+	}
 	if s.SessionStickyTTL < 0 {
 		return fmt.Errorf("invalid session_sticky_ttl_minutes: %d (must be >= 0)", s.SessionStickyTTL)
 	}

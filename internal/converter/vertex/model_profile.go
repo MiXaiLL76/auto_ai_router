@@ -90,6 +90,11 @@ type geminiModelProfile struct {
 	// and forwarded only when this is set, and silently not forwarded otherwise
 	// (never a 400 for a model that merely doesn't advertise them).
 	supportsImageOutputOptions bool
+	// limitsConcurrentGenerations: this model's requests count against
+	// server.max_concurrent_image_generations (see
+	// proxy.imageGenerationLimit) — its images can be large enough (Nano
+	// Banana 3's 8K) that an unbounded burst risks the pod's memory.
+	limitsConcurrentGenerations bool
 }
 
 var geminiModelProfiles = []geminiModelProfile{
@@ -119,18 +124,19 @@ var geminiModelProfiles = []geminiModelProfile{
 			genai.ThinkingLevelMedium,
 			genai.ThinkingLevelHigh,
 		},
-		defaultThinkingLevel:       genai.ThinkingLevelMedium,
-		rejectsSamplingParams:      true,
-		rejectsMaxOutputTokens:     true,
-		rejectsTextOnlyResponse:    true,
-		skipsForceStreamTTFT:       true,
-		singleCandidate:            true,
-		maxInputImages:             14,
-		unbilledSearchContext:      true,
-		legacyImageProfile:         &nanoBanana2_1ImageProfile,
-		exactImageSizePassthrough:  true,
-		coversRequestedImageSize:   true,
-		supportsImageOutputOptions: true,
+		defaultThinkingLevel:        genai.ThinkingLevelMedium,
+		rejectsSamplingParams:       true,
+		rejectsMaxOutputTokens:      true,
+		rejectsTextOnlyResponse:     true,
+		skipsForceStreamTTFT:        true,
+		singleCandidate:             true,
+		maxInputImages:              14,
+		unbilledSearchContext:       true,
+		legacyImageProfile:          &nanoBanana2_1ImageProfile,
+		exactImageSizePassthrough:   true,
+		coversRequestedImageSize:    true,
+		supportsImageOutputOptions:  true,
+		limitsConcurrentGenerations: true,
 	},
 	{
 		// Gemini 4 Argon. Its name passes the Gemini 2.5 budget checks and a Gemini 3
