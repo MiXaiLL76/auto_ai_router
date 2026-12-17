@@ -820,15 +820,25 @@ func (r *RoundRobin) NextRetryForModelExcludingScoped(modelID string, current *c
 	// matching what it looks like it does (retry through every credential of the model)
 	// and started silently depending on which types happen to be configured for it.
 	//
-	// The one remaining special case: once this chain has actually dispatched to a real
+	// The first special case: once this chain has actually dispatched to a real
 	// priority tier (hasTriedPriorityCredential), a later unprioritized node must not pick
 	// up some unrelated credential's priority tier that this chain never cascaded through —
 	// narrow to the unprioritized pool instead of reopening the full priority search.
 	// The tier is resolved through effectivePriority so a per-model override groups the
 	// retry cascade exactly as it groups the primary pool.
-	currentPriority := r.effectivePriority(current, modelID)
+	currentPriority, learned := r.learnedProxyPriority(current, modelID)
+	if !learned {
+		currentPriority = r.effectivePriority(current, modelID)
+	}
 	if currentPriority <= 0 && r.hasTriedPriorityCredential(modelID, attempted) {
 		return r.nextUnprioritizedRetry(modelID, exclude, visibility)
+	}
+	// The second one: a tier learned from an upstream's /health ranks that upstream's own
+	// credentials and does not show which tiers this chain has been through (a sticky
+	// session reaches the upstream at any tier). Start from the lowest tier, so that
+	// untried credentials below the learned one are not skipped.
+	if learned {
+		currentPriority = 0
 	}
 	return r.nextPriorityRetry(modelID, currentPriority, exclude, attempted, visibility)
 }
@@ -1002,12 +1012,13 @@ func (r *RoundRobin) learnedTiers(cred *config.CredentialConfig, modelID string)
 // its own priority rather than through the scalar (qodo findings on #488: tier-0 proxies
 // skipping retry limits, and the scalar hiding a live higher tier).
 //
-// The retry floor (minPriority) is the tier the chain last dispatched to. It must not
-// silently skip a cheaper tier the upstream serves again, and it must not dead-end on a
-// tier the upstream no longer serves — so the floor in force here is the cheapest usable
-// tier of this breakdown. Only a tier saturated in the upstream's own view or really
-// banned upstream is not usable; the local cumulative gate and the atomic rate-limit
-// check still happen in liveCandidates, which owns them.
+// The retry floor (minPriority) is the tier the chain last dispatched to, or 0 after a
+// proxy/AIR credential with a learned tier. It must not silently skip a cheaper tier the
+// upstream serves again, and it must not dead-end on a tier the upstream no longer serves —
+// so the floor in force here is the cheapest usable tier of this breakdown. Only a tier
+// saturated in the upstream's own view or really banned upstream is not usable; the local
+// cumulative gate and the atomic rate-limit check still happen in liveCandidates, which
+// owns them.
 func (r *RoundRobin) appendTierRetryCandidates(modelID string, cred *config.CredentialConfig, absIdx int, minPriority int, priorityCandidates, unprioritizedCandidates *[]candidateEntry) {
 	expanded := r.expandTierCandidates([]candidateEntry{{absIdx: absIdx, cred: cred}}, modelID)
 	if len(expanded) == 1 && expanded[0].tier == nil {
