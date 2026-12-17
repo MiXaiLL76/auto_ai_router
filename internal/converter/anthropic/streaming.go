@@ -15,6 +15,7 @@ import (
 
 	converterutil "github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
+	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
 )
 
 // blockState tracks an in-progress content block during streaming.
@@ -113,6 +114,14 @@ func setIfPresent(destination *int, value *int) {
 //	message_delta        — carries stop_reason and output token usage
 //	message_stop         — signals end of stream ([DONE] is written after the loop)
 func TransformAnthropicStreamToOpenAI(anthropicStream io.Reader, model string, output io.Writer) error {
+	return TransformAnthropicStreamToOpenAIStops(nil, anthropicStream, model, output)
+}
+
+// TransformAnthropicStreamToOpenAIStops is TransformAnthropicStreamToOpenAI,
+// recording each terminal event's stop_reason and stop_details.category in
+// stops as it is parsed -- no buffering, the value is taken from the event
+// already decoded for the conversion.
+func TransformAnthropicStreamToOpenAIStops(stops *stopinfo.Sink, anthropicStream io.Reader, model string, output io.Writer) error {
 	scanner := bufio.NewScanner(anthropicStream)
 	// Increase scanner buffer for large chunks (e.g. thinking blocks).
 	scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
@@ -283,6 +292,7 @@ func TransformAnthropicStreamToOpenAI(anthropicStream io.Reader, model string, o
 				continue
 			}
 			reason := mapAnthropicStopReason(event.Delta.StopReason)
+			observeAnthropicStop(stops, event.Delta.StopReason, event.Delta.StopDetails)
 			if refusal := RefusalMessage(event.Delta.StopReason, event.Delta.StopDetails); refusal != "" {
 				if err := writeChunk(output, buildStreamChunk(chatID, model, timestamp,
 					openai.OpenAIStreamingDelta{Refusal: refusal}, nil)); err != nil {

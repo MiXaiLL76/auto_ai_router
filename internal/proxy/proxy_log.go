@@ -20,6 +20,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/spendlog"
 	"github.com/mixaill76/auto_ai_router/internal/logger"
 	"github.com/mixaill76/auto_ai_router/internal/security"
+	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
 	"github.com/mixaill76/auto_ai_router/internal/upstreamerror"
 	"github.com/mixaill76/auto_ai_router/internal/utils"
 )
@@ -80,6 +81,18 @@ func appendResponseBodyForLogs(args []any, cred *config.CredentialConfig, body s
 		)
 	}
 	return append(args, "response_body", logger.TruncateLongFields(body, 500))
+}
+
+// stops returns the request's stop sink, creating it on demand so nil-safe
+// callers (a context built in a test, a WebSocket turn) never have to check.
+func (logCtx *RequestLogContext) stops() *stopinfo.Sink {
+	if logCtx == nil {
+		return nil
+	}
+	if logCtx.stopSink == nil {
+		logCtx.stopSink = stopinfo.New()
+	}
+	return logCtx.stopSink
 }
 
 // errorMessageForLog prevents a captured provider body from escaping through

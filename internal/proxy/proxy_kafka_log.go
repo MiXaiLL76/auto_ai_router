@@ -8,6 +8,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/httputil"
 	"github.com/mixaill76/auto_ai_router/internal/kafkalog"
 	"github.com/mixaill76/auto_ai_router/internal/security"
+	"github.com/mixaill76/auto_ai_router/internal/upstreamerror"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -108,6 +109,14 @@ type spendOutcome struct {
 	httpStatus int
 	// errorClass is meaningful only for a failure.
 	errorClass string
+	// errorCode is the classifier's code for a failure (content_policy_violation,
+	// invalid_image, invalid_model, ...), read from the provider's own body. It is
+	// what tells a content-policy refusal from an ordinary bad request, which
+	// errorClass cannot (both are BadRequestError).
+	errorCode string
+	// usageSource is where the billed usage came from: provider, estimated or
+	// missing.
+	usageSource string
 }
 
 // isFailure reports whether this outcome is a failure.
@@ -120,11 +129,56 @@ func (o spendOutcome) isFailure() bool { return o.status == "failure" }
 // instead of each reaching back into mutable request state at their own moment.
 func (logCtx *RequestLogContext) newSpendOutcome() spendOutcome {
 	status := logCtx.finalStatus()
-	outcome := spendOutcome{status: status, httpStatus: logCtx.HTTPStatus}
+	outcome := spendOutcome{status: status, httpStatus: logCtx.HTTPStatus, usageSource: usageSourceForLog(logCtx)}
 	if status == "failure" {
 		outcome.errorClass = mapHTTPStatusToErrorClass(outcome.httpStatus)
+		outcome.errorCode = logErrorCode(logCtx)
 	}
 	return outcome
+}
+
+// logErrorCode is the classifier's code for a request that failed: from the
+// provider's untruncated error payload when there is one, else from the client's
+// own classified message (a request rejected before any provider answered, such
+// as a cached image-policy refusal).
+func logErrorCode(logCtx *RequestLogContext) string {
+	payload := streamErrorPayloadForClassification(logCtx)
+	if payload == "" {
+		payload = logCtx.ErrorBodyRaw
+	}
+	code := upstreamerror.LogErrorCode(logCtx.HTTPStatus, []byte(payload))
+	if code != "" && code != "invalid_request" && code != "api_error" {
+		return code
+	}
+	// The cached image-policy refusal answers with content_policy_violation and
+	// no body at all; its ErrorMsg is the classifier's own fixed text.
+	if logCtx.ErrorOrigin == ErrorOriginImagePolicyCache {
+		return "content_policy_violation"
+	}
+	return code
+}
+
+// usageSourceForLog is where the billed usage came from. "missing" is the
+// absence of any usage at all -- a provider that reported none and no estimate
+// available (tiktoken off, or nothing to estimate from) -- so an answer billed
+// as zero output tokens is never mistaken for one that was never counted.
+func usageSourceForLog(logCtx *RequestLogContext) string {
+	switch logCtx.UsageSource {
+	case "provider", "estimated":
+		return logCtx.UsageSource
+	case "":
+		// A buffered response leaves this unset: its usage was read out of the
+		// provider's own body, which is the same convention the prompt-hash
+		// metric reads (see proxy.go's usageReported). Zero and unset means no
+		// usage was ever obtained.
+		if usage := logCtx.TokenUsage; usage != nil && !usage.IsZero() {
+			return "provider"
+		}
+		return "missing"
+	default:
+		// request_parameters and any future value pass through as they are.
+		return logCtx.UsageSource
+	}
 }
 
 // buildKafkaSpendEvent maps a RequestLogContext plus the values already
@@ -296,6 +350,36 @@ func (p *Proxy) buildKafkaSpendEvent(
 		CacheMarkersOutMessages: logCtx.CacheMarkersOut.Messages,
 		CacheMarkersOutTools:    logCtx.CacheMarkersOut.Tools,
 		CacheMarkersOutTTL1h:    logCtx.CacheMarkersOut.TTL1h,
+	}
+
+	// What ended the answer, the classifier's own code for a failure, and where
+	// the billed usage came from. All three are read once, here, from the state
+	// the request ended with.
+	stops := logCtx.stops().Snapshot()
+	event.FinishReason = stops.FinishReason
+	event.ProviderStopReason = stops.ProviderStopReason
+	event.StopCategory = stops.StopCategory
+	event.GuardrailAction = stops.GuardrailAction
+	event.Outcome = stops.Outcome(outcome.isFailure())
+	event.OutputChars = logCtx.outputChars
+	if logCtx.outputCharsFn != nil {
+		event.OutputChars = logCtx.outputCharsFn()
+	}
+	event.UsageSource = outcome.usageSource
+	if outcome.isFailure() {
+		event.ErrorCode = outcome.errorCode
+	}
+
+	// The client's own media: nothing about the images themselves is stored, so
+	// the fingerprints (once the background pass has them) are what ties two
+	// requests with the same picture together.
+	if media := logCtx.inputMedia; media != nil {
+		event.InputImageCount = media.imageCount()
+		event.InputDocumentCount = media.documents
+		event.InputImageBytes = media.imagesBytes()
+		event.InputImageFormats = media.imageFormats()
+		event.InputImageURLCount = media.imageURLs
+		event.InputImageSHA256 = media.sha256s()
 	}
 
 	if tokenCosts != nil {

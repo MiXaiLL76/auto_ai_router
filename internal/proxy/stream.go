@@ -23,6 +23,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/loopgate"
 	"github.com/mixaill76/auto_ai_router/internal/proxy/modelutils"
 	"github.com/mixaill76/auto_ai_router/internal/sse"
+	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
 )
 
 // streamChunkWriteTimeout is the per-chunk write deadline for streaming responses.
@@ -761,7 +762,7 @@ func (p *Proxy) handleProviderStreaming(
 }
 
 func (p *Proxy) handleVertexStreaming(w http.ResponseWriter, resp *http.Response, credName, modelID, displayModelID string, logCtx *RequestLogContext) error {
-	conv := converter.New(config.ProviderTypeVertexAI, converter.RequestMode{ModelID: modelID, DisplayModelID: displayModelID, IsStreaming: true})
+	conv := converter.New(config.ProviderTypeVertexAI, converter.RequestMode{ModelID: modelID, DisplayModelID: displayModelID, IsStreaming: true, Stops: logCtx.stops()})
 	transformer := func(r io.Reader, _ string, w io.Writer) error {
 		return conv.StreamTo(r, w)
 	}
@@ -769,7 +770,7 @@ func (p *Proxy) handleVertexStreaming(w http.ResponseWriter, resp *http.Response
 }
 
 func (p *Proxy) handleAnthropicCompatibleStreaming(w http.ResponseWriter, resp *http.Response, cred *config.CredentialConfig, modelID, displayModelID string, providerType config.ProviderType, providerLabel string, logCtx *RequestLogContext) error {
-	conv := converter.New(providerType, converter.RequestMode{ModelID: modelID, DisplayModelID: displayModelID, IsStreaming: true})
+	conv := converter.New(providerType, converter.RequestMode{ModelID: modelID, DisplayModelID: displayModelID, IsStreaming: true, Stops: logCtx.stops()})
 	transformer := func(r io.Reader, _ string, w io.Writer) error {
 		// Sanitize unconditionally, matching handleTransformedStreaming's output-side pass:
 		// the converter can fold a raw upstream error event's message into a plain
@@ -784,7 +785,7 @@ func (p *Proxy) handleAnthropicCompatibleStreaming(w http.ResponseWriter, resp *
 }
 
 func (p *Proxy) handleBedrockStreaming(w http.ResponseWriter, resp *http.Response, credName, modelID, displayModelID string, logCtx *RequestLogContext) error {
-	conv := converter.New(config.ProviderTypeBedrock, converter.RequestMode{ModelID: modelID, DisplayModelID: displayModelID, IsStreaming: true})
+	conv := converter.New(config.ProviderTypeBedrock, converter.RequestMode{ModelID: modelID, DisplayModelID: displayModelID, IsStreaming: true, Stops: logCtx.stops()})
 	transformer := func(r io.Reader, _ string, w io.Writer) error {
 		return conv.StreamTo(r, w)
 	}
@@ -918,6 +919,12 @@ func (p *Proxy) handleTransformedStreaming(
 	rawProviderStreamError := &proxyStreamErrorCapture{}
 	outputStreamError := &proxyStreamErrorCapture{}
 	providerReader := io.Reader(resp.Body)
+	// The provider's own stream, for what ended the answer. This is the one
+	// place every converted and relayed stream passes through (a converter's
+	// output, a Messages passthrough, a Responses conversion), so one observer
+	// here covers the routes whose converters do not report a stop reason
+	// themselves. It only parses lines carrying a terminal marker.
+	providerReader = stopinfo.NewObserver(logCtx.stops()).Tee(providerReader)
 	// Loop gate on the upstream stream, before conversion: a chat completion
 	// converted to Responses / Messages events, or a Messages stream relayed as
 	// is. The closing events it adds go through the same conversion. Its
@@ -1103,8 +1110,15 @@ func (p *Proxy) handleStreamingWithTokens(w http.ResponseWriter, resp *http.Resp
 		providerReader = io.TeeReader(providerReader, proxyStreamErrorObserver{capture: providerStreamError})
 	}
 
+	// The provider's own stream lines, for what ended the answer: this path
+	// forwards an OpenAI-wire stream without a converter, so nothing else reads
+	// its finish_reason (and Azure's content_filter_results) for the log.
+	stops := stopinfo.NewObserver(logCtx.stops())
 	var payloadBuf [][]byte
 	onLine := func(chunk []byte) {
+		if stops != nil {
+			_, _ = stops.Write(chunk)
+		}
 		// Parse complete SSE lines, not individual HTTP reads: a large image
 		// event may carry its usage after several stream buffer boundaries.
 		payloadBuf = splitSSEPayloads(chunk, payloadBuf)
@@ -2082,6 +2096,7 @@ func (p *Proxy) handleResponsesAPIStreaming(
 		ModelID:        converterModelID,
 		DisplayModelID: publicModel,
 		IsStreaming:    true,
+		Stops:          logCtx.stops(),
 	})
 
 	// Extract optional metadata for field echoing (nil is fine — echoing is skipped)
@@ -2174,6 +2189,7 @@ func (p *Proxy) handleMessagesAPIStreaming(
 		ModelID:        converterModelID,
 		DisplayModelID: publicModel,
 		IsStreaming:    true,
+		Stops:          logCtx.stops(),
 	})
 	cacheWrite5m, cacheWrite1h := kimiCacheWriteTTLFromHeaders(resp.Header)
 	transformer := func(reader io.Reader, _ string, writer io.Writer) error {
@@ -2350,6 +2366,9 @@ func (p *Proxy) handlePassthroughResponsesStreaming(
 			if jsonData == nil {
 				return
 			}
+			// The stream is relayed as it is (Codex passthrough): its status and
+			// incomplete_details.reason are what ended the answer.
+			logCtx.stops().ObservePayload(jsonData)
 
 			// The terminal event is decoded once: its typed usage, the usage
 			// finalizeStreamingLog would otherwise extract from it again, and

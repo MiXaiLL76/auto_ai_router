@@ -373,6 +373,12 @@ func (p *Proxy) orchestrateRequest(
 	case isMessagesAPI:
 		visionFormat = visionFormatMessages
 	}
+	// The media the CLIENT sent, read once here from the base body -- before the
+	// vision fallback rewrites the images into placeholders, and independent of
+	// the credential that ends up serving the request. Only the log reads it, so
+	// nothing here waits on the hashes (they are calculated in the background
+	// once the request is on its way).
+	logCtx.inputMedia = analyzeInputMedia(baseBody, visionFormat)
 	visionBody, ok := p.applyVisionFallbackToBase(w, r, logCtx, baseBody, modelID, visionFormat)
 	if !ok {
 		return nil, false

@@ -7,6 +7,7 @@ import (
 
 	converterutil "github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
+	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
 )
 
 // chatThinkingBlock is the thinking_blocks entry a Chat client gets for a thinking or
@@ -32,10 +33,18 @@ func chatThinkingBlock(block ContentBlock, index int) map[string]interface{} {
 // AnthropicToOpenAI converts an Anthropic Messages API response body to OpenAI
 // Chat Completions response format.
 func AnthropicToOpenAI(anthropicBody []byte, model string) ([]byte, error) {
+	return AnthropicToOpenAIStops(nil, anthropicBody, model)
+}
+
+// AnthropicToOpenAIStops is AnthropicToOpenAI, recording what ended the answer
+// (stop_reason, stop_details.category) in stops. The provider's own values are
+// read from the body as parsed here, so nothing is decoded a second time.
+func AnthropicToOpenAIStops(stops *stopinfo.Sink, anthropicBody []byte, model string) ([]byte, error) {
 	var anthropicResp AnthropicResponse
 	if err := json.Unmarshal(anthropicBody, &anthropicResp); err != nil {
 		return nil, fmt.Errorf("failed to parse Anthropic response: %w", err)
 	}
+	observeAnthropicStop(stops, anthropicResp.StopReason, anthropicResp.StopDetails)
 
 	openAIResp := openai.OpenAIResponse{
 		ID:      openAIChatCompletionID(anthropicResp.ID),
@@ -176,20 +185,20 @@ func openAIChatCompletionID(providerID string) string {
 
 // mapAnthropicStopReason maps an Anthropic stop_reason value to the OpenAI finish_reason.
 func mapAnthropicStopReason(reason string) string {
-	switch reason {
-	case "end_turn":
-		return "stop"
-	case "max_tokens":
-		return "length"
-	case "tool_use":
-		return "tool_calls"
-	case "stop_sequence":
-		return "stop"
-	case "content_filter", "refusal":
-		return "content_filter"
-	default:
-		return "stop"
+	return stopinfo.FinishReasonForAnthropic(reason)
+}
+
+// observeAnthropicStop records the provider's stop reason and the public
+// refusal category, when the sink is set.
+func observeAnthropicStop(stops *stopinfo.Sink, reason string, details *StopDetails) {
+	if stops == nil || reason == "" {
+		return
 	}
+	category := ""
+	if details != nil {
+		category = details.Category
+	}
+	stops.Observe(stopinfo.FinishReasonForAnthropic(reason), reason, category)
 }
 
 // convertAnthropicUsageToOpenAI converts Anthropic usage to the OpenAI usage struct.

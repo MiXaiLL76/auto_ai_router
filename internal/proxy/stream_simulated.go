@@ -103,6 +103,7 @@ func (p *Proxy) attemptSimulatedNonStream(
 		ModelID:        converterModelID,
 		DisplayModelID: publicModel,
 		IsStreaming:    true,
+		Stops:          logCtx.stops(),
 	})
 	providerLabel := streamingProviderLabel(cred, prepared.convertedMessages)
 	tokenUsageOptions := tokenUsageExtractionOptionsForResponse(cred, resp.Header)
@@ -865,6 +866,13 @@ func (p *Proxy) finishSimulatedNonStream(
 	// saw. isStreamingResp stays false here, and the flag on the event
 	// records that the client had asked for a stream.
 	p.captureRouterResponse(logCtx, finalBody, false)
+	// The reassembled answer, read the way a buffered one is: what ended it and
+	// how long it is. The stream above also fed the completion accumulator, but
+	// this body is what the client received, and it is already in hand.
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		logCtx.stops().ObserveBody(finalBody)
+		logCtx.outputChars = outputCharsFromBody(finalBody, endpointFromLogContext(logCtx))
+	}
 	audioInputAlreadyExcludesCachedAudio := !tokenUsageOptions.AudioInputIncludesCachedAudio
 
 	// Stream-domain logging: usage extraction from the stream, spend log, TTFT
@@ -1098,6 +1106,11 @@ func (p *Proxy) finishSimulatedNativeNonStream(
 		}
 	}
 	logCtx.captureClientResponseID(finalBody)
+	// What ended the answer and how long it is, from the body the client gets.
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		logCtx.stops().ObserveBody(finalBody)
+		logCtx.outputChars = outputCharsFromBody(finalBody, endpointFromLogContext(logCtx))
+	}
 
 	p.setPromptTokensEstimate(logCtx, requestBody, realModelID)
 	p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, resp.StatusCode, true)
@@ -1290,6 +1303,11 @@ func (p *Proxy) finishSimulatedPassthroughNonStream(
 	finalChunk, finalParse := lastChunk, (*finalChunkParse)(nil)
 	if len(result.completedEvent) > 0 {
 		finalChunk, finalParse = result.completedEvent, result.completedEventParse
+	}
+	// What ended the answer and how long it is, from the body the client gets.
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		logCtx.stops().ObserveBody(finalBody)
+		logCtx.outputChars = outputCharsFromBody(finalBody, endpointFromLogContext(logCtx))
 	}
 	p.setPromptTokensEstimate(logCtx, requestBody, realModelID)
 	p.finalizeStreamingLogParsed(logCtx, completionEstimate, finalChunk, finalParse, "openai", resp.StatusCode, true)

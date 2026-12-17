@@ -1,0 +1,301 @@
+package proxy
+
+// What the CLIENT's request carried as images and documents, described in the
+// spend log without the images themselves.
+//
+// The fields exist for the security question "was this the same picture the
+// provider refused last time, and for whom", which the router could not answer
+// before: air.logs knew the number of images the MODEL was asked to generate
+// (ImageCount) and nothing about what the request carried. Images are not
+// stored, so their sha256 is the only correlator -- and it has to be written
+// from the first request on, because a fingerprint cannot be calculated
+// retroactively.
+//
+// The analysis runs on the body the router already parsed and, for the hashes,
+// in the background after the request has been sent (see
+// RequestLogContext.hashInputImages): a large base64 payload costs a few
+// milliseconds to fingerprint, and that must not stand between the client and
+// the provider.
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"strings"
+	"sync"
+)
+
+// inputImagePart is one inline image of the request.
+type inputImagePart struct {
+	mediaType string // e.g. "image/png"; "" when the part names none
+	// data is the payload as the body carries it: raw bytes for a decoded part,
+	// the base64 text itself for a data URL. decodedLen is the byte length the
+	// base64 decodes to.
+	data       []byte
+	decodedLen int
+}
+
+// inputMediaInfo is a request's media, as the spend event describes it.
+type inputMediaInfo struct {
+	images    []inputImagePart
+	documents int
+	// imageURLs counts images given by URL: no bytes to hash, and the router
+	// does not fetch them just to fingerprint a request it already forwarded.
+	imageURLs int
+
+	mu       sync.Mutex
+	hashes   []string
+	hashed   bool
+	hashOnce sync.Once
+}
+
+// imageCount is the number of images the request carried, inline and by URL.
+func (m *inputMediaInfo) imageCount() int {
+	if m == nil {
+		return 0
+	}
+	return len(m.images) + m.imageURLs
+}
+
+// imagesBytes is the decoded size of the request's inline images.
+func (m *inputMediaInfo) imagesBytes() int64 {
+	if m == nil {
+		return 0
+	}
+	var total int64
+	for _, image := range m.images {
+		total += int64(image.decodedLen)
+	}
+	return total
+}
+
+// imageFormats lists the distinct media types of the request's inline images.
+func (m *inputMediaInfo) imageFormats() []string {
+	if m == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(m.images))
+	formats := make([]string, 0, len(m.images))
+	for _, image := range m.images {
+		if image.mediaType == "" {
+			continue
+		}
+		if _, ok := seen[image.mediaType]; ok {
+			continue
+		}
+		seen[image.mediaType] = struct{}{}
+		formats = append(formats, image.mediaType)
+	}
+	return formats
+}
+
+// sha256s returns the fingerprints of the request's inline images, calculating
+// them on the first call. A nil list means they have not been calculated yet
+// (the background pass has not run): the caller logs what it has.
+func (m *inputMediaInfo) sha256s() []string {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.hashed {
+		return m.hashes
+	}
+	return nil
+}
+
+// hashInBackground fingerprints the request's inline images on another
+// goroutine. The work is bounded by the request's own bodies (the maximum body
+// size the router accepts), so it cannot grow into an unbounded task, and the
+// result is read once, when the spend event is built.
+func (m *inputMediaInfo) hashInBackground() {
+	if m == nil || len(m.images) == 0 {
+		return
+	}
+	m.hashOnce.Do(func() {
+		go func() {
+			hashes := make([]string, 0, len(m.images))
+			for _, image := range m.images {
+				sum := sha256.Sum256(image.data)
+				hashes = append(hashes, hex.EncodeToString(sum[:]))
+			}
+			m.mu.Lock()
+			m.hashes = hashes
+			m.hashed = true
+			m.mu.Unlock()
+		}()
+	})
+}
+
+// analyzeInputMedia reads the images and documents a client request carries.
+// It understands the three body shapes the router accepts:
+//
+//   - /v1/chat/completions: messages[].content[] with image_url / image /
+//     file / document parts;
+//   - /v1/responses: input[].content[] with input_image / input_file;
+//   - /v1/messages: messages[].content[] with image / document blocks
+//     (including nested tool_result content).
+//
+// A multipart image edit (`/v1/images/edits`) is not analyzed here: its
+// pictures are the request's own operation inputs rather than conversation
+// media, and its base64 rarely repeats across requests.
+func analyzeInputMedia(body []byte, format visionBodyFormat) *inputMediaInfo {
+	if len(body) == 0 {
+		return nil
+	}
+	// A cheap gate: most requests carry no media at all.
+	lower := body
+	hasMedia := bytesContainsAny(lower,
+		[]byte(`"image_url"`), []byte(`"input_image"`), []byte(`"image"`),
+		[]byte(`"document"`), []byte(`"input_file"`), []byte(`"file"`))
+	if !hasMedia {
+		return nil
+	}
+	root, err := decodeVisionBody(body)
+	if err != nil {
+		return nil
+	}
+	media := &inputMediaInfo{}
+	collectInputMedia(root, format, media)
+	if len(media.images) == 0 && media.documents == 0 && media.imageURLs == 0 {
+		return nil
+	}
+	return media
+}
+
+// collectInputMedia walks the request's conversation items once, gathering the
+// image and document parts of every turn (history included: the whole request
+// carried them).
+func collectInputMedia(root map[string]any, format visionBodyFormat, media *inputMediaInfo) {
+	items, _ := root[visionItemsKey(format)].([]any)
+	for _, raw := range items {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, field := range []string{"content", "output"} {
+			if parts, ok := item[field].([]any); ok {
+				collectInputMediaParts(parts, format, media)
+			}
+		}
+	}
+}
+
+// collectInputMediaParts reads one content array, descending into nested
+// tool-result content.
+func collectInputMediaParts(parts []any, format visionBodyFormat, media *inputMediaInfo) {
+	for _, raw := range parts {
+		part, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		switch part["type"] {
+		case "image_url", "input_image", "image":
+			addInputImage(part, format, media)
+		case "document", "input_file", "file":
+			media.documents++
+		}
+		if nested, ok := part["content"].([]any); ok {
+			collectInputMediaParts(nested, format, media)
+		}
+	}
+}
+
+// addInputImage records one image part: inline bytes with its media type, or a
+// URL when that is all the part has.
+func addInputImage(part map[string]any, format visionBodyFormat, media *inputMediaInfo) {
+	url, source := inputImageSource(part, format)
+	switch {
+	case url != "" && isInlineImageURL(url):
+		mediaType, data, decodedLen := splitImageDataURL(url)
+		media.images = append(media.images, inputImagePart{mediaType: mediaType, data: data, decodedLen: decodedLen})
+	case url != "":
+		media.imageURLs++
+	case source != nil:
+		mediaType, _ := source["media_type"].(string)
+		encoded, _ := source["data"].(string)
+		if encoded == "" {
+			return
+		}
+		media.images = append(media.images, inputImagePart{
+			mediaType:  strings.ToLower(mediaType),
+			data:       []byte(encoded),
+			decodedLen: base64DecodedLen(encoded),
+		})
+	default:
+		// An image part with neither a URL nor a source (a file_id): counted as
+		// an image, nothing to fingerprint.
+		media.imageURLs++
+	}
+}
+
+// inputImageSource returns an image part's URL, or its Anthropic-shaped
+// source when the part carries the bytes inline.
+func inputImageSource(part map[string]any, format visionBodyFormat) (string, map[string]any) {
+	if format == visionFormatMessages || part["type"] == "image" {
+		if source, ok := part["source"].(map[string]any); ok {
+			if data, _ := source["data"].(string); data != "" {
+				return "", source
+			}
+			if url, _ := source["url"].(string); url != "" {
+				return url, nil
+			}
+		}
+	}
+	switch value := part["image_url"].(type) {
+	case string:
+		return value, nil
+	case map[string]any:
+		url, _ := value["url"].(string)
+		return url, nil
+	}
+	if url, _ := part["url"].(string); url != "" {
+		return url, nil
+	}
+	return "", nil
+}
+
+// isInlineImageURL reports whether a URL carries the image's bytes.
+func isInlineImageURL(url string) bool {
+	return strings.HasPrefix(strings.ToLower(url), "data:")
+}
+
+// splitImageDataURL splits a data URL into its media type, its base64 payload
+// and the decoded length. A data URL that is not base64-encoded yields no
+// payload: there is nothing to hash that a provider would have received.
+func splitImageDataURL(url string) (mediaType string, data []byte, decodedLen int) {
+	header, payload, ok := strings.Cut(url, ",")
+	if !ok {
+		return "", nil, 0
+	}
+	mediaType = strings.TrimPrefix(header, "data:")
+	if idx := strings.IndexByte(mediaType, ';'); idx >= 0 {
+		mediaType = mediaType[:idx]
+	}
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	if !strings.Contains(strings.ToLower(header), ";base64") {
+		return mediaType, nil, 0
+	}
+	return mediaType, []byte(payload), base64DecodedLen(payload)
+}
+
+// base64DecodedLen is the byte length a base64 payload decodes to, without
+// decoding it: the value is only logged, and a wrong byte of it never matters
+// as much as the allocation a full decode of a multi-megabyte string costs.
+func base64DecodedLen(encoded string) int {
+	trimmed := strings.TrimRight(encoded, "=")
+	return len(trimmed) * 3 / 4
+}
+
+// bytesContainsAny reports whether body contains any of the needles.
+func bytesContainsAny(body []byte, needles ...[]byte) bool {
+	for _, needle := range needles {
+		if len(needle) == 0 {
+			continue
+		}
+		if bytes.Index(body, needle) >= 0 {
+			return true
+		}
+	}
+	return false
+}
