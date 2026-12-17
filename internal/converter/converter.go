@@ -789,10 +789,21 @@ type tokenUsageShapeUsage struct {
 	// from PromptTokens+CompletionTokens rather than derived from them.
 	TotalTokens         int `json:"total_tokens,omitempty"`
 	PromptTokensDetails struct {
-		CachedTokens            int `json:"cached_tokens,omitempty"`
-		CachedAudioTokens       int `json:"cached_audio_tokens,omitempty"`
-		CacheCreationTokens     int `json:"cache_creation_tokens,omitempty"`
-		CacheWriteTokens        int `json:"cache_write_tokens,omitempty"`
+		CachedTokens        int `json:"cached_tokens,omitempty"`
+		CachedAudioTokens   int `json:"cached_audio_tokens,omitempty"`
+		CacheCreationTokens int `json:"cache_creation_tokens,omitempty"`
+		CacheWriteTokens    int `json:"cache_write_tokens,omitempty"`
+		// Aggregators such as Qlan (api.web-llm.qlan.ai — an Anthropic relay
+		// served over the OpenAI protocol) report the Anthropic cache-write
+		// TTL split as FLAT counters beside cache_write_tokens, not nested
+		// under cache_creation_token_details / cache_creation. Without them
+		// the aggregate is read but the 1h part is billed at the 5m rate.
+		CacheWrite5mTokens int `json:"cache_write_5m_tokens,omitempty"`
+		CacheWrite1hTokens int `json:"cache_write_1h_tokens,omitempty"`
+		// CachedCreationTokens is Qlan's spelling of the cache-write
+		// aggregate; read only when every other spelling is absent.
+		CachedCreationTokens int `json:"cached_creation_tokens,omitempty"`
+
 		CacheWriteTokensDetails struct {
 			TTL30mTokens int `json:"ttl_30m_tokens,omitempty"`
 			TTL12hTokens int `json:"ttl_12h_tokens,omitempty"`
@@ -1098,6 +1109,18 @@ func extractUsageCache(resp *tokenUsageResponseShape, nested *responsesUsageDeta
 	}
 	if cache.write == 0 {
 		cache.write = prompt.CacheWriteTokens
+	}
+	// Qlan (web-llm) spells the same 5m/1h split as flat counters beside
+	// cache_write_tokens instead of nesting it under
+	// cache_write_tokens_details, so it is read after the nested spellings
+	// and only while no split is known yet — a provider that reports both
+	// keeps the standard one.
+	if !cache.hasShortTTL() {
+		cache.write5m = prompt.CacheWrite5mTokens
+		cache.write1h = prompt.CacheWrite1hTokens
+	}
+	if cache.write == 0 {
+		cache.write = prompt.CachedCreationTokens
 	}
 	if !cache.hasWrite() {
 		cache.write, cache.write5m, cache.write1h = prompt.CachingWrite()

@@ -205,10 +205,18 @@ type chatCompletionStreamUsage struct {
 	PromptTokens        *int `json:"prompt_tokens"`
 	CompletionTokens    *int `json:"completion_tokens"`
 	PromptTokensDetails struct {
-		CachedTokens            int `json:"cached_tokens,omitempty"`
-		CachedAudioTokens       int `json:"cached_audio_tokens,omitempty"`
-		CacheCreationTokens     int `json:"cache_creation_tokens,omitempty"`
-		CacheWriteTokens        int `json:"cache_write_tokens,omitempty"`
+		CachedTokens        int `json:"cached_tokens,omitempty"`
+		CachedAudioTokens   int `json:"cached_audio_tokens,omitempty"`
+		CacheCreationTokens int `json:"cache_creation_tokens,omitempty"`
+		CacheWriteTokens    int `json:"cache_write_tokens,omitempty"`
+		// Qlan (web-llm) reports the Anthropic cache-write TTL split as flat
+		// counters beside cache_write_tokens — see
+		// converter.tokenUsageShapeUsage.PromptTokensDetails.
+		CacheWrite5mTokens int `json:"cache_write_5m_tokens,omitempty"`
+		CacheWrite1hTokens int `json:"cache_write_1h_tokens,omitempty"`
+		// CachedCreationTokens is Qlan's spelling of the write aggregate.
+		CachedCreationTokens int `json:"cached_creation_tokens,omitempty"`
+
 		CacheWriteTokensDetails struct {
 			TTL30mTokens int `json:"ttl_30m_tokens,omitempty"`
 			TTL12hTokens int `json:"ttl_12h_tokens,omitempty"`
@@ -279,6 +287,15 @@ func (o *openAIStreamUsageExtractor) chatCompletionUsageInfo(usage *chatCompleti
 	if cacheCreation5mTokens == 0 && cacheCreation1hTokens == 0 {
 		cacheCreation5mTokens = usage.PromptTokensDetails.CacheCreation.Ephemeral5mInputTokens
 		cacheCreation1hTokens = usage.PromptTokensDetails.CacheCreation.Ephemeral1hInputTokens
+	}
+	// Qlan (web-llm) reports the same split as flat counters beside
+	// cache_write_tokens; see converter.extractUsageCache.
+	if cacheCreation5mTokens == 0 && cacheCreation1hTokens == 0 {
+		cacheCreation5mTokens = usage.PromptTokensDetails.CacheWrite5mTokens
+		cacheCreation1hTokens = usage.PromptTokensDetails.CacheWrite1hTokens
+	}
+	if cacheCreationTokens == 0 {
+		cacheCreationTokens = usage.PromptTokensDetails.CachedCreationTokens
 	}
 	if cacheCreationTokens == 0 {
 		cacheCreationTokens = cacheCreation5mTokens + cacheCreation1hTokens + cacheCreation12hTokens
