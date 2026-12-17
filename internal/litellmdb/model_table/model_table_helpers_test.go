@@ -8,6 +8,7 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/queries"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Helper to create string pointer
@@ -463,4 +464,30 @@ func TestConvertCredentialTableToConfigCarriesGroupPolicy(t *testing.T) {
 		assert.Equal(t, 5*time.Minute, cfg.GroupPolicy.AttemptTimeoutBan)
 		assert.Equal(t, "all", cfg.GroupPolicy.BanScope)
 	}
+}
+
+func TestConvertCredentialTableToConfigCarriesEveryGroupPolicy(t *testing.T) {
+	provider := "openai"
+	name := "c"
+	header := queries.DurationField("3s")
+	ban := queries.DurationField("5m")
+	cfg, err := convertCredentialTableToConfig(queries.CredentialTable{
+		CredentialName: &name,
+		CredentialInfo: &queries.CredentialLiteLLMInfo{
+			CustomLLMProvider: &provider,
+			AirGroups:         []string{"lithos", "cheap"},
+			AirGroupPolicies: map[string]queries.AirGroupPolicy{
+				"lithos": {AttemptTimeoutBan: &ban, BanScope: "all"},
+				"cheap":  {ResponseHeaderTimeout: &header, BanScope: "model"},
+			},
+		},
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"lithos", "cheap"}, cfg.CredentialGroups())
+	assert.Equal(t, "lithos", cfg.Group)
+	require.NotNil(t, cfg.GroupPolicyFor("lithos"))
+	assert.Equal(t, 5*time.Minute, cfg.GroupPolicyFor("lithos").AttemptTimeoutBan)
+	assert.Equal(t, "all", cfg.GroupPolicyFor("lithos").BanScope)
+	require.NotNil(t, cfg.GroupPolicyFor("cheap"))
+	assert.Equal(t, 3*time.Second, cfg.GroupPolicyFor("cheap").ResponseHeaderTimeout)
 }

@@ -136,3 +136,31 @@ func TestGroupTimeoutDoesNotBanGroupForNonTimeout(t *testing.T) {
 	require.Len(t, events.reported, 1)
 	assert.Nil(t, events.reported[0].group)
 }
+
+func TestMultiGroupTimeoutBansEveryGroupMember(t *testing.T) {
+	silent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(500 * time.Millisecond)
+	}))
+	defer silent.Close()
+	healthy := sseServer(t, new(atomic.Int32), streamOKChunks)
+	defer healthy.Close()
+
+	lithos := &config.GroupPolicy{ResponseHeaderTimeout: 150 * time.Millisecond, AttemptTimeoutBan: 30 * time.Second, BanScope: "model"}
+	cheap := &config.GroupPolicy{ResponseHeaderTimeout: 150 * time.Millisecond, AttemptTimeoutBan: 45 * time.Second, BanScope: "model"}
+	creds := []config.CredentialConfig{
+		{Name: "member-a", Type: config.ProviderTypeOpenAI, BaseURL: silent.URL, APIKey: "k1", RPM: 100, TPM: 10000, Groups: []string{"lithos", "cheap"}, Group: "lithos", GroupPolicies: map[string]*config.GroupPolicy{"lithos": lithos, "cheap": cheap}},
+		{Name: "member-lithos", Type: config.ProviderTypeOpenAI, BaseURL: healthy.URL, APIKey: "k2", RPM: 100, TPM: 10000, Group: "lithos", GroupPolicy: lithos},
+		{Name: "member-cheap", Type: config.ProviderTypeOpenAI, BaseURL: healthy.URL, APIKey: "k3", RPM: 100, TPM: 10000, Group: "cheap", GroupPolicy: cheap},
+		{Name: "other", Type: config.ProviderTypeOpenAI, BaseURL: healthy.URL, APIKey: "k4", RPM: 100, TPM: 10000},
+	}
+	prx := NewTestProxyBuilder().WithCredentials(creds...).WithRequestTimeout(5 * time.Second).WithMaxProviderRetries(3).Build()
+
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, streamingChatRequest("gpt-4"))
+
+	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+	for _, name := range []string{"member-a", "member-lithos", "member-cheap"} {
+		assert.True(t, prx.balancer.IsBanned(name, "gpt-4"), "%s must be banned through its group", name)
+	}
+	assert.False(t, prx.balancer.IsBanned("other", "gpt-4"), "a credential outside both groups is untouched")
+}

@@ -88,9 +88,13 @@ type Event struct {
 	// air_group_policy.attempt_timeout_ban the router resolved). It is
 	// optional so an older router's events still expand at retry_after; the
 	// health worker prefers it when set.
-	GroupAttemptTimeoutBanSeconds int64  `json:"group_attempt_timeout_ban_seconds,omitempty"`
-	EventID                       string `json:"event_id,omitempty"`
-	Timestamp                     int64  `json:"timestamp"`
+	GroupAttemptTimeoutBanSeconds int64 `json:"group_attempt_timeout_ban_seconds,omitempty"`
+	// Groups carries every account group the timed-out credential belongs to
+	// (each with its own member list, ban scope and cooldown). The flat
+	// Group/GroupMembers fields above keep the first group for older workers.
+	Groups    []GroupInfo `json:"groups,omitempty"`
+	EventID   string      `json:"event_id,omitempty"`
+	Timestamp int64       `json:"timestamp"`
 }
 
 // Key implements kafkalog.Keyed (partitioning by credential).
@@ -117,6 +121,7 @@ func NewEvent(credential, provider, model string, statusCode, retryAfterSeconds 
 		ev.GroupMembers = append([]GroupMember(nil), group[0].Members...)
 		ev.GroupBanAll = group[0].BanAll
 		ev.GroupAttemptTimeoutBanSeconds = group[0].BanSeconds
+		ev.Groups = append([]GroupInfo(nil), group...)
 	}
 	return ev
 }

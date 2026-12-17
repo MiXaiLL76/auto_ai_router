@@ -1174,27 +1174,65 @@ func resolveDurationOverride(modelValue, credentialValue, fallback time.Duration
 	return fallback
 }
 
-// effectiveGroupPolicy returns cred's account-group policy, or nil when the
-// credential is ungrouped. A policy without a group (or the reverse) is not a
-// group rule and must not change routing.
-func effectiveGroupPolicy(cred *config.CredentialConfig) *config.GroupPolicy {
-	if cred == nil || cred.Group == "" {
+// effectiveGroupPolicies returns the policy of every account group the
+// credential belongs to, in group order. A policy without a group (or the
+// reverse) is not a group rule and must not change routing.
+func effectiveGroupPolicies(cred *config.CredentialConfig) []*config.GroupPolicy {
+	if cred == nil {
 		return nil
 	}
-	return cred.GroupPolicy
+	groups := cred.CredentialGroups()
+	if len(groups) == 0 {
+		return nil
+	}
+	out := make([]*config.GroupPolicy, 0, len(groups))
+	for _, group := range groups {
+		if policy := cred.GroupPolicyFor(group); policy != nil {
+			out = append(out, policy)
+		}
+	}
+	return out
+}
+
+// effectiveGroupPolicy returns the first group policy (legacy single-group
+// callers), or nil when the credential has no group policy.
+func effectiveGroupPolicy(cred *config.CredentialConfig) *config.GroupPolicy {
+	policies := effectiveGroupPolicies(cred)
+	if len(policies) == 0 {
+		return nil
+	}
+	return policies[0]
 }
 
 // resolveGroupDurationOverride extends resolveDurationOverride with the group
-// level: model -> group -> credential -> fallback. Zero inherits; a negative
-// value is a real opt-out, as at every other level.
+// level: model -> groups (in order) -> credential -> fallback. Zero inherits;
+// a negative value is a real opt-out, as at every other level.
 func resolveGroupDurationOverride(modelValue, groupValue, credentialValue, fallback time.Duration) time.Duration {
+	return resolveGroupDurationOverrideValues(modelValue, []time.Duration{groupValue}, credentialValue, fallback)
+}
+
+func resolveGroupDurationOverrideValues(
+	modelValue time.Duration, groupValues []time.Duration, credentialValue, fallback time.Duration,
+) time.Duration {
 	if modelValue != 0 {
 		return modelValue
 	}
-	if groupValue != 0 {
-		return groupValue
+	for _, groupValue := range groupValues {
+		if groupValue != 0 {
+			return groupValue
+		}
 	}
 	return resolveDurationOverride(0, credentialValue, fallback)
+}
+
+func groupPolicyValues(policies []*config.GroupPolicy, pick func(*config.GroupPolicy) time.Duration) []time.Duration {
+	out := make([]time.Duration, 0, len(policies))
+	for _, policy := range policies {
+		if policy != nil {
+			out = append(out, pick(policy))
+		}
+	}
+	return out
 }
 
 // effectiveResponseHeaderTimeout resolves the ResponseHeaderTimeout budget
@@ -1206,9 +1244,11 @@ func (p *Proxy) effectiveResponseHeaderTimeout(cred *config.CredentialConfig, mo
 	if cred != nil {
 		credentialName = cred.Name
 		credentialValue = cred.ResponseHeaderTimeout
-		if policy := effectiveGroupPolicy(cred); policy != nil {
-			groupValue = policy.ResponseHeaderTimeout
-		}
+		groupValue = resolveGroupDurationOverrideValues(
+			0, groupPolicyValues(effectiveGroupPolicies(cred), func(p *config.GroupPolicy) time.Duration {
+				return p.ResponseHeaderTimeout
+			}), 0, 0,
+		)
 	}
 	var modelValue time.Duration
 	if p.modelManager != nil && modelID != "" {
@@ -1227,9 +1267,11 @@ func (p *Proxy) effectiveFirstTokenTimeout(cred *config.CredentialConfig, modelI
 	if cred != nil {
 		credentialName = cred.Name
 		credentialValue = cred.FirstTokenTimeout
-		if policy := effectiveGroupPolicy(cred); policy != nil {
-			groupValue = policy.FirstTokenTimeout
-		}
+		groupValue = resolveGroupDurationOverrideValues(
+			0, groupPolicyValues(effectiveGroupPolicies(cred), func(p *config.GroupPolicy) time.Duration {
+				return p.FirstTokenTimeout
+			}), 0, 0,
+		)
 	}
 	var modelValue time.Duration
 	if p.modelManager != nil && modelID != "" {
@@ -1447,9 +1489,11 @@ func (p *Proxy) effectiveAttemptTimeoutBan(cred *config.CredentialConfig, modelI
 	if cred != nil {
 		credentialName = cred.Name
 		credentialValue = cred.AttemptTimeoutBan
-		if policy := effectiveGroupPolicy(cred); policy != nil {
-			groupValue = policy.AttemptTimeoutBan
-		}
+		groupValue = resolveGroupDurationOverrideValues(
+			0, groupPolicyValues(effectiveGroupPolicies(cred), func(p *config.GroupPolicy) time.Duration {
+				return p.AttemptTimeoutBan
+			}), 0, 0,
+		)
 	}
 	var modelValue time.Duration
 	if p.modelManager != nil && modelID != "" {
@@ -1463,20 +1507,22 @@ func (p *Proxy) effectiveAttemptTimeoutBan(cred *config.CredentialConfig, modelI
 // expands the group from the account event instead (accountEventReporter's
 // group metadata) and this replica learns the bans through the normal reader.
 func (p *Proxy) banGroupMembers(cred *config.CredentialConfig, modelID string, statusCode int, banSeconds int) {
-	if p.balancer == nil || banSeconds <= 0 {
+	if p.balancer == nil || banSeconds <= 0 || cred == nil {
 		return
-	}
-	policy := effectiveGroupPolicy(cred)
-	if policy == nil || !policy.HasTimeoutLimit() {
-		return
-	}
-	target := modelID
-	if policy.BanScope == "all" {
-		target = "*"
 	}
 	until := time.Now().Add(time.Duration(banSeconds) * time.Second)
-	for _, member := range p.balancer.GroupMembers(cred.Group) {
-		p.balancer.BanUntil(member.Credential, target, statusCode, until, attemptTimeoutReason)
+	for _, group := range cred.CredentialGroups() {
+		policy := cred.GroupPolicyFor(group)
+		if policy == nil || !policy.HasTimeoutLimit() {
+			continue
+		}
+		target := modelID
+		if policy.BanScope == "all" {
+			target = "*"
+		}
+		for _, member := range p.balancer.GroupMembers(group) {
+			p.balancer.BanUntil(member.Credential, target, statusCode, until, attemptTimeoutReason)
+		}
 	}
 }
 
@@ -5477,26 +5523,31 @@ func (p *Proxy) reportHealth(ctx context.Context, attempt int, cred *config.Cred
 	}
 	var group []accountevents.GroupInfo
 	if marker == attemptTimeoutReason && cred != nil && p.balancer != nil {
-		if policy := effectiveGroupPolicy(cred); policy != nil && policy.HasTimeoutLimit() {
-			members := p.balancer.GroupMembers(cred.Group)
-			if len(members) > 0 {
-				banSeconds := int64(0)
-				if banDuration := p.effectiveAttemptTimeoutBan(cred, model); banDuration > 0 {
-					banSeconds = int64((banDuration + time.Second - 1) / time.Second)
-				}
-				info := accountevents.GroupInfo{
-					Name:       cred.Group,
-					BanAll:     policy.BanScope == "all",
-					BanSeconds: banSeconds,
-				}
-				for _, member := range members {
-					info.Members = append(info.Members, accountevents.GroupMember{
-						Credential: member.Credential,
-						Provider:   member.Provider,
-					})
-				}
-				group = append(group, info)
+		banSeconds := int64(0)
+		if banDuration := p.effectiveAttemptTimeoutBan(cred, model); banDuration > 0 {
+			banSeconds = int64((banDuration + time.Second - 1) / time.Second)
+		}
+		for _, g := range cred.CredentialGroups() {
+			policy := cred.GroupPolicyFor(g)
+			if policy == nil || !policy.HasTimeoutLimit() {
+				continue
 			}
+			members := p.balancer.GroupMembers(g)
+			if len(members) == 0 {
+				continue
+			}
+			info := accountevents.GroupInfo{
+				Name:       g,
+				BanAll:     policy.BanScope == "all",
+				BanSeconds: banSeconds,
+			}
+			for _, member := range members {
+				info.Members = append(info.Members, accountevents.GroupMember{
+					Credential: member.Credential,
+					Provider:   member.Provider,
+				})
+			}
+			group = append(group, info)
 		}
 	}
 	p.events.Report(credential, provider, model, statusCode, retryAfterSeconds, marker, providerStatus, throttleKind, group...)

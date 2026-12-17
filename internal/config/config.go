@@ -1462,11 +1462,13 @@ type CredentialConfig struct {
 	AuthType string       `yaml:"auth_type,omitempty"`
 	// RoutingID is the provider-neutral reference used in LiteLLM metadata.
 	RoutingID string `yaml:"routing_id,omitempty" json:"-"`
-	// Group links this credential to an account group (CatalogGroup in
-	// account-service). GroupPolicy carries the group's shared timeout rule;
-	// when one member times out, health-service bans the whole group.
-	Group       string       `yaml:"group,omitempty" json:"-"`
-	GroupPolicy *GroupPolicy `yaml:"group_policy,omitempty" json:"-"`
+	// Group/Groups link this credential to its account groups (CatalogGroup in account-service).
+	// Group is the first group (legacy YAML `group`); Groups is the full ordered set. Policies are keyed by
+	// group id; GroupPolicy keeps the first group's policy for older callers.
+	Group         string                  `yaml:"group,omitempty" json:"-"`
+	GroupPolicy   *GroupPolicy            `yaml:"group_policy,omitempty" json:"-"`
+	Groups        []string                `yaml:"groups,omitempty" json:"-"`
+	GroupPolicies map[string]*GroupPolicy `yaml:"group_policies,omitempty" json:"-"`
 	// OpenAIProtocol switches a cometapi credential from CometAPI's
 	// Anthropic-compatible wire protocol (/v1/messages) to its
 	// OpenAI-compatible one (/v1/chat/completions). Only valid when
@@ -1729,42 +1731,44 @@ func (c CredentialConfig) SameProviderIdentity(other CredentialConfig) bool {
 func (c *CredentialConfig) UnmarshalYAML(value *yaml.Node) error {
 	// Create a temporary struct with all string fields
 	type tempConfig struct {
-		Name                  string           `yaml:"name"`
-		RoutingID             string           `yaml:"routing_id,omitempty"`
-		Group                 string           `yaml:"group,omitempty"`
-		GroupPolicy           *GroupPolicy     `yaml:"group_policy,omitempty"`
-		Type                  string           `yaml:"type"`
-		APIKey                string           `yaml:"api_key"`
-		BaseURL               string           `yaml:"base_url"`
-		ProxyURL              string           `yaml:"proxy_url,omitempty"`
-		AuthType              string           `yaml:"auth_type,omitempty"`
-		OpenAIProtocol        string           `yaml:"openai_proto,omitempty"`
-		GoogleProtocol        string           `yaml:"google_proto,omitempty"`
-		RPM                   string           `yaml:"rpm"`
-		TPM                   string           `yaml:"tpm"`
-		Weight                string           `yaml:"weight"`
-		FallbackPriority      string           `yaml:"fallback_priority,omitempty"`
-		Priority              string           `yaml:"priority,omitempty"`
-		ReasoningOnly         string           `yaml:"reasoning_only,omitempty"`
-		SystemOne             string           `yaml:"system_one,omitempty"`
-		DeepSeekTools         string           `yaml:"deepseek_tools,omitempty"`
-		MoonshotTools         string           `yaml:"moonshot_tools,omitempty"`
-		ResponseHeaderTimeout string           `yaml:"response_header_timeout,omitempty"`
-		AttemptTimeoutBan     string           `yaml:"attempt_timeout_ban,omitempty"`
-		FirstTokenTimeout     string           `yaml:"first_token_timeout,omitempty"`
-		DrainUpstreamOnAbort  string           `yaml:"drain_upstream_on_abort,omitempty"`
-		DrainTimeout          string           `yaml:"drain_timeout,omitempty"`
-		CommitDeadline        string           `yaml:"commit_deadline,omitempty"`
-		AttemptReserve        string           `yaml:"attempt_reserve,omitempty"`
-		Scopes                []string         `yaml:"scopes,omitempty"`
-		DeniedScopes          []string         `yaml:"denied_scopes,omitempty"`
-		ForbiddenScopes       []string         `yaml:"forbidden_scopes,omitempty"`
-		ProjectID             string           `yaml:"project_id,omitempty"`
-		Location              string           `yaml:"location,omitempty"`
-		CredentialsFile       string           `yaml:"credentials_file,omitempty"`
-		CredentialsJSON       string           `yaml:"credentials_json,omitempty"`
-		IsFallback            string           `yaml:"is_fallback,omitempty"`
-		Models                []ModelRPMConfig `yaml:"models,omitempty"`
+		Name                  string                  `yaml:"name"`
+		RoutingID             string                  `yaml:"routing_id,omitempty"`
+		Group                 string                  `yaml:"group,omitempty"`
+		GroupPolicy           *GroupPolicy            `yaml:"group_policy,omitempty"`
+		Groups                []string                `yaml:"groups,omitempty"`
+		GroupPolicies         map[string]*GroupPolicy `yaml:"group_policies,omitempty"`
+		Type                  string                  `yaml:"type"`
+		APIKey                string                  `yaml:"api_key"`
+		BaseURL               string                  `yaml:"base_url"`
+		ProxyURL              string                  `yaml:"proxy_url,omitempty"`
+		AuthType              string                  `yaml:"auth_type,omitempty"`
+		OpenAIProtocol        string                  `yaml:"openai_proto,omitempty"`
+		GoogleProtocol        string                  `yaml:"google_proto,omitempty"`
+		RPM                   string                  `yaml:"rpm"`
+		TPM                   string                  `yaml:"tpm"`
+		Weight                string                  `yaml:"weight"`
+		FallbackPriority      string                  `yaml:"fallback_priority,omitempty"`
+		Priority              string                  `yaml:"priority,omitempty"`
+		ReasoningOnly         string                  `yaml:"reasoning_only,omitempty"`
+		SystemOne             string                  `yaml:"system_one,omitempty"`
+		DeepSeekTools         string                  `yaml:"deepseek_tools,omitempty"`
+		MoonshotTools         string                  `yaml:"moonshot_tools,omitempty"`
+		ResponseHeaderTimeout string                  `yaml:"response_header_timeout,omitempty"`
+		AttemptTimeoutBan     string                  `yaml:"attempt_timeout_ban,omitempty"`
+		FirstTokenTimeout     string                  `yaml:"first_token_timeout,omitempty"`
+		DrainUpstreamOnAbort  string                  `yaml:"drain_upstream_on_abort,omitempty"`
+		DrainTimeout          string                  `yaml:"drain_timeout,omitempty"`
+		CommitDeadline        string                  `yaml:"commit_deadline,omitempty"`
+		AttemptReserve        string                  `yaml:"attempt_reserve,omitempty"`
+		Scopes                []string                `yaml:"scopes,omitempty"`
+		DeniedScopes          []string                `yaml:"denied_scopes,omitempty"`
+		ForbiddenScopes       []string                `yaml:"forbidden_scopes,omitempty"`
+		ProjectID             string                  `yaml:"project_id,omitempty"`
+		Location              string                  `yaml:"location,omitempty"`
+		CredentialsFile       string                  `yaml:"credentials_file,omitempty"`
+		CredentialsJSON       string                  `yaml:"credentials_json,omitempty"`
+		IsFallback            string                  `yaml:"is_fallback,omitempty"`
+		Models                []ModelRPMConfig        `yaml:"models,omitempty"`
 
 		RequestHeaders  map[string]string `yaml:"request_headers,omitempty"`
 		ResponseHeaders map[string]string `yaml:"response_headers,omitempty"`
@@ -1788,6 +1792,17 @@ func (c *CredentialConfig) UnmarshalYAML(value *yaml.Node) error {
 	c.RoutingID = temp.RoutingID
 	c.Group = resolveEnvString(temp.Group)
 	c.GroupPolicy = temp.GroupPolicy
+	c.Groups = append([]string(nil), temp.Groups...)
+	c.GroupPolicies = temp.GroupPolicies
+	if c.Group == "" && len(c.Groups) > 0 {
+		c.Group = resolveEnvString(c.Groups[0])
+	}
+	if c.Group != "" && len(c.Groups) == 0 {
+		c.Groups = []string{c.Group}
+	}
+	if c.GroupPolicies == nil && c.GroupPolicy != nil && c.Group != "" {
+		c.GroupPolicies = map[string]*GroupPolicy{c.Group: c.GroupPolicy}
+	}
 	c.Type = normalizeProviderType(resolveEnvString(temp.Type))
 	c.APIKey = resolveEnvString(temp.APIKey)
 	c.BaseURL = resolveEnvString(temp.BaseURL)
@@ -2995,4 +3010,35 @@ func (c *Config) Normalize() {
 	for i := range c.Credentials {
 		c.Credentials[i].BaseURL = strings.TrimSuffix(c.Credentials[i].BaseURL, "/v1")
 	}
+}
+
+// GroupPolicyFor returns the policy of one of the credential's account groups, or nil when the credential
+// does not belong to that group (or the group has no policy).
+func (c *CredentialConfig) GroupPolicyFor(group string) *GroupPolicy {
+	if c == nil || group == "" {
+		return nil
+	}
+	if policy := c.GroupPolicies[group]; policy != nil {
+		return policy
+	}
+	if c.Group == group {
+		return c.GroupPolicy
+	}
+	return nil
+}
+
+// CredentialGroups returns every account group the credential belongs to, in order, deduplicated.
+func (c *CredentialConfig) CredentialGroups() []string {
+	if c == nil {
+		return nil
+	}
+	out := make([]string, 0, len(c.Groups)+1)
+	seen := map[string]bool{}
+	for _, g := range append(append([]string{}, c.Groups...), c.Group) {
+		if g != "" && !seen[g] {
+			seen[g] = true
+			out = append(out, g)
+		}
+	}
+	return out
 }

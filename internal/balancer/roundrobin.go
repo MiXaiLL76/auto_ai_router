@@ -1331,8 +1331,11 @@ func (r *RoundRobin) GroupMembers(group string) []GroupMember {
 	var members []GroupMember
 	for i := range r.credentials {
 		cred := &r.credentials[i]
-		if cred.Group == group {
-			members = append(members, GroupMember{Credential: cred.Name, Provider: string(cred.Type)})
+		for _, g := range cred.CredentialGroups() {
+			if g == group {
+				members = append(members, GroupMember{Credential: cred.Name, Provider: string(cred.Type)})
+				break
+			}
 		}
 	}
 	return members

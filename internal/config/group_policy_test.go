@@ -56,3 +56,30 @@ func TestCredentialGroupPolicyInvalid(t *testing.T) {
 		})
 	}
 }
+
+func TestCredentialMultiGroupYAML(t *testing.T) {
+	var cred CredentialConfig
+	require.NoError(t, yaml.Unmarshal([]byte(`
+name: lithos-1
+type: openai
+base_url: https://api.example.com
+api_key: key
+groups: [lithos, cheap]
+group_policies:
+  lithos:
+    first_token_timeout: 2s
+    attempt_timeout_ban: 5m
+  cheap:
+    response_header_timeout: 3s
+    ban_scope: all
+`), &cred))
+
+	require.Equal(t, []string{"lithos", "cheap"}, cred.CredentialGroups())
+	assert.Equal(t, "lithos", cred.Group)
+	require.NotNil(t, cred.GroupPolicyFor("lithos"))
+	assert.Equal(t, 2*time.Second, cred.GroupPolicyFor("lithos").FirstTokenTimeout)
+	require.NotNil(t, cred.GroupPolicyFor("cheap"))
+	assert.Equal(t, 3*time.Second, cred.GroupPolicyFor("cheap").ResponseHeaderTimeout)
+	assert.Equal(t, "all", cred.GroupPolicyFor("cheap").BanScope)
+	assert.Nil(t, cred.GroupPolicyFor("missing"))
+}

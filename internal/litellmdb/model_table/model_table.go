@@ -845,11 +845,26 @@ func applyAirCredentialInfo(cfg *config.CredentialConfig, info *queries.Credenti
 	if info.AirRequestHeaders != nil {
 		cfg.RequestHeaders = info.AirRequestHeaders
 	}
-	if info.AirGroup != nil {
-		cfg.Group = strings.TrimSpace(*info.AirGroup)
+	groupIDs := make([]string, 0, len(info.AirGroups)+1)
+	for _, g := range info.AirGroups {
+		if g = strings.TrimSpace(g); g != "" && !containsString(groupIDs, g) {
+			groupIDs = append(groupIDs, g)
+		}
 	}
-	if info.AirGroupPolicy != nil {
-		policy := &config.GroupPolicy{BanScope: strings.ToLower(strings.TrimSpace(info.AirGroupPolicy.BanScope))}
+	if info.AirGroup != nil {
+		if g := strings.TrimSpace(*info.AirGroup); g != "" && !containsString(groupIDs, g) {
+			groupIDs = append([]string{g}, groupIDs...)
+		}
+	}
+	if len(groupIDs) > 0 {
+		cfg.Groups = groupIDs
+		cfg.Group = groupIDs[0]
+	}
+	parseGroupPolicy := func(raw *queries.AirGroupPolicy) *config.GroupPolicy {
+		if raw == nil {
+			return nil
+		}
+		policy := &config.GroupPolicy{BanScope: strings.ToLower(strings.TrimSpace(raw.BanScope))}
 		if policy.BanScope == "" {
 			policy.BanScope = "model"
 		}
@@ -860,9 +875,9 @@ func applyAirCredentialInfo(cfg *config.CredentialConfig, info *queries.Credenti
 			src *queries.DurationField
 			dst *time.Duration
 		}{
-			{info.AirGroupPolicy.FirstTokenTimeout, &policy.FirstTokenTimeout},
-			{info.AirGroupPolicy.ResponseHeaderTimeout, &policy.ResponseHeaderTimeout},
-			{info.AirGroupPolicy.AttemptTimeoutBan, &policy.AttemptTimeoutBan},
+			{raw.FirstTokenTimeout, &policy.FirstTokenTimeout},
+			{raw.ResponseHeaderTimeout, &policy.ResponseHeaderTimeout},
+			{raw.AttemptTimeoutBan, &policy.AttemptTimeoutBan},
 		} {
 			if d.src == nil || *d.src == "" {
 				continue
@@ -872,7 +887,28 @@ func applyAirCredentialInfo(cfg *config.CredentialConfig, info *queries.Credenti
 			}
 		}
 		if policy.HasTimeoutLimit() || policy.AttemptTimeoutBan != 0 || cfg.Group != "" {
+			return policy
+		}
+		return nil
+	}
+	if len(info.AirGroupPolicies) > 0 {
+		cfg.GroupPolicies = make(map[string]*config.GroupPolicy, len(info.AirGroupPolicies))
+		for gid, raw := range info.AirGroupPolicies {
+			gid = strings.TrimSpace(gid)
+			if gid == "" {
+				continue
+			}
+			if policy := parseGroupPolicy(&raw); policy != nil {
+				cfg.GroupPolicies[gid] = policy
+			}
+		}
+	}
+	if info.AirGroupPolicy != nil {
+		if policy := parseGroupPolicy(info.AirGroupPolicy); policy != nil {
 			cfg.GroupPolicy = policy
+			if cfg.Group != "" && cfg.GroupPolicies == nil {
+				cfg.GroupPolicies = map[string]*config.GroupPolicy{cfg.Group: policy}
+			}
 		}
 	}
 	for _, d := range []struct {
@@ -1243,4 +1279,13 @@ func pricingProviderName(params *queries.GenericLiteLLMParams) string {
 		}
 	}
 	return ""
+}
+
+func containsString(values []string, needle string) bool {
+	for _, v := range values {
+		if v == needle {
+			return true
+		}
+	}
+	return false
 }
