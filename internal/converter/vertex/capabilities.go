@@ -77,8 +77,19 @@ func ApplyGenerationConstraints(cfg *genai.GenerationConfig, model string) {
 	if profile.ignoresSamplingParams {
 		cfg.Temperature, cfg.TopP, cfg.TopK = nil, nil, nil
 	}
+	if profile.rejectsMaxOutputTokens {
+		cfg.MaxOutputTokens = 0
+	}
 	// n>1 was refused before the config was built (see request_rules.go).
 	if profile.singleCandidate {
 		cfg.CandidateCount = 0
 	}
+}
+
+// SkipsForceStreamForTTFT reports whether model opts out of force_stream_for_ttft
+// (see proxy.applyForceStream): its image responses can be large enough (8K) that
+// the simulated-non-stream reassembly's extra in-memory copies are worth avoiding.
+func SkipsForceStreamForTTFT(model string) bool {
+	profile := lookupGeminiModelProfile(model)
+	return profile != nil && profile.skipsForceStreamTTFT
 }

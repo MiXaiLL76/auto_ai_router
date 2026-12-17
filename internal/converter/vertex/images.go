@@ -184,6 +184,11 @@ func imageRequestToOpenAIChatRequest(openAIBody []byte, providerModel string) ([
 		ExtraBody: map[string]interface{}{
 			"generation_config": genConfig,
 		},
+		Background:   imageReq.Background,
+		OutputFormat: imageReq.OutputFormat,
+	}
+	if imageReq.OutputCompression != 0 {
+		chatReq.OutputCompression = &imageReq.OutputCompression
 	}
 	if imageReq.Seed != nil {
 		if *imageReq.Seed < math.MinInt32 || *imageReq.Seed > math.MaxInt32 {
@@ -220,6 +225,10 @@ type geminiImageExtras struct {
 	ThinkingLevel      json.RawMessage `json:"thinking_level"`
 	ThinkingLevelCamel json.RawMessage `json:"thinkingLevel"`
 	ReasoningEffort    json.RawMessage `json:"reasoning_effort"`
+	// Task has no OpenAI equivalent (background/output_format/output_compression
+	// do and are read from OpenAIImageRequest's own fields instead; see
+	// imageRequestToOpenAIChatRequest and the multipart fields map).
+	Task json.RawMessage `json:"task"`
 
 	fromForm bool // read from multipart form fields
 }
@@ -243,6 +252,7 @@ func geminiImageExtrasFromFields(fields map[string]string) geminiImageExtras {
 		ThinkingLevel:      rawJSON("thinking_level"),
 		ThinkingLevelCamel: rawJSON("thinkingLevel"),
 		ReasoningEffort:    rawJSON("reasoning_effort"),
+		Task:               rawJSON("task"),
 	}
 }
 
@@ -257,6 +267,7 @@ func (e geminiImageExtras) applyTo(chatReq *openai.OpenAIRequest, model string) 
 	chatReq.AspectRatio = p.stringField("aspectRatio", e.AspectRatioCamel)
 	chatReq.ImageSizeSnake = p.stringField("image_size", e.ImageSize)
 	chatReq.ImageSize = p.stringField("imageSize", e.ImageSizeCamel)
+	chatReq.Task = p.stringField("task", e.Task)
 	if profile.hasThinkingLevels() {
 		chatReq.ThinkingLevel = p.stringField("thinking_level", e.ThinkingLevel)
 		chatReq.ThinkingLevelCamel = p.stringField("thinkingLevel", e.ThinkingLevelCamel)
@@ -398,6 +409,18 @@ func imageEditRequestToOpenAIChatRequest(openAIBody []byte, contentType, provide
 		return nil, imageValidationError("image", "Missing required parameter", "missing_required_parameter")
 	}
 
+	resolvedModel := providerModel
+	if resolvedModel == "" {
+		resolvedModel = model
+	}
+	taggedReferences := lookupGeminiModelProfile(resolvedModel).supportsReferenceImageTags()
+	if taggedReferences {
+		tagImageURLBlock(contentBlocks[0], string(genai.ImageReferenceTypeBaseImage))
+		for _, mask := range maskBlocks {
+			tagImageURLBlock(mask, string(genai.ImageReferenceTypeMask))
+		}
+	}
+
 	messageBlocks := make([]map[string]interface{}, 0, 1+len(contentBlocks)+len(maskBlocks))
 	messageBlocks = append(messageBlocks, map[string]interface{}{
 		"type": "text",
@@ -405,10 +428,12 @@ func imageEditRequestToOpenAIChatRequest(openAIBody []byte, contentType, provide
 	})
 	messageBlocks = append(messageBlocks, contentBlocks...)
 	if len(maskBlocks) > 0 {
-		messageBlocks = append(messageBlocks, map[string]interface{}{
-			"type": "text",
-			"text": "Use the provided mask image to constrain the edit.",
-		})
+		if !taggedReferences {
+			messageBlocks = append(messageBlocks, map[string]interface{}{
+				"type": "text",
+				"text": "Use the provided mask image to constrain the edit.",
+			})
+		}
 		messageBlocks = append(messageBlocks, maskBlocks...)
 	}
 
@@ -433,6 +458,15 @@ func imageEditRequestToOpenAIChatRequest(openAIBody []byte, contentType, provide
 		ExtraBody: map[string]interface{}{
 			"generation_config": genConfig,
 		},
+		Background:   strings.TrimSpace(fields["background"]),
+		OutputFormat: strings.TrimSpace(fields["output_format"]),
+	}
+	if rawCompression := strings.TrimSpace(fields["output_compression"]); rawCompression != "" {
+		compression, err := strconv.Atoi(rawCompression)
+		if err != nil {
+			return nil, converterutil.NewInvalidTypeError("output_compression")
+		}
+		chatReq.OutputCompression = &compression
 	}
 	if rawSeed := strings.TrimSpace(fields["seed"]); rawSeed != "" {
 		seed, err := strconv.ParseInt(rawSeed, 10, 32)
@@ -493,7 +527,9 @@ func VertexChatResponseToOpenAIImageWithModel(vertexBody []byte, model string) (
 		Model:   model,
 	}
 
-	// Extract images from candidates
+	// Extract images from candidates. A part that is neither a thought image
+	// nor inline image data — toolCall, toolResponse (MEDIA_PROCESSING), text —
+	// is silently skipped: this loop only ever acts on InlineData.
 	for _, candidate := range vertexResp.Candidates {
 		if candidate.Content != nil && candidate.Content.Parts != nil {
 			for _, part := range candidate.Content.Parts {
@@ -506,19 +542,38 @@ func VertexChatResponseToOpenAIImageWithModel(vertexBody []byte, model string) (
 					// Encode binary image data to base64
 					b64Data := base64.StdEncoding.EncodeToString(part.InlineData.Data)
 					imageData := openai.OpenAIImageData{
-						B64JSON: b64Data,
+						B64JSON:   b64Data,
+						MediaType: part.InlineData.MIMEType,
 					}
 					openAIResp.Data = append(openAIResp.Data, imageData)
 				}
 			}
 		}
 	}
+	openAIResp.OutputFormat = commonImageMediaType(openAIResp.Data)
 
 	if vertexResp.UsageMetadata != nil {
 		openAIResp.Usage = convertVertexUsageToImageUsage(vertexResp.UsageMetadata, len(openAIResp.Data))
 	}
 
 	return json.Marshal(openAIResp)
+}
+
+// commonImageMediaType returns the media type every image in data shares, or
+// "" when there is none, more than one, or more than one distinct type (an
+// upscale/SVG_LAYERING response can return an SVG alongside its PNG preview —
+// deliberately not "the" format then).
+func commonImageMediaType(data []openai.OpenAIImageData) string {
+	if len(data) == 0 || data[0].MediaType == "" {
+		return ""
+	}
+	mediaType := data[0].MediaType
+	for _, image := range data[1:] {
+		if image.MediaType != mediaType {
+			return ""
+		}
+	}
+	return mediaType
 }
 
 // convertVertexUsageToImageUsage maps Vertex UsageMetadata to the OpenAI images API usage format.
@@ -613,6 +668,15 @@ func detectImageMIMEType(headerValue string, data []byte) (string, error) {
 		return "", fmt.Errorf("unsupported MIME type %q", mimeType)
 	}
 	return mimeType, nil
+}
+
+// tagImageURLBlock sets reference_type on a {"type":"image_url","image_url":{...}}
+// block built by this file's multipart parsing, read back by content.go's
+// "image_url" handler.
+func tagImageURLBlock(block map[string]interface{}, referenceType string) {
+	if imageURL, ok := block["image_url"].(map[string]interface{}); ok {
+		imageURL["reference_type"] = referenceType
+	}
 }
 
 func clampImageCount(n int) int {

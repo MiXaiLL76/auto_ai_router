@@ -16,8 +16,10 @@ import (
 // fails the stream with "bufio.Scanner: token too long" before a single event
 // reaches the client, so the readers share one value instead of drifting apart —
 // that drift is what broke image output on /v1/responses while
-// /v1/chat/completions kept working.
-const MaxSSELineBytes = 64 * 1024 * 1024
+// /v1/chat/completions kept working. 256 MiB: Nano Banana 3's 8K images measured
+// up to ~185 MiB as base64 PNG, and the previous 64 MiB cap made that size fail
+// every retry across the credential rotation instead of once.
+const MaxSSELineBytes = 256 * 1024 * 1024
 
 // GenerateID generates a unique chat completion ID.
 // Used by multiple transformers to generate response IDs in a consistent format.

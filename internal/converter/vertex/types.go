@@ -22,6 +22,27 @@ type VertexStreamingChunk struct {
 type VertexGenerationConfig struct {
 	*genai.GenerationConfig
 	ImageConfig *genai.ImageConfig `json:"imageConfig,omitempty"`
+	// ResponseFormat shadows the embedded genai.GenerationConfig's own
+	// ResponseFormat field (a list: []*genai.ResponseFormat) at the same JSON
+	// key — Google 400s that shape here and wants a single object instead,
+	// {"image": {"mimeType": "IMAGE_PNG"}}. A field at this struct's own depth
+	// always wins a JSON marshal/unmarshal tie with one promoted from an
+	// embedded type, which is what makes the shadow work.
+	ResponseFormat *VertexResponseFormat `json:"responseFormat,omitempty"`
+}
+
+// VertexResponseFormat is the single-object responseFormat Nano Banana 3
+// actually accepts (see VertexGenerationConfig.ResponseFormat).
+type VertexResponseFormat struct {
+	Image *VertexImageResponseFormat `json:"image,omitempty"`
+}
+
+// VertexImageResponseFormat carries output_format (png/jpeg) as the MIME type
+// Google's responseFormat.image expects: "IMAGE_PNG" / "IMAGE_JPEG", not a
+// real MIME string (that form is imageConfig.imageOutputOptions.mimeType
+// instead, see applyImageOutputFormat in image_format.go).
+type VertexImageResponseFormat struct {
+	MimeType string `json:"mimeType,omitempty"`
 }
 
 // VertexRequest represents the Vertex AI API request format

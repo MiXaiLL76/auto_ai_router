@@ -49,7 +49,22 @@ type OpenAIRequest struct {
 	AspectRatioSnake     string                 `json:"aspect_ratio,omitempty"`
 	ImageSize            string                 `json:"imageSize,omitempty"`
 	ImageSizeSnake       string                 `json:"image_size,omitempty"`
-	ExtraBody            map[string]interface{} `json:"extra_body,omitempty"`
+	// Background, OutputFormat, OutputCompression and Task are Nano Banana 3's
+	// new image generation knobs, top-level like OpenAIImageRequest's own
+	// Background/OutputFormat/OutputCompression (gpt-image-1); Background and
+	// Task also work nested in ImageConfig/ImageConfigSnake, like AspectRatio
+	// and ImageSize. Only the Gemini route reads them.
+	Background        string `json:"background,omitempty"`
+	OutputFormat      string `json:"output_format,omitempty"`
+	OutputCompression *int   `json:"output_compression,omitempty"`
+	Task              string `json:"task,omitempty"`
+	// MediaResolution sets the whole request's generationConfig.mediaResolution
+	// (low/medium/high); image_url.media_resolution (see ImageURL) sets one
+	// input image's instead (also ultra_high). OpenAI's own "detail" is
+	// deliberately not read for either: a client that sets detail: low out of
+	// habit would otherwise get worse edits by surprise.
+	MediaResolution string                 `json:"media_resolution,omitempty"`
+	ExtraBody       map[string]interface{} `json:"extra_body,omitempty"`
 	GeminiThinkingOptions
 }
 
@@ -97,6 +112,15 @@ type ContentBlock struct {
 
 type ImageURL struct {
 	URL string `json:"url"`
+	// ReferenceType is a Gemini-only marker ("BASE_IMAGE", "MASK") this
+	// router's own image-edit conversion adds for a model that supports it
+	// (Nano Banana 3); never set by a real client. See
+	// vertex.applyImageReferenceType.
+	ReferenceType string `json:"reference_type,omitempty"`
+	// MediaResolution sets this one input image's tokenization quality
+	// (low/medium/high/ultra_high) — part.mediaResolution.level. May be set by
+	// a real client, unlike ReferenceType.
+	MediaResolution string `json:"media_resolution,omitempty"`
 }
 
 type AudioData struct {
@@ -351,6 +375,11 @@ type OpenAIImageData struct {
 	B64JSON       string `json:"b64_json,omitempty"`
 	URL           string `json:"url,omitempty"`
 	RevisedPrompt string `json:"revised_prompt,omitempty"`
+	// MediaType is this image's actual format (image/png, image/jpeg,
+	// image/svg+xml): without it a client cannot tell PNG from JPEG, or the
+	// SVG_LAYERING task's SVG from its PNG preview. Gemini-only; set to "" (so
+	// omitted) for every other provider's response, unchanged from before.
+	MediaType string `json:"media_type,omitempty"`
 }
 
 // OpenAIImageInputTokenDetails breaks down input token counts for image API responses.
@@ -381,6 +410,10 @@ type OpenAIImageResponse struct {
 	Data    []OpenAIImageData `json:"data"`
 	Model   string            `json:"model,omitempty"`
 	Usage   *OpenAIImageUsage `json:"usage,omitempty"`
+	// OutputFormat mirrors gpt-image-1's response field: the format of every
+	// image in Data, when they all share one (Gemini-only; empty for every
+	// other provider, same as before).
+	OutputFormat string `json:"output_format,omitempty"`
 }
 
 // Embedding types
