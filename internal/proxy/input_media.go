@@ -23,6 +23,8 @@ import (
 	"encoding/hex"
 	"strings"
 	"sync"
+
+	goccyjson "github.com/goccy/go-json"
 )
 
 // inputImagePart is one inline image of the request.
@@ -143,16 +145,20 @@ func analyzeInputMedia(body []byte, format visionBodyFormat) *inputMediaInfo {
 	if len(body) == 0 {
 		return nil
 	}
-	// A cheap gate: most requests carry no media at all.
-	lower := body
-	hasMedia := bytesContainsAny(lower,
-		[]byte(`"image_url"`), []byte(`"input_image"`), []byte(`"image"`),
-		[]byte(`"document"`), []byte(`"input_file"`), []byte(`"file"`))
-	if !hasMedia {
+	// A cheap gate: most requests carry no media at all. One substring is enough
+	// to be sure -- every media part of the three shapes carries the word
+	// "image", "document" or "file", and a JSON body with none of them has no
+	// media.
+	if !bytes.Contains(body, []byte(`"image`)) && !bytes.Contains(body, []byte(`"document`)) &&
+		!bytes.Contains(body, []byte(`"file`)) {
 		return nil
 	}
-	root, err := decodeVisionBody(body)
-	if err != nil {
+	// A plain map decode, not decodeVisionBody: that one keeps numbers exact
+	// (UseNumber) for the converter that rewrites the body. Nothing here is
+	// rewritten -- the media is only read -- and a decoded-float map is what the
+	// fast JSON decoder produces without that pass.
+	var root map[string]any
+	if goccyjson.Unmarshal(body, &root) != nil || root == nil {
 		return nil
 	}
 	media := &inputMediaInfo{}
@@ -255,9 +261,11 @@ func inputImageSource(part map[string]any, format visionBodyFormat) (string, map
 	return "", nil
 }
 
-// isInlineImageURL reports whether a URL carries the image's bytes.
+// isInlineImageURL reports whether a URL carries the image's bytes. Only the
+// scheme is inspected: lowering the whole URL would copy a multi-megabyte
+// base64 payload for a prefix check.
 func isInlineImageURL(url string) bool {
-	return strings.HasPrefix(strings.ToLower(url), "data:")
+	return len(url) >= 5 && strings.EqualFold(url[:5], "data:")
 }
 
 // splitImageDataURL splits a data URL into its media type, its base64 payload
@@ -266,6 +274,12 @@ func isInlineImageURL(url string) bool {
 func splitImageDataURL(url string) (mediaType string, data []byte, decodedLen int) {
 	header, payload, ok := strings.Cut(url, ",")
 	if !ok {
+		return "", nil, 0
+	}
+	// The header is a short prefix (data:<type>;base64); the payload is what must
+	// not be touched. A header longer than the type can be is not a data URL this
+	// code understands, so nothing is sliced out of the payload.
+	if len(header) > 256 {
 		return "", nil, 0
 	}
 	mediaType = strings.TrimPrefix(header, "data:")
