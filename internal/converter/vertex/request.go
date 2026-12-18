@@ -10,8 +10,21 @@ import (
 	"google.golang.org/genai"
 )
 
-// OpenAIToVertex converts OpenAI format request to Vertex AI format.
+// OpenAIToVertex converts OpenAI format request to Vertex AI format. Equivalent
+// to OpenAIToVertexForCredential with isVertex false (Gemini API): the one
+// difference that gates, Nano Banana 3's Vertex-only JPEG output_compression,
+// is never sent without knowing the credential type.
 func OpenAIToVertex(openAIBody []byte, isImageGeneration bool, isImageEdit bool, model, contentType string) ([]byte, error) {
+	return openAIToVertex(openAIBody, isImageGeneration, isImageEdit, model, contentType, false)
+}
+
+// OpenAIToVertexForCredential is OpenAIToVertex for a known credential type:
+// isVertex true for Vertex AI, false for the Gemini API.
+func OpenAIToVertexForCredential(openAIBody []byte, isImageGeneration bool, isImageEdit bool, model, contentType string, isVertex bool) ([]byte, error) {
+	return openAIToVertex(openAIBody, isImageGeneration, isImageEdit, model, contentType, isVertex)
+}
+
+func openAIToVertex(openAIBody []byte, isImageGeneration bool, isImageEdit bool, model, contentType string, isVertex bool) ([]byte, error) {
 	var req openai.OpenAIRequest
 
 	if isImageGeneration || isImageEdit {
@@ -66,7 +79,11 @@ func OpenAIToVertex(openAIBody []byte, isImageGeneration bool, isImageEdit bool,
 	}
 
 	// Generation config
-	vertexReq.GenerationConfig = buildGenerationConfig(&req, model)
+	var err error
+	vertexReq.GenerationConfig, err = buildGenerationConfigForCredential(&req, model, isVertex)
+	if err != nil {
+		return nil, err
+	}
 	if vertexReq.GenerationConfig != nil {
 		if err := validateGeminiImageConfig(model, vertexReq.GenerationConfig.ImageConfig); err != nil {
 			return nil, err

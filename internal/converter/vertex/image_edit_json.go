@@ -7,6 +7,7 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
+	"google.golang.org/genai"
 )
 
 func imageEditJSONToOpenAIChatRequest(body []byte, model string) ([]byte, error) {
@@ -44,11 +45,15 @@ func imageEditJSONToOpenAIChatRequest(body []byte, model string) ([]byte, error)
 	if err := json.Unmarshal(chatBody, &chat); err != nil {
 		return nil, err
 	}
+	taggedReferences := lookupGeminiModelProfile(model).supportsReferenceImageTags()
 	blocks := []openai.ContentBlock{{Type: "text", Text: chat.Messages[0].Content.(string)}}
-	for _, raw := range images {
+	for i, raw := range images {
 		imageURL, err := imageEditJSONURL(raw, "image")
 		if err != nil {
 			return nil, err
+		}
+		if taggedReferences && i == 0 {
+			imageURL.ReferenceType = string(genai.ImageReferenceTypeBaseImage)
 		}
 		blocks = append(blocks, openai.ContentBlock{Type: "image_url", ImageURL: imageURL})
 	}
@@ -57,7 +62,14 @@ func imageEditJSONToOpenAIChatRequest(body []byte, model string) ([]byte, error)
 		if err != nil {
 			return nil, err
 		}
-		blocks = append(blocks, openai.ContentBlock{Type: "text", Text: "Use the provided mask image to constrain the edit."}, openai.ContentBlock{Type: "image_url", ImageURL: mask})
+		if taggedReferences {
+			mask.ReferenceType = string(genai.ImageReferenceTypeMask)
+			blocks = append(blocks, openai.ContentBlock{Type: "image_url", ImageURL: mask})
+		} else {
+			blocks = append(blocks,
+				openai.ContentBlock{Type: "text", Text: "Use the provided mask image to constrain the edit."},
+				openai.ContentBlock{Type: "image_url", ImageURL: mask})
+		}
 	}
 	chat.Messages[0].Content = blocks
 	return json.Marshal(chat)

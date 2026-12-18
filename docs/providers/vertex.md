@@ -530,6 +530,80 @@ Image output is billed by the image tokens each route reports: 1K = 1,120 and 2K
 
 The router also supports the dedicated Imagen API endpoint for image generation models.
 
+#### Gemini Nano Banana 3
+
+`gemini-nano-banana-3` is pinned by model ID the same way as 2.1, with its own size grid and several
+capabilities neither 2.1 nor any other image model has.
+
+| Capability                             | Behavior                                                                                                                                                                                                                                           |
+| -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Image sizes                            | `1K`, `2K`, `4K`, `8K`, default `1K`. Its own pixel grid, not 2.1's — see below.                                                                                                                                                                   |
+| Aspect ratios                          | `1:1`, `1:4`, `1:8`, `2:3`, `3:2`, `3:4`, `4:1`, `4:3`, `4:5`, `5:4`, `8:1`, `9:16`, `16:9`, `21:9`. Others are rejected with 400.                                                                                                                 |
+| Thinking                               | Same as 2.1: `MINIMAL` / `MEDIUM` / `HIGH`, default `MEDIUM`.                                                                                                                                                                                      |
+| Sampling parameters                    | Same as 2.1: dropped from every source.                                                                                                                                                                                                            |
+| `max_tokens` / `max_completion_tokens` | Dropped, not rejected: Google answers `maxOutputTokens` with 400 on the Gemini API.                                                                                                                                                                |
+| `n` > 1                                | Rejected with 400 before the upstream call, like 2.1.                                                                                                                                                                                              |
+| Text-only response                     | `modalities: ["text"]` alone (no `"image"`) is rejected with 400: Vertex 400s it on this image-only model; the Gemini API would accept it, but the router refuses it up front rather than depending on which credential type the request lands on. |
+| Reference images                       | Up to 14 per request, like 2.1.                                                                                                                                                                                                                    |
+| Search                                 | Same as 2.1.                                                                                                                                                                                                                                       |
+
+**Size mapping.** An OpenAI `size` (or `image_size` from `size`'s own mapping, not the explicit field below) is
+resolved in order:
+
+1. An exact match in this model's own grid, *or* in 2.1's grid — a size that priced as 2.1's 1K/2K/4K keeps
+   that price tier after moving to Nano Banana 3, even though this model's own pixels for that tier differ.
+   Example: `1264x848` (2.1's 3:2 at 1K) → `aspectRatio: "3:2"`, `imageSize: "1K"` (this model's own 3:2 at 1K
+   is `1248x832`, not `1264x848` — the request still prices as 1K).
+2. An exact pixel size within bounds (area 262,144–4,000,000 px², aspect ratio 1:4–4:1) is sent as a literal
+   `imageSize: "<width>x<height>"` instead of snapping to a preset — e.g. `size="1536x1024"` stays
+   `1536x1024`, priced as 2K (nearest 1K-preset area it exceeds).
+3. Otherwise, the nearest aspect ratio and the smallest preset covering the request on both sides (3%
+   tolerance), clamped to 8K for anything bigger than that. Example: `3840x2160` → `16:9` at `4K`
+   (`5440x3060`); nothing larger than `20000x20000` still clamps to `8K`, not an error.
+
+An explicit `image_size` (top level, or nested in `image_config` / `imageConfig`) given as a literal
+`"<width>x<height>"` follows rule 2 above but, unlike `size`, rejects with 400 outside the bounds or combined
+with `aspect_ratio` — it does not fall back to the nearest preset.
+
+**background / task / output_format / output_compression**, accepted on chat (nested in `image_config` /
+`imageConfig`, or top level for `background` and `task`), both Images API endpoints (top level, matching
+`gpt-image-1`'s own `background` / `output_format` / `output_compression`, and nested in `image_config` for
+`background` / `task`), and the Responses API's `image_generation` tool:
+
+| Parameter            | Values                                     | Maps to                                                                                                                                                                                         |
+| -------------------- | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `background`         | `auto`, `opaque`, `transparent`            | `imageConfig.background`. `transparent` together with `output_format: jpeg` is rejected with 400.                                                                                               |
+| `task`               | `upscale`, `svg_layering`                  | `imageConfig.task`. No OpenAI equivalent.                                                                                                                                                       |
+| `output_format`      | `png`, `jpeg`                              | `responseFormat.image.mimeType` (`IMAGE_PNG` / `IMAGE_JPEG`); works on the Gemini API and Vertex alike. `webp` and anything else are rejected with 400.                                         |
+| `output_compression` | `0`–`100`, only with `output_format: jpeg` | `imageConfig.imageOutputOptions` on Vertex only — the Gemini API answers that field with 400, so there the format still goes out through `responseFormat` and the compression value is dropped. |
+
+All four are untested on any other model and are silently not forwarded for one (never a 400 for a model
+that simply doesn't advertise them).
+
+**Masks.** For this model only, the first reference image is tagged `imageMetadata.referenceType: BASE_IMAGE`
+and the mask `MASK`, instead of the plain image-plus-text-hint form every other image model still gets. A
+mask must be a PNG. An OpenAI-style alpha mask (transparent pixels mark where to edit) is converted to
+Google's luminance-based one (white marks where to edit, black is kept): alpha at or below 50% becomes white,
+above becomes black. A mask with no transparency at all is sent unchanged.
+
+**Images API response.** Each item of `data` carries `media_type` (`image/png`, `image/jpeg`, `image/svg+xml`
+for an SVG-layering task's SVG); the top-level `output_format` is set too when every image in the response
+shares one format (an upscale/SVG-layering response returning both an SVG and its PNG preview does not).
+
+**mediaResolution.** `media_resolution` (`low` / `medium` / `high`), top level or in `generation_config`, sets
+the whole request's `generationConfig.mediaResolution`; `image_url.media_resolution` (also `ultra_high`) sets
+one input image's `part.mediaResolution.level` instead. OpenAI's `detail` is not read for either — a client
+that sets `detail: "low"` out of habit would otherwise get worse edits by surprise.
+
+**8K and concurrency.** An 8K response can run tens of megabytes as base64; `force_stream_for_ttft` is
+skipped for this model so such a response is never forced through the simulated-non-stream reassembly, and
+`server.max_concurrent_image_generations` (default `1`, `0` = no cap) caps how many requests to this model
+run at once per pod — a request over the cap is answered 429 with `Retry-After` before any credential is
+tried. The default is a conservative starting point pending a load test, not a measured number.
+
+Known gap: `imageConfig.imageOutputOptions.mimeType`'s exact literal value (`"image/jpeg"` in the router's
+code) has not been confirmed against a live Vertex request.
+
 ### Embeddings
 
 `/v1/embeddings` works with `vertex-ai` and `gemini` credentials. Text-only models (`gemini-embedding-001`, `text-embedding-*`) take the usual OpenAI input: a string or an array of strings.

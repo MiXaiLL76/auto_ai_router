@@ -35,6 +35,7 @@ func TestGeminiStreamSearchGroundingBilling(t *testing.T) {
 		imageTokens  int
 	}{
 		{model: "gemini-nano-banana-2.1", promptTokens: 100, imageTokens: 0},
+		{model: "gemini-nano-banana-3", promptTokens: 100, imageTokens: 0},
 		{model: "gemini-2.5-flash", promptTokens: 1000, imageTokens: 600},
 	}
 	for _, tt := range tests {

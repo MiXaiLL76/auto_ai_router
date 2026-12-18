@@ -12,6 +12,16 @@ import (
 	"google.golang.org/genai"
 )
 
+// partMediaResolutionLevels maps image_url.media_resolution's OpenAI-style
+// values to genai's per-part enum. detail is deliberately never consulted for
+// this — see openai.OpenAIRequest.MediaResolution's doc comment.
+var partMediaResolutionLevels = map[string]genai.PartMediaResolutionLevel{
+	"low":        genai.PartMediaResolutionLevelMediaResolutionLow,
+	"medium":     genai.PartMediaResolutionLevelMediaResolutionMedium,
+	"high":       genai.PartMediaResolutionLevelMediaResolutionHigh,
+	"ultra_high": genai.PartMediaResolutionLevelMediaResolutionUltraHigh,
+}
+
 // extractTextContent extracts the first text block from OpenAI message content
 func extractTextContent(content interface{}) string {
 	parts := converterutil.ExtractTextBlocks(content)
@@ -61,6 +71,25 @@ func convertContentToParts(content interface{}) ([]*genai.Part, error) {
 					if err != nil {
 						return nil, err
 					}
+				}
+				if part == nil {
+					return nil, nil
+				}
+				// reference_type is a marker this router's own image-edit
+				// conversion (images.go, image_edit_json.go) adds for a model
+				// whose profile supports it (Nano Banana 3); absent for every
+				// other caller, so this never changes behavior elsewhere.
+				if referenceType, _ := imageURL["reference_type"].(string); referenceType != "" {
+					if err := applyImageReferenceType(part, referenceType); err != nil {
+						return nil, err
+					}
+				}
+				if resolution, _ := imageURL["media_resolution"].(string); resolution != "" {
+					level, ok := partMediaResolutionLevels[strings.ToLower(resolution)]
+					if !ok {
+						return nil, converterutil.NewInvalidValueError("image_url.media_resolution")
+					}
+					part.MediaResolution = &genai.PartMediaResolution{Level: level}
 				}
 				return part, nil
 			},

@@ -53,6 +53,14 @@ func validateChatRequest(req *openai.OpenAIRequest, model string) error {
 			}
 		}
 	}
+	if profile.rejectsTextOnlyResponse {
+		if modalities := requestedResponseModalities(req); len(modalities) == 1 && modalities[0] == "TEXT" {
+			return textOnlyResponseError()
+		}
+	}
+	if err := validateMediaResolution(req); err != nil {
+		return err
+	}
 	if req.MaxCompletionTokens != nil {
 		return ValidateMaxOutputTokens(model, "max_completion_tokens", req.MaxCompletionTokens)
 	}
@@ -114,6 +122,74 @@ func minimalThinkingError(profile *geminiModelProfile) error {
 		Code:    "unsupported_value",
 		Message: "Thinking level minimal is not supported by this model; use " + profile.thinkingLevelChoices() + " (thinking cannot be turned off, low is the lowest level)",
 	}
+}
+
+// requestedResponseModalities collects response_modalities/modalities from every
+// place buildGenerationConfig itself reads them (see genconfig.go), upper-cased
+// and deduplicated, so a text-only request can be refused before the config is
+// even built. Mirrors applyChatGenerationParams/applyExtraBodyToConfig's casing
+// exactly: generation_config.response_modalities is taken as given (Gemini-native
+// casing expected), the OpenAI-style modalities fields are upper-cased.
+func requestedResponseModalities(req *openai.OpenAIRequest) []string {
+	var modalities []string
+	for _, mod := range req.Modalities {
+		modalities = append(modalities, strings.ToUpper(mod))
+	}
+	if gcMap, ok := req.ExtraBody["generation_config"].(map[string]interface{}); ok {
+		if raw, ok := gcMap["response_modalities"].([]interface{}); ok {
+			for _, m := range raw {
+				if mod, ok := m.(string); ok {
+					modalities = append(modalities, mod)
+				}
+			}
+		}
+	}
+	if raw, ok := req.ExtraBody["modalities"].([]interface{}); ok {
+		for _, m := range raw {
+			if mod, ok := m.(string); ok {
+				modalities = append(modalities, strings.ToUpper(mod))
+			}
+		}
+	}
+	return uniqueStrings(modalities)
+}
+
+func uniqueStrings(values []string) []string {
+	if len(values) < 2 {
+		return values
+	}
+	seen := make(map[string]struct{}, len(values))
+	unique := values[:0]
+	for _, value := range values {
+		if _, ok := seen[value]; !ok {
+			seen[value] = struct{}{}
+			unique = append(unique, value)
+		}
+	}
+	return unique
+}
+
+func textOnlyResponseError() error {
+	return &converterutil.RequestValidationError{
+		Param:   "modalities",
+		Code:    "unsupported_value",
+		Message: "This model only generates images; response modalities must include image, not text alone",
+	}
+}
+
+// validateMediaResolution rejects a request-level media_resolution that is
+// neither empty nor one of low/medium/high. Checked here, before anything
+// goes upstream, rather than inside buildGenerationConfig, which has no error
+// return and silently drops what it does not recognize for every other model.
+func validateMediaResolution(req *openai.OpenAIRequest) error {
+	value := resolveMediaResolution(req)
+	if value == "" {
+		return nil
+	}
+	if _, ok := mediaResolutionLevels[strings.ToLower(value)]; !ok {
+		return unsupportedImageConfigError("media_resolution", value, []string{"low", "medium", "high"})
+	}
+	return nil
 }
 
 func singleCandidateError(param string) error {

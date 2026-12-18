@@ -21,7 +21,10 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
 )
 
-const maxSSEModelRewriteLineBytes = 64 * 1024 * 1024
+// 256 MiB: kept equal to converterutil.MaxSSELineBytes (see its comment) so an
+// SSE line big enough to pass the streaming reader's scan is never rejected again
+// one layer later by the model-alias rewrite's own scan.
+const maxSSEModelRewriteLineBytes = 256 * 1024 * 1024
 
 // existingModelOnlyResponseRoutes are surfaces where a top-level "model" is
 // rewritten to the client alias when the backend already emits one, but is

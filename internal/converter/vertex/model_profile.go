@@ -58,6 +58,43 @@ type geminiModelProfile struct {
 	prefixBoundSignatures bool
 	// prefixMismatchBehavior is sent only for models that support it.
 	prefixMismatchBehavior string
+	// rejectsMaxOutputTokens: the model answers 400 to maxOutputTokens (Gemini
+	// API); it is dropped rather than forwarded, same as a sampling param.
+	rejectsMaxOutputTokens bool
+	// rejectsTextOnlyResponse: an image-only model that Vertex 400s when the
+	// request's response modalities resolve to ["TEXT"] alone (Gemini API accepts
+	// it). The router refuses it up front rather than depending on which
+	// credential type the request lands on.
+	rejectsTextOnlyResponse bool
+	// skipsForceStreamTTFT: force_stream_for_ttft is skipped for this model even
+	// when otherwise eligible — an image response can be large enough (8K) that
+	// the simulated-non-stream reassembly's extra in-memory copies are worth
+	// avoiding; the request already works non-streamed.
+	skipsForceStreamTTFT bool
+	// legacyImageProfile is an older image grid also accepted as an exact size
+	// match (OpenAI size mapping, rule 1): a size landing on one of its (ratio,
+	// resolution) pairs keeps the same price tier after moving to this model, even
+	// though this model's own pixels for that tier differ. nil: no such fallback.
+	legacyImageProfile *geminiImageProfile
+	// exactImageSizePassthrough: an OpenAI size or explicit image_size outside the
+	// grid, but within bounds (see nanoBanana3ExactSize* constants), is sent to
+	// Google as a literal "<width>x<height>" imageSize instead of snapping to the
+	// nearest preset.
+	exactImageSizePassthrough bool
+	// coversRequestedImageSize: resolution is picked as the smallest preset that
+	// covers the requested pixel size on both sides (3% tolerance), clamped to the
+	// largest preset above it, rather than the geometrically nearest one.
+	coversRequestedImageSize bool
+	// supportsImageOutputOptions gates background, task, output_format and
+	// output_compression: untested on every other model, so they are validated
+	// and forwarded only when this is set, and silently not forwarded otherwise
+	// (never a 400 for a model that merely doesn't advertise them).
+	supportsImageOutputOptions bool
+	// limitsConcurrentGenerations: this model's requests count against
+	// server.max_concurrent_image_generations (see
+	// proxy.imageGenerationLimit) — its images can be large enough (Nano
+	// Banana 3's 8K) that an unbounded burst risks the pod's memory.
+	limitsConcurrentGenerations bool
 }
 
 var geminiModelProfiles = []geminiModelProfile{
@@ -76,6 +113,30 @@ var geminiModelProfiles = []geminiModelProfile{
 		rejectsSamplingParams: true,
 		maxInputImages:        14,
 		unbilledSearchContext: true,
+	},
+	{
+		// Nano Banana 3: checked live on the Gemini API and Vertex, 2026-12-11.
+		id:              "gemini-nano-banana-3",
+		imageGeneration: true,
+		image:           geminiImageProfile{ratios: nanoBanana3ImageRatios, resolutions: nanoBanana3ImageResolutions},
+		thinkingLevels: []genai.ThinkingLevel{
+			genai.ThinkingLevelMinimal,
+			genai.ThinkingLevelMedium,
+			genai.ThinkingLevelHigh,
+		},
+		defaultThinkingLevel:        genai.ThinkingLevelMedium,
+		rejectsSamplingParams:       true,
+		rejectsMaxOutputTokens:      true,
+		rejectsTextOnlyResponse:     true,
+		skipsForceStreamTTFT:        true,
+		singleCandidate:             true,
+		maxInputImages:              14,
+		unbilledSearchContext:       true,
+		legacyImageProfile:          &nanoBanana2_1ImageProfile,
+		exactImageSizePassthrough:   true,
+		coversRequestedImageSize:    true,
+		supportsImageOutputOptions:  true,
+		limitsConcurrentGenerations: true,
 	},
 	{
 		// Gemini 4 Argon. Its name passes the Gemini 2.5 budget checks and a Gemini 3
@@ -188,6 +249,13 @@ func matchesGeminiModelID(name, id string) bool {
 // hasThinkingLevels reports whether the profile pins the model's thinking levels.
 func (p *geminiModelProfile) hasThinkingLevels() bool {
 	return p != nil && len(p.thinkingLevels) > 0
+}
+
+// supportsReferenceImageTags reports whether image edits should tag the base
+// image and mask with imageMetadata.referenceType (BASE_IMAGE / MASK) instead
+// of the plain-image-plus-text-hint form every other model still gets.
+func (p *geminiModelProfile) supportsReferenceImageTags() bool {
+	return p != nil && p.supportsImageOutputOptions
 }
 
 // thinkingLevel resolves a level or effort name to the highest supported level not
