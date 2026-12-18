@@ -324,8 +324,16 @@ func regularOutputTokens(usage *converter.TokenUsage, price *ModelPrice) int {
 	if price.reasoningTokensAdditive(usage) {
 		reasoningTokensToSubtract = 0
 	}
+	// Prediction counters leave the regular output only when predictions have
+	// their own price. Without one they are already paid for inside
+	// CompletionTokens: Baseten reports them as speculative-decoding statistics
+	// that overlap ReasoningTokens and can exceed CompletionTokens.
+	predictionTokensToSubtract := 0
+	if price.OutputCostPerPredictionToken > 0 {
+		predictionTokensToSubtract = usage.AcceptedPredictionTokens + usage.RejectedPredictionTokens
+	}
 	regularOutputTokens := usage.CompletionTokens - usage.AudioOutputTokens - reasoningTokensToSubtract -
-		usage.AcceptedPredictionTokens - usage.RejectedPredictionTokens - usage.OutputImageTokens
+		predictionTokensToSubtract - usage.OutputImageTokens
 	// Explicit text tokens, when smaller, cap the derived value (see doc comment above).
 	if usage.OutputTextTokens > 0 && usage.OutputTextTokens < regularOutputTokens {
 		regularOutputTokens = usage.OutputTextTokens
@@ -478,12 +486,12 @@ func (p *ModelPrice) calculateOutputDetailCosts(costs *converter.TokenCosts, usa
 	}
 	costs.ReasoningCost = float64(usage.ReasoningTokens) * reasoningCost
 
-	// Prediction tokens with fallback (accepted tokens)
-	predictionCost := rateOr(p.OutputCostPerPredictionToken, outputCostPerToken)
-	costs.PredictionCost = float64(usage.AcceptedPredictionTokens) * predictionCost
-
-	// Rejected prediction tokens count as regular output tokens
-	costs.PredictionCost += float64(usage.RejectedPredictionTokens) * outputCostPerToken
+	// Prediction tokens are billed apart only when the row prices them (see
+	// regularOutputTokens). Rejected ones count as regular output tokens.
+	if p.OutputCostPerPredictionToken > 0 {
+		costs.PredictionCost = float64(usage.AcceptedPredictionTokens)*p.OutputCostPerPredictionToken +
+			float64(usage.RejectedPredictionTokens)*outputCostPerToken
+	}
 }
 
 func (p *ModelPrice) calculateImageCosts(costs *converter.TokenCosts, usage *converter.TokenUsage, inputCostPerToken, outputCostPerToken float64) {

@@ -229,7 +229,7 @@ For reference:
 | `explicit_cache_read_input_token_cost_above_128k_tokens`      | Full-session explicit cache read rate when prompt exceeds 128k tokens                                                                                                                    |
 | `explicit_cache_read_input_token_cost_above_256k_tokens`      | Full-session explicit cache read rate when prompt exceeds 256k tokens                                                                                                                    |
 | `output_cost_per_cached_token`                                | Cached output tokens (falls back to `output_cost_per_token`)                                                                                                                             |
-| `output_cost_per_prediction_token`                            | Accepted predicted-output tokens (falls back to `output_cost_per_token`)                                                                                                                 |
+| `output_cost_per_prediction_token`                            | Accepted predicted-output tokens. Set it to bill predictions apart; without it the prediction counters are already covered by `completion_tokens` and add nothing                        |
 | `output_cost_per_image`                                       | Cost per generated image (takes priority over `output_cost_per_image_token`)                                                                                                             |
 | `search_context_cost_per_query`                               | Web Search cost per request/call, keyed by `search_context_size_*`                                                                                                                       |
 | `web_search_billing_unit`                                     | `per_query` or `per_prompt` Web Search charging mode                                                                                                                                     |
@@ -257,6 +257,9 @@ regular_input  = prompt_tokens - audio_input_tokens - cached_input_tokens - cach
                                - image_tokens - video_input_tokens
 regular_output = completion_tokens - audio_output_tokens - reasoning_tokens
                                    - accepted_prediction_tokens - rejected_prediction_tokens
+                 (the prediction counters are subtracted only when
+                  output_cost_per_prediction_token is set; otherwise they are
+                  already paid for inside completion_tokens)
 
 total = regular_input  × input_cost_per_token
       + regular_output × output_cost_per_token
@@ -273,11 +276,20 @@ total = regular_input  × input_cost_per_token
       + reasoning_tokens            × output_cost_per_reasoning_token
       + accepted_prediction_tokens  × output_cost_per_prediction_token
       + rejected_prediction_tokens  × output_cost_per_token
+        (both only when output_cost_per_prediction_token is set)
       + image_count × output_cost_per_image
       + web_search_requests × search_context_cost_per_query[search_context_size]
 ```
 
 This means every token is billed **exactly once** regardless of how the provider reported it.
+
+Prediction counters (`accepted_prediction_tokens` / `rejected_prediction_tokens`) follow that rule only
+while the price row sets `output_cost_per_prediction_token`. Without it they carry no price of their own:
+they are already part of `completion_tokens` and nothing is added back for them, so `prediction_cost` stays
+zero. This matters for providers whose counters are speculative-decoding statistics rather than a separate
+token class — Baseten reports counters that overlap `reasoning_tokens` and can exceed `completion_tokens`
+altogether. The counters are still logged in `air.logs` and returned to the client; only the charge ignores
+them.
 
 ### Web Search billing
 
@@ -434,8 +446,8 @@ Example: a model with only `input_cost_per_token_above_128k_tokens` and `input_c
 | Explicit cached read | Only when `cache_type="ephemeral"`: cached text uses `explicit_cache_read_input_token_cost` (full-session tiers 32k/128k/256k); cached audio uses `cache_read_input_audio_token_cost`, falling back to the explicit rate; with no explicit rate configured, the implicit cached-read rates apply. Reported as `explicit_cache_read_cost`, not `cached_input_cost` |
 | Cache creation       | 5m and unclassified tokens use `cache_creation_input_token_cost`; 1h tokens use `cache_creation_input_token_cost_above_1hr`; both fall back safely                                                                                                                                                                                                                |
 | Reasoning            | `reasoning_tokens × output_cost_per_reasoning_token` (falls back to regular output rate)                                                                                                                                                                                                                                                                          |
-| Accepted prediction  | `accepted_prediction_tokens × output_cost_per_prediction_token` (falls back to regular output rate)                                                                                                                                                                                                                                                               |
-| Rejected prediction  | `rejected_prediction_tokens × output_cost_per_token` (always at regular output rate)                                                                                                                                                                                                                                                                              |
+| Accepted prediction  | `accepted_prediction_tokens × output_cost_per_prediction_token`; nothing when the row leaves `output_cost_per_prediction_token` unset (they are inside `completion_tokens`)                                                                                                                                                                                       |
+| Rejected prediction  | `rejected_prediction_tokens × output_cost_per_token`, only alongside a set `output_cost_per_prediction_token`; otherwise nothing (inside `completion_tokens`)                                                                                                                                                                                                     |
 | Image input          | `image_tokens × input_cost_per_image_token` (falls back to regular input rate)                                                                                                                                                                                                                                                                                    |
 | Video input          | `video_input_tokens × input_cost_per_video_token` (falls back to the image input rate, then regular input rate)                                                                                                                                                                                                                                                   |
 | Images               | `image_count × output_cost_per_image` OR `output_image_tokens × output_cost_per_image_token`                                                                                                                                                                                                                                                                      |

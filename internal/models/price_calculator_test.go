@@ -286,6 +286,27 @@ func TestCalculateTokenCosts_WithPrediction(t *testing.T) {
 	assert.InDelta(t, 3.2, costs.TotalCost, 0.0001)
 }
 
+func TestCalculateTokenCosts_PredictionWithoutOwnPrice(t *testing.T) {
+	price := &ModelPrice{OutputCostPerToken: 1}
+	tests := []struct{ completion, reasoning, accepted, rejected int }{
+		{8, 7, 4, 11},      // Baseten: counters exceed completion_tokens
+		{5, 5, 2, 8},       // Baseten: reasoning only
+		{455, 13, 368, 62}, // Baseten: counters fit, the total stays the same
+		{100, 0, 20, 5},    // OpenAI predicted outputs
+	}
+	for _, tt := range tests {
+		costs := CalculateTokenCosts(&converter.TokenUsage{
+			CompletionTokens:         tt.completion,
+			ReasoningTokens:          tt.reasoning,
+			AcceptedPredictionTokens: tt.accepted,
+			RejectedPredictionTokens: tt.rejected,
+		}, price)
+		assert.NotNil(t, costs)
+		assert.Zero(t, costs.PredictionCost)
+		assert.InDelta(t, float64(tt.completion), costs.TotalCost, 1e-9)
+	}
+}
+
 func TestCalculateTokenCosts_AudioFallbackToRegularPrice(t *testing.T) {
 	// When audio price not set, should fall back to regular price
 	usage := &converter.TokenUsage{
