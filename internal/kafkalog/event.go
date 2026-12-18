@@ -434,6 +434,7 @@ func (e *RawBodyEvent) Key() []byte {
 // get", which neither the spend log nor the request body can.
 type RouterResponseEvent struct {
 	RequestID      string    `json:"request_id"`
+	AirEventID     string    `json:"air_event_id,omitempty"`
 	ServerRouterID string    `json:"server_router_id"`
 	StartTime      time.Time `json:"start_time"`
 	EndTime        time.Time `json:"end_time"`
@@ -465,6 +466,31 @@ type RouterResponseEvent struct {
 	// router produced for it -- for a client that asked for a stream, that is
 	// NOT what the client received, and the field says so.
 	IsStreaming bool `json:"is_streaming,omitempty"`
+	*ModerationObservation
+}
+
+// ModerationObservation pairs a moderation decision or error with the provider outcome.
+type ModerationObservation struct {
+	Mode                 string             `json:"moderation_mode"`
+	ModerationModel      string             `json:"moderation_model"`
+	Score                *float64           `json:"moderation_score"`
+	Scores               map[string]float64 `json:"moderation_scores,omitempty"`
+	Threshold            *float64           `json:"moderation_threshold"`
+	QuestionsVersion     string             `json:"moderation_questions_version"`
+	ErrorKind            string             `json:"moderation_error_kind,omitempty"`
+	ErrorMessage         string             `json:"moderation_error_message,omitempty"`
+	ModerationHTTPStatus int                `json:"moderation_http_status"`
+	OrganizationID       string             `json:"organization_id"`
+	RequestPath          string             `json:"request_path"`
+	Source               string             `json:"moderation_source"`
+	Outcome              string             `json:"moderation_outcome"`
+	RuleID               string             `json:"moderation_rule_id,omitempty"`
+	Safety               string             `json:"moderation_safety,omitempty"`
+	Categories           string             `json:"moderation_categories,omitempty"`
+	DurationMS           int64              `json:"moderation_duration_ms"`
+	WouldBlock           bool               `json:"would_block"`
+	ProviderOutcome      string             `json:"provider_outcome"`
+	ProviderHTTPStatus   int                `json:"provider_http_status,omitempty"`
 }
 
 // Key returns the Kafka record key (request_id), matching the other event

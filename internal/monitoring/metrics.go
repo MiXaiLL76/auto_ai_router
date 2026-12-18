@@ -26,6 +26,42 @@ var spendAggregationOldestUnixNano atomic.Int64
 var spendSnapshotMu sync.Mutex
 
 var (
+	ModerationErrors = promauto.NewCounterVec(
+		prometheus.CounterOpts{Name: "auto_ai_router_moderation_errors_total", Help: "Moderation failures by mode and error kind"},
+		[]string{"mode", "kind"},
+	)
+	ModerationDecisions = promauto.NewCounterVec(
+		prometheus.CounterOpts{Name: "auto_ai_router_moderation_decisions_total", Help: "Checked requests by moderation mode and decision"},
+		[]string{"mode", "outcome"},
+	)
+	ModerationChecks = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "auto_ai_router_moderation_checks_total",
+			Help: "Request moderation outcomes",
+		},
+		[]string{"source", "outcome"},
+	)
+	ModerationClassifierCalls = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "auto_ai_router_moderation_classifier_calls_total",
+			Help: "Outcome of each moderation classifier call",
+		},
+		[]string{"outcome"},
+	)
+	ModerationClassifierDecisions = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "auto_ai_router_moderation_classifier_decisions_total",
+			Help: "Moderation classifier decisions by policy category",
+		},
+		[]string{"classifier", "category", "outcome"},
+	)
+	ModerationDuration = promauto.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name: "auto_ai_router_moderation_duration_seconds",
+			Help: "Time spent checking requests for moderation",
+		},
+		[]string{"source"},
+	)
 	RequestsTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "auto_ai_router_requests_total",

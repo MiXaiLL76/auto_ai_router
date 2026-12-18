@@ -78,6 +78,7 @@ type nativeWSTurn struct {
 	body        []byte
 	accumulator *completionTokenAccumulator
 	finishKey   func(status int)
+	steerReply  []byte
 }
 
 type nativeWSSession struct {
@@ -209,11 +210,11 @@ func (s *nativeWSSession) close() {
 		outcome = "client_aborted"
 	}
 	if s.active != nil {
-		s.finish(s.active, nil, outcome)
+		s.finish(s.active, nil, nil, outcome)
 		s.active = nil
 	}
 	for id, turn := range s.retiring {
-		s.finish(turn, nil, outcome)
+		s.finish(turn, nil, nil, outcome)
 		delete(s.retiring, id)
 	}
 	status := http.StatusBadGateway
@@ -228,6 +229,11 @@ func (s *nativeWSSession) close() {
 // client request like any other).
 func (s *nativeWSSession) releasePending(status int) {
 	if s.pending != nil {
+		var event []byte
+		if status == http.StatusOK || status == http.StatusConflict {
+			event = s.pending.steerReply
+		}
+		s.publishModerationTurn(s.pending.log, status, event)
 		s.proxy.reconcileBudgetAndRateLimits(s.pending.log, 0)
 		s.pending.finishKey(status)
 		s.pending = nil
@@ -296,7 +302,7 @@ func (s *nativeWSSession) create(event map[string]json.RawMessage) bool {
 		if err := s.connect(turn.log); err != nil {
 			turn.log.ErrorMsg = "Upstream WebSocket handshake failed"
 			turn.log.promptTokensEstimateFn = nil
-			s.finish(turn, nil, "stream_error")
+			s.finish(turn, nil, nil, "stream_error")
 			s.sendError("upstream_websocket_unavailable", "Upstream WebSocket handshake failed")
 			return false
 		}
@@ -420,6 +426,7 @@ func (s *nativeWSSession) prepare(event map[string]json.RawMessage, historyToken
 		s.proxy.reconcileBudgetAndRateLimits(logCtx, 0)
 		finishKey(recorder.statusCode)
 		s.sendHTTPError(recorder)
+		s.proxy.finishModerationResponse(logCtx, recorder.statusCode, recorder.body.Bytes(), false)
 		return nil, nil, false
 	}
 	wireBody := prepared.body
@@ -428,6 +435,7 @@ func (s *nativeWSSession) prepare(event map[string]json.RawMessage, historyToken
 	}
 	wire, ok := s.prepareWireBody(logCtx, wireBody)
 	if !ok {
+		s.proxy.finishModerationResponse(logCtx, http.StatusInternalServerError, nil, true)
 		return nil, nil, false
 	}
 	logCtx.TargetURL = s.targetURL
@@ -493,6 +501,15 @@ func (s *nativeWSSession) connect(logCtx *RequestLogContext) error {
 		_ = response.Body.Close()
 	}
 	if err != nil {
+		if observation := logCtx.moderationObservation; observation != nil {
+			if response != nil {
+				observation.ProviderHTTPStatus = response.StatusCode
+			} else if isTimeoutError(err) {
+				observation.ProviderOutcome = "timeout"
+			} else {
+				observation.ProviderOutcome = "error"
+			}
+		}
 		return err
 	}
 	conn.SetReadLimit(s.proxy.websocketReadLimit())
@@ -557,10 +574,6 @@ func (s *nativeWSSession) upstreamEvent(body []byte) bool {
 	if event.Type == "response.steer.pending" {
 		s.waitingForTools = true
 	}
-	if event.Type == "response.steer.failed" {
-		// Upstream refused to apply the steer to the active response.
-		s.releasePending(http.StatusConflict)
-	}
 	turn := s.active
 	if retiring := s.retiring[id]; retiring != nil {
 		turn = retiring
@@ -593,12 +606,19 @@ func (s *nativeWSSession) upstreamEvent(body []byte) bool {
 		s.clientAborted = true
 	}
 	switch event.Type {
+	case "response.steer.pending", "response.steer.failed":
+		if s.pending != nil && s.pending.log.tracksModerationResponse() {
+			s.pending.steerReply = bytes.Clone(body[:min(len(body), maxRouterResponseBodyBytes)])
+		}
+		if event.Type == "response.steer.failed" {
+			s.releasePending(http.StatusConflict)
+		}
 	case "response.completed", "response.done", "response.incomplete", "response.failed":
 		if turn == nil || id == "" {
 			return false
 		}
 		turn.log.RequestCompleted = delivered
-		s.finish(turn, original, "completed")
+		s.finish(turn, original, body, "completed")
 		s.completed[id] = turn.log.TokenUsage.PromptTokens + turn.log.TokenUsage.CompletionTokens
 		if s.pending != nil && turn == s.active {
 			var output []struct {
@@ -618,7 +638,7 @@ func (s *nativeWSSession) upstreamEvent(body []byte) bool {
 		delete(s.retiring, id)
 	case "error", "response.error":
 		if turn != nil {
-			s.finish(turn, original, "stream_error")
+			s.finish(turn, original, body, "stream_error")
 			if turn == s.active {
 				s.active = nil
 			}
@@ -629,7 +649,7 @@ func (s *nativeWSSession) upstreamEvent(body []byte) bool {
 	return delivered || (s.clientAborted && s.proxy.drainUpstreamOnAbort)
 }
 
-func (s *nativeWSSession) finish(turn *nativeWSTurn, event []byte, outcome string) {
+func (s *nativeWSSession) finish(turn *nativeWSTurn, event, clientEvent []byte, outcome string) {
 	if turn.log.Logged {
 		return
 	}
@@ -652,6 +672,7 @@ func (s *nativeWSSession) finish(turn *nativeWSTurn, event []byte, outcome strin
 	if outcome == "client_aborted" {
 		keyStatus = StatusClientClosedRequest
 	}
+	s.publishModerationTurn(turn.log, keyStatus, clientEvent)
 	turn.finishKey(keyStatus)
 	if turn.log.Credential != nil && turn.log.TokenUsage != nil {
 		tokens := turn.log.TokenUsage.PromptTokens + turn.log.TokenUsage.CompletionTokens
@@ -659,6 +680,16 @@ func (s *nativeWSSession) finish(turn *nativeWSTurn, event []byte, outcome strin
 		s.proxy.rateLimiter.ConsumeModelTokens(turn.log.Credential.Name, turn.log.ModelID, tokens)
 	}
 	s.proxy.reconcileBudgetAndRateLimits(turn.log, 0)
+}
+
+func (s *nativeWSSession) publishModerationTurn(logCtx *RequestLogContext, status int, event []byte) {
+	if !logCtx.tracksModerationResponse() {
+		return
+	}
+	if len(event) != 0 {
+		event = sseDataFrame(event)
+	}
+	s.proxy.finishModerationResponse(logCtx, status, event, true)
 }
 
 func (s *nativeWSSession) hasCompleted(id string) bool {
