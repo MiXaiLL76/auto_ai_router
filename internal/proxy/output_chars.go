@@ -101,7 +101,13 @@ func responsesOutputChars(body []byte) int {
 	if json.Unmarshal(body, &resp) != nil {
 		return 0
 	}
-	total := utf8.RuneCountInString(resp.OutputText)
+	// output_text is an aggregate the Responses API repeats beside the
+	// detailed output[] -- the same answer, not more text. It is a fallback
+	// for a body that carries only the aggregate, never summed with it.
+	if len(resp.Output) == 0 {
+		return utf8.RuneCountInString(resp.OutputText)
+	}
+	total := 0
 	for _, item := range resp.Output {
 		for _, content := range item.Content {
 			total += utf8.RuneCountInString(content.Text)

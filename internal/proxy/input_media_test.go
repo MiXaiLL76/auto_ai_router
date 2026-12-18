@@ -98,6 +98,12 @@ func TestOutputCharsFromBody(t *testing.T) {
 		[]byte(`{"content":[{"type":"text","text":"привет"}],"stop_reason":"end_turn"}`), "/v1/messages"))
 	assert.Equal(t, 5, outputCharsFromBody(
 		[]byte(`{"output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]}],"status":"completed"}`), "/v1/responses"))
+	// output_text is an aggregate repeated beside output[]: it must be a
+	// fallback, not added on top of the detailed text.
+	assert.Equal(t, 11, outputCharsFromBody(
+		[]byte(`{"output_text":"hello world","output":[{"type":"message","content":[{"type":"output_text","text":"hello world"}]}]}`), "/v1/responses"))
+	assert.Equal(t, 11, outputCharsFromBody(
+		[]byte(`{"output_text":"hello world"}`), "/v1/responses"), "the aggregate alone is still read")
 	assert.Equal(t, 0, outputCharsFromBody(nil, "/v1/chat/completions"))
 	assert.Equal(t, 0, outputCharsFromBody([]byte(`not json`), "/v1/chat/completions"))
 }
