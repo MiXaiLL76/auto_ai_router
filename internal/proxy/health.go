@@ -138,7 +138,7 @@ func (p *Proxy) HealthCheckScoped(visibility scope.Context) (bool, *httputil.Pro
 	modelsInfo := make(map[string]httputil.ModelHealthStats, len(allModelPairs))
 	for _, pair := range allModelPairs {
 		modelKey := pair.Credential + ":" + pair.Model
-		p.addModelHealthStats(modelsInfo, creds, pair.Credential, pair.Model, modelStats, modelScopeExpressions[modelKey])
+		p.addModelHealthStats(modelsInfo, creds, pair.Credential, pair.Model, modelStats, modelScopeExpressions[modelKey], visibility)
 	}
 
 	// Enrich models and credentials with error code counts from banned pairs
@@ -323,6 +323,16 @@ func cleanBaseURL(raw string) string {
 	return strings.TrimRight(u.String(), "/")
 }
 
+// modelHealthWeight is the weight the balancer would resolve for this identity:
+// the identity's metadata override (credential_weight) wins over the model-level
+// override, the credential's own weight and the default 1.
+func modelHealthWeight(modelWeight, credWeight int, credentialName string, visibility scope.Context) int {
+	if override, ok := visibility.CredentialWeightFor(credentialName); ok {
+		return override
+	}
+	return balancer.EffectiveWeight(modelWeight, credWeight)
+}
+
 func (p *Proxy) addModelHealthStats(
 	modelsInfo map[string]httputil.ModelHealthStats,
 	creds []config.CredentialConfig,
@@ -330,6 +340,7 @@ func (p *Proxy) addModelHealthStats(
 	modelID string,
 	stats map[string]ratelimit.KeyStats,
 	expression *scope.Expression,
+	visibility scope.Context,
 ) {
 	modelKey := credentialName + ":" + modelID
 	cred, credFound := findCredential(creds, credentialName)
@@ -396,7 +407,13 @@ func (p *Proxy) addModelHealthStats(
 	// even when no model manager is wired, reaching this branch for a visible direct,
 	// non-fallback credential with no learned priority.
 	priority := credPriority
-	if hasLearnedPriority {
+	// The identity's metadata override (credential_priority) wins over everything
+	// else in the /health view too, so the dashboard shows the cascade the balancer
+	// actually runs for this caller.
+	if override, ok := visibility.CredentialPriorityFor(credentialName); ok && credFound && !cred.IsFallback && !isProxyLike {
+		priority = override
+		prioritySet = true
+	} else if hasLearnedPriority {
 		priority = modelPriority
 		// A learned 0 is authoritative too (learnedProxyPriority returns it as ok=true and
 		// never falls through to the credential's static field). Without the marker a
@@ -416,7 +433,7 @@ func (p *Proxy) addModelHealthStats(
 		RealCredential:  realCredential,
 		Model:           modelID,
 		IsBanned:        locallyBanned,
-		Weight:          balancer.EffectiveWeight(modelWeight, credWeight),
+		Weight:          modelHealthWeight(modelWeight, credWeight, credentialName, visibility),
 		Priority:        priority,
 		PrioritySet:     prioritySet,
 		PriorityTiers:   priorityTiers,

@@ -497,9 +497,9 @@ func (r *RoundRobin) nextExcludingScoped(modelID string, allowOnlyFallback, allo
 	// (allowOnlyProxy) are a separate mechanism from priority groups (see
 	// docs/advanced/balancing.md "AIR Chain Fallback") — they stay a flat weighted pool.
 	if allowOnlyFallback || allowOnlyProxy {
-		key := r.schedKeyFor(modelID, allowOnlyFallback, allowOnlyProxy, requiredType, hasActiveExclusion(exclude), candidateCycleKey(candidates))
+		key := withOverrideKey(r.schedKeyFor(modelID, allowOnlyFallback, allowOnlyProxy, requiredType, hasActiveExclusion(exclude), candidateCycleKey(candidates)), visibility)
 		live, rateLimitHit := r.liveCandidates(modelID, candidates)
-		return r.selectWeightedLiveCandidate(modelID, live, key, rateLimitHit)
+		return r.selectWeightedLiveCandidate(modelID, live, key, rateLimitHit, visibility)
 	}
 
 	// Primary pool: cascade through primaryPriority() groups (ascending; credentials
@@ -510,7 +510,11 @@ func (r *RoundRobin) nextExcludingScoped(modelID string, allowOnlyFallback, allo
 	// candidate per learned tier (Design B).
 	candidates = r.expandTierCandidates(candidates, modelID)
 	keyBase := r.schedKeyFor(modelID, allowOnlyFallback, allowOnlyProxy, requiredType, hasActiveExclusion(exclude), "")
-	cred, found, rateLimitHit := r.selectPriorityGroupCandidate(modelID, candidates, keyBase, r.primaryPriority)
+	keyBase = withOverrideKey(keyBase, visibility)
+	priorityOf := func(cred *config.CredentialConfig, modelID string) int {
+		return r.primaryPriorityWithOverrides(cred, modelID, visibility)
+	}
+	cred, found, rateLimitHit := r.selectPriorityGroupCandidate(modelID, candidates, keyBase, priorityOf, visibility)
 	if found {
 		return cred, nil
 	}
@@ -698,7 +702,7 @@ func (r *RoundRobin) tierHasHeadroom(credentialName, modelID string, tc *tierCan
 	return true
 }
 
-func (r *RoundRobin) selectWeightedLiveCandidate(modelID string, live []candidateEntry, key schedKey, rateLimitHit bool) (*config.CredentialConfig, error) {
+func (r *RoundRobin) selectWeightedLiveCandidate(modelID string, live []candidateEntry, key schedKey, rateLimitHit bool, visibility scope.Context) (*config.CredentialConfig, error) {
 	if len(live) == 0 {
 		if rateLimitHit {
 			return nil, ErrRateLimitExceeded
@@ -713,7 +717,7 @@ func (r *RoundRobin) selectWeightedLiveCandidate(modelID string, live []candidat
 	state := r.swrrStateFor(key)
 	liveWeights := make(map[string]int, len(live))
 	for _, c := range live {
-		liveWeights[c.cred.Name] = r.candidateWeight(c, modelID)
+		liveWeights[c.cred.Name] = r.candidateWeightWithOverrides(c, modelID, visibility)
 	}
 	total := state.advance(liveWeights)
 
@@ -826,8 +830,8 @@ func (r *RoundRobin) NextRetryForModelExcludingScoped(modelID string, current *c
 	// narrow to the unprioritized pool instead of reopening the full priority search.
 	// The tier is resolved through effectivePriority so a per-model override groups the
 	// retry cascade exactly as it groups the primary pool.
-	currentPriority := r.effectivePriority(current, modelID)
-	if currentPriority <= 0 && r.hasTriedPriorityCredential(modelID, attempted) {
+	currentPriority := r.effectivePriorityWithOverrides(current, modelID, visibility)
+	if currentPriority <= 0 && r.hasTriedPriorityCredential(modelID, attempted, visibility) {
 		return r.nextUnprioritizedRetry(modelID, exclude, visibility)
 	}
 	return r.nextPriorityRetry(modelID, currentPriority, exclude, attempted, visibility)
@@ -838,11 +842,11 @@ func (r *RoundRobin) nextPriorityRetry(modelID string, minPriority int, exclude,
 	defer r.mu.Unlock()
 
 	priorityCandidates, unprioritizedCandidates := r.splitPriorityRetryCandidatesLocked(modelID, minPriority, exclude, visibility)
-	cred, found, priorityRateLimitHit := r.selectPriorityRetryCandidateLocked(modelID, priorityCandidates)
+	cred, found, priorityRateLimitHit := r.selectPriorityRetryCandidateLocked(modelID, priorityCandidates, visibility)
 	if found {
 		return cred, nil
 	}
-	cred, err := r.selectUnprioritizedRetryCandidateLocked(modelID, unprioritizedCandidates, priorityRateLimitHit)
+	cred, err := r.selectUnprioritizedRetryCandidateLocked(modelID, unprioritizedCandidates, priorityRateLimitHit, visibility)
 	if err == nil {
 		return cred, nil
 	}
@@ -907,7 +911,7 @@ func (r *RoundRobin) nextUnprioritizedRetry(modelID string, exclude map[string]b
 	defer r.mu.Unlock()
 
 	_, candidates := r.splitRetryCandidatesLocked(modelID, 1, true, exclude, visibility)
-	return r.selectUnprioritizedRetryCandidateLocked(modelID, candidates, false)
+	return r.selectUnprioritizedRetryCandidateLocked(modelID, candidates, false, visibility)
 }
 
 func (r *RoundRobin) splitPriorityRetryCandidatesLocked(modelID string, minPriority int, exclude map[string]bool, visibility scope.Context) ([]candidateEntry, []candidateEntry) {
@@ -955,7 +959,7 @@ func (r *RoundRobin) splitRetryCandidatesLocked(modelID string, minPriority int,
 					if e.tier == nil {
 						// Breakdown replaced between reads: same scalar fallback as the
 						// general path.
-						if r.effectivePriority(cred, modelID) <= 0 {
+						if r.effectivePriorityWithOverrides(cred, modelID, visibility) <= 0 {
 							unprioritizedCandidates = append(unprioritizedCandidates, e)
 						}
 						continue
@@ -966,10 +970,10 @@ func (r *RoundRobin) splitRetryCandidatesLocked(modelID string, minPriority int,
 				}
 				continue
 			}
-			r.appendTierRetryCandidates(modelID, cred, i, minPriority, &priorityCandidates, &unprioritizedCandidates)
+			r.appendTierRetryCandidates(modelID, cred, i, minPriority, &priorityCandidates, &unprioritizedCandidates, visibility)
 			continue
 		}
-		effPriority := r.effectivePriority(cred, modelID)
+		effPriority := r.effectivePriorityWithOverrides(cred, modelID, visibility)
 		if effPriority <= 0 {
 			unprioritizedCandidates = append(unprioritizedCandidates, candidateEntry{absIdx: i, cred: cred})
 			continue
@@ -1008,13 +1012,13 @@ func (r *RoundRobin) learnedTiers(cred *config.CredentialConfig, modelID string)
 // tier of this breakdown. Only a tier saturated in the upstream's own view or really
 // banned upstream is not usable; the local cumulative gate and the atomic rate-limit
 // check still happen in liveCandidates, which owns them.
-func (r *RoundRobin) appendTierRetryCandidates(modelID string, cred *config.CredentialConfig, absIdx int, minPriority int, priorityCandidates, unprioritizedCandidates *[]candidateEntry) {
+func (r *RoundRobin) appendTierRetryCandidates(modelID string, cred *config.CredentialConfig, absIdx int, minPriority int, priorityCandidates, unprioritizedCandidates *[]candidateEntry, visibility scope.Context) {
 	expanded := r.expandTierCandidates([]candidateEntry{{absIdx: absIdx, cred: cred}}, modelID)
 	if len(expanded) == 1 && expanded[0].tier == nil {
 		// A health poll replaced the breakdown between the caller's read and this one:
 		// fall back to the scalar classification the non-tier path uses, never to an
 		// unclassified candidate that would bypass the floor.
-		effPriority := r.effectivePriority(cred, modelID)
+		effPriority := r.effectivePriorityWithOverrides(cred, modelID, visibility)
 		if effPriority <= 0 {
 			*unprioritizedCandidates = append(*unprioritizedCandidates, expanded[0])
 			return
@@ -1113,10 +1117,13 @@ func (r *RoundRobin) hasModel(credentialName, modelID string, visibility scope.C
 // Returns (cred, found, rateLimitHit). found is true only on a successful pick; when every
 // group is fully down, found is false and the caller decides between ErrRateLimitExceeded
 // and ErrNoCredentialsAvailable using rateLimitHit.
-func (r *RoundRobin) selectPriorityGroupCandidate(modelID string, candidates []candidateEntry, keyBase schedKey, priorityOf func(*config.CredentialConfig, string) int) (*config.CredentialConfig, bool, bool) {
+func (r *RoundRobin) selectPriorityGroupCandidate(modelID string, candidates []candidateEntry, keyBase schedKey, priorityOf func(*config.CredentialConfig, string) int, visibility scope.Context) (*config.CredentialConfig, bool, bool) {
 	if len(candidates) == 0 {
 		return nil, false, false
 	}
+	// An identity with metadata overrides keys its own rotation state; keep that
+	// suffix on every priority group's cycle (they are separate schedKeys).
+	overrideKey := scopeOverrideKey(visibility)
 
 	groups := make(map[int][]candidateEntry, len(candidates))
 	priorities := make([]int, 0, len(candidates))
@@ -1152,7 +1159,10 @@ func (r *RoundRobin) selectPriorityGroupCandidate(modelID string, candidates []c
 		key := keyBase
 		key.priority = p
 		key.scopeKey = candidateCycleKey(group)
-		cred, err := r.selectWeightedLiveCandidate(modelID, live, key, groupRateLimitHit)
+		if overrideKey != "" {
+			key.scopeKey += "\x00ov:" + overrideKey
+		}
+		cred, err := r.selectWeightedLiveCandidate(modelID, live, key, groupRateLimitHit, visibility)
 		if err == nil {
 			return cred, true, rateLimitHit
 		}
@@ -1172,12 +1182,15 @@ func (r *RoundRobin) selectPriorityGroupCandidate(modelID string, candidates []c
 	return nil, false, rateLimitHit
 }
 
-func (r *RoundRobin) selectPriorityRetryCandidateLocked(modelID string, candidates []candidateEntry) (*config.CredentialConfig, bool, bool) {
-	keyBase := r.schedKeyFor(modelID, false, false, "", true, "")
-	return r.selectPriorityGroupCandidate(modelID, candidates, keyBase, r.effectivePriority)
+func (r *RoundRobin) selectPriorityRetryCandidateLocked(modelID string, candidates []candidateEntry, visibility scope.Context) (*config.CredentialConfig, bool, bool) {
+	keyBase := withOverrideKey(r.schedKeyFor(modelID, false, false, "", true, ""), visibility)
+	priorityOf := func(cred *config.CredentialConfig, modelID string) int {
+		return r.effectivePriorityWithOverrides(cred, modelID, visibility)
+	}
+	return r.selectPriorityGroupCandidate(modelID, candidates, keyBase, priorityOf, visibility)
 }
 
-func (r *RoundRobin) selectUnprioritizedRetryCandidateLocked(modelID string, candidates []candidateEntry, priorRateLimitHit bool) (*config.CredentialConfig, error) {
+func (r *RoundRobin) selectUnprioritizedRetryCandidateLocked(modelID string, candidates []candidateEntry, priorRateLimitHit bool, visibility scope.Context) (*config.CredentialConfig, error) {
 	if len(candidates) == 0 {
 		if priorRateLimitHit {
 			return nil, ErrRateLimitExceeded
@@ -1194,9 +1207,9 @@ func (r *RoundRobin) selectUnprioritizedRetryCandidateLocked(modelID string, can
 		return nil, ErrNoCredentialsAvailable
 	}
 
-	key := r.schedKeyFor(modelID, false, false, "", true, candidateCycleKey(candidates))
+	key := withOverrideKey(r.schedKeyFor(modelID, false, false, "", true, candidateCycleKey(candidates)), visibility)
 	key.priority = -1
-	return r.selectWeightedLiveCandidate(modelID, live, key, rateLimitHit)
+	return r.selectWeightedLiveCandidate(modelID, live, key, rateLimitHit, visibility)
 }
 
 // credentialRateLimited reports whether the credential is currently over its
@@ -1225,7 +1238,7 @@ func (r *RoundRobin) credentialRateLimited(credentialName, modelID string) bool 
 // a different mechanism). Used by NextRetryForModelExcludingScoped to narrow a later
 // unprioritized node to the unprioritized pool instead of reopening the full priority
 // search and possibly landing on an unrelated tier this chain never cascaded through.
-func (r *RoundRobin) hasTriedPriorityCredential(modelID string, attempted map[string]bool) bool {
+func (r *RoundRobin) hasTriedPriorityCredential(modelID string, attempted map[string]bool, visibility scope.Context) bool {
 	if len(attempted) == 0 {
 		return false
 	}
@@ -1239,7 +1252,7 @@ func (r *RoundRobin) hasTriedPriorityCredential(modelID string, attempted map[st
 		cred := r.getCredentialByName(name)
 		// A per-model override can put an otherwise unprioritized credential into a real
 		// tier, so the resolved tier (not the credential's own field) decides here too.
-		if cred != nil && r.effectivePriority(cred, modelID) > 0 && !cred.IsFallback && !cred.IsProxyLike() {
+		if cred != nil && r.effectivePriorityWithOverrides(cred, modelID, visibility) > 0 && !cred.IsFallback && !cred.IsProxyLike() {
 			return true
 		}
 	}
@@ -1275,7 +1288,7 @@ func (r *RoundRobin) IsTopPriorityForModel(credentialName, modelID string, exclu
 		return false
 	}
 	checkModels := modelID != "" && r.modelChecker != nil && r.modelChecker.IsEnabled()
-	mine := r.primaryPriority(target, modelID)
+	mine := r.primaryPriorityWithOverrides(target, modelID, visibility)
 	for i := range r.credentials {
 		c := &r.credentials[i]
 		if c.Name == credentialName || c.IsFallback || exclude[c.Name] || !c.VisibleTo(visibility) {
@@ -1284,7 +1297,7 @@ func (r *RoundRobin) IsTopPriorityForModel(credentialName, modelID string, exclu
 		if checkModels && !r.hasModel(c.Name, modelID, visibility) {
 			continue
 		}
-		if r.primaryPriority(c, modelID) < mine {
+		if r.primaryPriorityWithOverrides(c, modelID, visibility) < mine {
 			return false
 		}
 	}

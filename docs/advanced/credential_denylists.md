@@ -60,6 +60,40 @@ identity out of every credential over one typo. An allowlist that names nothing 
 for the same reason an allowlist that silently widened would hand out credentials the operator
 meant to withhold. This is why `allowed_cred` — the neutral-ID allowlist — fails closed too.
 
+## Per-identity cascade overrides
+
+Besides allowing or denying credentials, an identity's metadata can reorder the cascade
+and change each credential's share for requests made through that identity:
+
+```json
+{
+  "credential_priority": { "cheap-gateway": 10, "premium-openai": 200 },
+  "credential_weight": { "cheap-gateway": 3 }
+}
+```
+
+- `credential_priority` maps a credential name to its primary-cascade group: lower is
+  tried first, `0` is the default group (credentials it does not name keep the router's
+  own cascade — learned proxy tier, `models[].priority`, then the credential's
+  `priority`). It applies to the primary pool and the retry cascade.
+- `credential_weight` maps a credential name to its positive weighted round-robin
+  share. It wins over the model-level weight, the credential's own `weight` and the
+  default `1`.
+- Both are read from the key's, team's and organization's metadata. Levels do **not**
+  union: per credential, the most specific level that names it wins — key over team
+  over organization — and a credential a level omits falls through to the next level
+  and then to the router default. This is how an organization gets one cascade, a team
+  inside it a different one, and a single key its own.
+- Overrides are preferences, not restrictions: they never hide a credential. A
+  credential named by an override is still selected whenever it is the one that can
+  serve the request.
+- Overrides do not apply to `is_fallback` credentials (pinned to the last group) or to
+  proxy/AIR credentials' primary/retry grouping (their tier is learned from the
+  upstream's `/health`); weights still apply to every credential.
+- Names match credentials' configured names case-insensitively, values are integers
+  (`priority >= 0`, `weight > 0`). Malformed values or entries are dropped with a
+  warning naming the level, like the allow/denylist values.
+
 ## How the fields combine with the other restrictions
 
 | Restriction                      | Source                                  | Effect                                                  |
