@@ -388,6 +388,9 @@ func (p *Proxy) orchestrateRequest(
 		return nil, false
 	}
 	logCtx.mark(markRouted)
+	if isResponsesAPI {
+		r = withReasoningRoute(r, conversationOwner(preferredCredentialName, logCtx, cred.Name))
+	}
 
 	p.logger.DebugContext(r.Context(), "Responses API detection",
 		"is_responses_api", isResponsesAPI,
@@ -520,6 +523,7 @@ func (p *Proxy) prepareRequestForCredential(
 	if err != nil {
 		return req, err
 	}
+	req.dropForeignReasoning(r.Context(), cred)
 	req.body = p.sanitizeClientParams(r, modelID, cred, req)
 	// Ingress strips client-supplied tiers. Use the outgoing path: a Messages
 	// request can become Chat Completions. Leave retry and proxy bodies untouched.
@@ -1797,6 +1801,7 @@ func (p *Proxy) selectCredentialForModel(
 
 	if sessionID != "" && p.sessionStore != nil {
 		if credName, ok := p.sessionStore.Get(sessionID, modelID); ok {
+			logCtx.stickyBoundCredential = credName
 			if exclude[credName] {
 				if logCtx.stickyRequestExcluded[credName] {
 					// Excluded for this request only (e.g. reasoning-only credential on a
