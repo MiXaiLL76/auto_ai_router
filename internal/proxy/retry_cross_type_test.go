@@ -15,6 +15,7 @@ import (
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	"github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/mixaill76/auto_ai_router/internal/scope"
+	"github.com/mixaill76/auto_ai_router/internal/testhelpers"
 )
 
 // A retry reaches any credential serving the model, AIR or direct, in both directions.
@@ -55,6 +56,47 @@ func TestProxyRequestRetryCrossesAIRAndDirectCredentials(t *testing.T) {
 			assert.Equal(t, int32(1), served.Load())
 		})
 	}
+}
+
+// A sticky session stays on its AIR credential after that upstream moved to a reserve
+// tier. When it fails, the retry reaches a credential of a lower tier.
+func TestProxyRequestRetryLeavesStickyAIROnReserveTier(t *testing.T) {
+	const model = "gpt-4"
+	var failed, served atomic.Int32
+	failing := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		failed.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"error":{"message":"unavailable","type":"server_error"}}`)
+	}))
+	defer failing.Close()
+	serving := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		served.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, requestHeadersCases[0].response)
+	}))
+	defer serving.Close()
+
+	manager := createTestModelManager(testhelpers.NewTestLogger())
+	for name, tier := range map[string]int{"bound": 3, "healthy": 1} {
+		manager.AddModel(name, model)
+		manager.ReplaceModelPrioritiesForCredential(name, map[string]int{model: tier})
+	}
+	prx := NewTestProxyBuilder().WithCredentials(
+		config.CredentialConfig{Name: "bound", Type: config.ProviderTypeAIR, BaseURL: failing.URL, APIKey: "k1", Priority: 1, RPM: 100, TPM: 10000},
+		config.CredentialConfig{Name: "healthy", Type: config.ProviderTypeAIR, BaseURL: serving.URL, APIKey: "k2", Priority: 1, RPM: 100, TPM: 10000},
+	).WithModelManager(manager).WithSessionSticky(time.Minute).WithMaxProviderRetries(1).Build()
+	prx.balancer.SetModelChecker(manager)
+	prx.setSessionBinding("session", model, "bound")
+	req := newRequestHeadersClientRequest("/v1/chat/completions", requestHeadersCases[0].body)
+	req.Header.Set(HeaderSessionID, "session")
+	w := httptest.NewRecorder()
+
+	prx.ProxyRequest(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, int32(1), failed.Load())
+	assert.Equal(t, int32(1), served.Load())
 }
 
 // A request from a peer router whose direct credential failed must not hop to

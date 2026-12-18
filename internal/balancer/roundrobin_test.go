@@ -1376,6 +1376,123 @@ func TestNextRetryForModelExcluding_RetriesCrossProxyAndDirectTypes(t *testing.T
 	require.ErrorIs(t, err, ErrNoCredentialsAvailable)
 }
 
+// The tier learned from a failed upstream's /health ranks that upstream's own credentials.
+// It must not cut off the lower tiers of this router, which the chain has not been through.
+func TestNextRetryForModelExcluding_LearnedProxyTierIsNotAFloor(t *testing.T) {
+	const unlearned = -1
+	type route struct {
+		name             string
+		credType         config.ProviderType
+		priority         int
+		fallbackPriority int
+		learned          int
+		tiers            []httputil.ModelPriorityTier
+	}
+	air := config.ProviderTypeAIR
+	direct := config.ProviderTypeOpenAI
+	onReserve := []httputil.ModelPriorityTier{
+		{Priority: 1, Weight: 1, LimitRPM: -1, LimitTPM: -1, Banned: true},
+		{Priority: 3, Weight: 1, LimitRPM: -1, LimitTPM: -1},
+	}
+
+	// The first route is the one that failed; want is the full order of the retries.
+	tests := []struct {
+		name   string
+		routes []route
+		want   []string
+	}{
+		{
+			name: "direct credentials: primary tier, then reserve",
+			routes: []route{
+				{name: "air1", credType: air, priority: 1, learned: 3, tiers: onReserve},
+				{name: "reserve", credType: direct, priority: 3, learned: unlearned},
+				{name: "primary", credType: direct, priority: 1, learned: unlearned},
+			},
+			want: []string{"primary", "reserve"},
+		},
+		{
+			name: "healthy upstreams: best tier, then the other one on reserve",
+			routes: []route{
+				{name: "air1", credType: air, priority: 1, learned: 3, tiers: onReserve},
+				{name: "air2", credType: air, priority: 1, learned: 3, tiers: onReserve},
+				{name: "air3", credType: air, priority: 1, learned: 1},
+			},
+			want: []string{"air3", "air2"},
+		},
+		{
+			name: "static priority above the healthy tier is not a floor either",
+			routes: []route{
+				{name: "air1", credType: air, priority: 2, learned: 3},
+				{name: "air2", credType: air, priority: 2, learned: 1},
+			},
+			want: []string{"air2"},
+		},
+		{
+			name: "no learned tier: the cascade starts from the configured one",
+			routes: []route{
+				{name: "air1", credType: air, fallbackPriority: 20, learned: unlearned},
+				{name: "before", credType: direct, fallbackPriority: 10, learned: unlearned},
+				{name: "after", credType: direct, fallbackPriority: 30, learned: unlearned},
+			},
+			want: []string{"after"},
+		},
+		{
+			name: "failed direct credential: the cascade starts from its own tier",
+			routes: []route{
+				{name: "reserve", credType: direct, priority: 3, learned: unlearned},
+				{name: "air1", credType: air, priority: 1, learned: 1},
+				{name: "primary", credType: direct, priority: 1, learned: unlearned},
+			},
+			want: nil,
+		},
+		{
+			name: "learned tier 0 does not reopen the tiers the chain went past",
+			routes: []route{
+				{name: "direct10", credType: direct, fallbackPriority: 10, learned: unlearned},
+				{name: "air1", credType: air, learned: 0},
+				{name: "direct5", credType: direct, fallbackPriority: 5, learned: unlearned},
+			},
+			want: []string{"air1"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mc := NewMockModelChecker(true)
+			credentials := make([]config.CredentialConfig, 0, len(tt.routes))
+			for _, r := range tt.routes {
+				credentials = append(credentials, config.CredentialConfig{
+					Name: r.name, Type: r.credType, BaseURL: "http://" + r.name + ".com", RPM: -1,
+					Priority: r.priority, FallbackPriority: r.fallbackPriority,
+				})
+				mc.AddModel(r.name, "m")
+				if r.learned != unlearned {
+					mc.SetModelPriority("m", r.name, r.learned)
+				}
+				if r.tiers != nil {
+					mc.SetModelTiers("m", r.name, r.tiers)
+				}
+			}
+			bal := New(credentials, fail2ban.New(3, 0, []int{500}), ratelimit.New())
+			bal.SetModelChecker(mc)
+
+			current := &credentials[0]
+			tried := map[string]bool{current.Name: true}
+			var got []string
+			for range tt.routes {
+				next, err := bal.NextRetryForModelExcluding("m", current, tried, tried)
+				if err != nil {
+					require.ErrorIs(t, err, ErrNoCredentialsAvailable)
+					break
+				}
+				got = append(got, next.Name)
+				tried[next.Name] = true
+				current = next
+			}
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
 // TestNextSameTypeForModelExcluding_VertexAIDoesNotReturnProxy verifies that same-type
 // retry for vertex-ai credentials does not return proxy credentials.
 func TestNextSameTypeForModelExcluding_VertexAIDoesNotReturnProxy(t *testing.T) {

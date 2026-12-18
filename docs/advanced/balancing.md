@@ -256,7 +256,9 @@ safely move to a Bedrock credential.
 A retry goes to any non-fallback credential that serves the model, whatever its `type`:
 a direct provider credential can retry on an `air`/`proxy` credential and the other way round.
 The router tries the configured priority tiers first, starting from the tier of the credential
-that failed, then continues with regular credentials that do not set `fallback_priority`. Fallback credentials
+that failed, then continues with regular credentials that do not set `fallback_priority`. After a
+failed `air`/`proxy` credential whose priority learned from its `/health` is above 0, it starts from the
+lowest tier instead: the learned value ranks the upstream's own credentials. Fallback credentials
 (`is_fallback: true`) are still used only by the fallback mechanism. See
 [Proxy — Fallback Behavior](../providers/proxy.md#fallback-behavior) for details.
 The simulated non-stream path used by `force_stream_for_ttft` retries among direct credentials only;
