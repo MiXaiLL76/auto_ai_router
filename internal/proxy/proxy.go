@@ -1731,8 +1731,10 @@ func (p *Proxy) executeProxyRequest(
 
 	// A new upstream attempt (see sendToCredential): clear the previous one's
 	// stop data and error code before this one is sent.
-	logCtx.stops().Reset()
-	logCtx.errorCodeHint = ""
+	if logCtx != nil {
+		logCtx.stops().Reset()
+		logCtx.errorCodeHint = ""
+	}
 	// Create proxy request. The incoming request context carries the OTEL span,
 	// so the client span parents correctly and traceparent is propagated. By
 	// default the upstream call is also canceled if the client disconnects; see
@@ -2114,7 +2116,9 @@ func (p *Proxy) sendToCredential(
 ) (outcome credentialSendOutcome, done bool, isClientGone bool, shouldRetry bool, retryReason RetryReason, transportErr error) {
 	// A new upstream attempt: the previous attempt's classified error code
 	// belongs to it, not to the response this one produces (see logErrorCode).
-	logCtx.errorCodeHint = ""
+	if logCtx != nil {
+		logCtx.errorCodeHint = ""
+	}
 	// A retry or model switch may replay Gemini's signed tool IDs through an
 	// unrelated provider. Keep the suffix only for Gemini and downstream AIR.
 	body = stripThoughtSignaturesForCredential(body, cred.Type)
