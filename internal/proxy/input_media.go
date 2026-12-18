@@ -16,9 +16,15 @@ package proxy
 // RequestLogContext.hashInputImages): a large base64 payload costs a few
 // milliseconds to fingerprint, and that must not stand between the client and
 // the provider.
+//
+// The walk itself is jsonscan, not a map[string]any decode: a decode pays for
+// every tool schema and every turn of history even though only the type (and,
+// for a match, a couple more fields) of each content part is ever read, and a
+// substring gate in front of it ("does the body contain \"file") still fires on
+// an ordinary tool parameter named file_path -- the decode then runs anyway on
+// a request that carries no media at all.
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -26,6 +32,8 @@ import (
 	"sync"
 
 	goccyjson "github.com/goccy/go-json"
+
+	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 )
 
 // inputImagePart is one inline image of the request.
@@ -184,6 +192,13 @@ func imageBytesForHash(image inputImagePart) ([]byte, bool) {
 //   - /v1/messages: messages[].content[] with image / document blocks
 //     (including nested tool_result content).
 //
+// Only messages[]/input[] is scanned, and only each item's own content/output
+// array and each part's own fields -- tool definitions and everything else
+// next to it are skipped as bytes, never decoded. A request with no media
+// pays for walking past the conversation's own bytes (unavoidable: that is
+// how the scan knows where one part ends and the next begins) but allocates
+// nothing for it, unlike a map[string]any decode of the whole body.
+//
 // A multipart image edit (`/v1/images/edits`) is not analyzed here: its
 // pictures are the request's own operation inputs rather than conversation
 // media, and its base64 rarely repeats across requests.
@@ -191,72 +206,72 @@ func analyzeInputMedia(body []byte, format visionBodyFormat) *inputMediaInfo {
 	if len(body) == 0 {
 		return nil
 	}
-	// A cheap gate: most requests carry no media at all. One substring is enough
-	// to be sure -- every media part of the three shapes carries the word
-	// "image", "document" or "file", and a JSON body with none of them has no
-	// media.
-	if !bytes.Contains(body, []byte(`"image`)) && !bytes.Contains(body, []byte(`"document`)) &&
-		!bytes.Contains(body, []byte(`"file`)) {
+	top, ok := jsonscan.ScanTop(body)
+	if !ok {
 		return nil
 	}
-	// A plain map decode, not decodeVisionBody: that one keeps numbers exact
-	// (UseNumber) for the converter that rewrites the body. Nothing here is
-	// rewritten -- the media is only read -- and a decoded-float map is what the
-	// fast JSON decoder produces without that pass.
-	var root map[string]any
-	if goccyjson.Unmarshal(body, &root) != nil || root == nil {
+	itemsRaw, ok := top.Raw(visionItemsKey(format))
+	if !ok {
 		return nil
 	}
 	media := &inputMediaInfo{}
-	collectInputMedia(root, format, media)
+	collectInputMediaItems(itemsRaw, format, media)
 	if len(media.images) == 0 && media.documents == 0 && media.imageURLs == 0 && media.imageFiles == 0 {
 		return nil
 	}
 	return media
 }
 
-// collectInputMedia walks the request's conversation items once, gathering the
-// image and document parts of every turn (history included: the whole request
-// carried them).
-func collectInputMedia(root map[string]any, format visionBodyFormat, media *inputMediaInfo) {
-	var items []any
-	switch value := root[visionItemsKey(format)].(type) {
-	case []any:
-		items = value
-	case map[string]any:
-		// A Responses request may give a single item as an object instead of
-		// a one-element array; the converter accepts that shape, so this pass
-		// has to read it too.
-		items = []any{value}
-	}
-	for _, raw := range items {
-		item, ok := raw.(map[string]any)
-		if !ok {
-			continue
+// collectInputMediaItems walks the request's conversation items once,
+// gathering the image and document parts of every turn (history included: the
+// whole request carried them).
+func collectInputMediaItems(itemsRaw []byte, format visionBodyFormat, media *inputMediaInfo) {
+	if elements, ok := jsonscan.ScanArray(itemsRaw); ok {
+		for _, raw := range elements {
+			collectInputMediaItem(raw, format, media)
 		}
-		for _, field := range []string{"content", "output"} {
-			if parts, ok := item[field].([]any); ok {
-				collectInputMediaParts(parts, format, media)
-			}
+		return
+	}
+	// A Responses request may give a single item as an object instead of a
+	// one-element array; the converter accepts that shape, so this pass has
+	// to read it too. ScanTop (inside collectInputMediaItem) rejects anything
+	// that is neither an object nor reaches here from the array branch above,
+	// so a malformed items value (null, a string, a number) is simply skipped.
+	collectInputMediaItem(itemsRaw, format, media)
+}
+
+// collectInputMediaItem reads one conversation item's content/output array.
+func collectInputMediaItem(raw []byte, format visionBodyFormat, media *inputMediaInfo) {
+	item, ok := jsonscan.ScanTop(raw)
+	if !ok {
+		return
+	}
+	for _, field := range [...]string{"content", "output"} {
+		if parts, ok := item.Raw(field); ok {
+			collectInputMediaParts(parts, format, media)
 		}
 	}
 }
 
 // collectInputMediaParts reads one content array, descending into nested
 // tool-result content.
-func collectInputMediaParts(parts []any, format visionBodyFormat, media *inputMediaInfo) {
-	for _, raw := range parts {
-		part, ok := raw.(map[string]any)
+func collectInputMediaParts(partsRaw []byte, format visionBodyFormat, media *inputMediaInfo) {
+	elements, ok := jsonscan.ScanArray(partsRaw)
+	if !ok {
+		return
+	}
+	for _, raw := range elements {
+		part, ok := jsonscan.ScanTop(raw)
 		if !ok {
 			continue
 		}
-		switch part["type"] {
+		switch rawTopString(part, "type") {
 		case "image_url", "input_image", "image":
 			addInputImage(part, format, media)
 		case "document", "input_file", "file":
 			media.documents++
 		}
-		if nested, ok := part["content"].([]any); ok {
+		if nested, ok := part.Raw("content"); ok {
 			collectInputMediaParts(nested, format, media)
 		}
 	}
@@ -264,7 +279,7 @@ func collectInputMediaParts(parts []any, format visionBodyFormat, media *inputMe
 
 // addInputImage records one image part: inline bytes with its media type, or a
 // URL when that is all the part has.
-func addInputImage(part map[string]any, format visionBodyFormat, media *inputMediaInfo) {
+func addInputImage(part *jsonscan.Top, format visionBodyFormat, media *inputMediaInfo) {
 	url, source := inputImageSource(part, format)
 	switch {
 	case url != "" && isInlineImageURL(url):
@@ -283,8 +298,8 @@ func addInputImage(part map[string]any, format visionBodyFormat, media *inputMed
 	case url != "":
 		media.imageURLs++
 	case source != nil:
-		mediaType, _ := source["media_type"].(string)
-		encoded, _ := source["data"].(string)
+		mediaType := rawTopString(source, "media_type")
+		encoded := rawTopString(source, "data")
 		if encoded == "" {
 			return
 		}
@@ -303,28 +318,49 @@ func addInputImage(part map[string]any, format visionBodyFormat, media *inputMed
 
 // inputImageSource returns an image part's URL, or its Anthropic-shaped
 // source when the part carries the bytes inline.
-func inputImageSource(part map[string]any, format visionBodyFormat) (string, map[string]any) {
-	if format == visionFormatMessages || part["type"] == "image" {
-		if source, ok := part["source"].(map[string]any); ok {
-			if data, _ := source["data"].(string); data != "" {
-				return "", source
-			}
-			if url, _ := source["url"].(string); url != "" {
-				return url, nil
+func inputImageSource(part *jsonscan.Top, format visionBodyFormat) (string, *jsonscan.Top) {
+	if format == visionFormatMessages || rawTopString(part, "type") == "image" {
+		if sourceRaw, ok := part.Raw("source"); ok {
+			if source, ok := jsonscan.ScanTop(sourceRaw); ok {
+				if data := rawTopString(source, "data"); data != "" {
+					return "", source
+				}
+				if url := rawTopString(source, "url"); url != "" {
+					return url, nil
+				}
 			}
 		}
 	}
-	switch value := part["image_url"].(type) {
-	case string:
-		return value, nil
-	case map[string]any:
-		url, _ := value["url"].(string)
-		return url, nil
+	if imageURLRaw, ok := part.Raw("image_url"); ok {
+		if url, ok := rawStringValue(imageURLRaw); ok {
+			return url, nil
+		}
+		if imageURL, ok := jsonscan.ScanTop(imageURLRaw); ok {
+			return rawTopString(imageURL, "url"), nil
+		}
 	}
-	if url, _ := part["url"].(string); url != "" {
+	if url := rawTopString(part, "url"); url != "" {
 		return url, nil
 	}
 	return "", nil
+}
+
+// rawTopString reads name off top as a JSON string, "" when absent or not a
+// string -- the jsonscan counterpart of a `.(string)` type assertion on a
+// decoded map[string]any value.
+func rawTopString(top *jsonscan.Top, name string) string {
+	raw, ok := top.Raw(name)
+	if !ok {
+		return ""
+	}
+	value, _ := rawStringValue(raw)
+	return value
+}
+
+// rawStringValue decodes raw as a JSON string. ok is false for anything else
+// (an object, a number, null, ...), matching a `.(string)` type assertion.
+func rawStringValue(raw []byte) (string, bool) {
+	return rawJSONString(goccyjson.RawMessage(raw))
 }
 
 // isInlineImageURL reports whether a URL carries the image's bytes. Only the

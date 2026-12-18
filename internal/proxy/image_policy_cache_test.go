@@ -32,6 +32,11 @@ func TestRequestImageParts(t *testing.T) {
 	}{
 		{"chat image", "/v1/chat/completions", `{"messages":[{"content":[{"type":"image_url","image_url":{"url":"https://example.com/image.png"}}]}]}`, true},
 		{"chat text", "/v1/chat/completions", `{"messages":[{"content":"image_url"}],"metadata":{"type":"image_url"}}`, false},
+		// Escaped non-ASCII content (Cyrillic, as many JSON encoders -- e.g.
+		// Python's json.dumps with its default ensure_ascii=True -- write it)
+		// must not be mistaken for an escaped field name: HasEscapedASCII only
+		// reports an escape of a PRINTABLE ASCII CHARACTER, which Cyrillic never is.
+		{"chat escaped cyrillic text, no image", "/v1/chat/completions", `{"messages":[{"content":"\u043f\u0440\u0438\u0432\u0435\u0442"}]}`, false},
 		{"responses image file", "/v1/responses", `{"input":[{"content":[{"type":"input_image","file_id":"file-test"}]}]}`, true},
 		{"responses escaped image type", "/v1/responses", `{"input":[{"type":"input_im\u0061ge","file_id":"file-test"}]}`, true},
 		{"responses image tool output", "/v1/responses", `{"input":[{"type":"function_call_output","output":[{"type":"input_image","file_id":"file-test"}]}]}`, true},
