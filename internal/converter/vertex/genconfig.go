@@ -34,7 +34,7 @@ func buildGenerationConfig(req *openai.OpenAIRequest, model string) *VertexGener
 
 	applyChatGenerationParams(cfg.GenerationConfig, req, model)
 	if level, ok := mediaResolutionLevels[strings.ToLower(resolveMediaResolution(req))]; ok {
-		cfg.GenerationConfig.MediaResolution = level
+		cfg.MediaResolution = level
 	}
 	cfg.ImageConfig = resolveChatImageConfig(cfg.GenerationConfig, req, model)
 	cfg.ResponseModalities = uniqueModalities(cfg.ResponseModalities)
