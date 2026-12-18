@@ -10,6 +10,50 @@ import (
 	"google.golang.org/genai"
 )
 
+func TestChatOutputSchemaSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		schema string
+		raw    bool
+	}{
+		{"integer", `{"type":"integer","enum":[0,2]}`, true},
+		{"array", `{"type":"array","items":{"type":"number","enum":[-1.5,0.25]}}`, true},
+		{"union", `{"anyOf":[{"type":"null"},{"type":"integer","enum":[1,3]}]}`, true},
+		{"reference", `{"$defs":{"score":{"type":"integer","enum":[1,3]}},"type":"object","properties":{"value":{"$ref":"#/$defs/score"}}}`, true},
+		{"additional properties", `{"type":"object","additionalProperties":{"type":"integer","enum":[1,2]}}`, true},
+		{"strings", `{"type":"string","enum":["0","2"]}`, false},
+		{"integer without enum", `{"type":"integer","minimum":1}`, false},
+		{"property named enum", `{"type":"object","properties":{"enum":{"type":"number"}}}`, false},
+		{"example data", `{"type":"object","example":{"enum":[0,2]}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var format any
+			require.NoError(t, json.Unmarshal([]byte(`{"type":"json_schema","json_schema":{"name":"result","schema":`+tc.schema+`}}`), &format))
+			cfg := &genai.GenerationConfig{}
+			applyChatResponseFormat(cfg, format)
+			require.Equal(t, "application/json", cfg.ResponseMIMEType)
+			if tc.raw {
+				require.Nil(t, cfg.ResponseSchema)
+				raw, err := json.Marshal(cfg.ResponseJsonSchema)
+				require.NoError(t, err)
+				require.JSONEq(t, tc.schema, string(raw))
+			} else {
+				require.Nil(t, cfg.ResponseJsonSchema)
+				require.NotNil(t, cfg.ResponseSchema)
+				require.Equal(t, "result", cfg.ResponseSchema.Title)
+			}
+		})
+	}
+}
+
+func TestChatJSONObjectHasNoSchema(t *testing.T) {
+	cfg := &genai.GenerationConfig{}
+	applyChatResponseFormat(cfg, map[string]any{"type": "json_object"})
+	require.Equal(t, "application/json", cfg.ResponseMIMEType)
+	require.Nil(t, cfg.ResponseJsonSchema)
+	require.Nil(t, cfg.ResponseSchema)
+}
+
 func TestBuildGenerationConfig_DefaultThinkingDisable(t *testing.T) {
 	t.Run("gemini25_no_params_disables_thinking", func(t *testing.T) {
 		req := &openai.OpenAIRequest{Model: "gemini-2.5-flash"}
