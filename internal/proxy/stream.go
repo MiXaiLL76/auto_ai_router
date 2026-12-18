@@ -766,7 +766,7 @@ func (p *Proxy) handleVertexStreaming(w http.ResponseWriter, resp *http.Response
 	transformer := func(r io.Reader, _ string, w io.Writer) error {
 		return conv.StreamTo(r, w)
 	}
-	return p.handleTransformedStreaming(w, resp, credName, modelID, "Vertex AI", transformer, logCtx)
+	return p.handleTransformedStreaming(w, resp, credName, modelID, "Vertex AI", transformer, logCtx, false)
 }
 
 func (p *Proxy) handleAnthropicCompatibleStreaming(w http.ResponseWriter, resp *http.Response, cred *config.CredentialConfig, modelID, displayModelID string, providerType config.ProviderType, providerLabel string, logCtx *RequestLogContext) error {
@@ -781,7 +781,7 @@ func (p *Proxy) handleAnthropicCompatibleStreaming(w http.ResponseWriter, resp *
 		r = promanutils.NewSanitizingSSEReader(r, displayModelID)
 		return conv.StreamTo(r, w)
 	}
-	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, providerLabel, transformer, logCtx)
+	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, providerLabel, transformer, logCtx, false)
 }
 
 func (p *Proxy) handleBedrockStreaming(w http.ResponseWriter, resp *http.Response, credName, modelID, displayModelID string, logCtx *RequestLogContext) error {
@@ -789,7 +789,7 @@ func (p *Proxy) handleBedrockStreaming(w http.ResponseWriter, resp *http.Respons
 	transformer := func(r io.Reader, _ string, w io.Writer) error {
 		return conv.StreamTo(r, w)
 	}
-	return p.handleTransformedStreaming(w, resp, credName, modelID, "Bedrock", transformer, logCtx)
+	return p.handleTransformedStreaming(w, resp, credName, modelID, "Bedrock", transformer, logCtx, false)
 }
 
 type tokenCapturingWriter struct {
@@ -889,6 +889,7 @@ func (p *Proxy) handleTransformedStreaming(
 	providerName string,
 	transformFunc streamTransformer,
 	logCtx *RequestLogContext,
+	watchStops bool,
 ) error {
 	p.logger.DebugContext(respCtx(resp), "Starting streaming response", "provider", providerName, "credential", credName)
 
@@ -919,12 +920,6 @@ func (p *Proxy) handleTransformedStreaming(
 	rawProviderStreamError := &proxyStreamErrorCapture{}
 	outputStreamError := &proxyStreamErrorCapture{}
 	providerReader := io.Reader(resp.Body)
-	// The provider's own stream, for what ended the answer. This is the one
-	// place every converted and relayed stream passes through (a converter's
-	// output, a Messages passthrough, a Responses conversion), so one observer
-	// here covers the routes whose converters do not report a stop reason
-	// themselves. It only parses lines carrying a terminal marker.
-	providerReader = stopinfo.NewObserver(logCtx.stops()).Tee(providerReader)
 	// Loop gate on the upstream stream, before conversion: a chat completion
 	// converted to Responses / Messages events, or a Messages stream relayed as
 	// is. The closing events it adds go through the same conversion. Its
@@ -936,6 +931,16 @@ func (p *Proxy) handleTransformedStreaming(
 		defer loopGate.finish()
 		loopGate.keepalive = pw
 		providerReader = loopGate.wrap(resp.Body)
+	}
+	if watchStops {
+		// The provider's own stream, for what ended the answer, on the routes
+		// whose converter does not report a stop reason itself (a Messages
+		// passthrough, a Responses conversion, a relayed stream). The tee sits
+		// AFTER the loop gate's wrap: the gate replaces the reader, and a
+		// refusal read through the gate (or a restarted attempt it serves)
+		// would otherwise bypass the observer. A chunk without a non-null
+		// terminal marker costs one substring scan and no JSON decode.
+		providerReader = stopinfo.NewObserver(logCtx.stops()).Tee(providerReader)
 	}
 	if detectProviderStreamError {
 		// Some converters normalize a provider error event into an apparently
@@ -1425,6 +1430,7 @@ func (p *Proxy) finalizeStreamingLogParsed(logCtx *RequestLogContext, fallbackCo
 		if logCtx.ErrorMsg == "" {
 			logCtx.ErrorMsg = extractErrorMessage(lastChunk)
 		}
+		logCtx.noteErrorCode(statusCode, lastChunk)
 		if logCtx.ErrorBodyRaw == "" {
 			// lastChunk was already streamed to the client live as it arrived
 			// -- nothing to mask in hindsight, the client saw exactly this.
@@ -1439,6 +1445,7 @@ func (p *Proxy) finalizeStreamingLogParsed(logCtx *RequestLogContext, fallbackCo
 		logCtx.Status = "failure"
 		logCtx.ErrorMsg = streamErr
 		logCtx.ErrorBodyRaw = extractErrorBodyRaw([]byte(streamErr))
+		logCtx.noteErrorCode(statusCode, []byte(streamErr))
 		logCtx.StreamErrorPayload = streamErr
 		logCtx.ClientResponseBody = logCtx.ErrorBodyRaw
 		p.logUpstreamError(logCtx.Context(), "Provider sent error event in stream", statusCode,
@@ -2160,7 +2167,7 @@ func (p *Proxy) handleResponsesAPIStreaming(
 		return transformErr
 	}
 
-	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, string(cred.Type), transformer, logCtx)
+	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, string(cred.Type), transformer, logCtx, conv.IsPassthrough())
 }
 
 func (p *Proxy) handleMessagesAPIStreaming(
@@ -2179,7 +2186,7 @@ func (p *Proxy) handleMessagesAPIStreaming(
 		transformer := func(reader io.Reader, _ string, writer io.Writer) error {
 			return anthropicconv.PassthroughMessagesStream(reader, writer, publicModel)
 		}
-		return p.handleTransformedStreaming(w, resp, cred.Name, modelID, "messages", transformer, logCtx)
+		return p.handleTransformedStreaming(w, resp, cred.Name, modelID, "messages", transformer, logCtx, true)
 	}
 	converterModelID := modelID
 	if logCtx != nil && logCtx.RealModelID != "" {
@@ -2220,7 +2227,7 @@ func (p *Proxy) handleMessagesAPIStreaming(
 		}
 		return providerErr
 	}
-	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, "messages", transformer, logCtx)
+	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, "messages", transformer, logCtx, conv.IsPassthrough())
 }
 
 // handleChatFromResponsesStreaming handles a responses_only model's streaming
@@ -2243,7 +2250,7 @@ func (p *Proxy) handleChatFromResponsesStreaming(
 	transformer := func(reader io.Reader, _ string, writer io.Writer) error {
 		return responses.TransformResponsesStreamToChat(reader, publicModel, writer)
 	}
-	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, "chat_from_responses", transformer, logCtx)
+	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, "chat_from_responses", transformer, logCtx, true)
 }
 
 // handleNativeResponsesStreaming handles Responses API streaming via the Phase 4
@@ -2265,7 +2272,7 @@ func (p *Proxy) handleNativeResponsesStreaming(
 	transformer := func(r io.Reader, _ string, ww io.Writer) error {
 		return provResponses.StreamTo(r, ww, clientVisibleResponseModel(logCtx, modelID), meta, onComplete)
 	}
-	return p.handleTransformedStreaming(w, resp, credName, modelID, "native_responses", transformer, logCtx)
+	return p.handleTransformedStreaming(w, resp, credName, modelID, "native_responses", transformer, logCtx, true)
 }
 
 // handlePassthroughResponsesStreaming handles Responses API streaming for codex models

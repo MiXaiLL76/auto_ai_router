@@ -699,6 +699,7 @@ func (p *Proxy) finishSimulatedNonStream(
 		// response (see proxy.go's "Process final response" error branch), so the
 		// spend-log/analytics row matches what the client actually receives.
 		logCtx.ErrorMsg = classifiedErrorMessage(result.httpStatus, result.httpBody)
+		logCtx.noteErrorCode(result.httpStatus, result.httpBody)
 		logCtx.ErrorBodyRaw = extractErrorBodyRaw(result.httpBody)
 		// finalizeStreamingLog writes the spend row synchronously from logCtx
 		// (TargetURL -> api_base), so set it (and ClientResponseBody, below)
@@ -1437,7 +1438,11 @@ func resetSimulatedAttemptState(logCtx *RequestLogContext) (outcome string) {
 	logCtx.ClientResponseBody = ""
 	logCtx.ErrorOrigin = ""
 	logCtx.HTTPStatus = 0
+	logCtx.errorCodeHint = ""
 	logCtx.CompletionStartTime = time.Time{}
+	// The dead attempt's stop data (a refusal, a guardrail block) belongs to
+	// it, not to the attempt that succeeds next.
+	logCtx.stops().Reset()
 	// TokenUsage is accumulated via MergeNonZero (onChunk, below) -- a field
 	// a dead attempt's usage chunk reported (e.g. cached/web-search tokens)
 	// but the attempt that actually succeeds never does is NOT overwritten

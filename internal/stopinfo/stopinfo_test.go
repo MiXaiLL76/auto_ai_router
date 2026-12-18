@@ -191,3 +191,73 @@ func TestFinishReasonMappings(t *testing.T) {
 	assert.Equal(t, "content_filter", FinishReasonForResponses("incomplete", "content_filter"))
 	assert.Equal(t, "stop", FinishReasonForResponses("completed", ""))
 }
+
+// TestObservePayload_NullFinishReasonIsNotTerminal pins the hot-path gate: an
+// OpenAI-wire content chunk carries "finish_reason":null on every chunk, and
+// must not be treated as a terminal event (nor decoded a second time).
+func TestObservePayload_NullFinishReasonIsNotTerminal(t *testing.T) {
+	sink := New()
+	sink.ObservePayload([]byte(`{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}`))
+	assert.Equal(t, Info{}, sink.Snapshot(), "a null finish_reason says nothing")
+
+	// The non-null form still is a terminal event, with or without whitespace.
+	sink.ObservePayload([]byte(`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`))
+	assert.Equal(t, "stop", sink.Snapshot().FinishReason)
+	sink.ObservePayload([]byte(`{"choices":[{"index":0,"delta":{},"finish_reason" : "length"}]}`))
+	assert.Equal(t, "length", sink.Snapshot().FinishReason)
+}
+
+// TestObservePayload_ResponsesNonTerminalStatus pins that a status which is not
+// an answer's ending records nothing, so a stream cut after it reads as an
+// error rather than a normal stop.
+func TestObservePayload_ResponsesNonTerminalStatus(t *testing.T) {
+	for _, status := range []string{"created", "in_progress", "queued"} {
+		t.Run(status, func(t *testing.T) {
+			sink := New()
+			sink.ObservePayload([]byte(`{"type":"response.created","response":{"id":"r1","status":"` + status + `"}}`))
+			assert.Equal(t, Info{}, sink.Snapshot(), status)
+			assert.Equal(t, OutcomeError, sink.Snapshot().Outcome(true), "a stream cut here is an error")
+		})
+	}
+}
+
+// TestObservePayload_ResponsesFailedOrCancelled pins that a failed/cancelled
+// response keeps the provider's status but no finish reason, and an outcome
+// that is an error -- not a stop.
+func TestObservePayload_ResponsesFailedOrCancelled(t *testing.T) {
+	for _, status := range []string{"failed", "cancelled"} {
+		t.Run(status, func(t *testing.T) {
+			sink := New()
+			sink.ObservePayload([]byte(`{"type":"response.failed","response":{"id":"r1","status":"` + status + `"}}`))
+			info := sink.Snapshot()
+			assert.Equal(t, status, info.ProviderStopReason)
+			assert.Empty(t, info.FinishReason)
+			assert.Equal(t, OutcomeError, info.Outcome(true))
+		})
+	}
+}
+
+// TestSinkReset pins the retry rule: an earlier attempt's refusal or guardrail
+// must not leak into a later attempt's row.
+func TestSinkReset(t *testing.T) {
+	sink := New()
+	sink.Observe("content_filter", "refusal", "cyber")
+	sink.ObserveGuardrail("INTERVENED")
+	require.Equal(t, OutcomeGuardrail, sink.Snapshot().Outcome(false))
+
+	sink.Reset()
+	assert.Equal(t, Info{}, sink.Snapshot())
+
+	sink.Observe("stop", "end_turn", "")
+	assert.Equal(t, OutcomeStop, sink.Snapshot().Outcome(false))
+}
+
+// TestObservePayload_GuardrailOnly pins a Bedrock guardrail event that carries
+// no stop reason of its own (the action rides beside the last chunk).
+func TestObservePayload_GuardrailOnly(t *testing.T) {
+	sink := New()
+	sink.ObservePayload([]byte(`{"type":"message_stop","amazon-bedrock-guardrailAction":"INTERVENED"}`))
+	info := sink.Snapshot()
+	assert.Equal(t, "INTERVENED", info.GuardrailAction)
+	assert.Equal(t, OutcomeGuardrail, info.Outcome(false))
+}

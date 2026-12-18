@@ -41,6 +41,9 @@ func (b *BedrockResponses) ResponseTo(body []byte, displayModelID string) (*resp
 	if model == "" {
 		model = b.mode.DisplayModel()
 	}
+	if b.mode.Stops != nil {
+		b.mode.Stops.ObserveBody(body)
+	}
 	return BedrockToResponsesResponse(body, model)
 }
 
@@ -56,7 +59,7 @@ func (b *BedrockResponses) StreamTo(
 	if model == "" {
 		model = b.mode.DisplayModel()
 	}
-	return TransformBedrockStreamToResponses(reader, writer, model, meta, onComplete)
+	return TransformBedrockStreamToResponses(reader, writer, model, meta, onComplete, b.mode.Stops)
 }
 
 // BuildURL constructs the Bedrock invoke endpoint URL.

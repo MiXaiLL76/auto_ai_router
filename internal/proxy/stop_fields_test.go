@@ -22,7 +22,10 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	anthropicconv "github.com/mixaill76/auto_ai_router/internal/converter/anthropic"
+	"github.com/mixaill76/auto_ai_router/internal/loopgate"
+	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
+	"github.com/mixaill76/auto_ai_router/internal/testhelpers"
 )
 
 // anthropicStreamWithRefusal is a Claude stream that ends in a policy refusal,
@@ -259,4 +262,76 @@ func TestStopFields_WebSocketTurn(t *testing.T) {
 // event at all, so the row says error rather than a fabricated stop.
 func TestStopFields_NoAnswerIsAnError(t *testing.T) {
 	assert.Equal(t, "error", stopinfo.New().Snapshot().Outcome(true))
+}
+
+// TestStopFields_LoopGatedMessagesPassthroughRefusal pins the observer sitting
+// after the loop gate's wrap: a Messages stream relayed through an active loop
+// gate must still report its refusal.
+func TestStopFields_LoopGatedMessagesPassthroughRefusal(t *testing.T) {
+	server := newStreamServer(t, anthropicStreamWithRefusal)
+
+	logger := testhelpers.NewTestLogger()
+	creds := []config.CredentialConfig{{Name: "lg-anthropic", Type: config.ProviderTypeAnthropic, BaseURL: server.URL, APIKey: "k", RPM: 100, TPM: 10000000}}
+	manager := routermodels.New(logger, 100, []config.ModelRPMConfig{{Name: "claude", Credential: "lg-anthropic", RPM: -1, TPM: -1}})
+	manager.LoadModelsFromConfig(creds)
+	gate := config.LoopGateConfig{LoopGateSettings: config.LoopGateSettings{
+		Mode: config.LoopGateObserve, ArmWords: config.DefaultLoopGateArmWords,
+	}}
+	gate.ApplyDefaults()
+	prx := NewTestProxyBuilder().WithCredentials(creds...).
+		WithModelManager(manager).
+		Build()
+	prx.loopGate = gate
+
+	resp := streamResponse(t, server.URL)
+	logCtx := testLogCtx(t)
+	logCtx.Credential = &config.CredentialConfig{Name: "lg-anthropic", Type: config.ProviderTypeAnthropic}
+	logCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	// The loop gate watches a relayed Messages stream when the attempt's format
+	// is FormatMessages.
+	logCtx.loopGateFormat = loopgate.FormatMessages
+	logCtx.loopGateSettings = gate.LoopGateSettings
+
+	w := httptest.NewRecorder()
+	err := prx.handleMessagesAPIStreaming(w, resp, logCtx.Credential, "claude-sonnet-5", logCtx,
+		anthropicconv.MessagesAdapterMetadata{}, true)
+	require.NoError(t, err)
+
+	info := logCtx.stops().Snapshot()
+	assert.Equal(t, "refusal", info.ProviderStopReason, "the loop gate must not hide the refusal")
+	assert.Equal(t, "cyber", info.StopCategory)
+}
+
+// TestStopFields_RetryResetClearsEarlierAttempt pins that a refusal or guardrail
+// on an earlier attempt does not survive into the row of the attempt the
+// request ends on.
+func TestStopFields_RetryResetClearsEarlierAttempt(t *testing.T) {
+	logCtx := testLogCtx(t)
+	logCtx.stops().Observe("content_filter", "refusal", "cyber")
+	logCtx.stops().ObserveGuardrail("INTERVENED")
+
+	logCtx.stops().Reset()
+	logCtx.stops().Observe("stop", "end_turn", "")
+
+	info := logCtx.stops().Snapshot()
+	assert.Equal(t, "stop", info.FinishReason)
+	assert.Empty(t, info.StopCategory)
+	assert.Empty(t, info.GuardrailAction)
+	assert.Equal(t, "stop", info.Outcome(false))
+}
+
+// TestStopFields_ErrorCodeBeyondTruncation pins that the classifier's code is
+// read from the complete body: ErrorBodyRaw cuts at 16 KiB, so a body whose
+// image-constraint wording sits past that bound would lose its code if the
+// classifier only ever saw the bounded copy.
+func TestStopFields_ErrorCodeBeyondTruncation(t *testing.T) {
+	logCtx := testLogCtx(t)
+	padding := strings.Repeat("x", 20*1024)
+	body := []byte(`{"error":{"message":"` + padding + `: too many images in the request"}}`)
+	logCtx.HTTPStatus = http.StatusBadRequest
+	logCtx.noteErrorCode(logCtx.HTTPStatus, body)
+	logCtx.ErrorBodyRaw = extractErrorBodyRaw(body)
+	require.NotContains(t, logCtx.ErrorBodyRaw, "too many images", "the bounded copy lost the marker")
+
+	assert.Equal(t, "too_many_images", logErrorCode(logCtx))
 }

@@ -379,6 +379,11 @@ func (p *Proxy) orchestrateRequest(
 	// nothing here waits on the hashes (they are calculated in the background
 	// once the request is on its way).
 	logCtx.inputMedia = analyzeInputMedia(baseBody, visionFormat)
+	// The fingerprints start now, before the credential is picked: a request
+	// rejected here (a vision-fallback refusal, a cached image-policy refusal)
+	// never reaches sendToCredential, and a fingerprint cannot be calculated
+	// retroactively.
+	logCtx.inputMedia.hashInBackground()
 	visionBody, ok := p.applyVisionFallbackToBase(w, r, logCtx, baseBody, modelID, visionFormat)
 	if !ok {
 		return nil, false

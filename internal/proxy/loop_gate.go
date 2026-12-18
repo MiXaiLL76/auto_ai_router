@@ -20,6 +20,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/loopgate"
 	"github.com/mixaill76/auto_ai_router/internal/proxy/modelutils"
 	"github.com/mixaill76/auto_ai_router/internal/sse"
+	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
 )
 
 // loopGateUpstreamFormat returns the wire format of an attempt's upstream
@@ -165,6 +166,7 @@ type loopGateObserver struct {
 	start       time.Time
 
 	format         loopgate.Format // wire format of the upstream stream
+	stops          *stopinfo.Sink  // the request's stop sink: cleared when a restart replaces the cut attempt
 	normalizeUsage bool            // the upstream body was wrapped in the usage normalizer; restarts get it too
 	respawn        loopGateRespawn // nil = no restarts
 	visionInject   bool            // descriptions were injected into attempt 1: never restart
@@ -276,6 +278,7 @@ func (p *Proxy) newLoopGateObserverWith(ctx context.Context, logCtx *RequestLogC
 		ctx:          ctx,
 		settings:     settings,
 		format:       format,
+		stops:        logCtx.stops(),
 		credential:   logCtx.Credential.Name,
 		model:        metricModelID(modelID, logCtx),
 		publicModel:  clientVisibleResponseModel(logCtx, modelID),
@@ -634,6 +637,9 @@ func (o *loopGateObserver) restarted(r loopGateRestarted) {
 		o.pending = o.cutTail()
 		return
 	}
+	// The restarted attempt is a new upstream answer: the cut one's stop data
+	// (a "length" and whatever category it carried) must not stand in for it.
+	o.stops.Reset()
 	o.reportRestart(cut, o.restarts+2, r.penalty, true)
 	o.reportAttempt("loop_gate_restart")
 	o.abortedTokens += o.cutUsage().TotalTokens

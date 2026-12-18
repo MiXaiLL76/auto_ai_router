@@ -67,10 +67,8 @@ func TestInputMedia_SHA256(t *testing.T) {
 
 	first := analyzeInputMedia(body, visionFormatChat)
 	require.NotNil(t, first)
-	require.Nil(t, first.sha256s(), "nothing is hashed until the background pass runs")
-	first.hashInBackground()
-	require.Eventually(t, func() bool { return len(first.sha256s()) > 0 }, 5e9, 1e6)
-
+	// The event waits for the background pass: sha256s() starts it if it has
+	// not begun and returns the finished hashes.
 	hashes := first.sha256s()
 	require.Len(t, hashes, 2, "the two inline images, the link not hashed")
 	assert.Len(t, hashes[0], 64)
@@ -78,16 +76,12 @@ func TestInputMedia_SHA256(t *testing.T) {
 	// The same picture in another request fingerprints the same.
 	second := analyzeInputMedia(body, visionFormatChat)
 	require.NotNil(t, second)
-	second.hashInBackground()
-	require.Eventually(t, func() bool { return len(second.sha256s()) > 0 }, 5e9, 1e6)
 	assert.Equal(t, hashes, second.sha256s())
 
 	// A different picture does not.
 	other := analyzeInputMedia([]byte(`{"messages":[{"content":[`+
 		`{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,//8="}}]}]}`), visionFormatChat)
 	require.NotNil(t, other)
-	other.hashInBackground()
-	require.Eventually(t, func() bool { return len(other.sha256s()) > 0 }, 5e9, 1e6)
 	assert.NotEqual(t, hashes[1], other.sha256s()[0])
 }
 
@@ -125,4 +119,59 @@ func TestCompatibilityWriterKeepsFilteredResults(t *testing.T) {
 	upstream := sink.Snapshot()
 	assert.Equal(t, "content_filter", upstream.FinishReason)
 	assert.Equal(t, "hate", upstream.StopCategory)
+}
+
+// TestInputMedia_SameBytesDifferentBase64Spelling pins the decoded-bytes rule:
+// a padded and an unpadded base64 payload of the same picture fingerprint the
+// same, and a data URL and an Anthropic base64 source of the same picture do
+// too.
+func TestInputMedia_SameBytesDifferentBase64Spelling(t *testing.T) {
+	// "AAAA" decodes to three zero bytes; "AA" (unpadded) to one; use a payload
+	// whose length differs only in padding: 2 bytes -> "AQI=" padded, "AQI"
+	// unpadded.
+	padded := `{"messages":[{"content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AQI="}}]}]}`
+	unpadded := `{"messages":[{"content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AQI"}}]}]}`
+	source := `{"messages":[{"content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AQI="}}]}]}`
+
+	a := analyzeInputMedia([]byte(padded), visionFormatChat)
+	b := analyzeInputMedia([]byte(unpadded), visionFormatChat)
+	c := analyzeInputMedia([]byte(source), visionFormatMessages)
+	require.NotNil(t, a)
+	require.NotNil(t, b)
+	require.NotNil(t, c)
+	assert.Equal(t, a.sha256s(), b.sha256s(), "padding must not change the fingerprint")
+	assert.Equal(t, a.sha256s(), c.sha256s(), "the source shape must not change it either")
+}
+
+// TestInputMedia_FileBackedImageIsNotAURL pins that a Responses file_id image
+// counts as an image without inflating input_image_url_count.
+func TestInputMedia_FileBackedImageIsNotAURL(t *testing.T) {
+	body := []byte(`{"input":[{"role":"user","content":[` +
+		`{"type":"input_image","file_id":"file-123"}]}]}`)
+	media := analyzeInputMedia(body, visionFormatResponses)
+	require.NotNil(t, media)
+	assert.Equal(t, 1, media.imageCount())
+	assert.Equal(t, 0, media.imageURLs, "a file id is not a URL")
+	assert.Equal(t, 1, media.imageFiles)
+}
+
+// TestInputMedia_ResponsesInputObject pins the object form of Responses input:
+// the converter accepts it, so the media pass must read it too.
+func TestInputMedia_ResponsesInputObject(t *testing.T) {
+	body := []byte(`{"input":{"role":"user","content":[` +
+		`{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="}]}}`)
+	media := analyzeInputMedia(body, visionFormatResponses)
+	require.NotNil(t, media)
+	assert.Equal(t, 1, media.imageCount())
+	assert.Equal(t, []string{"image/png"}, media.imageFormats())
+}
+
+// TestInputMedia_UppercaseDataURL pins that a DATA: scheme is recognized and
+// the logged format is the MIME type, not the scheme.
+func TestInputMedia_UppercaseDataURL(t *testing.T) {
+	body := []byte(`{"messages":[{"content":[{"type":"image_url","image_url":{"url":"DATA:image/png;base64,AAAA"}}]}]}`)
+	media := analyzeInputMedia(body, visionFormatChat)
+	require.NotNil(t, media)
+	assert.Equal(t, []string{"image/png"}, media.imageFormats())
+	assert.Equal(t, 1, media.imageCount())
 }

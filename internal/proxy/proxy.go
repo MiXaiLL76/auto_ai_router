@@ -636,6 +636,10 @@ type RequestLogContext struct {
 	// inputMedia holds the images and documents of the CLIENT's request, as
 	// analyzed once at ingress (see input_media.go).
 	inputMedia *inputMediaInfo
+	// errorCodeHint is the classifier's code for the provider error, taken from
+	// the COMPLETE body before ErrorBodyRaw truncates it. The spend event reads
+	// it in preference to re-classifying the bounded copy.
+	errorCodeHint string
 	// outputCharsFn evaluates the answer's length in characters at log time,
 	// from the stream's own accumulator (see newCompletionTokenAccumulator).
 	// The accumulator outlives the request's goroutines (the finalizer joins
@@ -1725,6 +1729,10 @@ func (p *Proxy) executeProxyRequest(
 		targetURL += "?" + r.URL.RawQuery
 	}
 
+	// A new upstream attempt (see sendToCredential): clear the previous one's
+	// stop data and error code before this one is sent.
+	logCtx.stops().Reset()
+	logCtx.errorCodeHint = ""
 	// Create proxy request. The incoming request context carries the OTEL span,
 	// so the client span parents correctly and traceparent is propagated. By
 	// default the upstream call is also canceled if the client disconnects; see
@@ -2104,6 +2112,9 @@ func (p *Proxy) sendToCredential(
 	attemptedCreds map[string]bool,
 	embedFanOutReplies *embedContentFanOutReplies,
 ) (outcome credentialSendOutcome, done bool, isClientGone bool, shouldRetry bool, retryReason RetryReason, transportErr error) {
+	// A new upstream attempt: the previous attempt's classified error code
+	// belongs to it, not to the response this one produces (see logErrorCode).
+	logCtx.errorCodeHint = ""
 	// A retry or model switch may replay Gemini's signed tool IDs through an
 	// unrelated provider. Keep the suffix only for Gemini and downstream AIR.
 	body = stripThoughtSignaturesForCredential(body, cred.Type)
@@ -2482,14 +2493,12 @@ func (p *Proxy) sendToCredential(
 	fannedOut := false
 	attemptedCreds[cred.Name] = true
 	p.stampFirstUpstreamSend(logCtx)
-	// The request is on its way from here: fingerprint its inline images on
-	// another goroutine, so a multi-megabyte base64 payload never stands between
-	// the client and the provider. The spend event reads the result at the end;
-	// a request that ends before the pass finishes logs what it has.
-	logCtx.inputMedia.hashInBackground()
 	// The attempt's number is what its outcome is reported for: the
 	// transport writes the round trip to that number, and the 429's kind
 	// lands on it by the same number (see reportHealth).
+	// A new upstream attempt: an earlier attempt's refusal or guardrail block
+	// must not leak into the row of the attempt this request ends on.
+	logCtx.stops().Reset()
 	attemptNumber := httputil.AttemptsFrom(proxyReq.Context()).Begin(cred.Name)
 	// useFastHeaderClient: true only when this attempt's body actually carries
 	// "stream": true to the provider — the client asked for it, or
@@ -3178,6 +3187,7 @@ dispatch:
 				logCtx.Status = "failure"
 				logCtx.HTTPStatus = proxyResp.StatusCode
 				logCtx.ErrorMsg = classifiedErrorMessage(proxyResp.StatusCode, body)
+				logCtx.noteErrorCode(proxyResp.StatusCode, body)
 				logCtx.ErrorBodyRaw = extractErrorBodyRaw(body)
 				logCtx.ClientResponseBody = extractErrorBodyRaw(masked)
 				logCtx.TargetURL = cred.BaseURL
@@ -3432,6 +3442,7 @@ dispatch:
 			}
 			if proxyResp.StatusCode >= 400 {
 				logCtx.ErrorMsg = extractErrorMessage(proxyResp.Body)
+				logCtx.noteErrorCode(proxyResp.StatusCode, proxyResp.Body)
 				logCtx.ErrorBodyRaw = extractErrorBodyRaw(proxyResp.Body)
 			}
 		}
@@ -4034,6 +4045,7 @@ dispatch:
 			logCtx.Status = "failure"
 			logCtx.HTTPStatus = priorRetryResp.StatusCode
 			logCtx.ErrorMsg = extractErrorMessage(priorRetryResp.Body)
+			logCtx.noteErrorCode(priorRetryResp.StatusCode, priorRetryResp.Body)
 			logCtx.ErrorBodyRaw = extractErrorBodyRaw(priorRetryResp.Body)
 			logCtx.TargetURL = cred.BaseURL
 			// Retry-After from the same restored response: when it was first
@@ -5002,6 +5014,7 @@ func (p *Proxy) prepareDirectBufferedResponse(
 		// — keeps the spend-log/analytics record in sync with what the client
 		// actually saw instead of a generic placeholder.
 		logCtx.ErrorMsg = classifiedErrorMessage(resp.StatusCode, rawErrorBody)
+		logCtx.noteErrorCode(resp.StatusCode, rawErrorBody)
 		// This is the main non-streaming, non-retried direct-provider-error
 		// path -- found missing its ErrorBodyRaw capture via an actual
 		// end-to-end smoke test (docker-compose.kafka.yml): a request that

@@ -12,9 +12,11 @@ const maxPendingLine = 4 << 20
 
 // Observer is an io.Writer that feeds complete SSE data lines to a Sink. It is
 // used on routes where the provider's stream is forwarded rather than
-// converted (an OpenAI-wire passthrough, Azure in compatibility mode): there is
-// no converter parsing the events, but their finish_reason (and an Azure
-// content_filter_results) still has to reach the log.
+// converted (an OpenAI-wire passthrough, Azure in compatibility mode, a native
+// Responses relay): there is no converter parsing the events, but their
+// finish_reason (and an Azure content_filter_results) still has to reach the
+// log. A chunk without a non-null terminal marker costs one substring scan and
+// no JSON decode.
 //
 // It never buffers more than one incomplete line, and a line it cannot hold is
 // discarded rather than kept: observation must not grow with a stream.

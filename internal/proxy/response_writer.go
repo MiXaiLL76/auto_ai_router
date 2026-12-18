@@ -279,6 +279,7 @@ func markProxyProviderStreamError(logCtx *RequestLogContext, statusCode int, pay
 	logCtx.Status = "failure"
 	logCtx.HTTPStatus = statusCode
 	logCtx.ErrorMsg = payload
+	logCtx.noteErrorCode(statusCode, []byte(payload))
 	logCtx.ErrorBodyRaw = extractErrorBodyRaw([]byte(payload))
 	// The classifier reads THIS, not ErrorBodyRaw: the log copy above truncates
 	// at maxErrorBodyRawBytes, which cut a large provider event mid-string

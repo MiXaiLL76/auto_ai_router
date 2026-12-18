@@ -948,7 +948,11 @@ func TestBuildKafkaSpendEvent_ErrorCodeAndGuardrail(t *testing.T) {
 // TestUsageSourceForLog covers the three values the field may take.
 func TestUsageSourceForLog(t *testing.T) {
 	assert.Equal(t, "provider", usageSourceForLog(&RequestLogContext{UsageSource: "provider"}))
-	assert.Equal(t, "estimated", usageSourceForLog(&RequestLogContext{UsageSource: "estimated"}))
+	assert.Equal(t, "missing", usageSourceForLog(&RequestLogContext{UsageSource: "estimated"}),
+		"an estimated source with no counts at all means nothing was estimated")
+	assert.Equal(t, "estimated", usageSourceForLog(&RequestLogContext{
+		UsageSource: "estimated", TokenUsage: &converter.TokenUsage{CompletionTokens: 2},
+	}))
 	assert.Equal(t, "missing", usageSourceForLog(&RequestLogContext{}))
 	assert.Equal(t, "missing", usageSourceForLog(&RequestLogContext{TokenUsage: &converter.TokenUsage{}}))
 	assert.Equal(t, "provider", usageSourceForLog(&RequestLogContext{TokenUsage: &converter.TokenUsage{PromptTokens: 3}}),

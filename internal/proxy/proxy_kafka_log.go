@@ -142,6 +142,9 @@ func (logCtx *RequestLogContext) newSpendOutcome() spendOutcome {
 // own classified message (a request rejected before any provider answered, such
 // as a cached image-policy refusal).
 func logErrorCode(logCtx *RequestLogContext) string {
+	if logCtx.errorCodeHint != "" {
+		return logCtx.errorCodeHint
+	}
 	payload := streamErrorPayloadForClassification(logCtx)
 	if payload == "" {
 		payload = logCtx.ErrorBodyRaw
@@ -163,15 +166,24 @@ func logErrorCode(logCtx *RequestLogContext) string {
 // available (tiktoken off, or nothing to estimate from) -- so an answer billed
 // as zero output tokens is never mistaken for one that was never counted.
 func usageSourceForLog(logCtx *RequestLogContext) string {
+	usage := logCtx.TokenUsage
 	switch logCtx.UsageSource {
-	case "provider", "estimated":
-		return logCtx.UsageSource
+	case "provider":
+		return "provider"
+	case "estimated":
+		// finalizeStreamingLog marks a provider-less stream "estimated" even
+		// when tiktoken is off and no estimate was made; with no counts at all
+		// nothing was estimated, so the source is missing, not estimated.
+		if usage == nil || usage.IsZero() {
+			return "missing"
+		}
+		return "estimated"
 	case "":
 		// A buffered response leaves this unset: its usage was read out of the
 		// provider's own body, which is the same convention the prompt-hash
 		// metric reads (see proxy.go's usageReported). Zero and unset means no
 		// usage was ever obtained.
-		if usage := logCtx.TokenUsage; usage != nil && !usage.IsZero() {
+		if usage != nil && !usage.IsZero() {
 			return "provider"
 		}
 		return "missing"

@@ -42,10 +42,13 @@ func (s *Sink) ObservePayload(payload []byte) {
 		return
 	}
 	hasGuardrail := bytes.Contains(payload, guardrailNeedle)
-	hasFinish := bytes.Contains(payload, finishReasonNeedle)
-	hasStop := bytes.Contains(payload, stopReasonNeedle) && bytes.Contains(payload, []byte(`"type"`))
-	hasStatus := bytes.Contains(payload, statusNeedle) && (bytes.Contains(payload, incompleteNeedle) || bytes.Contains(payload, []byte(`"response"`)))
-	hasGemini := bytes.Contains(payload, finishRayNeedle) || bytes.Contains(payload, blockReasonNeedle)
+	// A Chat Completions chunk carries "finish_reason":null on every content
+	// chunk; only a non-null value is a terminal marker, and treating null as
+	// one would decode every chunk of every stream a second time.
+	hasFinish := hasNonNullValue(payload, finishReasonNeedle)
+	hasStop := hasNonNullValue(payload, stopReasonNeedle) && bytes.Contains(payload, []byte(`"type"`))
+	hasStatus := hasNonNullValue(payload, statusNeedle) && (bytes.Contains(payload, incompleteNeedle) || bytes.Contains(payload, []byte(`"response"`)))
+	hasGemini := hasNonNullValue(payload, finishRayNeedle) || hasNonNullValue(payload, blockReasonNeedle)
 	hasFilter := bytes.Contains(payload, contentFilterNeedle)
 	if !hasGuardrail && !hasFinish && !hasStop && !hasStatus && !hasGemini && !hasFilter {
 		return
@@ -131,9 +134,22 @@ func (s *Sink) observeAnthropicDelta(doc map[string]json.RawMessage) {
 
 // observeResponsesResponse reads a Responses API object: status is the
 // provider's own word, incomplete_details.reason the category.
+//
+// A non-terminal status (created, in_progress, queued) is not an answer's
+// ending: a stream that broke after one of those produced no answer at all, and
+// recording "stop" there would hide the failure from Outcome. A failed or
+// cancelled response keeps its status as the provider's word, with no finish
+// reason -- the request did not complete.
 func (s *Sink) observeResponsesResponse(doc map[string]json.RawMessage) {
 	status := rawString(doc["status"])
 	if status == "" {
+		return
+	}
+	switch status {
+	case "created", "in_progress", "queued":
+		return
+	case "failed", "cancelled":
+		s.Observe("", status, "")
 		return
 	}
 	category := ""
@@ -351,6 +367,32 @@ func rawString(raw json.RawMessage) string {
 		return ""
 	}
 	return value
+}
+
+// hasNonNullValue reports whether payload contains the quoted field name
+// followed by a JSON value other than null. Whitespace between the colon and
+// the value is allowed (some encoders put it there); anything else -- the field
+// being null, or only mentioned inside a string -- is not a hit.
+func hasNonNullValue(payload, field []byte) bool {
+	offset := 0
+	for {
+		idx := bytes.Index(payload[offset:], field)
+		if idx < 0 {
+			return false
+		}
+		rest := payload[offset+idx+len(field):]
+		rest = bytes.TrimLeft(rest, " \t\r\n")
+		if len(rest) > 0 && rest[0] == ':' {
+			rest = bytes.TrimLeft(rest[1:], " \t\r\n")
+			if !bytes.HasPrefix(rest, []byte("null")) {
+				return true
+			}
+		}
+		offset += idx + len(field)
+		if offset >= len(payload) {
+			return false
+		}
+	}
 }
 
 func rawBool(raw json.RawMessage) bool {

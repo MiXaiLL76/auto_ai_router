@@ -10,6 +10,8 @@ package proxy
 import (
 	"encoding/json"
 	"unicode/utf8"
+
+	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 )
 
 // outputCharsFromBody returns the length in characters of the answer text in a
@@ -36,8 +38,13 @@ func chatOutputChars(body []byte) int {
 		Choices []struct {
 			Text    string `json:"text"`
 			Message struct {
-				Content   json.RawMessage `json:"content"`
-				Reasoning string          `json:"reasoning_content"`
+				Content          json.RawMessage `json:"content"`
+				ReasoningContent string          `json:"reasoning_content"`
+				// reasoning is the second spelling OpenAI-compatible providers
+				// use (OpenRouter, vLLM, Ollama); the streaming accumulator reads
+				// both through converterutil.ReasoningText, and a buffered
+				// answer must count the same text as its streamed equivalent.
+				Reasoning string `json:"reasoning"`
 			} `json:"message"`
 		} `json:"choices"`
 	}
@@ -48,7 +55,7 @@ func chatOutputChars(body []byte) int {
 	for _, choice := range resp.Choices {
 		total += utf8.RuneCountInString(choice.Text)
 		total += contentTextChars(choice.Message.Content)
-		total += utf8.RuneCountInString(choice.Message.Reasoning)
+		total += utf8.RuneCountInString(converterutil.ReasoningText(choice.Message.ReasoningContent, choice.Message.Reasoning))
 	}
 	return total
 }

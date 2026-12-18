@@ -528,8 +528,16 @@ func (c *ProviderConverter) StreamTo(reader io.Reader, writer io.Writer) error {
 		go func() {
 			pw.CloseWithError(DecodeEventStreamToSSE(reader, pw))
 		}()
+		// The observer sits on the DECODED SSE stream, not on the raw response:
+		// Bedrock's wire is AWS EventStream binary framing, which the observer
+		// cannot read. The decoded stream is where amazon-bedrock-guardrailAction
+		// (the only trace of a streamed guardrail block) becomes visible.
+		var decoded io.Reader = pr
+		if c.mode.Stops != nil {
+			decoded = stopinfo.NewObserver(c.mode.Stops).Tee(decoded)
+		}
 		if isAnthropicBedrockModel(c.mode.ModelID) {
-			return anthropic.TransformAnthropicStreamToOpenAIStops(c.mode.Stops, pr, c.mode.responseModel(), writer)
+			return anthropic.TransformAnthropicStreamToOpenAIStops(c.mode.Stops, decoded, c.mode.responseModel(), writer)
 		}
 		// Non-Anthropic models on Bedrock (GLM, Llama, etc.) return OpenAI-compatible
 		// SSE chunks after event stream decoding. Replace provider's real model ID with alias.
@@ -539,12 +547,12 @@ func (c *ProviderConverter) StreamTo(reader io.Reader, writer io.Writer) error {
 				oldModel: c.mode.ModelID,
 				newModel: c.mode.DisplayModelID,
 			}
-			if _, err := io.Copy(aliasWriter, pr); err != nil {
+			if _, err := io.Copy(aliasWriter, decoded); err != nil {
 				return err
 			}
 			return aliasWriter.Flush()
 		}
-		_, err := io.Copy(writer, pr)
+		_, err := io.Copy(writer, decoded)
 		return err
 	default:
 		_, err := io.Copy(writer, reader)

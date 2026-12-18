@@ -39,12 +39,20 @@ func imageConstraintCode(body []byte) string {
 	switch {
 	case hasImageTooManySignal(joined):
 		return "too_many_images"
-	case hasImageTooLargeSignal(joined):
+	case hasImageTooLargeSignal(joined) && mentionsImage(joined):
 		return "image_too_large"
-	case hasImageFormatSignal(joined):
+	case hasImageFormatSignal(joined) && mentionsImage(joined):
 		return "invalid_image_format"
 	}
 	return ""
+}
+
+// mentionsImage reports whether a body names an image at all. Several size and
+// format markers are not image-specific on their own ("maximum allowed size",
+// "unsupported media type"), and without this a generic 413 or a 415 about the
+// JSON content type was labelled an image failure.
+func mentionsImage(body string) bool {
+	return strings.Contains(body, "image")
 }
 
 // hasImageTooManySignal reports a body saying the request carried more images

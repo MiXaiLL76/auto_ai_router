@@ -20,6 +20,7 @@ package proxy
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"strings"
 	"sync"
@@ -30,10 +31,12 @@ import (
 // inputImagePart is one inline image of the request.
 type inputImagePart struct {
 	mediaType string // e.g. "image/png"; "" when the part names none
-	// data is the payload as the body carries it: raw bytes for a decoded part,
-	// the base64 text itself for a data URL. decodedLen is the byte length the
-	// base64 decodes to.
+	// data is the payload as the body carries it: the base64 text for both a
+	// data URL and an Anthropic base64 source (base64 is true), or raw bytes
+	// when the caller already decoded them. decodedLen is the byte length the
+	// payload decodes to.
 	data       []byte
+	base64     bool
 	decodedLen int
 }
 
@@ -44,19 +47,24 @@ type inputMediaInfo struct {
 	// imageURLs counts images given by URL: no bytes to hash, and the router
 	// does not fetch them just to fingerprint a request it already forwarded.
 	imageURLs int
+	// imageFiles counts images referenced by a provider file id: no bytes of
+	// their own, and not a URL either.
+	imageFiles int
 
 	mu       sync.Mutex
 	hashes   []string
 	hashed   bool
+	done     chan struct{}
 	hashOnce sync.Once
 }
 
-// imageCount is the number of images the request carried, inline and by URL.
+// imageCount is the number of images the request carried: inline, by URL and
+// by file id.
 func (m *inputMediaInfo) imageCount() int {
 	if m == nil {
 		return 0
 	}
-	return len(m.images) + m.imageURLs
+	return len(m.images) + m.imageURLs + m.imageFiles
 }
 
 // imagesBytes is the decoded size of the request's inline images.
@@ -91,42 +99,73 @@ func (m *inputMediaInfo) imageFormats() []string {
 	return formats
 }
 
-// sha256s returns the fingerprints of the request's inline images, calculating
-// them on the first call. A nil list means they have not been calculated yet
-// (the background pass has not run): the caller logs what it has.
+// sha256s returns the fingerprints of the request's inline images, waiting for
+// the background pass if it is still running. A pass that has not finished by
+// the time the event is built is completed here rather than left out of the
+// row: a fingerprint cannot be calculated retroactively, so a missing one is
+// lost for good.
 func (m *inputMediaInfo) sha256s() []string {
-	if m == nil {
+	if m == nil || len(m.images) == 0 {
 		return nil
 	}
+	m.hashInBackground()
+	m.mu.Lock()
+	done := m.done
+	m.mu.Unlock()
+	<-done
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.hashed {
-		return m.hashes
-	}
-	return nil
+	return m.hashes
 }
 
 // hashInBackground fingerprints the request's inline images on another
 // goroutine. The work is bounded by the request's own bodies (the maximum body
-// size the router accepts), so it cannot grow into an unbounded task, and the
-// result is read once, when the spend event is built.
+// size the router accepts), so it cannot grow into an unbounded task. The
+// background pass starts as soon as the media is known -- before the credential
+// is picked, so a request rejected before any upstream send still has its
+// fingerprints.
 func (m *inputMediaInfo) hashInBackground() {
 	if m == nil || len(m.images) == 0 {
 		return
 	}
 	m.hashOnce.Do(func() {
+		done := make(chan struct{})
+		m.mu.Lock()
+		m.done = done
+		m.mu.Unlock()
 		go func() {
 			hashes := make([]string, 0, len(m.images))
 			for _, image := range m.images {
-				sum := sha256.Sum256(image.data)
+				sum := sha256.Sum256(imageBytesForHash(image))
 				hashes = append(hashes, hex.EncodeToString(sum[:]))
 			}
 			m.mu.Lock()
 			m.hashes = hashes
 			m.hashed = true
 			m.mu.Unlock()
+			close(done)
 		}()
 	})
+}
+
+// imageBytesForHash returns the bytes a fingerprint is taken over: the DECODED
+// image, not the spelling of its base64. Two requests carrying the same picture
+// with different padding (or a data URL in one and a base64 source in the
+// other) must produce one hash. A payload that does not decode as base64 is
+// hashed as it stands, so the field is never silently empty.
+func imageBytesForHash(image inputImagePart) []byte {
+	if !image.base64 {
+		return image.data
+	}
+	if decoded, err := base64.StdEncoding.DecodeString(string(image.data)); err == nil {
+		return decoded
+	}
+	// Unpadded base64 (some clients omit the trailing "=") is valid input for a
+	// provider; decode it the same way.
+	if decoded, err := base64.RawStdEncoding.DecodeString(strings.TrimRight(string(image.data), "=")); err == nil {
+		return decoded
+	}
+	return image.data
 }
 
 // analyzeInputMedia reads the images and documents a client request carries.
@@ -163,7 +202,7 @@ func analyzeInputMedia(body []byte, format visionBodyFormat) *inputMediaInfo {
 	}
 	media := &inputMediaInfo{}
 	collectInputMedia(root, format, media)
-	if len(media.images) == 0 && media.documents == 0 && media.imageURLs == 0 {
+	if len(media.images) == 0 && media.documents == 0 && media.imageURLs == 0 && media.imageFiles == 0 {
 		return nil
 	}
 	return media
@@ -173,7 +212,16 @@ func analyzeInputMedia(body []byte, format visionBodyFormat) *inputMediaInfo {
 // image and document parts of every turn (history included: the whole request
 // carried them).
 func collectInputMedia(root map[string]any, format visionBodyFormat, media *inputMediaInfo) {
-	items, _ := root[visionItemsKey(format)].([]any)
+	var items []any
+	switch value := root[visionItemsKey(format)].(type) {
+	case []any:
+		items = value
+	case map[string]any:
+		// A Responses request may give a single item as an object instead of
+		// a one-element array; the converter accepts that shape, so this pass
+		// has to read it too.
+		items = []any{value}
+	}
 	for _, raw := range items {
 		item, ok := raw.(map[string]any)
 		if !ok {
@@ -214,7 +262,9 @@ func addInputImage(part map[string]any, format visionBodyFormat, media *inputMed
 	switch {
 	case url != "" && isInlineImageURL(url):
 		mediaType, data, decodedLen := splitImageDataURL(url)
-		media.images = append(media.images, inputImagePart{mediaType: mediaType, data: data, decodedLen: decodedLen})
+		media.images = append(media.images, inputImagePart{
+			mediaType: mediaType, data: data, base64: data != nil, decodedLen: decodedLen,
+		})
 	case url != "":
 		media.imageURLs++
 	case source != nil:
@@ -226,12 +276,13 @@ func addInputImage(part map[string]any, format visionBodyFormat, media *inputMed
 		media.images = append(media.images, inputImagePart{
 			mediaType:  strings.ToLower(mediaType),
 			data:       []byte(encoded),
+			base64:     true,
 			decodedLen: base64DecodedLen(encoded),
 		})
 	default:
-		// An image part with neither a URL nor a source (a file_id): counted as
-		// an image, nothing to fingerprint.
-		media.imageURLs++
+		// An image part with neither a URL nor a source (a Responses file_id):
+		// counted as an image, but it is not a URL.
+		media.imageFiles++
 	}
 }
 
@@ -282,7 +333,10 @@ func splitImageDataURL(url string) (mediaType string, data []byte, decodedLen in
 	if len(header) > 256 {
 		return "", nil, 0
 	}
-	mediaType = strings.TrimPrefix(header, "data:")
+	// The scheme was validated case-insensitively (isInlineImageURL); remove its
+	// five bytes rather than the lowercase spelling, or an uppercase DATA: URL
+	// leaves "DATA:image/png" as the format.
+	mediaType = header[5:]
 	if idx := strings.IndexByte(mediaType, ';'); idx >= 0 {
 		mediaType = mediaType[:idx]
 	}

@@ -77,6 +77,19 @@ func (s *Sink) ObserveGuardrail(action string) {
 	s.info.GuardrailAction = action
 }
 
+// Reset clears everything recorded so far. A retry or a loop-gate restart
+// starts a new attempt on the same request; the row describes the attempt the
+// request ended on, so an earlier attempt's refusal or guardrail must not leak
+// into a later normal answer.
+func (s *Sink) Reset() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.info = Info{}
+}
+
 // Snapshot returns what has been recorded so far.
 func (s *Sink) Snapshot() Info {
 	if s == nil {

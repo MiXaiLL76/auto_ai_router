@@ -35,11 +35,14 @@ func (i Info) Outcome(failed bool) string {
 		return OutcomeGuardrail
 	case i.ProviderStopReason == "refusal":
 		return OutcomeRefusal
+	case failed && i.FinishReason == "":
+		// A failed request with no finish reason -- including a Responses
+		// "failed"/"cancelled" status, which records the provider's word with
+		// no finish reason -- produced no completed answer.
+		return OutcomeError
 	case i.FinishReason == "content_filter":
 		// A Gemini SAFETY/IMAGE_SAFETY cut, or an OpenAI content filter.
 		return OutcomeContentFilter
-	case failed && i.FinishReason == "":
-		return OutcomeError
 	case i.FinishReason == "length":
 		return OutcomeMaxTokens
 	case i.FinishReason == "tool_calls":
