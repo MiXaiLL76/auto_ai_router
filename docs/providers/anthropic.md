@@ -131,6 +131,12 @@ These OpenAI parameters have no Anthropic equivalent and are silently ignored:
 
 ### Tool Calling
 
+#### Asynchronous tools
+
+Use `POST /v1/messages` for asynchronous tools. Include the original tool definitions and `{"type":"wait_20261101","name":"wait","max_wait_seconds":600}` on every turn. Send a `tool_result` with `status: "running"`, then a later result with the same `tool_use_id`. Omit the final status or use `completed` for success and `failed` for failure. Each `wait` call has its own ID and requires its own result.
+
+The router keeps requests with `wait_20261101` or `tool_result.status` on native `anthropic` routes and Claude on Bedrock InvokeModel, including retries. It returns HTTP 400 if no compatible route is configured or a result combines `status` with `is_error`. An Anthropic-compatible gateway may still reject or ignore async tools. Chat Completions does not support this protocol.
+
 #### Standard Function Tools
 
 ```python

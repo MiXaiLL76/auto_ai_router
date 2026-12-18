@@ -52,16 +52,9 @@ func MessagesToChat(body []byte) ([]byte, MessagesAdapterMetadata, error) {
 	if model == "" {
 		return nil, MessagesAdapterMetadata{}, converterutil.NewRequestValidationError("model", "Missing required parameter")
 	}
-	maxTokensField, hasMaxTokens := request["max_tokens"]
-	if !hasMaxTokens {
-		return nil, MessagesAdapterMetadata{}, converterutil.NewRequestValidationError("max_tokens", "Missing required parameter")
-	}
-	maxTokens, maxTokensIsNumber := maxTokensField.(float64)
-	if !maxTokensIsNumber {
-		return nil, MessagesAdapterMetadata{}, converterutil.NewInvalidTypeError("max_tokens")
-	}
-	if maxTokens <= 0 {
-		return nil, MessagesAdapterMetadata{}, converterutil.NewInvalidValueError("max_tokens")
+	maxTokens, present := request["max_tokens"]
+	if err := validateMessagesMaxTokens(maxTokens, present); err != nil {
+		return nil, MessagesAdapterMetadata{}, err
 	}
 	messagesField, hasMessages := request["messages"]
 	if !hasMessages {
@@ -175,6 +168,47 @@ func MessagesToChat(body []byte) ([]byte, MessagesAdapterMetadata, error) {
 	}, nil
 }
 
+func validateMessagesMaxTokens(value any, present bool) error {
+	if !present {
+		return converterutil.NewRequestValidationError("max_tokens", "Missing required parameter")
+	}
+	tokens, ok := value.(float64)
+	if !ok {
+		return converterutil.NewInvalidTypeError("max_tokens")
+	}
+	if tokens <= 0 {
+		return converterutil.NewInvalidValueError("max_tokens")
+	}
+	return nil
+}
+
+// NormalizeMessagesForBedrock keeps the required-field checks normally done by MessagesToChat.
+func NormalizeMessagesForBedrock(body []byte, model string) ([]byte, error) {
+	obj, ok := jsonscan.ParseObjectWithFloat64Numbers(body)
+	if !ok {
+		return nil, converterutil.NewRequestValidationError("messages", "Invalid Messages request")
+	}
+	raw, present := obj.Fields["max_tokens"]
+	var maxTokens any
+	if present && json.Unmarshal(raw, &maxTokens) != nil {
+		return nil, converterutil.NewInvalidTypeError("max_tokens")
+	}
+	if err := validateMessagesMaxTokens(maxTokens, present); err != nil {
+		return nil, err
+	}
+	messages, present := obj.Fields["messages"]
+	if !present {
+		return nil, converterutil.NewRequestValidationError("messages", "Missing required parameter")
+	}
+	if messages[0] != '[' {
+		return nil, converterutil.NewInvalidTypeError("messages")
+	}
+	if len(bytes.TrimSpace(messages[1:len(messages)-1])) == 0 {
+		return nil, converterutil.NewInvalidValueError("messages")
+	}
+	return normalizeMessagesObject(obj, body, model, true)
+}
+
 // NormalizeMessagesForPassthrough applies the same thinking/output_config/anthropic_beta
 // normalization OpenAIToAnthropic performs during the Messages->Chat->Messages round trip,
 // directly to a raw native Anthropic Messages API request body — for the /v1/messages
@@ -200,6 +234,10 @@ func NormalizeMessagesForPassthrough(body []byte, model string, isRealAnthropicB
 	if !ok {
 		return normalizeMessagesForPassthroughDecode(body, model, isRealAnthropicBackend)
 	}
+	return normalizeMessagesObject(obj, body, model, isRealAnthropicBackend)
+}
+
+func normalizeMessagesObject(obj *jsonscan.Object, body []byte, model string, isRealAnthropicBackend bool) ([]byte, error) {
 	// A body with invalid UTF-8 in it goes the whole-body way: decoding into
 	// interface{} and encoding again replaces the invalid bytes, and that
 	// repaired text is what has always been sent on from here.

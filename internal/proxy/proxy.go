@@ -2178,7 +2178,7 @@ func (p *Proxy) sendToCredential(
 			// (unlike Chat Completions) actually supports.
 			IsResponsesAPI:      prepared.passthroughResponses || prepared.convertedToResponses,
 			IsSystemOne:         logCtx.IsSystemOne,
-			MessagesPassthrough: prepared.passthroughMessages,
+			MessagesPassthrough: prepared.convertedMessages && r.URL.Path == "/v1/messages",
 			ModelID:             realModelID,
 			DisplayModelID:      modelID,
 			ContentType:         r.Header.Get("Content-Type"),
