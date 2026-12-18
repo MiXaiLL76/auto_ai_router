@@ -2,6 +2,8 @@ package models
 
 import (
 	"encoding/json"
+	"math"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -35,6 +37,12 @@ const (
 	CredentialPriorityMetadataField = "credential_priority" //nolint:gosec // G101: a metadata field name, not a credential
 	CredentialWeightMetadataField   = "credential_weight"   //nolint:gosec // G101: a metadata field name, not a credential
 )
+
+// maxCredentialOverrideValue bounds a priority group or weight a metadata map may
+// state. The SWRR scheduler accumulates weights into int counters, so an unbounded
+// operator value could overflow them and stall or skew selection for the identity;
+// the ceiling is far above any sensible share and keeps the arithmetic safe.
+const maxCredentialOverrideValue = 1_000_000
 
 // CredentialIntOverrides is one integer field read from the key's, team's and
 // organization's metadata, already resolved by precedence.
@@ -142,28 +150,44 @@ func objectSize(value interface{}) int {
 //
 // The second result reports whether the value was an object at all.
 func credentialIntValues(value interface{}, positive bool) (map[string]int, bool) {
-	entries := make(map[string]int)
+	var raw map[string]interface{}
 	switch object := value.(type) {
 	case map[string]int:
+		raw = make(map[string]interface{}, len(object))
 		for name, number := range object {
-			if !credentialIntEntry(name, number, positive) {
-				continue
-			}
-			entries[strings.ToLower(strings.TrimSpace(name))] = number
+			raw[name] = number
 		}
-		return entries, true
 	case map[string]interface{}:
-		for name, raw := range object {
-			number, ok := metadataInt(raw)
-			if !ok || !credentialIntEntry(name, number, positive) {
-				continue
-			}
-			entries[strings.ToLower(strings.TrimSpace(name))] = number
-		}
-		return entries, true
+		raw = object
 	default:
 		return nil, false
 	}
+	// Sorted, so a pair of names differing only by case resolves the same way on
+	// every read: the entries are dropped as conflicting, never picked by map order.
+	names := make([]string, 0, len(raw))
+	for name := range raw {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	entries := make(map[string]int, len(raw))
+	conflicted := make(map[string]struct{})
+	for _, name := range names {
+		number, ok := metadataInt(raw[name])
+		if !ok || !credentialIntEntry(name, number, positive) {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(name))
+		if _, exists := entries[key]; exists {
+			delete(entries, key)
+			conflicted[key] = struct{}{}
+			continue
+		}
+		if _, bad := conflicted[key]; bad {
+			continue
+		}
+		entries[key] = number
+	}
+	return entries, true
 }
 
 // credentialIntEntry reports whether one name/number pair is usable.
@@ -171,11 +195,24 @@ func credentialIntEntry(name string, number int, positive bool) bool {
 	if strings.TrimSpace(name) == "" || strings.TrimSpace(name) != name {
 		return false
 	}
+	if number > maxCredentialOverrideValue {
+		return false
+	}
 	if positive {
 		return number > 0
 	}
 	return number >= 0
 }
+
+// Exact integer bounds a JSON number may take as a float64 without losing
+// precision (2^53): beyond this an operator's value would silently become a
+// neighbouring integer.
+const (
+	maxExactFloatInt = float64(1 << 53)
+	minExactFloatInt = -float64(1 << 53)
+	maxIntValue      = int64(^uint(0) >> 1)
+	minIntValue      = -maxIntValue - 1
+)
 
 // metadataInt reads an integer from a decoded JSON value. Only an integral
 // number is accepted: a fraction, a string or a bool is a typo, not a value.
@@ -186,9 +223,15 @@ func metadataInt(value interface{}) (int, bool) {
 	case int32:
 		return int(number), true
 	case int64:
+		if number > maxIntValue || number < minIntValue {
+			return 0, false
+		}
 		return int(number), true
 	case float64:
-		if number != float64(int(number)) {
+		if math.IsNaN(number) || math.IsInf(number, 0) || number != math.Trunc(number) {
+			return 0, false
+		}
+		if number < minExactFloatInt || number > maxExactFloatInt {
 			return 0, false
 		}
 		return int(number), true

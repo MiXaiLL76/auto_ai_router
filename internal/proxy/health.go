@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mixaill76/auto_ai_router/internal/balancer"
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/fail2ban"
 	"github.com/mixaill76/auto_ai_router/internal/httputil"
@@ -26,6 +25,7 @@ func (p *Proxy) HasAvailableCredentials() bool {
 
 func (p *Proxy) HealthCheckScoped(visibility scope.Context) (bool, *httputil.ProxyHealthResponse) {
 	ctx := context.Background()
+	p.warnMalformedScopeOverrides(ctx, visibility)
 
 	creds := visibleCredentials(p.balancer.GetCredentialsSnapshot(), visibility)
 	totalCreds := len(creds)
@@ -117,7 +117,7 @@ func (p *Proxy) HealthCheckScoped(visibility scope.Context) (bool, *httputil.Pro
 			IsFallback:       cred.IsFallback,
 			IsProxyLike:      cred.IsProxyLike(),
 			IsBanned:         p.balancer.HasAnyBan(cred.Name),
-			Weight:           balancer.EffectiveWeight(0, cred.Weight),
+			Weight:           p.balancer.ResolveWeight(&cred, "", visibility),
 			FallbackPriority: cred.FallbackPriority,
 			// Priority carries only the explicit priority: field, not EffectivePriority():
 			// a downstream proxy folds this into its own primary-pool grouping via
@@ -300,6 +300,24 @@ func visibleCredentials(creds []config.CredentialConfig, visibility scope.Contex
 	return result
 }
 
+// warnMalformedScopeOverrides emits the malformed-override warnings for scoped
+// endpoints (/health, /trace) that never pass through orchestrateRequest: the
+// scope already carries the malformed levels parsed by scopeContextFromTokenInfo.
+func (p *Proxy) warnMalformedScopeOverrides(ctx context.Context, visibility scope.Context) {
+	if levels := visibility.CredentialPriorityMalformed(); len(levels) > 0 {
+		p.logger.WarnContext(ctx, "Credential priority override metadata is unusable; ignoring that level",
+			"field", "credential_priority",
+			"levels", levels,
+		)
+	}
+	if levels := visibility.CredentialWeightMalformed(); len(levels) > 0 {
+		p.logger.WarnContext(ctx, "Credential weight override metadata is unusable; ignoring that level",
+			"field", "credential_weight",
+			"levels", levels,
+		)
+	}
+}
+
 func credentialNameSet(creds []config.CredentialConfig) map[string]bool {
 	result := make(map[string]bool, len(creds))
 	for _, cred := range creds {
@@ -349,16 +367,25 @@ func (p *Proxy) addModelHealthStats(
 		// via its aggregate counter, same as the scalar current_rpm above.
 		if isProxyLike && p.modelManager.IsEnabled() {
 			priorityTiers = p.modelManager.GetModelPriorityTiersForCredential(modelID, credentialName)
-			if len(priorityTiers) > 0 && locallyBanned {
+			overrideWeight, hasOverride := visibility.CredentialWeightFor(credentialName)
+			if len(priorityTiers) > 0 && (locallyBanned || hasOverride) {
 				// Second hop: this router has locally fail2ban-ed the (credential, model)
 				// pair. Fold that into every re-emitted tier — the scalar IsBanned below
 				// is not enough, a Design B downstream rebuilds live tier-candidates from
 				// PriorityTiers and would keep routing primary traffic at a path we have
 				// closed. Copy first: GetModelPriorityTiersForCredential may share backing.
+				// Likewise an identity weight override applies to every tier of the
+				// credential (candidateWeightWithOverrides lets it beat tier weights), so
+				// the downstream must see the overridden share, not the upstream one.
 				tiersCopy := make([]httputil.ModelPriorityTier, len(priorityTiers))
 				copy(tiersCopy, priorityTiers)
 				for i := range tiersCopy {
-					tiersCopy[i].Banned = true
+					if locallyBanned {
+						tiersCopy[i].Banned = true
+					}
+					if hasOverride {
+						tiersCopy[i].Weight = overrideWeight
+					}
 				}
 				priorityTiers = tiersCopy
 			}

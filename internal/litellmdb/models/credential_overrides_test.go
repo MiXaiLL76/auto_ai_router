@@ -1,6 +1,7 @@
 package models
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -142,5 +143,54 @@ func TestCredentialWeightOverrides(t *testing.T) {
 		got := (&TokenInfo{}).CredentialWeightOverrides()
 		assert.False(t, got.Configured)
 		assert.Empty(t, got.Values)
+	})
+}
+
+// A JSON number beyond 2^53 has already lost precision when decoded as float64;
+// accepting it would silently move a credential to a neighbouring priority group.
+func TestCredentialOverridesRejectImpreciseAndOversizedValues(t *testing.T) {
+	t.Run("float64 beyond exact integer range is not an integer", func(t *testing.T) {
+		_, ok := metadataInt(float64(1 << 53))
+		assert.True(t, ok, "2^53 is still exact")
+		_, ok = metadataInt(float64(1<<53) + 2)
+		assert.False(t, ok, "beyond 2^53 a float64 no longer names an integer exactly")
+		_, ok = metadataInt(float64(1e300))
+		assert.False(t, ok)
+		_, ok = metadataInt(math.NaN())
+		assert.False(t, ok)
+
+		info := &TokenInfo{Metadata: overridesMetadata(map[string]interface{}{"huge": float64(1e300)})}
+		got := info.CredentialPriorityOverrides()
+		assert.Empty(t, got.Values)
+		assert.Equal(t, []string{"key"}, got.Malformed)
+	})
+
+	t.Run("int64 beyond the int range is dropped", func(t *testing.T) {
+		info := &TokenInfo{Metadata: overridesMetadata(map[string]interface{}{"big": int64(math.MaxInt64)})}
+		got := info.CredentialPriorityOverrides()
+		assert.Empty(t, got.Values)
+		assert.Equal(t, []string{"key"}, got.Malformed)
+	})
+
+	t.Run("a weight above the cap is dropped and the level reported", func(t *testing.T) {
+		info := &TokenInfo{Metadata: weightMetadata(map[string]interface{}{
+			"ok":  float64(1000),
+			"big": float64(maxCredentialOverrideValue + 1),
+		})}
+		got := info.CredentialWeightOverrides()
+		assert.Equal(t, map[string]int{"ok": 1000}, got.Values)
+		assert.Equal(t, []string{"key"}, got.Malformed)
+	})
+
+	t.Run("names differing only by case resolve deterministically to nothing", func(t *testing.T) {
+		for i := 0; i < 20; i++ {
+			info := &TokenInfo{Metadata: overridesMetadata(map[string]interface{}{
+				"OpenAI": float64(1),
+				"openai": float64(10),
+			})}
+			got := info.CredentialPriorityOverrides()
+			assert.Empty(t, got.Values, "a conflicting pair must never be picked by map order")
+			assert.Equal(t, []string{"key"}, got.Malformed)
+		}
 	})
 }

@@ -120,8 +120,11 @@ and change each credential's share for requests made through that identity:
   proxy/AIR credentials' primary/retry grouping (their tier is learned from the
   upstream's `/health`); weights still apply to every credential.
 - Names match credentials' configured names case-insensitively, values are integers
-  (`priority >= 0`, `weight > 0`). Malformed values or entries are dropped with a
-  warning naming the level, like the allow/denylist values.
+  (`priority >= 0`, `weight > 0`, at most `1_000_000` so the SWRR counters cannot
+  overflow). Malformed values or entries are dropped with a warning naming the level, like
+  the allow/denylist values: a number beyond `2^53` (where JSON-as-float64 has already
+  lost precision), a conflicting pair of names differing only by case (neither entry is
+  kept), and any out-of-range value all drop the entry and warn.
 
 ## How the fields combine with the other restrictions
 
