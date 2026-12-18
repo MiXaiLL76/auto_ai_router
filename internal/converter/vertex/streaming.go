@@ -19,6 +19,7 @@ import (
 
 	converterutil "github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
+	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
 	"google.golang.org/genai"
 )
 
@@ -29,6 +30,14 @@ import (
 // passed on, its usage and search queries are added to the next request's, and a
 // stream left at such a finish -- not continued -- ends as "length".
 func TransformVertexStreamToOpenAI(vertexStream io.Reader, model string, output io.Writer) error {
+	return TransformVertexStreamToOpenAIStops(nil, vertexStream, model, output)
+}
+
+// TransformVertexStreamToOpenAIStops is TransformVertexStreamToOpenAI,
+// recording each chunk's finishReason -- and a promptFeedback blockReason -- in
+// stops as the chunk is parsed. The provider's own values are kept, including
+// the safety reasons the conversion flattens into content_filter.
+func TransformVertexStreamToOpenAIStops(stops *stopinfo.Sink, vertexStream io.Reader, model string, output io.Writer) error {
 	scanner := bufio.NewScanner(vertexStream)
 	scanner.Buffer(make([]byte, 1024*1024), converterutil.MaxSSELineBytes)
 	chatID := converterutil.GenerateID()
@@ -110,6 +119,9 @@ func TransformVertexStreamToOpenAI(vertexStream io.Reader, model string, output 
 		if pf := vertexChunk.PromptFeedback; pf != nil && isFirstChunk && len(vertexChunk.Candidates) == 0 {
 			slog.Debug("[vertex/streaming] prompt blocked by content policy",
 				"block_reason", string(pf.BlockReason), "block_reason_message", pf.BlockReasonMessage)
+			if stops != nil && pf.BlockReason != "" {
+				stops.Observe("content_filter", string(pf.BlockReason), string(pf.BlockReason))
+			}
 			return writePromptBlockedEvent(output)
 		}
 		toolUse.Add(vertexChunk.Candidates, vertexChunk.ModelVersion)
@@ -121,6 +133,14 @@ func TransformVertexStreamToOpenAI(vertexStream io.Reader, model string, output 
 		for _, candidate := range vertexChunk.Candidates {
 			if HasFinishReason(candidate) {
 				finished = true
+			}
+			if stops != nil && HasFinishReason(candidate) {
+				reason := string(candidate.FinishReason)
+				category := ""
+				if IsPolicyFinishReason(reason) {
+					category = reason
+				}
+				stops.Observe(stopinfo.FinishReasonForGemini(reason), reason, category)
 			}
 		}
 		var chunkUsage *openai.OpenAIUsage

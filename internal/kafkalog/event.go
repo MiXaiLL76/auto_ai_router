@@ -229,6 +229,64 @@ type SpendEvent struct {
 	BodyCaptured      bool `json:"body_captured"`
 	BodyRequestBytes  int  `json:"body_request_bytes"`
 	BodyResponseBytes int  `json:"body_response_bytes"`
+
+	// FinishReason is what the CLIENT received: stop, length, tool_calls,
+	// content_filter (or the provider's own value on a route that passes it
+	// through, such as /v1/messages). Empty when the answer never reached a
+	// terminal event (a transport failure, a client abort).
+	FinishReason string `json:"finish_reason,omitempty"`
+	// ProviderStopReason is the provider's own value, untranslated: Anthropic's
+	// stop_reason, Gemini's finishReason, an OpenAI finish_reason, a Responses
+	// status. Kept apart from FinishReason because the router's conversion
+	// flattens several provider values into one OpenAI value (Gemini's SAFETY,
+	// PROHIBITED_CONTENT and IMAGE_SAFETY all become content_filter).
+	ProviderStopReason string `json:"provider_stop_reason,omitempty"`
+	// StopCategory is the provider-specific category behind a refusal:
+	// Anthropic's stop_details.category, Gemini's finishReason or
+	// promptFeedback.blockReason, Azure's filtered content_filter_results
+	// categories. Never the provider's explanation text.
+	StopCategory string `json:"stop_category,omitempty"`
+	// Outcome is the request's single-word verdict: stop, max_tokens,
+	// tool_calls, refusal, content_filter, guardrail, error, other.
+	Outcome string `json:"outcome,omitempty"`
+	// GuardrailAction is Bedrock's amazon-bedrock-guardrailAction: INTERVENED or
+	// NONE. Empty when no guardrail assessed the request.
+	GuardrailAction string `json:"guardrail_action,omitempty"`
+	// ErrorCode is the classifier's code for a failed request
+	// (content_policy_violation, invalid_image, invalid_image_format,
+	// too_many_images, image_too_large, ...), independent of error_class, which
+	// is derived from the HTTP status alone.
+	ErrorCode string `json:"error_code,omitempty"`
+
+	// InputImageCount counts the images in the CLIENT's request: parts of the
+	// conversation, not images the model was asked to generate (that is
+	// ImageCount). InputDocumentCount counts PDFs and other documents.
+	InputImageCount    int `json:"input_image_count"`
+	InputDocumentCount int `json:"input_document_count"`
+	// InputImageBytes is the decoded size of the request's inline images (a
+	// base64 payload's length, not the encoded one); images given by URL add
+	// nothing here.
+	InputImageBytes int64 `json:"input_image_bytes"`
+	// InputImageFormats lists the distinct media types of the request's inline
+	// images, e.g. ["image/png","image/jpeg"].
+	InputImageFormats []string `json:"input_image_formats,omitempty"`
+	// InputImageURLCount counts images given by URL rather than inline.
+	InputImageURLCount int `json:"input_image_url_count"`
+	// InputImageSHA256 holds the sha256 of each inline image (base64 or data
+	// URL), in request order. Calculated in the background after the request is
+	// sent; images by URL are not fetched and never hashed. The images
+	// themselves are not stored, so this is the only way to correlate two
+	// requests carrying the same picture.
+	InputImageSHA256 []string `json:"input_image_sha256,omitempty"`
+
+	// OutputChars is the length of the answer text in characters, taken from the
+	// same accumulator the completion-token estimate uses. It tells an answer
+	// with completion_tokens: 0 (a provider that reports none, or reports zero)
+	// apart from a request that produced nothing at all.
+	OutputChars int `json:"output_chars"`
+	// UsageSource is where the billed usage came from: provider, estimated or
+	// missing.
+	UsageSource string `json:"usage_source,omitempty"`
 }
 
 // Attempt is one upstream attempt of a request.

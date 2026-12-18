@@ -103,6 +103,7 @@ func (p *Proxy) attemptSimulatedNonStream(
 		ModelID:        converterModelID,
 		DisplayModelID: publicModel,
 		IsStreaming:    true,
+		Stops:          logCtx.stops(),
 	})
 	providerLabel := streamingProviderLabel(cred, prepared.convertedMessages)
 	tokenUsageOptions := tokenUsageExtractionOptionsForResponse(cred, resp.Header)
@@ -698,6 +699,7 @@ func (p *Proxy) finishSimulatedNonStream(
 		// response (see proxy.go's "Process final response" error branch), so the
 		// spend-log/analytics row matches what the client actually receives.
 		logCtx.ErrorMsg = classifiedErrorMessage(result.httpStatus, result.httpBody)
+		logCtx.noteErrorCode(result.httpStatus, result.httpBody)
 		logCtx.ErrorBodyRaw = extractErrorBodyRaw(result.httpBody)
 		// finalizeStreamingLog writes the spend row synchronously from logCtx
 		// (TargetURL -> api_base), so set it (and ClientResponseBody, below)
@@ -865,6 +867,13 @@ func (p *Proxy) finishSimulatedNonStream(
 	// saw. isStreamingResp stays false here, and the flag on the event
 	// records that the client had asked for a stream.
 	p.captureRouterResponse(logCtx, finalBody, false)
+	// The reassembled answer, read the way a buffered one is: what ended it and
+	// how long it is. The stream above also fed the completion accumulator, but
+	// this body is what the client received, and it is already in hand.
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		logCtx.stops().ObserveBody(finalBody)
+		logCtx.outputChars = outputCharsFromBody(finalBody, endpointFromLogContext(logCtx))
+	}
 	audioInputAlreadyExcludesCachedAudio := !tokenUsageOptions.AudioInputIncludesCachedAudio
 
 	// Stream-domain logging: usage extraction from the stream, spend log, TTFT
@@ -1098,6 +1107,11 @@ func (p *Proxy) finishSimulatedNativeNonStream(
 		}
 	}
 	logCtx.captureClientResponseID(finalBody)
+	// What ended the answer and how long it is, from the body the client gets.
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		logCtx.stops().ObserveBody(finalBody)
+		logCtx.outputChars = outputCharsFromBody(finalBody, endpointFromLogContext(logCtx))
+	}
 
 	p.setPromptTokensEstimate(logCtx, requestBody, realModelID)
 	p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, resp.StatusCode, true)
@@ -1291,6 +1305,11 @@ func (p *Proxy) finishSimulatedPassthroughNonStream(
 	if len(result.completedEvent) > 0 {
 		finalChunk, finalParse = result.completedEvent, result.completedEventParse
 	}
+	// What ended the answer and how long it is, from the body the client gets.
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		logCtx.stops().ObserveBody(finalBody)
+		logCtx.outputChars = outputCharsFromBody(finalBody, endpointFromLogContext(logCtx))
+	}
 	p.setPromptTokensEstimate(logCtx, requestBody, realModelID)
 	p.finalizeStreamingLogParsed(logCtx, completionEstimate, finalChunk, finalParse, "openai", resp.StatusCode, true)
 
@@ -1419,7 +1438,11 @@ func resetSimulatedAttemptState(logCtx *RequestLogContext) (outcome string) {
 	logCtx.ClientResponseBody = ""
 	logCtx.ErrorOrigin = ""
 	logCtx.HTTPStatus = 0
+	logCtx.errorCodeHint = ""
 	logCtx.CompletionStartTime = time.Time{}
+	// The dead attempt's stop data (a refusal, a guardrail block) belongs to
+	// it, not to the attempt that succeeds next.
+	logCtx.stops().Reset()
 	// TokenUsage is accumulated via MergeNonZero (onChunk, below) -- a field
 	// a dead attempt's usage chunk reported (e.g. cached/web-search tokens)
 	// but the attempt that actually succeeds never does is NOT overwritten

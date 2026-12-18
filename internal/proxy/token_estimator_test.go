@@ -299,17 +299,19 @@ func TestProxy_SetPromptTokensEstimate_NoOpWhenTiktokenDisabled(t *testing.T) {
 	assert.Equal(t, 0, logCtx.promptTokensEstimate())
 }
 
-func TestProxy_NewCompletionTokenAccumulator_NilWhenTiktokenDisabled(t *testing.T) {
+// With tiktoken_enabled=false the accumulator still collects the answer text --
+// the spend log's output_chars is its length, and that is reported whatever the
+// tokenizer setting -- but TokenCount stays 0: an estimate the deployment
+// turned off must not be billed.
+func TestProxy_NewCompletionTokenAccumulator_NoTokenCountWhenTiktokenDisabled(t *testing.T) {
 	prx := NewTestProxyBuilder().WithTiktokenEnabled(false).Build()
 
 	acc := prx.newCompletionTokenAccumulator("gpt-4o-mini", nil)
-	require.Nil(t, acc)
+	require.NotNil(t, acc)
 
-	// AddChunk/TokenCount on a nil accumulator must stay safe no-ops — this is how
-	// the streaming hot path skips the per-chunk delta-text JSON decode entirely
-	// when tiktoken_enabled=false, rather than just discarding its result.
 	acc.AddChunk([]byte(`data: {"choices":[{"delta":{"content":"hello"}}]}` + "\n\n"))
-	assert.Equal(t, 0, acc.TokenCount())
+	assert.Equal(t, 0, acc.TokenCount(), "no tokenizer when tiktoken is off")
+	assert.Equal(t, 5, acc.OutputChars(), "the answer's length is still counted")
 }
 
 func TestProxy_NewCompletionTokenAccumulator_ActiveWhenTiktokenEnabled(t *testing.T) {
