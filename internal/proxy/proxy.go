@@ -3876,7 +3876,11 @@ dispatch:
 			}
 			if payload != "" {
 				status := statusCodeFromProviderStreamError(payload)
-				if retry, reason := ShouldRetryWithFallback(status, []byte(payload)); retry {
+				retry, reason := ShouldRetryWithFallback(status, []byte(payload))
+				if retryAfterForeignReasoning(prepared.request, cred, status, []byte(payload), triedCreds) {
+					retry, reason = true, RetryReasonForeignReasoning
+				}
+				if retry {
 					closeBody()
 					isStreamingResp = false
 					resp.StatusCode = status

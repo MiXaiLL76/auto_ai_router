@@ -266,3 +266,40 @@ func TestDropForeignReasoningOnlyForDirectPassthrough(t *testing.T) {
 		})
 	}
 }
+
+func TestForeignReasoningRefusedInStreamRetriesWithoutReasoning(t *testing.T) {
+	for name, event := range map[string]string{
+		"error event":          foreignReasoningRejection,
+		"response.failed":      `{"type":"response.failed","sequence_number":0,"response":{"id":"resp_1","status":"failed","output":[],"error":{"code":"invalid_encrypted_content","message":"The encrypted content for item rs_1 could not be verified."}}}`,
+		"long response.failed": `{"type":"response.failed","sequence_number":0,"response":{"id":"resp_1","status":"failed","output":[],"instructions":"` + strings.Repeat("x", 9000) + `","error":{"code":"invalid_encrypted_content","message":"The encrypted content for item rs_1 could not be verified."}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			only := &recordingUpstream{answer: func(body string, w http.ResponseWriter) {
+				if strings.Contains(body, `"reasoning"`) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, "data: "+event+"\n\n")
+					return
+				}
+				answerCompleted(body, w)
+			}}
+			server := only.server(t)
+			defer server.Close()
+
+			prx := NewTestProxyBuilder().WithCredentials(config.CredentialConfig{
+				Name: "only", Type: config.ProviderTypeOpenAI, BaseURL: server.URL, APIKey: "only-key",
+				Priority: 1, RPM: 100, TPM: 100000,
+			}).WithMaxProviderRetries(3).Build()
+			w := httptest.NewRecorder()
+			prx.ProxyRequest(w, newRequestHeadersClientRequest("/v1/responses", foreignReasoningRequest))
+
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.Contains(t, w.Body.String(), "response.completed")
+			assert.NotContains(t, w.Body.String(), "invalid_encrypted_content")
+			bodies := only.received()
+			require.Len(t, bodies, 2)
+			assert.Contains(t, bodies[0], "encrypted_content")
+			assertNoReasoningHistory(t, bodies[1])
+		})
+	}
+}
