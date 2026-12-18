@@ -43,6 +43,14 @@ var routerResponseTextFields = map[string]struct{}{
 	"thinking": {},
 	// A refusal is the model's own words too.
 	"refusal": {},
+	// Scalar content in Responses events, Messages deltas, and compaction.
+	"delta":             {},
+	"partial_json":      {},
+	"encrypted_content": {},
+	"output_text":       {},
+	"summary":           {},
+	// Error messages can contain the provider's text or echo the request.
+	"message": {},
 }
 
 // routerResponseToolArgumentFields are the keys holding a tool call's
@@ -416,7 +424,7 @@ func bodyContainsKey(value any, key string) bool {
 // The body is masked here rather than at publish time so the model's text
 // never sits in memory in the clear between the response and the write.
 func (p *Proxy) captureRouterResponse(logCtx *RequestLogContext, body []byte, streaming bool) {
-	if p == nil || logCtx == nil || !p.routerResponsesEnabled {
+	if p == nil || logCtx == nil || !p.routerResponsesEnabled || logCtx.moderationObservation != nil {
 		return
 	}
 	if len(body) == 0 {

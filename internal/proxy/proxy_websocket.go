@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"sync"
@@ -293,6 +294,7 @@ outerLoop:
 			}
 		}
 		prevRespID, _ := reqMap["previous_response_id"].(string)
+		ctx := r.Context()
 
 		// Handle connection-local cache for store:false continuations.
 		// Only when store:false was explicit — for store:true the orchestrator
@@ -356,6 +358,9 @@ outerLoop:
 				sendWSError(conn, "internal_error", "Failed to decode conversation input")
 				continue
 			}
+			if p.moderation.AppliesTo(r.URL.Path) {
+				ctx = context.WithValue(ctx, moderationInputKey{}, moderationInput{body: msg})
+			}
 		}
 
 		// Always stream over WebSocket.
@@ -370,7 +375,7 @@ outerLoop:
 		}
 
 		internalReq, err := http.NewRequestWithContext(
-			r.Context(), "POST",
+			ctx, http.MethodPost,
 			"http://internal/v1/responses",
 			bytes.NewReader(bodyBytes),
 		)

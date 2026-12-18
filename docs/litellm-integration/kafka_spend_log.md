@@ -326,6 +326,24 @@ Two things it deliberately does NOT depend on:
 
 The proxy/chain-audit traffic is excluded, exactly as it is for the raw bodies.
 
+### Moderation observations
+
+In `moderation.mode: observe`, the same topic carries one event for each
+checked request. It includes `air_event_id` for correlation and deduplication,
+the organization and request path, and the moderation source, outcome, rule ID,
+Qwen safety and categories, duration and `would_block` decision. The Qwen fields
+describe the verdict selected by request moderation. They are empty when the
+dictionary did not match or no valid verdict was returned.
+
+`provider_outcome` records `response`, `content_policy_refusal`, `rate_limited`,
+`timeout`, `error`, `client_aborted` or `not_called`.
+`provider_http_status` is the recorded upstream HTTP status when available.
+`http_status` and `response_body` describe the reply sent to the client.
+An observation can have an empty reply body. For observed SSE replies, the
+captured prefix contains complete JSON event payloads, and native Responses
+WebSocket turns capture the terminal event. Observation bodies use the
+moderation-specific `capture_response_text` setting and the existing size cap.
+
 ## Implementation notes
 
 The Kafka producer/event-builder lives in `internal/kafkalog` (manager, event, config, async logger). Both write-paths share one generic `Logger[T]` engine (`T` is a pointer type implementing `Keyed`, i.e. `*SpendEvent` or `*RawBodyEvent`) — same queue/batch/retry/DLQ/health-check machinery, just parameterized over the event type and pointed at a different topic (`Manager`/`DefaultManager` for spend events, `RawBodyManager`/`DefaultRawBodyManager` for error bodies).

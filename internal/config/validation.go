@@ -30,6 +30,9 @@ func (c *Config) Validate() error {
 }
 
 func (c *Config) validateFeatures() error {
+	if err := c.Moderation.validate(); err != nil {
+		return err
+	}
 	if err := c.Video.Validate(); err != nil {
 		return err
 	}
@@ -638,6 +641,12 @@ func (c *Config) validateIntegrations() error {
 	}
 	if err := c.OTEL.validate(); err != nil {
 		return err
+	}
+	if c.Moderation.Enabled && !c.LiteLLMDB.Enabled {
+		return fmt.Errorf("moderation requires litellm_db.enabled")
+	}
+	if c.Moderation.Enabled && c.Moderation.Mode == ModerationObserve && (!c.Kafka.Enabled || !c.Kafka.RouterResponses.Enabled) {
+		return fmt.Errorf("moderation observe mode requires kafka.enabled and kafka.router_responses.enabled")
 	}
 	if err := c.LiteLLMDB.validate(); err != nil {
 		return err

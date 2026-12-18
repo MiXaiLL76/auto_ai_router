@@ -187,6 +187,9 @@ func (p *Proxy) orchestrateRequest(
 	r = withClientServiceTiers(r, logCtx.clientServiceTiers)
 
 	logCtx.RequestEndpoint = r.URL.Path
+	if p.rejectModeratedRequest(w, r, logCtx, body) {
+		return nil, false
+	}
 	logCtx.IsSystemOne = isSystemOnePath(r.URL.Path)
 	// One scan of the body's top-level layout answers every question asked
 	// about it below (reasoning fields, Responses API shape, Responses
