@@ -91,20 +91,20 @@ For thinking-capable Gemini models, the router treats "thinking depth" and "thou
 
 ### Supported Parameters
 
-| OpenAI Parameter      | Vertex Mapping                        | Notes                                    |
-| --------------------- | ------------------------------------- | ---------------------------------------- |
-| `temperature`         | `Temperature`                         |                                          |
-| `top_p`               | `TopP`                                |                                          |
-| `seed`                | `Seed`                                |                                          |
-| `frequency_penalty`   | `FrequencyPenalty`                    |                                          |
-| `presence_penalty`    | `PresencePenalty`                     |                                          |
-| `max_tokens`          | `MaxOutputTokens`                     |                                          |
-| max_completion_tokens | `MaxOutputTokens`                     | Takes precedence over `max_tokens`       |
-| `n`                   | `CandidateCount`                      |                                          |
-| `stop`                | `StopSequences`                       | Accepts string or array                  |
+| OpenAI Parameter      | Vertex Mapping                                                           | Notes                                    |
+| --------------------- | ------------------------------------------------------------------------ | ---------------------------------------- |
+| `temperature`         | `Temperature`                                                            |                                          |
+| `top_p`               | `TopP`                                                                   |                                          |
+| `seed`                | `Seed`                                                                   |                                          |
+| `frequency_penalty`   | `FrequencyPenalty`                                                       |                                          |
+| `presence_penalty`    | `PresencePenalty`                                                        |                                          |
+| `max_tokens`          | `MaxOutputTokens`                                                        |                                          |
+| max_completion_tokens | `MaxOutputTokens`                                                        | Takes precedence over `max_tokens`       |
+| `n`                   | `CandidateCount`                                                         |                                          |
+| `stop`                | `StopSequences`                                                          | Accepts string or array                  |
 | `response_format`     | `responseMimeType` and optional `responseSchema` or `responseJsonSchema` | Supports `json_schema` and `json_object` |
-| `logprobs`            | `ResponseLogprobs`                    |                                          |
-| `top_logprobs`        | `Logprobs`                            |                                          |
+| `logprobs`            | `ResponseLogprobs`                                                       |                                          |
+| `top_logprobs`        | `Logprobs`                                                               |                                          |
 
 #### extra_body Parameters
 
