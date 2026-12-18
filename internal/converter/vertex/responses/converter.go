@@ -41,6 +41,9 @@ func (v *VertexResponses) ResponseTo(body []byte, displayModelID string) (*respo
 	if model == "" {
 		model = v.mode.DisplayModel()
 	}
+	// The provider's own finishReason (SAFETY, IMAGE_SAFETY, ...): the converted
+	// Response only carries status/incomplete reason (incomplete/content_filter).
+	v.mode.Stops.ObserveBody(body)
 	return VertexToResponsesResponse(body, model, "", 0)
 }
 

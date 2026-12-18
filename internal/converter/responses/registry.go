@@ -3,6 +3,7 @@ package responses
 import (
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
+	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
 )
 
 // ResponsesRequestMode holds context for a native Responses API conversion session.
@@ -13,6 +14,12 @@ type ResponsesRequestMode struct {
 	// ImageBudget bounds the image downloads performed while converting this
 	// request. A nil budget means every download runs with its own timeout.
 	ImageBudget *converterutil.ImageFetchBudget
+	// Stops, when set, receives what the provider said ended the answer (its
+	// status, incomplete_details.reason and the provider's own value behind
+	// them). The native converters write it as they parse the terminal
+	// response, so the log never decodes the body a second time. Nil when the
+	// caller has no log context.
+	Stops *stopinfo.Sink
 }
 
 // DisplayModel returns the model name to embed in responses.

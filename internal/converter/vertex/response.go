@@ -9,11 +9,18 @@ import (
 
 	converterutil "github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
+	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
 	"google.golang.org/genai"
 )
 
 // VertexToOpenAI converts Vertex AI response to OpenAI format
 func VertexToOpenAI(vertexBody []byte, model string) ([]byte, error) {
+	return VertexToOpenAIStops(nil, vertexBody, model)
+}
+
+// VertexToOpenAIStops is VertexToOpenAI, recording each candidate's
+// finishReason in stops as the body is parsed.
+func VertexToOpenAIStops(stops *stopinfo.Sink, vertexBody []byte, model string) ([]byte, error) {
 	var vertexResp genai.GenerateContentResponse
 	if err := json.Unmarshal(vertexBody, &vertexResp); err != nil {
 		return nil, fmt.Errorf("failed to parse Vertex response: %w", err)
@@ -28,12 +35,24 @@ func VertexToOpenAI(vertexBody []byte, model string) ([]byte, error) {
 	}
 	var toolUse ToolUseSources
 	toolUse.Add(vertexResp.Candidates, vertexResp.ModelVersion)
+	if stops != nil && vertexResp.PromptFeedback != nil && vertexResp.PromptFeedback.BlockReason != "" {
+		reason := string(vertexResp.PromptFeedback.BlockReason)
+		stops.Observe("content_filter", reason, reason)
+	}
 	answeringModel := toolUse.AnsweringModel(model)
 	keepCallIDs := UsesFunctionCallIDs(answeringModel)
 	keepTextSignatures := UsesPrefixBoundSignatures(answeringModel)
 
 	// Convert candidates to choices
 	for _, candidate := range vertexResp.Candidates {
+		if stops != nil && candidate != nil && candidate.FinishReason != "" {
+			reason := string(candidate.FinishReason)
+			category := ""
+			if IsPolicyFinishReason(reason) {
+				category = reason
+			}
+			stops.Observe(stopinfo.FinishReasonForGemini(reason), reason, category)
+		}
 		var content string
 		var fields *openai.MessageProviderFields
 		var reasoningContent string
@@ -174,26 +193,18 @@ func inlineDataToChatImage(index int, blob *genai.Blob) (openai.ImageData, bool)
 
 // mapFinishReason maps Vertex AI finish reason to OpenAI finish reason
 func mapFinishReason(vertexReason string) string {
-	switch vertexReason {
-	case "STOP":
-		return "stop"
-	case "MAX_TOKENS":
-		return "length"
-	case "CONTINUATION":
-		// Generation stopped at the per-request output cap and was not continued
-		// (see continuation.go): the answer is cut short, as with MAX_TOKENS.
-		return "length"
-	case "SAFETY", "RECITATION":
-		return "content_filter"
-	case "BLOCKLIST", "PROHIBITED_CONTENT", "SPII":
-		return "content_filter"
-	case "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION":
-		return "content_filter"
-	case "TOOL_CALL":
-		return "tool_calls"
-	default:
-		return "stop"
+	return stopinfo.FinishReasonForGemini(vertexReason)
+}
+
+// IsPolicyFinishReason reports whether a Gemini finishReason is a policy
+// refusal (the reasons mapFinishReason turns into content_filter).
+func IsPolicyFinishReason(reason string) bool {
+	switch reason {
+	case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII",
+		"IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION":
+		return true
 	}
+	return false
 }
 
 // convertGenaiToOpenAIFunctionCall converts genai.FunctionCall to OpenAI tool call format.

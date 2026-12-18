@@ -43,6 +43,11 @@ func (a *AnthropicResponses) ResponseTo(body []byte, displayModelID string) (*re
 	if model == "" {
 		model = a.mode.DisplayModel()
 	}
+	// The provider's own stop_reason and stop_details.category, from the raw
+	// Anthropic body: the converted Response only carries status/incomplete
+	// reason (incomplete/content_filter), which is not the category a refusal
+	// investigation needs.
+	a.mode.Stops.ObserveBody(body)
 	return AnthropicToResponsesResponse(body, model, "", 0)
 }
 

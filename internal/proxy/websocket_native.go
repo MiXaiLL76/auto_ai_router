@@ -18,6 +18,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
 	"github.com/mixaill76/auto_ai_router/internal/httputil"
 	"github.com/mixaill76/auto_ai_router/internal/requestid"
+	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
 )
 
 const nativeWSMaxResponses = 128
@@ -399,7 +400,7 @@ func (s *nativeWSSession) prepare(event map[string]json.RawMessage, historyToken
 	req.Header.Del(HeaderAIRProxyClient)
 	req.Header.Del(HeaderLegacyAIRProxyClient)
 	req = captureCredentialDenylist(req, marker)
-	logCtx := &RequestLogContext{RequestID: requestid.New(), EventID: requestid.New(), StartTime: time.Now(), Request: req, Status: "unknown", IsResponsesAPI: true}
+	logCtx := &RequestLogContext{RequestID: requestid.New(), EventID: requestid.New(), StartTime: time.Now(), Request: req, Status: "unknown", IsResponsesAPI: true, stopSink: stopinfo.New()}
 	recorder := newCaptureResponseWriter()
 	prepared, ok := s.proxy.orchestrateRequest(recorder, req, logCtx)
 	if ok {
@@ -643,6 +644,9 @@ func (s *nativeWSSession) finish(turn *nativeWSTurn, event []byte, outcome strin
 		turn.log.ErrorOrigin = ErrorOriginWebSocketStreamError
 	}
 	chunk := sseDataFrame(event)
+	// Each turn is relayed as the provider sent it, so its terminal event is
+	// what says how the answer ended.
+	turn.log.stops().ObservePayload(event)
 	s.proxy.finalizeStreamingLog(turn.log, turn.accumulator.TokenCount(), chunk, "openai", status, false)
 	keyStatus := status
 	if outcome == "client_aborted" {

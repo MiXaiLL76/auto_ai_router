@@ -24,6 +24,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	openaiconv "github.com/mixaill76/auto_ai_router/internal/converter/openai"
 	"github.com/mixaill76/auto_ai_router/internal/converter/vertex"
+	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
 )
 
 // RequestMode holds context parameters for a conversion session.
@@ -69,6 +70,13 @@ type RequestMode struct {
 	// vLLM deployment from any other OpenAI-compatible destination once inside
 	// RequestFrom; the vLLM-only exceptions below need this instead.
 	IsVLLM bool
+	// Stops, when set, receives what the provider said ended the answer: the
+	// finish_reason the client gets, the provider's own stop reason, the
+	// provider-specific refusal category and, on Bedrock, the guardrail
+	// action. The converters write it as they parse the response's terminal
+	// event, so nothing has to be buffered or re-read for the log. Nil when
+	// the caller has no log context to fill (tests, internal conversions).
+	Stops *stopinfo.Sink
 }
 
 // responseModel returns the model name to embed in response/streaming output.
@@ -485,12 +493,15 @@ func (c *ProviderConverter) ResponseTo(body []byte) ([]byte, error) {
 			// Imagen: native image generation endpoint
 			return vertex.VertexImageToOpenAI(body)
 		}
-		return vertex.VertexToOpenAI(body, c.mode.responseModel())
+		return vertex.VertexToOpenAIStops(c.mode.Stops, body, c.mode.responseModel())
 	case config.ProviderTypeAnthropic, config.ProviderTypeCometAPI, config.ProviderTypeProMan:
-		return anthropic.AnthropicToOpenAI(body, c.mode.responseModel())
+		return anthropic.AnthropicToOpenAIStops(c.mode.Stops, body, c.mode.responseModel())
 	case config.ProviderTypeBedrock:
 		if isAnthropicBedrockModel(c.mode.ModelID) {
-			return anthropic.AnthropicToOpenAI(body, c.mode.responseModel())
+			if c.mode.Stops != nil {
+				c.mode.Stops.ObserveBody(body)
+			}
+			return anthropic.AnthropicToOpenAIStops(c.mode.Stops, body, c.mode.responseModel())
 		}
 		// OpenAI-compatible passthrough; fix provider's real model ID to the client alias.
 		if c.mode.DisplayModelID != "" && c.mode.DisplayModelID != c.mode.ModelID {
@@ -507,9 +518,9 @@ func (c *ProviderConverter) ResponseTo(body []byte) ([]byte, error) {
 func (c *ProviderConverter) StreamTo(reader io.Reader, writer io.Writer) error {
 	switch c.providerType {
 	case config.ProviderTypeVertexAI, config.ProviderTypeGemini:
-		return vertex.TransformVertexStreamToOpenAI(reader, c.mode.responseModel(), writer)
+		return vertex.TransformVertexStreamToOpenAIStops(c.mode.Stops, reader, c.mode.responseModel(), writer)
 	case config.ProviderTypeAnthropic, config.ProviderTypeCometAPI, config.ProviderTypeProMan:
-		return anthropic.TransformAnthropicStreamToOpenAI(reader, c.mode.responseModel(), writer)
+		return anthropic.TransformAnthropicStreamToOpenAIStops(c.mode.Stops, reader, c.mode.responseModel(), writer)
 	case config.ProviderTypeBedrock:
 		// Bedrock uses AWS Event Stream binary framing instead of SSE.
 		// Decode to SSE first, then route by model family.
@@ -517,8 +528,16 @@ func (c *ProviderConverter) StreamTo(reader io.Reader, writer io.Writer) error {
 		go func() {
 			pw.CloseWithError(DecodeEventStreamToSSE(reader, pw))
 		}()
+		// The observer sits on the DECODED SSE stream, not on the raw response:
+		// Bedrock's wire is AWS EventStream binary framing, which the observer
+		// cannot read. The decoded stream is where amazon-bedrock-guardrailAction
+		// (the only trace of a streamed guardrail block) becomes visible.
+		var decoded io.Reader = pr
+		if c.mode.Stops != nil {
+			decoded = stopinfo.NewObserver(c.mode.Stops).Tee(decoded)
+		}
 		if isAnthropicBedrockModel(c.mode.ModelID) {
-			return anthropic.TransformAnthropicStreamToOpenAI(pr, c.mode.responseModel(), writer)
+			return anthropic.TransformAnthropicStreamToOpenAIStops(c.mode.Stops, decoded, c.mode.responseModel(), writer)
 		}
 		// Non-Anthropic models on Bedrock (GLM, Llama, etc.) return OpenAI-compatible
 		// SSE chunks after event stream decoding. Replace provider's real model ID with alias.
@@ -528,12 +547,12 @@ func (c *ProviderConverter) StreamTo(reader io.Reader, writer io.Writer) error {
 				oldModel: c.mode.ModelID,
 				newModel: c.mode.DisplayModelID,
 			}
-			if _, err := io.Copy(aliasWriter, pr); err != nil {
+			if _, err := io.Copy(aliasWriter, decoded); err != nil {
 				return err
 			}
 			return aliasWriter.Flush()
 		}
-		_, err := io.Copy(writer, pr)
+		_, err := io.Copy(writer, decoded)
 		return err
 	default:
 		_, err := io.Copy(writer, reader)

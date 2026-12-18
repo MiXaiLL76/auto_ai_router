@@ -879,10 +879,82 @@ func TestStampFirstUpstreamSend_NilCtx(t *testing.T) {
 // status string, reading http_status from the logCtx exactly as
 // logSpendToLiteLLMDB does. Tests go through it so no call site can pass a
 // status string that disagrees with the logCtx the class is derived from.
+// testOutcome is newSpendOutcome with the caller's status, so the fields
+// derived from the request (error class and code, usage source) come from the
+// same place production fills them.
 func testOutcome(logCtx *RequestLogContext, status string) spendOutcome {
-	outcome := spendOutcome{status: status, httpStatus: logCtx.HTTPStatus}
+	outcome := logCtx.newSpendOutcome()
+	outcome.status = status
 	if status == "failure" {
+		// The class is a function of the status alone, so a caller that names the
+		// failure (a mid-stream error the HTTP status never shows) still gets one.
 		outcome.errorClass = mapHTTPStatusToErrorClass(outcome.httpStatus)
+		outcome.errorCode = logErrorCode(logCtx)
+	} else {
+		outcome.errorClass = ""
+		outcome.errorCode = ""
 	}
 	return outcome
+}
+
+// TestBuildKafkaSpendEvent_StopAndMediaFields is the new part of the row: what
+// ended the answer, the classifier's own code, where the usage came from, and
+// the client's media without the media.
+func TestBuildKafkaSpendEvent_StopAndMediaFields(t *testing.T) {
+	prx := NewTestProxyBuilder().Build()
+	logCtx := testLogCtx(t)
+	logCtx.TokenUsage = nil
+	logCtx.stops().Observe("content_filter", "refusal", "cyber")
+	logCtx.outputChars = 42
+	logCtx.inputMedia = &inputMediaInfo{
+		images:    []inputImagePart{{mediaType: "image/png", data: []byte("AAAA"), decodedLen: 3}},
+		imageURLs: 2,
+	}
+
+	event := prx.buildKafkaSpendEvent(logCtx, "cred", "cred:model", "hash",
+		"", "", "", "", "api.openai.com", testOutcome(logCtx, "success"), 0, nil, 0, logCtx.StartTime)
+
+	assert.Equal(t, "content_filter", event.FinishReason)
+	assert.Equal(t, "refusal", event.ProviderStopReason)
+	assert.Equal(t, "cyber", event.StopCategory)
+	assert.Equal(t, "refusal", event.Outcome)
+	assert.Equal(t, 42, event.OutputChars)
+	assert.Equal(t, 3, event.InputImageCount)
+	assert.Equal(t, 2, event.InputImageURLCount)
+	assert.Equal(t, int64(3), event.InputImageBytes)
+	assert.Equal(t, []string{"image/png"}, event.InputImageFormats)
+	assert.Equal(t, "missing", event.UsageSource, "no usage and no estimate: missing, not a zero")
+}
+
+// TestBuildKafkaSpendEvent_ErrorCodeAndGuardrail pins the two fields the
+// failure rows were missing: a content-policy violation is a BadRequestError to
+// error_class, and only error_code tells it apart.
+func TestBuildKafkaSpendEvent_ErrorCodeAndGuardrail(t *testing.T) {
+	prx := NewTestProxyBuilder().Build()
+	logCtx := testLogCtx(t)
+	logCtx.HTTPStatus = 400
+	logCtx.ErrorBodyRaw = `{"error":{"message":"Output data may contain inappropriate content.","code":"data_inspection_failed"}}`
+	logCtx.stops().ObserveGuardrail("INTERVENED")
+
+	event := prx.buildKafkaSpendEvent(logCtx, "cred", "cred:model", "hash",
+		"", "", "", "", "ai.example", testOutcome(logCtx, "failure"), 0, nil, 0, logCtx.StartTime)
+
+	assert.Equal(t, "BadRequestError", event.ErrorClass)
+	assert.Equal(t, "content_policy_violation", event.ErrorCode)
+	assert.Equal(t, "INTERVENED", event.GuardrailAction)
+	assert.Equal(t, "guardrail", event.Outcome)
+}
+
+// TestUsageSourceForLog covers the three values the field may take.
+func TestUsageSourceForLog(t *testing.T) {
+	assert.Equal(t, "provider", usageSourceForLog(&RequestLogContext{UsageSource: "provider"}))
+	assert.Equal(t, "missing", usageSourceForLog(&RequestLogContext{UsageSource: "estimated"}),
+		"an estimated source with no counts at all means nothing was estimated")
+	assert.Equal(t, "estimated", usageSourceForLog(&RequestLogContext{
+		UsageSource: "estimated", TokenUsage: &converter.TokenUsage{CompletionTokens: 2},
+	}))
+	assert.Equal(t, "missing", usageSourceForLog(&RequestLogContext{}))
+	assert.Equal(t, "missing", usageSourceForLog(&RequestLogContext{TokenUsage: &converter.TokenUsage{}}))
+	assert.Equal(t, "provider", usageSourceForLog(&RequestLogContext{TokenUsage: &converter.TokenUsage{PromptTokens: 3}}),
+		"a buffered response's counts were read out of the provider's body")
 }

@@ -57,7 +57,7 @@ func TestStreamingHandlersDetectFragmentedTerminalErrorsAcrossReads(t *testing.T
 					_, err := io.WriteString(output, normalOutput)
 					return err
 				}
-				return p.handleTransformedStreaming(w, resp, "direct-anthropic", "claude", "Anthropic", transformer, logCtx)
+				return p.handleTransformedStreaming(w, resp, "direct-anthropic", "claude", "Anthropic", transformer, logCtx, false)
 			},
 			input:      terminalChunks,
 			wantBody:   normalOutput,
@@ -78,7 +78,7 @@ func TestStreamingHandlersDetectFragmentedTerminalErrorsAcrossReads(t *testing.T
 					}
 					return nil
 				}
-				return p.handleTransformedStreaming(w, resp, "direct-converted", "gpt-4o-mini", "converted", transformer, logCtx)
+				return p.handleTransformedStreaming(w, resp, "direct-converted", "gpt-4o-mini", "converted", transformer, logCtx, false)
 			},
 			input:      []string{"data: [DONE]\n\n"},
 			wantBody:   strings.Join(outputErrorChunks, ""),

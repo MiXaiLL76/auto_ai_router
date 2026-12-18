@@ -373,6 +373,17 @@ func (p *Proxy) orchestrateRequest(
 	case isMessagesAPI:
 		visionFormat = visionFormatMessages
 	}
+	// The media the CLIENT sent, read once here from the base body -- before the
+	// vision fallback rewrites the images into placeholders, and independent of
+	// the credential that ends up serving the request. Only the log reads it, so
+	// nothing here waits on the hashes (they are calculated in the background
+	// once the request is on its way).
+	logCtx.inputMedia = analyzeInputMedia(baseBody, visionFormat)
+	// The fingerprints start now, before the credential is picked: a request
+	// rejected here (a vision-fallback refusal, a cached image-policy refusal)
+	// never reaches sendToCredential, and a fingerprint cannot be calculated
+	// retroactively.
+	logCtx.inputMedia.hashInBackground()
 	visionBody, ok := p.applyVisionFallbackToBase(w, r, logCtx, baseBody, modelID, visionFormat)
 	if !ok {
 		return nil, false

@@ -389,7 +389,7 @@ func TestHandleTransformedStreaming_AbortLogsTokens(t *testing.T) {
 		return err
 	}
 
-	err = prx.handleTransformedStreaming(w, resp, "test", "gemini-2.5-flash", "Vertex AI", transformer, logCtx)
+	err = prx.handleTransformedStreaming(w, resp, "test", "gemini-2.5-flash", "Vertex AI", transformer, logCtx, false)
 	assert.Error(t, err, "should return write error on client disconnect")
 
 	assert.True(t, logCtx.Logged, "finalizeStreamingLog must be called on transform abort")
