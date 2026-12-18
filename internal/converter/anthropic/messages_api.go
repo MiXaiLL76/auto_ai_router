@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
 	"github.com/mixaill76/auto_ai_router/internal/converter/publicrefusal"
@@ -27,7 +28,32 @@ type MessagesAdapterMetadata struct {
 	AnthropicBetas []string
 }
 
+// ValidateMessagesReasoning rejects thinking: disabled before forwarding a Messages request.
+func ValidateMessagesReasoning(body []byte, profile *config.MessagesReasoning) error {
+	if profile == nil || profile.AllowDisabled == nil || *profile.AllowDisabled {
+		return nil
+	}
+	top, ok := jsonscan.ScanTop(body)
+	if !ok {
+		return nil
+	}
+	raw, ok := top.Raw("thinking")
+	if !ok {
+		return nil
+	}
+	var thinking map[string]any
+	if json.Unmarshal(raw, &thinking) == nil && thinking["type"] == "disabled" {
+		return converterutil.NewRequestValidationError("thinking.type", "Reasoning is mandatory for this model and cannot be disabled.")
+	}
+	return nil
+}
+
 func MessagesToChat(body []byte) ([]byte, MessagesAdapterMetadata, error) {
+	return MessagesToChatWithReasoning(body, nil)
+}
+
+// MessagesToChatWithReasoning uses the route's effort settings when translating thinking controls to Chat.
+func MessagesToChatWithReasoning(body []byte, profile *config.MessagesReasoning) ([]byte, MessagesAdapterMetadata, error) {
 	var request map[string]interface{}
 	if err := json.Unmarshal(body, &request); err != nil {
 		// The body isn't even valid JSON at this point (request is a generic map, so a
@@ -144,6 +170,10 @@ func MessagesToChat(body []byte) ([]byte, MessagesAdapterMetadata, error) {
 			}
 		} else if thinking["type"] == "disabled" && openai.SupportsReasoningEffortNone(model) {
 			chat["reasoning_effort"] = "none"
+		} else if effort, configured := messagesReasoningEffort(thinking, profile); configured {
+			if effort != "" {
+				chat["reasoning_effort"] = effort
+			}
 		} else if effort := thinkingToReasoningEffort(thinking); effort != "" {
 			if configuredEffort != "" && thinking["type"] == "adaptive" {
 				effort = configuredEffort
@@ -774,6 +804,34 @@ func truncateToolName(name string) string {
 func isClaudeModel(model string) bool {
 	lower := strings.ToLower(model)
 	return strings.Contains(lower, "anthropic") || strings.Contains(lower, "claude")
+}
+
+func messagesReasoningEffort(thinking map[string]interface{}, profile *config.MessagesReasoning) (string, bool) {
+	if profile == nil {
+		return "", false
+	}
+	switch thinking["type"] {
+	case "adaptive":
+		if profile.AdaptiveEffort == config.MessagesAdaptiveProviderDefault {
+			return "", true
+		}
+		return profile.AdaptiveEffort, profile.AdaptiveEffort != ""
+	case "enabled":
+		if len(profile.BudgetTiers) == 0 {
+			return "", false
+		}
+		budget, _ := thinking["budget_tokens"].(float64)
+		effort := profile.BudgetTiers[0].Effort
+		for _, tier := range profile.BudgetTiers[1:] {
+			if budget < float64(tier.MinTokens) {
+				break
+			}
+			effort = tier.Effort
+		}
+		return effort, true
+	default:
+		return "", false
+	}
 }
 
 func thinkingToReasoningEffort(thinking map[string]interface{}) string {

@@ -3,6 +3,7 @@ package modeltable
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -940,6 +941,12 @@ func applyAirModelParams(cfg *config.ModelRPMConfig, params *queries.GenericLite
 	if len(params.AirReasoningEffortMap) > 0 {
 		if parsed, err := config.NewReasoningEffortMap(params.AirReasoningEffortMap); err == nil && !parsed.IsEmpty() {
 			cfg.ReasoningEffortMap = &parsed
+		}
+	}
+	if len(params.AirMessagesReasoning) > 0 {
+		var profile *config.MessagesReasoning
+		if err := json.Unmarshal(params.AirMessagesReasoning, &profile); err == nil && profile.Valid() {
+			cfg.MessagesReasoning = profile
 		}
 	}
 }

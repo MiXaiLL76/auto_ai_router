@@ -169,6 +169,7 @@ type GenericLiteLLMParams struct {
 	AirWebSocketResponses   *bool             `json:"air_websocket_responses,omitempty"`
 	AirSupportsVision       *bool             `json:"air_supports_vision,omitempty"`
 	AirReasoningEffortMap   map[string]string `json:"air_reasoning_effort_map,omitempty"`
+	AirMessagesReasoning    json.RawMessage   `json:"air_messages_reasoning,omitempty"`
 
 	ModelInfo map[string]interface{} `json:"model_info,omitempty"`
 
