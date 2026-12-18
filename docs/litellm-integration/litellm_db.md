@@ -217,6 +217,12 @@ same rule `config.yaml` uses. Values that are real keys are encrypted by LiteLLM
 | `air_passthrough_responses`, `air_passthrough_messages`, `air_websocket_responses`, `air_supports_vision`                                              | tri-state: a pointer, so `false` is a statement, not "inherit" |
 | `air_drain_upstream_on_abort`                                                                                                                          | per-model, overriding the credential's; absent = inherit it    |
 | `air_reasoning_effort_map`                                                                                                                             | `{client_effort: sent_effort, default: ...}`                   |
+| `air_messages_reasoning`                                                                                                                               | Messages thinking overrides for the model route                |
+
+`air_messages_reasoning` can set `adaptive_effort` to an effort or `provider_default` (omit the
+upstream effort), `allow_disabled: false` to reject disabled thinking in Messages, and
+`budget_tiers` to an ascending array of `{min_tokens, effort}` entries starting at zero. Effort
+overrides apply to Messages converted to OpenAI-compatible Chat Completions, before the effort map.
 
 `model_info.mode: "responses"` and `model_info.supports_vision` keep their LiteLLM meaning and are read as before;
 `air_*` is only for what LiteLLM itself does not read.

@@ -326,6 +326,9 @@ type ModelRPMConfig struct {
 	// reasoning.effort) into a value this model accepts. nil = sent as is.
 	ReasoningEffortMap *ReasoningEffortMap `yaml:"reasoning_effort_map,omitempty"`
 
+	// MessagesReasoning is supplied by the account catalog for this route.
+	MessagesReasoning *MessagesReasoning `yaml:"-"`
+
 	// ResponsesOnly marks a model whose upstream only accepts OpenAI's native
 	// /v1/responses endpoint and rejects /v1/chat/completions outright (some
 	// OpenAI reasoning-tier deployments are Responses-API-exclusive). When

@@ -890,8 +890,15 @@ func (p *Proxy) buildCredentialRequestInner(
 		}, nil
 	}
 	requestAPI := anthropicconv.ChatAPI
+	var messagesReasoning *config.MessagesReasoning
 	if basePath == "/v1/messages" {
 		requestAPI = anthropicconv.MessagesAPI
+		if p.modelManager != nil {
+			messagesReasoning = p.modelManager.GetMessagesReasoning(modelID, cred.Name)
+		}
+		if err := anthropicconv.ValidateMessagesReasoning(body, messagesReasoning); err != nil {
+			return credentialPreparedRequest{}, err
+		}
 	} else if isResponsesAPI {
 		requestAPI = anthropicconv.ResponsesAPI
 	}
@@ -968,7 +975,10 @@ func (p *Proxy) buildCredentialRequestInner(
 			req.body, err = anthropicconv.NormalizeMessagesForPassthrough(body, realModelID, cred.Type == config.ProviderTypeAnthropic)
 			return req, err
 		}
-		chatBody, metadata, err := anthropicconv.MessagesToChat(body)
+		if effectiveType != config.ProviderTypeOpenAI {
+			messagesReasoning = nil
+		}
+		chatBody, metadata, err := anthropicconv.MessagesToChatWithReasoning(body, messagesReasoning)
 		if err != nil {
 			return req, err
 		}

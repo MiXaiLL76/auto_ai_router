@@ -89,6 +89,7 @@ var DefaultNonRetryableMarkers = upstreamerror.ContentPolicyMarkers
 // next credential type. Marking it non-retryable cut the cascade short on the
 // first Vertex credential and hid the working ones behind it.
 var DefaultBadRequestMarkers = []string{
+	"this model always engages in thinking and cannot be disabled",
 	"penalty is not enabled",
 	"thinking level is unsupported",
 	"thinking level minimal is not supported",

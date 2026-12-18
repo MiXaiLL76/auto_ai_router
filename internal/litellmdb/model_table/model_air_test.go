@@ -1,6 +1,7 @@
 package modeltable
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -64,6 +65,46 @@ func TestApplyAirModelParams(t *testing.T) {
 	if assert.NotNil(t, cfg.ReasoningEffortMap) {
 		got, _ := cfg.ReasoningEffortMap.Resolve("high")
 		assert.Equal(t, "medium", got)
+	}
+}
+
+func TestMessagesReasoningCatalogJSON(t *testing.T) {
+	var params queries.GenericLiteLLMParams
+	assert.NoError(t, json.Unmarshal([]byte(`{
+		"air_messages_reasoning":{
+			"adaptive_effort":"provider_default",
+			"allow_disabled":false,
+			"budget_tiers":[{"min_tokens":0,"effort":"low"},{"min_tokens":4096,"effort":"high"}]
+		},
+		"air_reasoning_effort_map":{"medium":"low"}
+	}`), &params))
+
+	var deployment config.ModelRPMConfig
+	applyAirModelParams(&deployment, &params)
+	if assert.NotNil(t, deployment.MessagesReasoning) {
+		assert.Equal(t, config.MessagesAdaptiveProviderDefault, deployment.MessagesReasoning.AdaptiveEffort)
+		assert.Equal(t, new(false), deployment.MessagesReasoning.AllowDisabled)
+		assert.Equal(t, []config.MessagesBudgetTier{{MinTokens: 0, Effort: "low"}, {MinTokens: 4096, Effort: "high"}}, deployment.MessagesReasoning.BudgetTiers)
+	}
+	if assert.NotNil(t, deployment.ReasoningEffortMap) {
+		effort, changed := deployment.ReasoningEffortMap.Resolve("medium")
+		assert.True(t, changed)
+		assert.Equal(t, "low", effort)
+	}
+}
+
+func TestInvalidMessagesReasoningCatalogJSONLeavesRouteDefaults(t *testing.T) {
+	for _, raw := range []string{
+		`null`,
+		`"broken"`,
+		`{"adaptive_effort":"unsupported"}`,
+		`{"budget_tiers":[{"min_tokens":1,"effort":"low"}]}`,
+		`{"budget_tiers":[{"min_tokens":0,"effort":"low"},{"min_tokens":0,"effort":"high"}]}`,
+		`{"budget_tiers":[{"min_tokens":0,"effort":"unsupported"}]}`,
+	} {
+		var deployment config.ModelRPMConfig
+		applyAirModelParams(&deployment, &queries.GenericLiteLLMParams{AirMessagesReasoning: json.RawMessage(raw)})
+		assert.Nil(t, deployment.MessagesReasoning, raw)
 	}
 }
 
