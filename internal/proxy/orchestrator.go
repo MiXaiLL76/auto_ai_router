@@ -207,11 +207,11 @@ func (p *Proxy) orchestrateRequest(
 	if logCtx.TokenInfo != nil {
 		denylist := logCtx.TokenInfo.CredentialDenylist()
 		metadataDenylist = denylist.Names
-		p.warnMalformedCredentialRestriction(r.Context(), logCtx, "credential_denylist", denylist.Malformed)
+		p.warnMalformedCredentialRestriction(r.Context(), logCtx, models.CredentialDenylistMetadataField, denylist.Malformed)
 	}
 	if logCtx.TokenInfo != nil {
 		allowlist := logCtx.TokenInfo.CredentialAllowlist()
-		p.warnMalformedCredentialRestriction(r.Context(), logCtx, "credential_allowlist", allowlist.Malformed)
+		p.warnMalformedCredentialRestriction(r.Context(), logCtx, models.CredentialAllowlistMetadataField, allowlist.Malformed)
 		if allowlist.Configured {
 			logCtx.Scope = logCtx.Scope.RestrictCredentialNames(allowlist.Names)
 		}

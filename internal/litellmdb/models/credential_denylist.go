@@ -33,6 +33,28 @@ const CredentialAllowlistMetadataField = "credential_allowlist" //nolint:gosec /
 // allowlist — allowed_cred still applies on top.
 const CredentialDenylistMetadataField = "credential_denylist" //nolint:gosec // G101: a metadata field name, not a credential
 
+// CredentialAllowlistOverrideMetadataField and CredentialDenylistOverrideMetadataField
+// name the metadata keys that replace, instead of combining with, the lists
+// inherited from the other levels.
+//
+// The plain fields above are deliberately safe across levels: a denylist is
+// unioned (an organization's exclusion cannot be lifted by a key) and an
+// allowlist is intersected (a key cannot widen what its organization permits).
+// An operator occasionally needs the opposite - one team or key with a
+// completely different list, including a shorter denylist than its parent or
+// an allowlist outside the parent's. An override value states that list in
+// full: the most specific level that sets one wins (key over team over
+// organization), and the inherited plain fields are ignored for that identity.
+// When no level sets an override, the plain fields combine exactly as before.
+//
+// The override is still a metadata-level restriction: allowed_cred,
+// organization_policies' denylist and the inbound Air-Credential-Denylist
+// header apply on top of it.
+const (
+	CredentialAllowlistOverrideMetadataField = "credential_allowlist_override" //nolint:gosec // G101: a metadata field name, not a credential
+	CredentialDenylistOverrideMetadataField  = "credential_denylist_override"  //nolint:gosec // G101: a metadata field name, not a credential
+)
+
 // CredentialNameList is one identity's credential restriction read from
 // metadata, with the two answers an operator needs to tell a working
 // restriction from a broken one.
@@ -69,7 +91,9 @@ type CredentialNameList struct {
 // opposite of allowed_cred, which fails closed, because a denylist that fails
 // closed would deny every credential on one typo.
 func (t *TokenInfo) CredentialDenylist() CredentialNameList {
-	return credentialNameList(t, CredentialDenylistMetadataField, false)
+	return credentialNameListWithOverride(
+		t, CredentialDenylistMetadataField, CredentialDenylistOverrideMetadataField, false,
+	)
 }
 
 // CredentialAllowlist returns the credentials an identity may be routed to.
@@ -87,7 +111,9 @@ func (t *TokenInfo) CredentialDenylist() CredentialNameList {
 // operator who needs that behaviour with neutral IDs uses allowed_cred
 // instead.
 func (t *TokenInfo) CredentialAllowlist() CredentialNameList {
-	return credentialNameList(t, CredentialAllowlistMetadataField, true)
+	return credentialNameListWithOverride(
+		t, CredentialAllowlistMetadataField, CredentialAllowlistOverrideMetadataField, true,
+	)
 }
 
 // credentialNameList reads one credential-name field from the key's, team's
@@ -135,6 +161,52 @@ func credentialNameList(t *TokenInfo, field string, intersect bool) CredentialNa
 		result.Names = slices.Compact(names)
 	}
 	return result
+}
+
+// credentialNameListWithOverride resolves one name-list field plus its override
+// counterpart. A well-formed override at the most specific level that carries
+// one replaces the combined plain levels entirely. A malformed override is
+// reported in Malformed: for an allowlist it still wins and permits nothing
+// (fail closed, matching a malformed plain allowlist), for a denylist it is
+// ignored so the inherited denials stay in force and a typo cannot lift them.
+// If no usable override exists, the plain fields combine as before.
+func credentialNameListWithOverride(
+	t *TokenInfo, field, overrideField string, intersect bool,
+) CredentialNameList {
+	if t == nil {
+		return CredentialNameList{}
+	}
+	var malformed []string
+	for _, level := range []struct {
+		name     string
+		metadata map[string]interface{}
+	}{
+		{"key", t.Metadata},
+		{"team", t.TeamMetadata},
+		{"organization", t.OrganizationMetadata},
+	} {
+		value, ok := level.metadata[overrideField]
+		if !ok || value == nil {
+			continue
+		}
+		names, wellFormed := credentialNames(value)
+		if !wellFormed {
+			malformed = append(malformed, level.name)
+			if intersect {
+				result := CredentialNameList{Configured: true, Malformed: malformed}
+				return result
+			}
+			continue
+		}
+		if len(names) > 0 {
+			slices.Sort(names)
+			names = slices.Compact(names)
+		}
+		return CredentialNameList{Names: names, Configured: true, Malformed: malformed}
+	}
+	base := credentialNameList(t, field, intersect)
+	base.Malformed = append(malformed, base.Malformed...)
+	return base
 }
 
 // intersectCredentialNames keeps the names present in both lists.

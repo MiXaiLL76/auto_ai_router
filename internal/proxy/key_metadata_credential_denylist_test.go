@@ -465,3 +465,101 @@ func TestKeyMetadataAllowlistMatchesUppercaseCredentialName(t *testing.T) {
 	assert.Zero(t, otherCalls.Load(), "an uppercase credential outside the allowlist stays out")
 	assert.Equal(t, int32(1), permittedCalls.Load())
 }
+
+// A key-level denylist override replaces the organization's denylist for that
+// key instead of adding to it: the inherited entry is no longer excluded for
+// the overriding key, while another key of the same organization still is.
+func TestKeyMetadataDenylistOverrideReplacesOrganizationList(t *testing.T) {
+	var inheritedCalls, otherCalls atomic.Int32
+	var inheritedHeader, otherHeader atomic.Bool
+	inheritedProvider := denylistProvider(t, &inheritedCalls, &inheritedHeader)
+	defer inheritedProvider.Close()
+	otherProvider := denylistProvider(t, &otherCalls, &otherHeader)
+	defer otherProvider.Close()
+
+	inheritedCredential := directDenylistCredential("inherited-denied", inheritedProvider.URL)
+	inheritedCredential.Weight = 100
+	credentials := []config.CredentialConfig{
+		inheritedCredential,
+		directDenylistCredential("other-allowed", otherProvider.URL),
+	}
+	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{
+		"override-token": {
+			Token: "override-hash", UserID: "override-user",
+			OrganizationMetadata: map[string]interface{}{
+				"credential_denylist": []interface{}{"inherited-denied"},
+			},
+			Metadata: map[string]interface{}{
+				"credential_denylist_override": []interface{}{"other-allowed"},
+			},
+		},
+		"parent-token": {
+			Token: "parent-hash", UserID: "parent-user",
+			OrganizationMetadata: map[string]interface{}{
+				"credential_denylist": []interface{}{"inherited-denied"},
+			},
+		},
+	}}
+	proxy := newKeyDenylistProxy(t, credentials, db)
+
+	require.Equal(t, http.StatusOK, keyDenylistRequest(t, proxy, "override-token").Code)
+	assert.Equal(t, int32(1), inheritedCalls.Load(), "the organization's denylist no longer applies to the overriding key")
+	assert.Zero(t, otherCalls.Load(), "the key override denies the credential the organization allowed")
+
+	require.Equal(t, http.StatusOK, keyDenylistRequest(t, proxy, "parent-token").Code)
+	assert.Equal(t, int32(1), inheritedCalls.Load(), "a sibling key keeps the organization denylist")
+	assert.Equal(t, int32(1), otherCalls.Load())
+}
+
+// A team-level allowlist override wins over the organization's allowlist and is
+// itself beaten by a key-level override.
+func TestKeyMetadataAllowlistOverridePrecedence(t *testing.T) {
+	var callsA, callsB, callsC atomic.Int32
+	var headerA, headerB, headerC atomic.Bool
+	providerA := denylistProvider(t, &callsA, &headerA)
+	defer providerA.Close()
+	providerB := denylistProvider(t, &callsB, &headerB)
+	defer providerB.Close()
+	providerC := denylistProvider(t, &callsC, &headerC)
+	defer providerC.Close()
+
+	credentials := []config.CredentialConfig{
+		directDenylistCredential("org-only", providerA.URL),
+		directDenylistCredential("team-only", providerB.URL),
+		directDenylistCredential("key-only", providerC.URL),
+	}
+	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{
+		"team-override-token": {
+			Token: "team-hash", UserID: "team-user",
+			OrganizationMetadata: map[string]interface{}{
+				"credential_allowlist": []interface{}{"org-only"},
+			},
+			TeamMetadata: map[string]interface{}{
+				"credential_allowlist_override": []interface{}{"team-only"},
+			},
+		},
+		"key-override-token": {
+			Token: "key-hash", UserID: "key-user",
+			OrganizationMetadata: map[string]interface{}{
+				"credential_allowlist": []interface{}{"org-only"},
+			},
+			TeamMetadata: map[string]interface{}{
+				"credential_allowlist_override": []interface{}{"team-only"},
+			},
+			Metadata: map[string]interface{}{
+				"credential_allowlist_override": []interface{}{"key-only"},
+			},
+		},
+	}}
+	proxy := newKeyDenylistProxy(t, credentials, db)
+
+	require.Equal(t, http.StatusOK, keyDenylistRequest(t, proxy, "team-override-token").Code)
+	assert.Zero(t, callsA.Load(), "the organization allowlist is replaced by the team override")
+	assert.Equal(t, int32(1), callsB.Load())
+	assert.Zero(t, callsC.Load())
+
+	require.Equal(t, http.StatusOK, keyDenylistRequest(t, proxy, "key-override-token").Code)
+	assert.Zero(t, callsA.Load())
+	assert.Equal(t, int32(1), callsB.Load(), "the team override is replaced by the key override")
+	assert.Equal(t, int32(1), callsC.Load())
+}
