@@ -136,8 +136,10 @@ func (m *inputMediaInfo) hashInBackground() {
 		go func() {
 			hashes := make([]string, 0, len(m.images))
 			for _, image := range m.images {
-				sum := sha256.Sum256(imageBytesForHash(image))
-				hashes = append(hashes, hex.EncodeToString(sum[:]))
+				if decoded, ok := imageBytesForHash(image); ok {
+					sum := sha256.Sum256(decoded)
+					hashes = append(hashes, hex.EncodeToString(sum[:]))
+				}
 			}
 			m.mu.Lock()
 			m.hashes = hashes
@@ -153,19 +155,24 @@ func (m *inputMediaInfo) hashInBackground() {
 // with different padding (or a data URL in one and a base64 source in the
 // other) must produce one hash. A payload that does not decode as base64 is
 // hashed as it stands, so the field is never silently empty.
-func imageBytesForHash(image inputImagePart) []byte {
-	if !image.base64 {
-		return image.data
+func imageBytesForHash(image inputImagePart) ([]byte, bool) {
+	if len(image.data) == 0 {
+		return nil, false
 	}
-	if decoded, err := base64.StdEncoding.DecodeString(string(image.data)); err == nil {
-		return decoded
+	if !image.base64 {
+		return image.data, true
+	}
+	if decoded, err := base64.StdEncoding.DecodeString(string(image.data)); err == nil && len(decoded) > 0 {
+		return decoded, true
 	}
 	// Unpadded base64 (some clients omit the trailing "=") is valid input for a
 	// provider; decode it the same way.
-	if decoded, err := base64.RawStdEncoding.DecodeString(strings.TrimRight(string(image.data), "=")); err == nil {
-		return decoded
+	if decoded, err := base64.RawStdEncoding.DecodeString(strings.TrimRight(string(image.data), "=")); err == nil && len(decoded) > 0 {
+		return decoded, true
 	}
-	return image.data
+	// A payload that does not decode as base64 (encoded by no spelling we
+	// know): hash it as it stands so a real payload is never silently dropped.
+	return image.data, true
 }
 
 // analyzeInputMedia reads the images and documents a client request carries.
@@ -262,8 +269,16 @@ func addInputImage(part map[string]any, format visionBodyFormat, media *inputMed
 	switch {
 	case url != "" && isInlineImageURL(url):
 		mediaType, data, decodedLen := splitImageDataURL(url)
+		if len(data) == 0 {
+			// A data URL that carries no base64 payload (empty, or not
+			// base64-encoded and so not forwarded as bytes): counted as an
+			// inline image, but there are no bytes to hash -- hashing an empty
+			// payload would put the empty-string sha256 in the log.
+			media.images = append(media.images, inputImagePart{mediaType: mediaType})
+			return
+		}
 		media.images = append(media.images, inputImagePart{
-			mediaType: mediaType, data: data, base64: data != nil, decodedLen: decodedLen,
+			mediaType: mediaType, data: data, base64: true, decodedLen: decodedLen,
 		})
 	case url != "":
 		media.imageURLs++

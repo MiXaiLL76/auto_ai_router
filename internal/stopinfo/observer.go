@@ -23,6 +23,10 @@ const maxPendingLine = 4 << 20
 type Observer struct {
 	sink    *Sink
 	pending []byte
+	// skipping is set when the current line outgrew maxPendingLine: bytes up to
+	// the next newline belong to the discarded line and are dropped with it,
+	// while the line after it starts fresh.
+	skipping bool
 }
 
 // NewObserver returns an Observer feeding sink, nil when sink is nil.
@@ -38,6 +42,21 @@ func (o *Observer) Write(p []byte) (int, error) {
 	if o == nil || len(p) == 0 {
 		return len(p), nil
 	}
+	n := len(p)
+	// During the tail of an oversized line only its newline matters: the line
+	// itself is discarded, and dropping the newline with it would glue the next
+	// line's start onto nothing (and lose that line's marker if it were there).
+	if o.skipping {
+		end := bytes.IndexByte(p, '\n')
+		if end < 0 {
+			return n, nil
+		}
+		o.skipping = false
+		p = p[end+1:]
+		if len(p) == 0 {
+			return n, nil
+		}
+	}
 	o.pending = append(o.pending, p...)
 	for {
 		end := bytes.IndexByte(o.pending, '\n')
@@ -49,13 +68,14 @@ func (o *Observer) Write(p []byte) (int, error) {
 	}
 	if len(o.pending) > maxPendingLine {
 		o.pending = nil
+		o.skipping = true
 	}
 	if len(o.pending) == 0 {
 		// Release the backing array of a drained buffer rather than keeping the
 		// largest line of the stream alive for the rest of it.
 		o.pending = nil
 	}
-	return len(p), nil
+	return n, nil
 }
 
 // observeLine feeds one SSE line's data (a "data: {...}" payload or a bare

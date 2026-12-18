@@ -224,7 +224,9 @@ func (logCtx *RequestLogContext) noteErrorCode(statusCode int, body []byte) {
 	if logCtx == nil || len(body) == 0 {
 		return
 	}
-	if code := upstreamerror.LogErrorCode(statusCode, body); code != "" {
+	// The generic codes say only that the classifier recognized nothing; the
+	// contract is that error_code is omitted then, not filled with a placeholder.
+	if code := upstreamerror.LogErrorCode(statusCode, body); code != "" && code != "invalid_request" && code != "api_error" {
 		logCtx.errorCodeHint = code
 	}
 }

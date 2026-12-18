@@ -1,6 +1,7 @@
 package stopinfo
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -132,16 +133,6 @@ func TestOutcome_FailureWithoutFinishReason(t *testing.T) {
 	assert.Equal(t, OutcomeOther, Info{}.Outcome(false))
 }
 
-// TestSecurityEvent pins which outcomes belong in the long-retention table.
-func TestSecurityEvent(t *testing.T) {
-	for _, outcome := range []string{OutcomeRefusal, OutcomeContentFilter, OutcomeGuardrail} {
-		assert.True(t, SecurityEvent(outcome, ""), outcome)
-	}
-	assert.True(t, SecurityEvent(OutcomeStop, "content_policy_violation"))
-	assert.False(t, SecurityEvent(OutcomeStop, ""))
-	assert.False(t, SecurityEvent(OutcomeMaxTokens, "invalid_image"))
-}
-
 // TestObserver_SplitAcrossWrites covers a stream event that arrives in pieces,
 // as a network read may deliver it.
 func TestObserver_SplitAcrossWrites(t *testing.T) {
@@ -260,4 +251,32 @@ func TestObservePayload_GuardrailOnly(t *testing.T) {
 	info := sink.Snapshot()
 	assert.Equal(t, "INTERVENED", info.GuardrailAction)
 	assert.Equal(t, OutcomeGuardrail, info.Outcome(false))
+}
+
+// TestObserver_OversizedLineKeepsNextLine pins the drop boundary: an
+// over-long line is discarded up to its newline, the line after it is read.
+func TestObserver_OversizedLineKeepsNextLine(t *testing.T) {
+	sink := New()
+	observer := NewObserver(sink)
+	require.NotNil(t, observer)
+
+	_, _ = observer.Write(bytes.Repeat([]byte("x"), maxPendingLine+10))
+	_, _ = observer.Write([]byte("\n"))
+	_, _ = observer.Write([]byte(`data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}` + "\n"))
+
+	assert.Equal(t, "length", sink.Snapshot().FinishReason, "the line after an oversized one is still observed")
+}
+
+// TestObserve_ResponsesKeepsProviderDetail pins that a converted Responses body
+// does not overwrite the provider's own stop reason and category recorded first.
+func TestObserve_ResponsesKeepsProviderDetail(t *testing.T) {
+	sink := New()
+	sink.Observe("content_filter", "refusal", "cyber")
+	sink.ObservePayload([]byte(`{"type":"response.completed","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}}`))
+
+	info := sink.Snapshot()
+	assert.Equal(t, "content_filter", info.FinishReason, "the client's verdict still updates")
+	assert.Equal(t, "refusal", info.ProviderStopReason, "the provider's own word is kept")
+	assert.Equal(t, "cyber", info.StopCategory)
+	assert.Equal(t, OutcomeRefusal, info.Outcome(false))
 }

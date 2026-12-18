@@ -142,8 +142,10 @@ func (logCtx *RequestLogContext) newSpendOutcome() spendOutcome {
 // own classified message (a request rejected before any provider answered, such
 // as a cached image-policy refusal).
 func logErrorCode(logCtx *RequestLogContext) string {
-	if logCtx.errorCodeHint != "" {
-		return logCtx.errorCodeHint
+	// The generic codes say only that the classifier recognized nothing; the
+	// contract is that error_code is omitted then, not filled with a placeholder.
+	if code := logCtx.errorCodeHint; code != "" && code != "invalid_request" && code != "api_error" {
+		return code
 	}
 	payload := streamErrorPayloadForClassification(logCtx)
 	if payload == "" {
@@ -157,6 +159,9 @@ func logErrorCode(logCtx *RequestLogContext) string {
 	// no body at all; its ErrorMsg is the classifier's own fixed text.
 	if logCtx.ErrorOrigin == ErrorOriginImagePolicyCache {
 		return "content_policy_violation"
+	}
+	if code == "invalid_request" || code == "api_error" {
+		return ""
 	}
 	return code
 }
@@ -373,8 +378,11 @@ func (p *Proxy) buildKafkaSpendEvent(
 	event.StopCategory = stops.StopCategory
 	event.GuardrailAction = stops.GuardrailAction
 	event.Outcome = stops.Outcome(outcome.isFailure())
+	// A body already in hand (a buffered or reassembled answer) is the source
+	// of truth and sets outputChars directly; the stream accumulator is only
+	// the fallback for a live stream that never had a final body.
 	event.OutputChars = logCtx.outputChars
-	if logCtx.outputCharsFn != nil {
+	if event.OutputChars == 0 && logCtx.outputCharsFn != nil {
 		event.OutputChars = logCtx.outputCharsFn()
 	}
 	event.UsageSource = outcome.usageSource

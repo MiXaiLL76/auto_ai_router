@@ -181,3 +181,28 @@ func TestInputMedia_UppercaseDataURL(t *testing.T) {
 	assert.Equal(t, []string{"image/png"}, media.imageFormats())
 	assert.Equal(t, 1, media.imageCount())
 }
+
+// TestInputMedia_EmptyDataURLHasNoHash pins that a data URL carrying no
+// base64 payload is counted as an image but never gets the empty-string
+// sha256: there is nothing to hash.
+func TestInputMedia_EmptyDataURLHasNoHash(t *testing.T) {
+	body := []byte(`{"messages":[{"content":[` +
+		`{"type":"image_url","image_url":{"url":"data:image/png;base64,"}},` +
+		`{"type":"image_url","image_url":{"url":"data:image/png,"}}]}]}`)
+	media := analyzeInputMedia(body, visionFormatChat)
+	require.NotNil(t, media)
+	assert.Equal(t, 2, media.imageCount(), "both parts are images of the request")
+	assert.Empty(t, media.sha256s(), "no payload, no fingerprint -- never the empty string's hash")
+	assert.Equal(t, int64(0), media.imagesBytes())
+}
+
+// TestInputMedia_UppercaseDataURLFormat is already covered; this pins that a
+// non-base64 data URL is not hashed as the payload text either.
+func TestInputMedia_NonBase64DataURLNotHashed(t *testing.T) {
+	body := []byte(`{"messages":[{"content":[` +
+		`{"type":"image_url","image_url":{"url":"data:text/plain,hello"}}]}]}`)
+	media := analyzeInputMedia(body, visionFormatChat)
+	require.NotNil(t, media)
+	assert.Equal(t, 1, media.imageCount())
+	assert.Empty(t, media.sha256s())
+}

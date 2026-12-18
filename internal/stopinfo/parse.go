@@ -156,7 +156,29 @@ func (s *Sink) observeResponsesResponse(doc map[string]json.RawMessage) {
 	if details, ok := rawObject(doc["incomplete_details"]); ok {
 		category = rawString(details["reason"])
 	}
-	s.Observe(FinishReasonForResponses(status, category), status, category)
+	// finish_reason is what the client gets and always updates; the provider's
+	// own status and the category behind it are recorded only when nothing more
+	// specific was yet. A converted body (an Anthropic refusal rewritten into
+	// Responses) would otherwise replace "refusal"/"cyber" with
+	// "incomplete"/"content_filter".
+	s.Observe(FinishReasonForResponses(status, category), "", "")
+	s.observeProviderStopIfEmpty(status, category)
+}
+
+// observeProviderStopIfEmpty records the provider's own status and category
+// only when neither was known yet.
+func (s *Sink) observeProviderStopIfEmpty(reason, category string) {
+	if s == nil || (reason == "" && category == "") {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if reason != "" && s.info.ProviderStopReason == "" {
+		s.info.ProviderStopReason = reason
+	}
+	if category != "" && s.info.StopCategory == "" {
+		s.info.StopCategory = category
+	}
 }
 
 // observeChat reads Chat Completions choices: the finish_reason of the choice

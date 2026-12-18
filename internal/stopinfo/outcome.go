@@ -55,14 +55,3 @@ func (i Info) Outcome(failed bool) string {
 		return OutcomeOther
 	}
 }
-
-// SecurityEvent reports whether the request belongs in the long-retention
-// security table: a refusal, a provider content filter, a guardrail
-// intervention, or a content-policy violation classified from an error body.
-func SecurityEvent(outcome, errorCode string) bool {
-	switch outcome {
-	case OutcomeRefusal, OutcomeContentFilter, OutcomeGuardrail:
-		return true
-	}
-	return errorCode == "content_policy_violation"
-}

@@ -335,3 +335,66 @@ func TestStopFields_ErrorCodeBeyondTruncation(t *testing.T) {
 
 	assert.Equal(t, "too_many_images", logErrorCode(logCtx))
 }
+
+// TestStopFields_SimulatedOutputCharsFromBody pins that a simulated non-stream
+// answer's output_chars comes from the reassembled body the client got, not
+// from the SSE accumulator left over from the reassembly stream.
+func TestStopFields_SimulatedOutputCharsFromBody(t *testing.T) {
+	stream := `data: {"id":"c1","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}` + "\n\n" +
+		"data: [DONE]\n\n"
+	server := newStreamServer(t, stream)
+	prx := NewTestProxyBuilder().
+		WithSingleCredential("sim_cred", config.ProviderTypeOpenAI, server.URL, "test-key").
+		WithTiktokenEnabled(true).
+		Build()
+
+	logCtx := testLogCtx(t)
+	logCtx.Credential = &config.CredentialConfig{Name: "sim_cred", Type: config.ProviderTypeOpenAI}
+	logCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+	result := prx.attemptSimulatedNonStream(streamResponse(t, server.URL), &orchestratedRequest{}, logCtx.Credential, "gpt-4o-mini", logCtx)
+	require.NoError(t, result.streamErr)
+	require.NotNil(t, result.finalChatBody)
+
+	// The reassembled body's length is what finishSimulatedNonStream records.
+	logCtx.outputChars = outputCharsFromBody(result.finalChatBody, "/v1/chat/completions")
+	event := prx.buildKafkaSpendEvent(logCtx, "sim_cred", "sim_cred:gpt-4o-mini", "hash",
+		"", "", "", "", "api.example", testOutcome(logCtx, "success"), 0, nil, 0, logCtx.StartTime)
+	assert.Equal(t, 5, event.OutputChars, "the reassembled body's length wins over the stream accumulator")
+}
+
+// TestStopFields_TiktokenOffStreamReportsOutputChars pins that a stream with
+// tiktoken_enabled=false still reports the answer's length in characters.
+func TestStopFields_TiktokenOffStreamReportsOutputChars(t *testing.T) {
+	stream := `data: {"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":"stop"}]}` + "\n\n" +
+		"data: [DONE]\n\n"
+	server := newStreamServer(t, stream)
+	prx := NewTestProxyBuilder().
+		WithSingleCredential("off_cred", config.ProviderTypeOpenAI, server.URL, "test-key").
+		WithTiktokenEnabled(false).
+		Build()
+
+	resp := streamResponse(t, server.URL)
+	logCtx := testLogCtx(t)
+	logCtx.Credential = &config.CredentialConfig{Name: "off_cred", Type: config.ProviderTypeOpenAI}
+	logCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+	w := httptest.NewRecorder()
+	err := prx.handleStreamingWithTokens(w, resp, "off_cred", "gpt-4o-mini", logCtx)
+	require.NoError(t, err)
+
+	event := prx.buildKafkaSpendEvent(logCtx, "off_cred", "off_cred:gpt-4o-mini", "hash",
+		"", "", "", "", "api.example", testOutcome(logCtx, "success"), 0, nil, 0, logCtx.StartTime)
+	assert.Equal(t, 5, event.OutputChars, "the text is counted even with the tokenizer off")
+}
+
+// TestStopFields_NoteErrorCodeIgnoresGeneric pins that a body the classifier
+// cannot recognize leaves error_code empty rather than "invalid_request".
+func TestStopFields_NoteErrorCodeIgnoresGeneric(t *testing.T) {
+	logCtx := testLogCtx(t)
+	logCtx.HTTPStatus = http.StatusBadRequest
+	logCtx.noteErrorCode(logCtx.HTTPStatus, []byte(`{"error":{"message":"something odd"}}`))
+
+	assert.Empty(t, logCtx.errorCodeHint)
+	assert.NotEqual(t, "invalid_request", logErrorCode(logCtx))
+}
