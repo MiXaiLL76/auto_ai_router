@@ -280,3 +280,49 @@ func TestObserve_ResponsesKeepsProviderDetail(t *testing.T) {
 	assert.Equal(t, "cyber", info.StopCategory)
 	assert.Equal(t, OutcomeRefusal, info.Outcome(false))
 }
+
+// TestObserve_ResponsesDoesNotInventCategory pins that a converted Responses
+// body never fills a category the provider itself did not send: an Anthropic
+// refusal without stop_details.category leaves StopCategory empty, even though
+// the Responses converter rewrites it to incomplete_details.reason
+// "content_filter".
+func TestObserve_ResponsesDoesNotInventCategory(t *testing.T) {
+	sink := New()
+	sink.ObserveBody([]byte(`{"id":"msg_1","type":"message","role":"assistant","content":[],"stop_reason":"refusal"}`))
+	sink.ObserveBody([]byte(`{"id":"resp_1","object":"response","status":"incomplete","incomplete_details":{"reason":"content_filter"}}`))
+
+	info := sink.Snapshot()
+	assert.Equal(t, "refusal", info.ProviderStopReason)
+	assert.Empty(t, info.StopCategory, "the provider sent no category; the converted body must not invent one")
+	assert.Equal(t, "content_filter", info.FinishReason)
+	assert.Equal(t, OutcomeRefusal, info.Outcome(false))
+}
+
+// TestObserve_ResponsesDoesNotInventCategoryForVertexMAXTokens pins the same
+// rule for Vertex: MAX_TOKENS is the provider's own word, and the converted
+// Responses reason "max_output_tokens" is not its category.
+func TestObserve_ResponsesDoesNotInventCategoryForVertexMAXTokens(t *testing.T) {
+	sink := New()
+	sink.ObserveBody([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"x"}]},"finishReason":"MAX_TOKENS"}]}`))
+	sink.ObserveBody([]byte(`{"id":"resp_1","object":"response","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}`))
+
+	info := sink.Snapshot()
+	assert.Equal(t, "MAX_TOKENS", info.ProviderStopReason)
+	assert.Empty(t, info.StopCategory)
+	assert.Equal(t, "length", info.FinishReason)
+	assert.Equal(t, OutcomeMaxTokens, info.Outcome(false))
+}
+
+// TestObserve_ResponsesNativeRecordsCategory pins that a native Responses
+// provider still records its own incomplete_details.reason: nothing was
+// observed before it, so the status/category pair is the provider's own word.
+func TestObserve_ResponsesNativeRecordsCategory(t *testing.T) {
+	sink := New()
+	sink.ObservePayload([]byte(`{"type":"response.completed","response":{"id":"resp_1","status":"incomplete","incomplete_details":{"reason":"content_filter"}}}`))
+
+	info := sink.Snapshot()
+	assert.Equal(t, "incomplete", info.ProviderStopReason)
+	assert.Equal(t, "content_filter", info.StopCategory)
+	assert.Equal(t, "content_filter", info.FinishReason)
+	assert.Equal(t, OutcomeContentFilter, info.Outcome(false))
+}

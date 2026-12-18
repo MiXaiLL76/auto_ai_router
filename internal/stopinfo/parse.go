@@ -166,14 +166,24 @@ func (s *Sink) observeResponsesResponse(doc map[string]json.RawMessage) {
 }
 
 // observeProviderStopIfEmpty records the provider's own status and category
-// only when neither was known yet.
+// only when nothing was recorded yet. The two are one answer: a converted
+// Responses body (an Anthropic refusal rewritten into Responses) carries status
+// "incomplete" with incomplete_details.reason "content_filter" even when the
+// raw provider body had no category at all (a refusal without stop_details, or
+// Vertex's MAX_TOKENS -> max_output_tokens). Filling the category on its own,
+// after the provider's own stop_reason is already known, would invent one the
+// provider never sent. A native Responses provider is the first to speak, so
+// its status/category pair is recorded as-is.
 func (s *Sink) observeProviderStopIfEmpty(reason, category string) {
 	if s == nil || (reason == "" && category == "") {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if reason != "" && s.info.ProviderStopReason == "" {
+	if s.info.ProviderStopReason != "" {
+		return
+	}
+	if reason != "" {
 		s.info.ProviderStopReason = reason
 	}
 	if category != "" && s.info.StopCategory == "" {
