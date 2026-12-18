@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"time"
 )
 
 type priceField struct {
@@ -124,4 +125,39 @@ func (b *BillingPrices) Lookup(ids ...string) (string, *ModelPrice) {
 		}
 	}
 	return "", nil
+}
+
+// LookupAt is Lookup with the row's pricing_schedule resolved at `at` (UTC)
+// before the caller's override layers apply. The third result is the name of
+// the schedule window that applied ("" without a schedule).
+func (b *BillingPrices) LookupAt(at time.Time, ids ...string) (string, *ModelPrice, string) {
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(id))
+		price := b.prices[key]
+		if price == nil {
+			key = NormalizeModelName(id)
+			price = b.prices[key]
+		}
+		if price != nil {
+			if price.sourceRow != "" {
+				key = price.sourceRow
+			}
+			resolved, window := price.PriceAt(at)
+			return id, b.Apply(key, resolved), window
+		}
+	}
+	return "", nil, ""
+}
+
+// ApplyAt is Apply with the row's pricing_schedule resolved at `at` (UTC)
+// before the override layers apply.
+func (b *BillingPrices) ApplyAt(at time.Time, id string, base *ModelPrice) (*ModelPrice, string) {
+	if base == nil {
+		return nil, ""
+	}
+	resolved, window := base.PriceAt(at)
+	return b.Apply(id, resolved), window
 }

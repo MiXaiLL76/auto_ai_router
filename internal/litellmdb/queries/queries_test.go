@@ -314,6 +314,14 @@ func TestQueryContainsRequiredFields(t *testing.T) {
 	assert.Contains(t, QueryCredentialsTable, "credential_values")
 	assert.Contains(t, QueryCredentialsTable, "credential_info")
 
+	// The price profile/rollout rows live in LiteLLM_Config and are read by
+	// their param_name keys; the query must scope to exactly those rows.
+	assert.Contains(t, QueryPriceProfileConfig, `"LiteLLM_Config"`)
+	assert.Contains(t, QueryPriceProfileConfig, "air_price_profile:")
+	assert.Contains(t, QueryPriceProfileConfig, "air_price_rollout")
+	assert.Contains(t, QueryPriceProfileConfig, "param_name")
+	assert.Contains(t, QueryPriceProfileConfig, "param_value")
+
 	// Verify model table query
 	assert.Contains(t, QueryProxyModelTable, "model_id")
 	assert.Contains(t, QueryProxyModelTable, "model_name")

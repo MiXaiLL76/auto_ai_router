@@ -195,6 +195,7 @@ func main() {
 	// UpdateDBModels so that the sync loop can correctly add/remove DB-sourced entries.
 
 	priceRegistry := models.NewModelPriceRegistry()
+	priceProfiles := models.NewPriceProfileStore()
 
 	// The tool price document: the price of the tools the ROUTER runs on
 	// the model's behalf (the provider's own Search/Fetch APIs), apart from
@@ -254,7 +255,7 @@ func main() {
 	// static vs. DB-sourced credentials.
 	staticCreds := append([]config.CredentialConfig(nil), cfg.Credentials...)
 	if litellmDBManager.IsEnabled() {
-		applyInitialDBModelTable(context.Background(), litellmDBManager, staticCreds, bal, modelManager, rateLimiter, priceRegistry, cfg, log)
+		applyInitialDBModelTable(context.Background(), litellmDBManager, staticCreds, bal, modelManager, rateLimiter, priceRegistry, priceProfiles, cfg, log)
 	}
 	modelManager.SetExternalModelIDs(cfg.Video.ModelIDs())
 	organizationPolicies := loadOrganizationPoliciesOrExit(log, cfg, modelManager)
@@ -390,6 +391,7 @@ func main() {
 		Events:                       accountEvents,
 		BanDecisionsExternal:         banDecisionsExternal,
 		PriceRegistry:                priceRegistry,
+		PriceProfiles:                priceProfiles,
 		OrganizationPolicies:         organizationPolicies,
 		MaxProviderRetries:           cfg.Server.MaxProviderRetries,
 		Retry:                        cfg.Retry,
@@ -468,7 +470,7 @@ func main() {
 		}
 		if cfg.LiteLLMDB.LoadLitellmDBModels {
 			startDBModelTableSyncLoop(bgCtx, log, litellmDBManager, staticCreds,
-				bal, modelManager, rateLimiter, priceRegistry, cfg, cfg.LiteLLMDB.LitellmDBSyncInterval, &wg)
+				bal, modelManager, rateLimiter, priceRegistry, priceProfiles, cfg, cfg.LiteLLMDB.LitellmDBSyncInterval, &wg)
 		}
 	}
 
@@ -1028,6 +1030,7 @@ func startDBModelTableSyncLoop(
 	modelManager *models.Manager,
 	rateLimiter *ratelimit.RPMLimiter,
 	priceRegistry *models.ModelPriceRegistry,
+	priceProfiles *models.PriceProfileStore,
 	cfg *config.Config,
 	interval time.Duration,
 	wg *sync.WaitGroup,
@@ -1045,7 +1048,7 @@ func startDBModelTableSyncLoop(
 				log.Debug("DB model table sync loop stopped")
 				return
 			case <-ticker.C:
-				syncDBModelTable(bgCtx, log, dbManager, staticCreds, bal, modelManager, rateLimiter, priceRegistry, cfg)
+				syncDBModelTable(bgCtx, log, dbManager, staticCreds, bal, modelManager, rateLimiter, priceRegistry, priceProfiles, cfg)
 			}
 		}
 	}()
@@ -1063,6 +1066,7 @@ func syncDBModelTable(
 	modelManager *models.Manager,
 	rateLimiter *ratelimit.RPMLimiter,
 	priceRegistry *models.ModelPriceRegistry,
+	priceProfiles *models.PriceProfileStore,
 	cfg *config.Config,
 ) {
 	defer func() {
@@ -1124,6 +1128,8 @@ func syncDBModelTable(
 		priceRegistry.MergeDB(dbPrices)
 	}
 
+	syncPriceProfiles(ctx, log, dbManager, priceProfiles)
+
 	log.Debug("DB model table sync completed",
 		"credentials", len(dbCreds),
 		"models", len(dbModelCfgs),
@@ -1163,6 +1169,7 @@ func applyInitialDBModelTable(
 	modelManager *models.Manager,
 	rateLimiter *ratelimit.RPMLimiter,
 	priceRegistry *models.ModelPriceRegistry,
+	priceProfiles *models.PriceProfileStore,
 	cfg *config.Config,
 	log *slog.Logger,
 ) {
@@ -1213,10 +1220,37 @@ func applyInitialDBModelTable(
 		priceRegistry.MergeDB(dbPrices)
 	}
 
+	syncPriceProfiles(ctx, log, dbManager, priceProfiles)
+
 	log.Info("Applied initial DB model table",
 		"credentials", len(dbCreds),
 		"models", len(dbModelCfgs),
 		"prices", len(dbPrices),
+	)
+}
+
+// syncPriceProfiles reloads the immutable tariff profile versions and the
+// rollout control (LiteLLM_Config rows) into the in-memory store. The store
+// is loaded passively: a bad row is logged and skipped, and the previous
+// snapshot stays in place on a failed read.
+func syncPriceProfiles(ctx context.Context, log *slog.Logger, dbManager litellmdb.Manager, store *models.PriceProfileStore) {
+	if store == nil || dbManager == nil || !dbManager.IsEnabled() {
+		return
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	rows, err := dbManager.FetchPriceProfileConfig(fetchCtx)
+	if err != nil {
+		log.Warn("DB model table sync: price profile fetch failed, keeping the previous snapshot", "error", err)
+		return
+	}
+	snapshot, errs := models.ParsePriceProfileConfig(rows)
+	models.LogPriceProfileIssues(log, errs)
+	store.Replace(&snapshot)
+	log.Debug("Price profiles loaded from LiteLLM_Config",
+		"profiles", len(snapshot.Versions),
+		"rollout_mode", snapshot.Rollout.EffectiveMode(),
+		"invalid_rows", len(errs),
 	)
 }
 

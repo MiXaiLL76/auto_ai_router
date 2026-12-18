@@ -174,6 +174,32 @@ func (a *ProxyModelTable) FetchCredentials(ctx context.Context, tx pgx.Tx) ([]qu
 	return results, nil
 }
 
+// FetchPriceProfileConfig reads the tariff profile/rollout rows account-service
+// projects into LiteLLM_Config (air_price_profile:* and air_price_rollout).
+// A database without those rows yields an empty list and no error.
+func (a *ProxyModelTable) FetchPriceProfileConfig(ctx context.Context, tx pgx.Tx) ([]queries.PriceProfileConfigRow, error) {
+	rows, err := tx.Query(ctx, queries.QueryPriceProfileConfig)
+	if err != nil {
+		a.logger.Error("Failed to execute QueryPriceProfileConfig", "error", err)
+		return nil, err
+	}
+	defer rows.Close()
+
+	var results []queries.PriceProfileConfigRow
+	for rows.Next() {
+		var row queries.PriceProfileConfigRow
+		if err := rows.Scan(&row.Name, &row.Value); err != nil {
+			a.logger.Error("Failed to scan LiteLLM_Config price row", "error", err)
+			continue
+		}
+		results = append(results, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
 // FetchModelsForAIR also returns the router_settings.model_group_alias entries that are
 // usable on this fleet (alias -> target model group). They are not turned into models:
 // the caller registers them as public model aliases so an alias is resolved to its

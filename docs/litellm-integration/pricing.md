@@ -490,6 +490,46 @@ Kafka and ClickHouse expose the same breakdown as typed fields, including `web_s
 
 When a request completes, the router calls `GetPrice(modelName)` which normalises the name and returns the `*ModelPrice`. If no entry is found, cost calculation is skipped, `spend` is stored as `0`, and the metadata cost breakdown is omitted.
 
+### `pricing_schedule` (time-of-day windows)
+
+A price row may carry `pricing_schedule`: a list of named UTC windows whose fields override the row while the window is in effect. The router evaluates the window itself at request time, using the request's start instant (frozen for the whole request, so budget estimate, retries and final billing agree even at a window boundary).
+
+```json
+"deepseek/deepseek-v4-flash-0731": {
+  "input_cost_per_token": 7.5152e-07,
+  "output_cost_per_token": 2.25456e-06,
+  "pricing_schedule": [
+    { "name": "peak", "start_utc": "00:00", "end_utc": "14:00", "input_cost_per_token": 7.5152e-07 },
+    { "name": "off-peak", "start_utc": "14:00", "end_utc": "24:00", "input_cost_per_token": 3.7576e-07 }
+  ]
+}
+```
+
+Rules (the same as `infra/k8s/apps/prices/render.ts` enforces):
+
+- `start_utc` and `end_utc` are UTC full hours, `HH:00` (or `HH:00:00`), `00` through `24`; `end_utc: "00:00"` means midnight at the end of the day. A window whose start is after its end wraps past midnight.
+- `days` is optional (`mon`..`sun`); omitted means every day. A non-empty list must not repeat a weekday.
+- Windows must cover every hour of the week exactly once; overlap or a gap is invalid.
+- A window may override any `ModelPrice` field (`input_cost_per_token`, `output_cost_per_token`, `cache_read_input_token_cost`, `rate`, …) except `pricing_schedule` itself. Fields it does not name keep the base row's value.
+- The base row without a schedule is what applies when a row has no `pricing_schedule`.
+- In a price file a row with an invalid schedule keeps its base rates, loses the schedule, and logs a warning (never fails the whole file). In a strict organization tariff / profile version the same error rejects the whole version.
+
+The applied window's name is recorded as `billing_price_window` in the spend metadata (Kafka event field `billing_price_window`).
+
+### Price profiles in the router database (canary rollout)
+
+The catalog of tariff profiles is owned elsewhere (account-service) and projected into each router's own LiteLLM database, in the existing `LiteLLM_Config` table — no new tables:
+
+| `param_name`                                   | `param_value`                                                    |
+| ---------------------------------------------- | ---------------------------------------------------------------- |
+| `air_price_profile:<profile_id>:<version>`     | `{"sha256":"<hex>","payload":"<model→price JSON text>"}`          |
+| `air_price_profile:<profile_id>`               | `{"current_version":"<version>"}`                                 |
+| `air_price_rollout`                            | `{"mode":"off\|shadow\|canary\|full","db_percent_bp":N,"version_canary":{…}}` |
+
+`payload` is the exact JSON text of a `model_id → ModelPrice` map (the same format as an organization tariff), and `sha256` is the hex SHA-256 of its bytes; a mismatch rejects the version. The router also validates it with the same strict decoder an organization tariff goes through (duplicate keys, unknown fields, null/empty rows, `pricing_schedule` validation). An invalid row is logged and skipped, never activated; the last valid snapshot stays in memory.
+
+`PriceProfileStore` (loaded from `LiteLLM_Config` on the DB model-table sync cycle) holds the parsed profiles and the rollout control. `mode: off` (the default, including a missing row) keeps today's behavior: organization tariffs and `model_prices_link` only. The other modes (`shadow`, `canary`, `full`) and the stable per-key bucket are the migration path from file-based to DB-stored prices; they are documented here as the storage contract so account-service and admin-panel write the same keys.
+
 ## The router-run DeepSeek Search and Fetch tools
 
 DeepSeek's flash model cannot run the built-in `web_search` tool itself: a Chat Completions request carrying it is rejected (HTTP 422), and `web_fetch` is ignored — the model answers that it cannot search the web. DeepSeek runs both as separate REST endpoints outside the chat protocol:

@@ -132,7 +132,7 @@ func (p *Proxy) admitOrganizationModel(
 	}
 	logCtx.RealModelID = resolution.RealModelID
 	logCtx.PriceModelID = resolution.PriceModelID
-	logCtx.ModelPrice = p.requestBillingPrices(logCtx).Apply(resolution.PriceModelID, resolution.ModelPrice)
+	logCtx.ModelPrice, logCtx.PriceWindow = p.requestBillingPrices(logCtx).ApplyAt(logCtx.priceInstant(), resolution.PriceModelID, resolution.ModelPrice)
 	logCtx.billingPriceResolved = true
 	logCtx.billingPriceModelID = resolution.PriceModelID
 	logCtx.billingPrice = logCtx.ModelPrice
@@ -167,9 +167,12 @@ func (p *Proxy) resolveRetryBillingPrice(
 	if logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing() {
 		return logCtx.PriceModelID, logCtx.ModelPrice
 	}
-	id, price := p.requestBillingPrices(logCtx).Lookup(publicModelID, modelID, realModelID)
+	id, price, window := p.requestBillingPrices(logCtx).LookupAt(logCtx.priceInstant(), publicModelID, modelID, realModelID)
 	if price == nil {
 		return modelID, nil
+	}
+	if logCtx != nil {
+		logCtx.PriceWindow = window
 	}
 	return id, price
 }

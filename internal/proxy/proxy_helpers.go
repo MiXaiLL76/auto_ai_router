@@ -1214,6 +1214,9 @@ func addOrganizationPolicySpendMetadata(metadata string, logCtx *RequestLogConte
 	}
 	spendMetadata["billing_price_model_name"] = logCtx.PriceModelID
 	spendMetadata["billing_organization_id"] = logCtx.BillingOrganizationID
+	if logCtx.PriceWindow != "" {
+		spendMetadata["billing_price_window"] = logCtx.PriceWindow
+	}
 	encoded, err := json.Marshal(doc)
 	if err != nil {
 		return metadata

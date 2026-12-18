@@ -43,6 +43,9 @@ func (m *MockDBManager) FetchMasterKey(ctx context.Context, default_key string) 
 func (m *MockDBManager) FetchModelsForAIR(ctx context.Context, signingKey string) ([]config.CredentialConfig, []config.ModelRPMConfig, map[string]*imodels.ModelPrice, map[string]string, error) {
 	return []config.CredentialConfig{}, []config.ModelRPMConfig{}, make(map[string]*imodels.ModelPrice), nil, nil
 }
+func (m *MockDBManager) FetchPriceProfileConfig(ctx context.Context) ([]imodels.PriceProfileConfigRow, error) {
+	return nil, nil
+}
 
 // Compile-time check
 var _ litellmdb.Manager = (*MockDBManager)(nil)

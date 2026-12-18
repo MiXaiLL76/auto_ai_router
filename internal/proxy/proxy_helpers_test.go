@@ -18,6 +18,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
+	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
 )
 
 // timeoutError is a mock net.Error that reports timeout.
@@ -347,6 +348,30 @@ func TestBuildMetadata(t *testing.T) {
 		assert.Equal(t, float64(8), ttlDetails["ephemeral_5m_input_tokens"])
 		assert.Equal(t, float64(2), ttlDetails["ephemeral_1h_input_tokens"])
 	})
+}
+
+func TestAddOrganizationPolicySpendMetadata_PriceWindow(t *testing.T) {
+	policy := &routermodels.OrganizationPolicy{OrganizationID: "org-1"}
+	logCtx := &RequestLogContext{
+		OrganizationPolicy:    policy,
+		BillingOrganizationID: "org-1",
+		PriceModelID:          "public/a",
+		PriceWindow:           "night",
+	}
+	result := addOrganizationPolicySpendMetadata("{}", logCtx)
+	var m map[string]interface{}
+	require.NoError(t, json.Unmarshal([]byte(result), &m))
+	spendMetadata, ok := m["spend_logs_metadata"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "night", spendMetadata["billing_price_window"])
+
+	// No window on the row: the key stays out rather than carrying "".
+	logCtx.PriceWindow = ""
+	result = addOrganizationPolicySpendMetadata("{}", logCtx)
+	require.NoError(t, json.Unmarshal([]byte(result), &m))
+	spendMetadata, ok = m["spend_logs_metadata"].(map[string]interface{})
+	require.True(t, ok)
+	assert.NotContains(t, spendMetadata, "billing_price_window")
 }
 
 func TestAddAIRSpendMetadata(t *testing.T) {
