@@ -238,14 +238,6 @@ func (r *RoundRobin) primaryPriorityBase(cred *config.CredentialConfig, modelID 
 	return cred.Priority
 }
 
-// effectivePriority resolves the priority tier for the retry cascade: the learned
-// per-model proxy priority if any, else a per-model override, else the credential's
-// static EffectivePriority() (which does include fallback_priority — retry ordering is
-// exactly what that field was always for).
-func (r *RoundRobin) effectivePriority(cred *config.CredentialConfig, modelID string) int {
-	return r.effectivePriorityBase(cred, modelID)
-}
-
 // effectivePriorityBase resolves the router's own retry-cascade tier for a
 // credential: learned proxy tier, then models[].priority, then EffectivePriority().
 func (r *RoundRobin) effectivePriorityBase(cred *config.CredentialConfig, modelID string) int {
@@ -272,16 +264,6 @@ func (r *RoundRobin) effectivePriorityWithOverrides(cred *config.CredentialConfi
 	return r.effectivePriorityBase(cred, modelID)
 }
 
-// candidateWeight is the SWRR weight for one selection candidate: a tier candidate
-// (Design B) uses its learned tier weight (the summed weight of the upstream leaf
-// credentials in that tier), everything else falls through to effectiveWeight.
-func (r *RoundRobin) candidateWeight(c candidateEntry, modelID string) int {
-	if c.tier != nil && c.tier.weight > 0 {
-		return c.tier.weight
-	}
-	return r.effectiveWeightBase(c.cred, modelID)
-}
-
 // candidateWeightWithOverrides is candidateWeight with the identity's metadata
 // weight override (credential_weight). An explicit weight beats the learned
 // tier weight too: the operator named the share they want for this identity.
@@ -295,12 +277,6 @@ func (r *RoundRobin) candidateWeightWithOverrides(c candidateEntry, modelID stri
 	return r.effectiveWeightBase(c.cred, modelID)
 }
 
-// effectiveWeight resolves the weight for a (credential, model) pair, mirroring how RPM
-// is resolved: model-level override first, then the credential default, then 1.
-func (r *RoundRobin) effectiveWeight(cred *config.CredentialConfig, modelID string) int {
-	return r.effectiveWeightBase(cred, modelID)
-}
-
 // effectiveWeightBase resolves the router's own weight for a (credential, model)
 // pair: model-level override first, then the credential default, then 1.
 func (r *RoundRobin) effectiveWeightBase(cred *config.CredentialConfig, modelID string) int {
@@ -309,14 +285,4 @@ func (r *RoundRobin) effectiveWeightBase(cred *config.CredentialConfig, modelID 
 		modelWeight = r.modelChecker.GetModelWeightForCredential(modelID, cred.Name)
 	}
 	return EffectiveWeight(modelWeight, cred.Weight)
-}
-
-// effectiveWeightWithOverrides is effectiveWeight with the identity's metadata
-// weight override (credential_weight) taking precedence over the model-level
-// override, the credential's own weight and the default 1.
-func (r *RoundRobin) effectiveWeightWithOverrides(cred *config.CredentialConfig, modelID string, visibility scope.Context) int {
-	if weight, ok := visibility.CredentialWeightFor(cred.Name); ok {
-		return weight
-	}
-	return r.effectiveWeightBase(cred, modelID)
 }

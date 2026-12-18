@@ -33,8 +33,8 @@ import (
 // that cascade) nor to fallback credentials' priority (they are pinned last);
 // weights apply to every credential.
 const (
-	CredentialPriorityMetadataField = "credential_priority"
-	CredentialWeightMetadataField   = "credential_weight"
+	CredentialPriorityMetadataField = "credential_priority" //nolint:gosec // G101: a metadata field name, not a credential
+	CredentialWeightMetadataField   = "credential_weight"   //nolint:gosec // G101: a metadata field name, not a credential
 )
 
 // CredentialIntOverrides is one integer field read from the key's, team's and
