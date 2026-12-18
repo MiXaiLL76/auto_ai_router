@@ -37,6 +37,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
 	"github.com/mixaill76/auto_ai_router/internal/httputil"
 	"github.com/mixaill76/auto_ai_router/internal/proxy/modelutils"
+	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
 )
 
 // simulatedNonStreamAttemptResult holds one buffered provider attempt and its client-facing outcome.
@@ -926,6 +927,11 @@ func (p *Proxy) attemptSimulatedNativeNonStream(
 	rawProviderStreamError := &proxyStreamErrorCapture{}
 	outputStreamError := &proxyStreamErrorCapture{}
 	providerReader := io.TeeReader(resp.Body, proxyStreamErrorObserver{capture: rawProviderStreamError})
+	// The provider's own stream, for what ended the answer: the native
+	// converters (Anthropic, Vertex) do not report a stop reason themselves,
+	// and the terminal object below has its status forced to "completed" for
+	// the client. As in handleTransformedStreaming's watchStops.
+	providerReader = stopinfo.NewObserver(logCtx.stops()).Tee(providerReader)
 
 	// Captured from StreamTo's terminal callback: the fully assembled non-stream
 	// Responses object the client asked for. Guarded by the WaitGroup below.
@@ -1067,6 +1073,13 @@ func (p *Proxy) finishSimulatedNativeNonStream(
 	captured := result.captured
 	publicModel := clientVisibleResponseModel(logCtx, modelID)
 	applyResponsesMetadata(captured, prepared.responsesMetadata)
+	// What the provider's own terminal object said, before the status is forced
+	// for the client below: status "incomplete" with incomplete_details is the
+	// end of the answer, and the forced "completed" would otherwise report a
+	// sample stopped at its output limit as an ordinary stop.
+	if raw, rawErr := json.Marshal(captured); rawErr == nil {
+		logCtx.stops().ObserveBody(raw)
+	}
 	// The client asked for a non-streaming response: it must not carry the
 	// streaming artifacts the converter stamps on the live path. Force the
 	// terminal status like the plain non-stream path does.
