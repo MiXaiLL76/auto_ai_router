@@ -216,16 +216,16 @@ func (p *Proxy) orchestrateRequest(
 			logCtx.Scope = logCtx.Scope.RestrictCredentialNames(allowlist.Names)
 		}
 	}
-	// Per-credential cascade overrides from the identity's key/team/organization
-	// metadata: priority and weight are routing preferences, not restrictions,
-	// so they ride on the scope context without hiding any credential.
+	// Per-credential cascade overrides were parsed once into logCtx.Scope when the
+	// identity's scope was built (scopeContextFromTokenInfo); only the malformed
+	// levels need a line here, so the metadata is not read a second time.
 	if logCtx.TokenInfo != nil {
-		priority := logCtx.TokenInfo.CredentialPriorityOverrides()
-		p.warnMalformedCredentialRestriction(r.Context(), logCtx, models.CredentialPriorityMetadataField, priority.Malformed)
-		logCtx.Scope = logCtx.Scope.WithCredentialPriority(priority.Values)
-		weight := logCtx.TokenInfo.CredentialWeightOverrides()
-		p.warnMalformedCredentialRestriction(r.Context(), logCtx, models.CredentialWeightMetadataField, weight.Malformed)
-		logCtx.Scope = logCtx.Scope.WithCredentialWeight(weight.Values)
+		p.warnMalformedCredentialRestriction(
+			r.Context(), logCtx, models.CredentialPriorityMetadataField, logCtx.Scope.CredentialPriorityMalformed(),
+		)
+		p.warnMalformedCredentialRestriction(
+			r.Context(), logCtx, models.CredentialWeightMetadataField, logCtx.Scope.CredentialWeightMalformed(),
+		)
 	}
 	effectiveDenylist := mergeCredentialDenylists(inboundDenylist, policyDenylist, metadataDenylist)
 	r = withEffectiveCredentialDenylist(r, effectiveDenylist)

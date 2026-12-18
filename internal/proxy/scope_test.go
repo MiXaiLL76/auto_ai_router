@@ -203,3 +203,28 @@ func TestScopeContextForRequestAcceptsXAPIKey(t *testing.T) {
 		t.Fatal("x-api-key must produce the same visibility scope as Bearer auth")
 	}
 }
+
+func TestScopeContextFromTokenInfo_CarriesOverrideMapsAndMalformedLevels(t *testing.T) {
+	ctx := scopeContextFromTokenInfo(&dbmodels.TokenInfo{
+		KeyName: "k",
+		Metadata: map[string]interface{}{
+			"credential_priority": map[string]interface{}{"a": float64(2)},
+		},
+		TeamMetadata: map[string]interface{}{
+			"credential_priority": 99,
+			"credential_weight":   map[string]interface{}{"A": float64(3)},
+		},
+	})
+	if got, ok := ctx.CredentialPriorityFor("A"); !ok || got != 2 {
+		t.Fatalf("priority override not carried: %d %v", got, ok)
+	}
+	if got, ok := ctx.CredentialWeightFor("a"); !ok || got != 3 {
+		t.Fatalf("weight override not carried: %d %v", got, ok)
+	}
+	if got := ctx.CredentialPriorityMalformed(); len(got) != 1 || got[0] != "team" {
+		t.Fatalf("priority malformed levels = %v, want [team]", got)
+	}
+	if got := ctx.CredentialWeightMalformed(); len(got) != 0 {
+		t.Fatalf("weight malformed levels = %v, want none", got)
+	}
+}

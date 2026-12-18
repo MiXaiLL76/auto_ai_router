@@ -75,11 +75,11 @@ func scopeContextFromTokenInfo(info *dbmodels.TokenInfo) scope.Context {
 	// Per-credential cascade overrides from the key/team/organization metadata:
 	// priority and weight are routing preferences, not restrictions, so they
 	// ride on the scope context without narrowing what the identity may reach.
+	// This is the single parse per request; the malformed levels travel with the
+	// scope so the request path warns without reading the metadata again.
 	priority := info.CredentialPriorityOverrides()
 	weight := info.CredentialWeightOverrides()
-	visibility = visibility.
-		WithCredentialPriority(priority.Values).
-		WithCredentialWeight(weight.Values)
+	visibility = visibility.WithCredentialOverrides(priority.Values, weight.Values, priority.Malformed, weight.Malformed)
 	if ids, restricted := info.AllowedCredentialRoutingIDs(); restricted {
 		return visibility.RestrictCredentialIDs(ids)
 	}

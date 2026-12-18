@@ -100,6 +100,30 @@ func (c Context) CredentialWeightFor(name string) (int, bool) {
 	return value, ok
 }
 
+// WithCredentialOverrides attaches both per-credential override maps and the
+// levels whose metadata value was malformed when they were read.
+func (c Context) WithCredentialOverrides(
+	priority, weight map[string]int,
+	priorityMalformed, weightMalformed []string,
+) Context {
+	c = c.WithCredentialPriority(priority).WithCredentialWeight(weight)
+	if len(priorityMalformed) > 0 {
+		c.credentialPriorityMalformed = append([]string(nil), priorityMalformed...)
+	}
+	if len(weightMalformed) > 0 {
+		c.credentialWeightMalformed = append([]string(nil), weightMalformed...)
+	}
+	return c
+}
+
+// CredentialPriorityMalformed names the metadata levels whose priority override
+// value was unusable (empty when every present value was well formed).
+func (c Context) CredentialPriorityMalformed() []string { return c.credentialPriorityMalformed }
+
+// CredentialWeightMalformed names the metadata levels whose weight override
+// value was unusable (empty when every present value was well formed).
+func (c Context) CredentialWeightMalformed() []string { return c.credentialWeightMalformed }
+
 // HasCredentialOverrides reports whether the context carries priority or
 // weight overrides. They are not restrictions (HasCredentialRestriction stays
 // false), so callers that ask "is anything narrowed" are unaffected.

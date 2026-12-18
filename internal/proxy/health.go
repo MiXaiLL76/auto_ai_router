@@ -323,16 +323,6 @@ func cleanBaseURL(raw string) string {
 	return strings.TrimRight(u.String(), "/")
 }
 
-// modelHealthWeight is the weight the balancer would resolve for this identity:
-// the identity's metadata override (credential_weight) wins over the model-level
-// override, the credential's own weight and the default 1.
-func modelHealthWeight(modelWeight, credWeight int, credentialName string, visibility scope.Context) int {
-	if override, ok := visibility.CredentialWeightFor(credentialName); ok {
-		return override
-	}
-	return balancer.EffectiveWeight(modelWeight, credWeight)
-}
-
 func (p *Proxy) addModelHealthStats(
 	modelsInfo map[string]httputil.ModelHealthStats,
 	creds []config.CredentialConfig,
@@ -344,40 +334,20 @@ func (p *Proxy) addModelHealthStats(
 ) {
 	modelKey := credentialName + ":" + modelID
 	cred, credFound := findCredential(creds, credentialName)
-	credWeight := 0
-	credPriority := 0
-	isProxyLike := false
+	var credPtr *config.CredentialConfig
 	if credFound {
-		credWeight = cred.Weight
-		// cred.Priority (not EffectivePriority()) — the balancer's primary-pool grouping
-		// keys off the explicit priority: field only (balancer.primaryPriority);
-		// fallback_priority is a retry-only knob and must not show here as a primary tier.
-		credPriority = cred.Priority
-		isProxyLike = cred.IsProxyLike()
+		credPtr = &cred
 	}
-	modelWeight := 0
-	modelPriority := 0
-	hasLearnedPriority := false
-	// Set when the resolved tier is a per-model override that may legitimately be 0 (the
-	// default group). It tells a downstream reader that Priority is authoritative even at
-	// zero; without it EffectiveHealthPriority would read a 0 as "not published".
-	prioritySet := false
+	isProxyLike := credPtr != nil && credPtr.IsProxyLike()
 	var priorityTiers []httputil.ModelPriorityTier
 	realCredential := ""
 	locallyBanned := p.balancer.IsBanned(credentialName, modelID)
 	if p.modelManager != nil {
-		modelWeight = p.modelManager.GetModelWeightForCredential(modelID, credentialName)
-		// Dynamic per-model priority is learned from an upstream proxy/AIR credential's
-		// own /health poll. Gate the lookup on exactly what balancer.learnedProxyPriority
-		// (internal/balancer/weighted.go) checks — proxy-like AND the model checker being
-		// enabled — so the dashboard never shows a learned priority the balancer would not
-		// actually route on (it falls back to the static field when the checker is off).
+		// Re-emit the learned per-tier breakdown (Design B) so a router fronting this
+		// one keeps the tier structure across the chain hop. Per-tier current usage is
+		// the last upstream-poll value; the downstream adds its own local contribution
+		// via its aggregate counter, same as the scalar current_rpm above.
 		if isProxyLike && p.modelManager.IsEnabled() {
-			modelPriority, hasLearnedPriority = p.modelManager.LearnedModelPriorityForCredential(modelID, credentialName)
-			// Re-emit the learned per-tier breakdown (Design B) so a router fronting this
-			// one keeps the tier structure across the chain hop. Per-tier current usage is
-			// the last upstream-poll value; the downstream adds its own local contribution
-			// via its aggregate counter, same as the scalar current_rpm above.
 			priorityTiers = p.modelManager.GetModelPriorityTiersForCredential(modelID, credentialName)
 			if len(priorityTiers) > 0 && locallyBanned {
 				// Second hop: this router has locally fail2ban-ed the (credential, model)
@@ -395,36 +365,16 @@ func (p *Proxy) addModelHealthStats(
 		}
 		realCredential = p.modelManager.GetModelSourceCredentialForCredential(modelID, credentialName)
 	}
-	// Falls back to the owning credential's static priority: field when nothing has been
-	// learned yet (see LearnedModelPriorityForCredential — a learned 0 is authoritative
-	// and does not fall through). Keeps the dashboard's Priority in sync with the number
-	// the balancer actually routes on. The same resolution order as
-	// balancer.primaryPriority: learned proxy tier -> configured per-model override ->
-	// credential priority. The override is ignored for proxy/AIR credentials (learned
-	// tiers win) and for fallback credentials (pinned last), mirroring
-	// balancer.configuredModelPriority. Gated on a non-nil model manager as well: the same
-	// method lives inside the `p.modelManager != nil` block above, and /health is served
-	// even when no model manager is wired, reaching this branch for a visible direct,
-	// non-fallback credential with no learned priority.
-	priority := credPriority
-	// The identity's metadata override (credential_priority) wins over everything
-	// else in the /health view too, so the dashboard shows the cascade the balancer
-	// actually runs for this caller.
-	if override, ok := visibility.CredentialPriorityFor(credentialName); ok && credFound && !cred.IsFallback && !isProxyLike {
-		priority = override
-		prioritySet = true
-	} else if hasLearnedPriority {
-		priority = modelPriority
-		// A learned 0 is authoritative too (learnedProxyPriority returns it as ok=true and
-		// never falls through to the credential's static field). Without the marker a
-		// second hop would read the published 0 as "no model priority" and promote the
-		// entry back to this credential's positive static priority.
-		prioritySet = modelPriority >= 0
-	} else if p.modelManager != nil && credFound && !isProxyLike && !cred.IsFallback {
-		if configured, ok := p.modelManager.GetConfiguredModelPriorityForCredential(modelID, credentialName); ok {
-			priority = configured
-			prioritySet = true
-		}
+	// The /health view reports the exact tier and weight the balancer routes on for
+	// this identity (its metadata overrides included): the single resolution rule lives
+	// in the balancer and is reused here rather than restated.
+	priority, prioritySet := p.balancer.ResolvePrimaryPriorityInfo(credPtr, modelID, visibility)
+	// When the credential is not in the visible snapshot the weight still resolves
+	// from its name: the model-level weight and the identity's override look up by
+	// name, while the credential's own weight is the absent 0.
+	weightCred := credPtr
+	if weightCred == nil {
+		weightCred = &config.CredentialConfig{Name: credentialName}
 	}
 	ms := stats[modelKey]
 	scopes, deniedScopes := expression.LegacyProjection()
@@ -433,7 +383,7 @@ func (p *Proxy) addModelHealthStats(
 		RealCredential:  realCredential,
 		Model:           modelID,
 		IsBanned:        locallyBanned,
-		Weight:          modelHealthWeight(modelWeight, credWeight, credentialName, visibility),
+		Weight:          p.balancer.ResolveWeight(weightCred, modelID, visibility),
 		Priority:        priority,
 		PrioritySet:     prioritySet,
 		PriorityTiers:   priorityTiers,

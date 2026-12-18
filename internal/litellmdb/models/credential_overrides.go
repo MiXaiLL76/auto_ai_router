@@ -2,7 +2,6 @@ package models
 
 import (
 	"encoding/json"
-	"slices"
 	"strconv"
 	"strings"
 )
@@ -66,20 +65,20 @@ func (o CredentialIntOverrides) Lookup(name string) (int, bool) {
 // identity's key, team and organization state, resolved key -> team ->
 // organization (the first level naming a credential wins).
 func (t *TokenInfo) CredentialPriorityOverrides() CredentialIntOverrides {
-	return credentialIntOverrides(t, CredentialPriorityMetadataField, 0, false)
+	return credentialIntOverrides(t, CredentialPriorityMetadataField, false)
 }
 
 // CredentialWeightOverrides returns the per-credential weights the identity's
 // key, team and organization state, resolved key -> team -> organization.
 func (t *TokenInfo) CredentialWeightOverrides() CredentialIntOverrides {
-	return credentialIntOverrides(t, CredentialWeightMetadataField, 1, true)
+	return credentialIntOverrides(t, CredentialWeightMetadataField, true)
 }
 
 // credentialIntOverrides reads one integer map from the three metadata levels.
-// When positive is true a value of zero is refused (a weight of zero would
-// silently remove a credential from the rotation); priorities accept zero, the
-// default group.
-func credentialIntOverrides(t *TokenInfo, field string, minimum int, positive bool) CredentialIntOverrides {
+// When positive is true the value must be > 0 (a weight of zero would silently
+// remove a credential from the rotation); otherwise it must be >= 0 (priorities
+// accept zero, the default group).
+func credentialIntOverrides(t *TokenInfo, field string, positive bool) CredentialIntOverrides {
 	result := CredentialIntOverrides{}
 	if t == nil {
 		return result
@@ -97,7 +96,7 @@ func credentialIntOverrides(t *TokenInfo, field string, minimum int, positive bo
 			continue
 		}
 		result.Configured = true
-		entries, wellFormed := credentialIntValues(value, minimum, positive)
+		entries, wellFormed := credentialIntValues(value, positive)
 		if !wellFormed {
 			result.Malformed = append(result.Malformed, level.name)
 			continue
@@ -142,12 +141,12 @@ func objectSize(value interface{}) int {
 // keyed by lowercased credential name.
 //
 // The second result reports whether the value was an object at all.
-func credentialIntValues(value interface{}, minimum int, positive bool) (map[string]int, bool) {
+func credentialIntValues(value interface{}, positive bool) (map[string]int, bool) {
 	entries := make(map[string]int)
 	switch object := value.(type) {
 	case map[string]int:
 		for name, number := range object {
-			if !credentialIntEntry(name, number, minimum, positive) {
+			if !credentialIntEntry(name, number, positive) {
 				continue
 			}
 			entries[strings.ToLower(strings.TrimSpace(name))] = number
@@ -156,7 +155,7 @@ func credentialIntValues(value interface{}, minimum int, positive bool) (map[str
 	case map[string]interface{}:
 		for name, raw := range object {
 			number, ok := metadataInt(raw)
-			if !ok || !credentialIntEntry(name, number, minimum, positive) {
+			if !ok || !credentialIntEntry(name, number, positive) {
 				continue
 			}
 			entries[strings.ToLower(strings.TrimSpace(name))] = number
@@ -168,14 +167,14 @@ func credentialIntValues(value interface{}, minimum int, positive bool) (map[str
 }
 
 // credentialIntEntry reports whether one name/number pair is usable.
-func credentialIntEntry(name string, number, minimum int, positive bool) bool {
+func credentialIntEntry(name string, number int, positive bool) bool {
 	if strings.TrimSpace(name) == "" || strings.TrimSpace(name) != name {
 		return false
 	}
 	if positive {
 		return number > 0
 	}
-	return number >= minimum
+	return number >= 0
 }
 
 // metadataInt reads an integer from a decoded JSON value. Only an integral
@@ -202,22 +201,4 @@ func metadataInt(value interface{}) (int, bool) {
 	default:
 		return 0, false
 	}
-}
-
-// MergeCredentialIntOverrides combines the priority and weight maps into the
-// two maps a scope.Context carries, without the per-field precedence (already
-// applied by the callers).
-func MergeCredentialIntOverrides(priority, weight CredentialIntOverrides) (map[string]int, map[string]int) {
-	return priority.Values, weight.Values
-}
-
-// SortedCredentialNames returns the names of an override map, sorted, so a log
-// line or a key is deterministic.
-func SortedCredentialNames(values map[string]int) []string {
-	names := make([]string, 0, len(values))
-	for name := range values {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	return names
 }

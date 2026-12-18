@@ -20,9 +20,13 @@ type Context struct {
 	// (credential_priority / credential_weight on its key, team and
 	// organization). They are routing preferences, not restrictions: they do
 	// not hide a credential, they only reorder the cascade and change weights.
-	// Keys are lowercased credential names.
-	credentialPriority map[string]int
-	credentialWeight   map[string]int
+	// Keys are lowercased credential names. The malformed lists name the levels
+	// whose value was unusable when they were read, so the request path can warn
+	// without parsing the metadata a second time.
+	credentialPriority          map[string]int
+	credentialWeight            map[string]int
+	credentialPriorityMalformed []string
+	credentialWeightMalformed   []string
 }
 
 func AdminContext() Context {

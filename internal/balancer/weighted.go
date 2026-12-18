@@ -197,18 +197,6 @@ func (r *RoundRobin) configuredModelPriority(cred *config.CredentialConfig, mode
 	return r.modelChecker.GetConfiguredModelPriorityForCredential(modelID, cred.Name)
 }
 
-// primaryPriority resolves the primary-pool priority group for cred: the learned
-// per-model proxy priority if any, else a per-model override, else the explicit
-// `priority:` field (Priority).
-// Unlike effectivePriority it never falls back to fallback_priority — that field is a
-// retry-only ordering knob (docs/advanced/balancing.md "fallback_priority"), and folding
-// it into primary-pool grouping silently turns every existing fallback_priority config
-// into hard primary priority steps on upgrade (a flat weighted pool becomes exclusive
-// tiers). Primary-pool grouping opts in only via the explicit priority: field.
-func (r *RoundRobin) primaryPriority(cred *config.CredentialConfig, modelID string) int {
-	return r.primaryPriorityBase(cred, modelID)
-}
-
 // primaryPriorityWithOverrides is primaryPriority with the identity's metadata
 // overrides (credential_priority from key/team/organization). The identity's
 // override is the most specific statement and wins over the router's own
@@ -264,6 +252,28 @@ func (r *RoundRobin) effectivePriorityWithOverrides(cred *config.CredentialConfi
 	return r.effectivePriorityBase(cred, modelID)
 }
 
+// ResolvePrimaryPriorityInfo returns the primary-pool priority group the balancer
+// routes a credential on for this identity, and whether that tier is authoritative
+// (a stated per-credential metadata override, a learned upstream tier — including a
+// legitimate 0 — or a configured per-model override) rather than the credential's own
+// default. The /health view reports this exact resolution so the dashboard cannot
+// drift from what the balancer routes on.
+func (r *RoundRobin) ResolvePrimaryPriorityInfo(cred *config.CredentialConfig, modelID string, visibility scope.Context) (int, bool) {
+	if cred == nil {
+		return 0, false
+	}
+	if priority, ok := visibility.CredentialPriorityFor(cred.Name); ok && !cred.IsFallback && !cred.IsProxyLike() {
+		return priority, true
+	}
+	if p, ok := r.learnedProxyPriority(cred, modelID); ok {
+		return p, p >= 0
+	}
+	if p, ok := r.configuredModelPriority(cred, modelID); ok {
+		return p, true
+	}
+	return cred.Priority, false
+}
+
 // candidateWeightWithOverrides is candidateWeight with the identity's metadata
 // weight override (credential_weight). An explicit weight beats the learned
 // tier weight too: the operator named the share they want for this identity.
@@ -281,8 +291,25 @@ func (r *RoundRobin) candidateWeightWithOverrides(c candidateEntry, modelID stri
 // pair: model-level override first, then the credential default, then 1.
 func (r *RoundRobin) effectiveWeightBase(cred *config.CredentialConfig, modelID string) int {
 	modelWeight := 0
-	if modelID != "" && r.modelChecker != nil && r.modelChecker.IsEnabled() {
+	if cred != nil && modelID != "" && r.modelChecker != nil && r.modelChecker.IsEnabled() {
 		modelWeight = r.modelChecker.GetModelWeightForCredential(modelID, cred.Name)
 	}
+	if cred == nil {
+		return EffectiveWeight(modelWeight, 0)
+	}
 	return EffectiveWeight(modelWeight, cred.Weight)
+}
+
+// ResolveWeight returns the smooth-weighted-round-robin share the balancer uses for
+// a (credential, model) pair for this identity: the per-credential metadata override
+// (credential_weight) wins, then a model-level override, then the credential's own
+// weight, then 1. The /health view reports this exact resolution.
+func (r *RoundRobin) ResolveWeight(cred *config.CredentialConfig, modelID string, visibility scope.Context) int {
+	if cred == nil {
+		return EffectiveWeight(0, 0)
+	}
+	if weight, ok := visibility.CredentialWeightFor(cred.Name); ok {
+		return weight
+	}
+	return r.effectiveWeightBase(cred, modelID)
 }

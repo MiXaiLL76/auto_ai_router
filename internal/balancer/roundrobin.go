@@ -509,8 +509,9 @@ func (r *RoundRobin) nextExcludingScoped(modelID string, allowOnlyFallback, allo
 	// upstream spans several priority groups for this model are first expanded into one
 	// candidate per learned tier (Design B).
 	candidates = r.expandTierCandidates(candidates, modelID)
+	// selectPriorityGroupCandidate derives each group's cycle key itself (membership +
+	// the identity's override suffix), so keyBase only carries the non-scope fields.
 	keyBase := r.schedKeyFor(modelID, allowOnlyFallback, allowOnlyProxy, requiredType, hasActiveExclusion(exclude), "")
-	keyBase = withOverrideKey(keyBase, visibility)
 	priorityOf := func(cred *config.CredentialConfig, modelID string) int {
 		return r.primaryPriorityWithOverrides(cred, modelID, visibility)
 	}
@@ -1183,7 +1184,7 @@ func (r *RoundRobin) selectPriorityGroupCandidate(modelID string, candidates []c
 }
 
 func (r *RoundRobin) selectPriorityRetryCandidateLocked(modelID string, candidates []candidateEntry, visibility scope.Context) (*config.CredentialConfig, bool, bool) {
-	keyBase := withOverrideKey(r.schedKeyFor(modelID, false, false, "", true, ""), visibility)
+	keyBase := r.schedKeyFor(modelID, false, false, "", true, "")
 	priorityOf := func(cred *config.CredentialConfig, modelID string) int {
 		return r.effectivePriorityWithOverrides(cred, modelID, visibility)
 	}
