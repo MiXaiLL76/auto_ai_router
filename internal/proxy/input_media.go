@@ -300,16 +300,3 @@ func base64DecodedLen(encoded string) int {
 	trimmed := strings.TrimRight(encoded, "=")
 	return len(trimmed) * 3 / 4
 }
-
-// bytesContainsAny reports whether body contains any of the needles.
-func bytesContainsAny(body []byte, needles ...[]byte) bool {
-	for _, needle := range needles {
-		if len(needle) == 0 {
-			continue
-		}
-		if bytes.Index(body, needle) >= 0 {
-			return true
-		}
-	}
-	return false
-}

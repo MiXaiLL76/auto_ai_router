@@ -12,7 +12,6 @@ import (
 var (
 	finishReasonNeedle  = []byte(`"finish_reason"`)
 	stopReasonNeedle    = []byte(`"stop_reason"`)
-	stopDetailsNeedle   = []byte(`"stop_details"`)
 	statusNeedle        = []byte(`"status"`)
 	incompleteNeedle    = []byte(`"incomplete_details"`)
 	finishRayNeedle     = []byte(`"finishReason"`)
