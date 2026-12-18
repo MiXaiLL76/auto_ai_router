@@ -546,33 +546,45 @@ func loadStrictOrganizationPriceProfile(profileID, link string) (map[string]*Mod
 	if err != nil {
 		return nil, profileIdentity{}, err
 	}
-	if err := rejectDuplicateJSONKeys(data); err != nil {
+	prices, err := DecodeStrictPriceMap(data)
+	if err != nil {
 		return nil, profileIdentity{}, err
 	}
+	sum := sha256.Sum256(data)
+	return prices, profileIdentity{id: profileID, source: link, sha256: hex.EncodeToString(sum[:])}, nil
+}
 
+// DecodeStrictPriceMap parses a model-id -> price JSON object with the strict
+// organization-tariff rules: duplicate keys, unknown fields, null rows and
+// empty objects are errors, and every pricing_schedule window is validated.
+// It is the format of an organization tariff file and of an immutable price
+// profile version stored in LiteLLM_Config.
+func DecodeStrictPriceMap(data []byte) (map[string]*ModelPrice, error) {
+	if err := rejectDuplicateJSONKeys(data); err != nil {
+		return nil, err
+	}
 	var raw map[string]json.RawMessage
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&raw); err != nil {
-		return nil, profileIdentity{}, fmt.Errorf("failed to parse organization tariff JSON: %w", err)
+		return nil, fmt.Errorf("failed to parse organization tariff JSON: %w", err)
 	}
 	if err := ensureJSONEOF(decoder); err != nil {
-		return nil, profileIdentity{}, err
+		return nil, err
 	}
 
 	prices := make(map[string]*ModelPrice, len(raw))
 	for modelID, row := range raw {
 		price, err := decodeStrictPriceRow(modelID, row)
 		if err != nil {
-			return nil, profileIdentity{}, err
+			return nil, err
 		}
 		prices[modelID] = price
 	}
 	if err := validateStrictPriceReferences(prices); err != nil {
-		return nil, profileIdentity{}, err
+		return nil, err
 	}
-	sum := sha256.Sum256(data)
-	return prices, profileIdentity{id: profileID, source: link, sha256: hex.EncodeToString(sum[:])}, nil
+	return prices, nil
 }
 
 func ensureJSONEOF(decoder *json.Decoder) error {
@@ -614,6 +626,11 @@ func decodeStrictPriceRow(modelID string, row json.RawMessage) (*ModelPrice, err
 	if err := validateStrictToolAndModePricing(&price); err != nil {
 		return nil, fmt.Errorf("organization tariff %q: %w", modelID, err)
 	}
+	if len(price.PricingSchedule) > 0 {
+		if err := preparePricingSchedule(&price); err != nil {
+			return nil, fmt.Errorf("organization tariff %q: %w", modelID, err)
+		}
+	}
 	hasPriceField := false
 	for field := range fields {
 		if known[field] {
@@ -638,7 +655,8 @@ func modelPriceJSONFields() map[string]bool {
 		}
 		isPriceField := name != "litellm_provider" && name != "reasoning_tokens_additive" && name != "web_search_billing_unit" &&
 			name != "image_request_defaults" && name != "input_images_free_per_request" && name != "rate" &&
-			name != "reasoning_tokens_accounting" && name != "long_context_pricing_mode" && name != "image_generation_tool_model"
+			name != "reasoning_tokens_accounting" && name != "long_context_pricing_mode" && name != "image_generation_tool_model" &&
+			name != "pricing_schedule"
 		result[name] = isPriceField
 	}
 	return result

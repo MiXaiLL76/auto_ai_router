@@ -191,6 +191,20 @@ type ModelPrice struct {
 	// and preserved so strict tariff JSON decoding does not reject it, but it
 	// is not yet applied anywhere in cost calculation.
 	Rate float64 `json:"rate,omitempty"`
+
+	// PricingSchedule holds the time-of-day windows of a price list row: UTC
+	// hours (and optional weekdays) and the price fields that differ while
+	// each window is in effect. The infra price lists write it, and the router
+	// resolves the window at request time (PriceAt) instead of relying on
+	// pre-rendered files.
+	PricingSchedule []PriceScheduleWindow `json:"pricing_schedule,omitempty"`
+
+	// scheduleWindows caches the effective row of each pricing_schedule window,
+	// prepared when the price is loaded (preparePricingSchedule).
+	scheduleWindows map[string]*ModelPrice
+	// scheduleSlots is the window name of each of the week's 168 UTC hours
+	// (monday 00:00 first), when the schedule was prepared.
+	scheduleSlots []string
 }
 
 // ModelPriceRegistry stores and manages cached model prices
@@ -264,6 +278,7 @@ func (r *ModelPriceRegistry) update(prices map[string]*ModelPrice, overrides pri
 		// the ordinary cost calculation prices them like any other tool
 		// charge.
 		v = r.applyMoonshotToolPrices(k, v)
+		v = prepareLoadedPrice(k, v)
 		r.prices[k] = v
 		// Store raw lowercase key so that provider-prefixed model names
 		// (e.g. "openrouter/gpt-5-mini") can be matched in GetPriceAny's
@@ -365,6 +380,7 @@ func (r *ModelPriceRegistry) MergeDB(dbPrices map[string]*ModelPrice) {
 		// too, the same way they do in Update: a DB-sourced price must not
 		// lose them.
 		v = r.applyMoonshotToolPrices(k, v)
+		v = prepareLoadedPrice(k, v)
 		r.prices[k] = v
 		// Store raw lowercase key (same logic as Update) so that DB-sourced
 		// provider-prefixed entries are also findable in GetPriceAny pass 1.

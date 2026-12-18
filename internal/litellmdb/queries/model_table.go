@@ -21,6 +21,17 @@ const QueryProxyModelTableWithBlocked = `SELECT model_id, model_name, litellm_pa
 // proxy keeps model_group_alias and fallbacks.
 const QueryRouterSettings = `SELECT param_value FROM public."LiteLLM_Config" WHERE param_name = 'router_settings'`
 
+// QueryPriceProfileConfig reads the tariff profile/rollout rows account-service
+// projects into LiteLLM_Config: air_price_profile:<id>[:<version>] and
+// air_price_rollout. Rows of other features (and LiteLLM's own) do not match.
+const QueryPriceProfileConfig = `SELECT param_name, param_value FROM public."LiteLLM_Config" WHERE param_name LIKE 'air_price_profile:%' OR param_name = 'air_price_rollout'`
+
+// PriceProfileConfigRow is one LiteLLM_Config row read by QueryPriceProfileConfig.
+type PriceProfileConfigRow struct {
+	Name  string
+	Value []byte
+}
+
 // https://github.com/BerriAI/litellm/blob/v1.80.13.rc.1/litellm/types/router.py
 
 // CustomPricingLiteLLMParams содержит настройки стоимости для токенов, времени и медиафайлов

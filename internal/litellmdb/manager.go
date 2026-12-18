@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/auth"
@@ -41,6 +42,12 @@ type Manager interface {
 	// Model table - fetch credentials/models/prices/model group aliases (alias -> target)
 	// from LiteLLM DB for AIR
 	FetchModelsForAIR(ctx context.Context, signingKey string) ([]config.CredentialConfig, []config.ModelRPMConfig, map[string]*imodels.ModelPrice, map[string]string, error)
+
+	// FetchPriceProfileConfig reads the tariff profile/rollout rows
+	// (LiteLLM_Config air_price_profile:* and air_price_rollout) that
+	// account-service projects into this router's database. A database
+	// without those rows yields an empty list.
+	FetchPriceProfileConfig(ctx context.Context) ([]imodels.PriceProfileConfigRow, error)
 
 	// Status
 	IsEnabled() bool
@@ -85,6 +92,10 @@ func (n *NoopManager) FetchMasterKey(_ context.Context, _ string) error {
 
 func (n *NoopManager) FetchModelsForAIR(_ context.Context, _ string) ([]config.CredentialConfig, []config.ModelRPMConfig, map[string]*imodels.ModelPrice, map[string]string, error) {
 	return nil, nil, nil, nil, nil
+}
+
+func (n *NoopManager) FetchPriceProfileConfig(_ context.Context) ([]imodels.PriceProfileConfigRow, error) {
+	return nil, nil
 }
 
 func (n *NoopManager) ValidateToken(_ context.Context, _ string) (*models.TokenInfo, error) {
@@ -252,6 +263,33 @@ func (m *DefaultManager) FetchMasterKey(ctx context.Context, defaultKey string) 
 // FetchModelsForAIR loads credentials, model RPM configs, prices and model group aliases from LiteLLM DB
 func (m *DefaultManager) FetchModelsForAIR(ctx context.Context, signingKey string) ([]config.CredentialConfig, []config.ModelRPMConfig, map[string]*imodels.ModelPrice, map[string]string, error) {
 	return m.modelTable.FetchModelsForAIR(ctx, signingKey)
+}
+
+// FetchPriceProfileConfig reads the tariff profile/rollout rows from
+// LiteLLM_Config in this router's database.
+func (m *DefaultManager) FetchPriceProfileConfig(ctx context.Context) ([]imodels.PriceProfileConfigRow, error) {
+	conn, err := m.pool.Acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Release()
+	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	rows, err := m.modelTable.FetchPriceProfileConfig(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	out := make([]imodels.PriceProfileConfigRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, imodels.PriceProfileConfigRow{Name: row.Name, Value: row.Value})
+	}
+	return out, nil
 }
 
 // ValidateToken validates a token
