@@ -39,11 +39,8 @@ type RequestMode struct {
 	// provider's model id in it) and the reply comes back unconverted: no
 	// chat/messages/responses conversion and no chat-only field cleanup.
 	IsSystemOne bool
-	// MessagesPassthrough is true when an incoming /v1/messages request is being
-	// forwarded to an Anthropic-wire-compatible provider (Anthropic itself, or CometAPI
-	// in its default Anthropic-protocol mode) without the Messages->Chat->Messages
-	// round trip: body is already native Anthropic Messages JSON, so RequestFrom must
-	// not run it back through OpenAIToAnthropic.
+	// MessagesPassthrough marks a native Messages request. Bedrock still needs
+	// its InvokeModel envelope and binary stream decoding.
 	MessagesPassthrough bool
 	ModelID             string // real provider model name (URL construction, format detection)
 	DisplayModelID      string // alias to echo in responses; falls back to ModelID when empty
@@ -153,10 +150,10 @@ type ProviderConverter struct {
 	rewrittenContentType string
 }
 
-// isAnthropicBedrockModel returns true for Anthropic Claude models accessed via Bedrock
+// IsAnthropicBedrockModel returns true for Anthropic Claude models accessed via Bedrock
 // (model IDs starting with "anthropic."). Other Bedrock-hosted models (GLM, Llama, etc.)
 // use OpenAI-compatible format and must not be wrapped in Anthropic's API envelope.
-func isAnthropicBedrockModel(modelID string) bool {
+func IsAnthropicBedrockModel(modelID string) bool {
 	return strings.HasPrefix(modelID, "anthropic.") || strings.Contains(modelID, ".anthropic.")
 }
 
@@ -345,7 +342,14 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 		if c.mode.IsImageGeneration {
 			return nil, converterutil.NewRequestValidationError("model", "model does not support image generation")
 		}
-		if isAnthropicBedrockModel(c.mode.ModelID) {
+		if IsAnthropicBedrockModel(c.mode.ModelID) {
+			if c.mode.MessagesPassthrough {
+				body = openaiconv.RequestRules{
+					StripCacheSalt:            c.shouldStripCacheSalt(),
+					StripOpenRouterOnlyFields: c.shouldStripOpenRouterOnlyFields(),
+				}.Apply(body)
+				return anthropic.MessagesToBedrock(body)
+			}
 			return anthropic.OpenAIToBedrock(body, c.mode.ModelID, c.mode.ImageBudget)
 		}
 		// No shouldStripVLLMOnlySamplingParams rule here: providerType is
@@ -497,7 +501,7 @@ func (c *ProviderConverter) ResponseTo(body []byte) ([]byte, error) {
 	case config.ProviderTypeAnthropic, config.ProviderTypeCometAPI, config.ProviderTypeProMan:
 		return anthropic.AnthropicToOpenAIStops(c.mode.Stops, body, c.mode.responseModel())
 	case config.ProviderTypeBedrock:
-		if isAnthropicBedrockModel(c.mode.ModelID) {
+		if IsAnthropicBedrockModel(c.mode.ModelID) {
 			if c.mode.Stops != nil {
 				c.mode.Stops.ObserveBody(body)
 			}
@@ -536,7 +540,7 @@ func (c *ProviderConverter) StreamTo(reader io.Reader, writer io.Writer) error {
 		if c.mode.Stops != nil {
 			decoded = stopinfo.NewObserver(c.mode.Stops).Tee(decoded)
 		}
-		if isAnthropicBedrockModel(c.mode.ModelID) {
+		if IsAnthropicBedrockModel(c.mode.ModelID) {
 			return anthropic.TransformAnthropicStreamToOpenAIStops(c.mode.Stops, decoded, c.mode.responseModel(), writer)
 		}
 		// Non-Anthropic models on Bedrock (GLM, Llama, etc.) return OpenAI-compatible
