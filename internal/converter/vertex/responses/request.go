@@ -386,7 +386,9 @@ func buildGenConfig(req *responses.Request, model string) (*vertex.VertexGenerat
 				if schemaSource == nil {
 					schemaSource = formatMap
 				}
-				if schema := interfaceToSchema(schemaSource); schema != nil {
+				if vertex.HasNumericEnum(formatMap["schema"]) {
+					cfg.ResponseJsonSchema = formatMap["schema"]
+				} else if schema := interfaceToSchema(schemaSource); schema != nil {
 					cfg.ResponseSchema = schema
 				}
 				hasParams = true

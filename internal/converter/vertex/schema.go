@@ -266,6 +266,45 @@ func convertOpenAIParamsToGenaiSchema(params map[string]interface{}) *genai.Sche
 	return convertMapToGenaiSchema(params)
 }
 
+// HasNumericEnum reports whether a response schema needs responseJsonSchema.
+// The typed responseSchema only supports string enums. Walk schema positions
+// only, so arbitrary data in examples and defaults cannot switch formats.
+func HasNumericEnum(schema any) bool {
+	obj, ok := schema.(map[string]any)
+	if !ok {
+		return false
+	}
+	values, _ := obj["enum"].([]any)
+	for _, v := range values {
+		if _, numeric := v.(float64); numeric {
+			return true
+		}
+	}
+	for key, value := range obj {
+		switch key {
+		case "properties", "$defs":
+			fields, _ := value.(map[string]any)
+			for _, field := range fields {
+				if HasNumericEnum(field) {
+					return true
+				}
+			}
+		case "items", "additionalProperties":
+			if HasNumericEnum(value) {
+				return true
+			}
+		case "anyOf", "oneOf", "prefixItems":
+			choices, _ := value.([]any)
+			for _, choice := range choices {
+				if HasNumericEnum(choice) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // convertOpenAIResponseFormatToGenaiSchema converts OpenAI response_format to Vertex AI structured schema.
 // Using ResponseSchema (structured) instead of ResponseJsonSchema (raw JSON) may produce
 // different output formatting (compact vs pretty-printed JSON).

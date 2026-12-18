@@ -102,7 +102,7 @@ For thinking-capable Gemini models, the router treats "thinking depth" and "thou
 | max_completion_tokens | `MaxOutputTokens`                     | Takes precedence over `max_tokens`       |
 | `n`                   | `CandidateCount`                      |                                          |
 | `stop`                | `StopSequences`                       | Accepts string or array                  |
-| `response_format`     | `ResponseMIMEType` + `ResponseSchema` | Supports `json_schema` and `json_object` |
+| `response_format`     | `responseMimeType` and optional `responseSchema` or `responseJsonSchema` | Supports `json_schema` and `json_object` |
 | `logprobs`            | `ResponseLogprobs`                    |                                          |
 | `top_logprobs`        | `Logprobs`                            |                                          |
 
@@ -445,7 +445,7 @@ This sets Vertex AI `SpeechConfig` with the specified voice name.
 
 ### Structured Output
 
-JSON schema-based structured output is fully supported:
+Use `json_schema` to request structured output.
 
 ```python
 response = client.chat.completions.create(
@@ -467,7 +467,17 @@ response = client.chat.completions.create(
 )
 ```
 
-Supported schema features: `type`, `properties`, `required`, `items`, `enum`, `anyOf`, `format`, `pattern`, `minimum`/`maximum`, `minLength`/`maxLength`, `minItems`/`maxItems`, `default`, `example`, `propertyOrdering`.
+Chat Completions and Responses send output schemas containing numeric enum values
+through [`responseJsonSchema`](https://docs.cloud.google.com/dotnet/docs/reference/Google.Cloud.AIPlatform.V1Beta1/latest/Google.Cloud.AIPlatform.V1Beta1.GenerationConfig#responsejsonschema).
+For example, `{"type":"integer","enum":[0,2]}` keeps both choices as numbers.
+Use the JSON Schema subset supported by Vertex, including `properties`, `items`,
+`$defs`, `anyOf` and `additionalProperties`. Vertex does not list `allOf` or
+`pattern` as supported constraints for this format.
+
+Other structured output schemas continue to use `responseSchema`. The Chat
+Completions converter maps `type`, `properties`, `required`, `items`, `enum`,
+`anyOf`, `format`, `pattern`, `minimum`/`maximum`, `minLength`/`maxLength`,
+`minItems`/`maxItems`, `default`, `example` and `propertyOrdering`.
 
 ### Image Generation
 
