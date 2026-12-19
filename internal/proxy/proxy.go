@@ -559,6 +559,7 @@ type RequestLogContext struct {
 	CacheMarkersOut       anthropicconv.CacheMarkerCounts
 	CacheControlOutcome   string
 	StickyHeldCredential  string               // Credential the session stays bound to although it could not take this request (busy or excluded for it)
+	stickyBoundCredential string               // Credential the session was bound to when this request arrived
 	stickyExclude         map[string]bool      // Credentials excluded for this request (denylist, reasoning, tried); used to find the model's best tier
 	stickyRequestExcluded map[string]bool      // Subset excluded only because of this request's shape (reasoning-only credentials)
 	clientServiceTiers    []string             // service_tier values the client sent, stripped from the body at ingress; checked per credential (see withClientServiceTiers)
@@ -3853,7 +3854,11 @@ dispatch:
 			}
 			if payload != "" {
 				status := statusCodeFromProviderStreamError(payload)
-				if retry, reason := ShouldRetryWithFallback(status, []byte(payload)); retry {
+				retry, reason := ShouldRetryWithFallback(status, []byte(payload))
+				if retryAfterForeignReasoning(prepared.request, cred, status, []byte(payload), triedCreds) {
+					retry, reason = true, RetryReasonForeignReasoning
+				}
+				if retry {
 					closeBody()
 					isStreamingResp = false
 					resp.StatusCode = status
@@ -3970,6 +3975,9 @@ dispatch:
 			// embedded: the input is at fault, and every further credential
 			// would refuse it the same way.
 			shouldRetry = false
+		}
+		if retryAfterForeignReasoning(prepared.request, cred, resp.StatusCode, responseBody, triedCreds) {
+			shouldRetry, retryReason = true, RetryReasonForeignReasoning
 		}
 		if !shouldRetry {
 			break

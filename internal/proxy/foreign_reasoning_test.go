@@ -1,0 +1,305 @@
+package proxy
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const (
+	foreignReasoningRequest = `{"model":"gpt-4","stream":true,"input":[` +
+		`{"role":"user","content":"hi"},` +
+		`{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"AAA"},` +
+		`{"type":"function_call","id":"fc_1","call_id":"call_1","name":"f","arguments":"{}"},` +
+		`{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`
+	foreignReasoningRejection = `{"error":{"message":"The encrypted content for item rs_1 could not be verified.","type":"invalid_request_error","param":null,"code":"invalid_encrypted_content"}}`
+	responsesCompletedStream  = "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_2\",\"status\":\"in_progress\",\"output\":[]}}\n\n" +
+		"event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":1,\"response\":{\"id\":\"resp_2\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n"
+)
+
+type recordingUpstream struct {
+	mu     sync.Mutex
+	bodies []string
+	answer func(body string, w http.ResponseWriter)
+}
+
+func (u *recordingUpstream) server(t *testing.T) *httptest.Server {
+	return newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		u.mu.Lock()
+		u.bodies = append(u.bodies, string(raw))
+		u.mu.Unlock()
+		u.answer(string(raw), w)
+	}))
+}
+
+func (u *recordingUpstream) received() []string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]string(nil), u.bodies...)
+}
+
+func answerCompleted(_ string, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, responsesCompletedStream)
+}
+
+func rejectReasoning(body string, w http.ResponseWriter) {
+	if strings.Contains(body, `"reasoning"`) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, foreignReasoningRejection)
+		return
+	}
+	answerCompleted(body, w)
+}
+
+func twoAccountProxy(firstURL, secondURL string, secondPriority int) *Proxy {
+	return NewTestProxyBuilder().WithCredentials(
+		config.CredentialConfig{
+			Name: "primary", Type: config.ProviderTypeOpenAI, BaseURL: firstURL, APIKey: "primary-key",
+			Priority: 1, RPM: 100, TPM: 100000,
+		},
+		config.CredentialConfig{
+			Name: "secondary", Type: config.ProviderTypeOpenAI, BaseURL: secondURL, APIKey: "secondary-key",
+			Priority: secondPriority, RPM: 100, TPM: 100000,
+		},
+	).WithMaxProviderRetries(3).Build()
+}
+
+func tieredProxy(primaryURL, secondaryURL string) *Proxy {
+	return twoAccountProxy(primaryURL, secondaryURL, 3)
+}
+
+func assertNoReasoningHistory(t *testing.T, body string) {
+	t.Helper()
+	assert.NotContains(t, body, `"reasoning"`)
+	assert.NotContains(t, body, "encrypted_content")
+	assert.NotContains(t, body, "fc_1")
+	assert.Contains(t, body, `"call_id":"call_1"`)
+}
+
+func TestForeignReasoningRetriesSameCredentialWithoutReasoning(t *testing.T) {
+	primary := &recordingUpstream{answer: rejectReasoning}
+	primaryServer := primary.server(t)
+	defer primaryServer.Close()
+	secondary := &recordingUpstream{answer: answerCompleted}
+	secondaryServer := secondary.server(t)
+	defer secondaryServer.Close()
+
+	prx := tieredProxy(primaryServer.URL, secondaryServer.URL)
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, newRequestHeadersClientRequest("/v1/responses", foreignReasoningRequest))
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "response.completed")
+	got := primary.received()
+	require.Len(t, got, 2)
+	assert.Contains(t, got[0], "encrypted_content")
+	assertNoReasoningHistory(t, got[1])
+	assert.Empty(t, secondary.received())
+}
+
+func TestForeignReasoningRejectedTwiceGoesToNextCredential(t *testing.T) {
+	primary := &recordingUpstream{answer: func(_ string, w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, foreignReasoningRejection)
+	}}
+	primaryServer := primary.server(t)
+	defer primaryServer.Close()
+	secondary := &recordingUpstream{answer: answerCompleted}
+	secondaryServer := secondary.server(t)
+	defer secondaryServer.Close()
+
+	prx := tieredProxy(primaryServer.URL, secondaryServer.URL)
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, newRequestHeadersClientRequest("/v1/responses", foreignReasoningRequest))
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Len(t, primary.received(), 2)
+	got := secondary.received()
+	require.Len(t, got, 1)
+	assertNoReasoningHistory(t, got[0])
+}
+
+func TestRetryOnAnotherCredentialDropsReasoning(t *testing.T) {
+	primary := &recordingUpstream{answer: func(_ string, w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, `{"error":{"message":"boom","type":"server_error"}}`)
+	}}
+	primaryServer := primary.server(t)
+	defer primaryServer.Close()
+	secondary := &recordingUpstream{answer: answerCompleted}
+	secondaryServer := secondary.server(t)
+	defer secondaryServer.Close()
+
+	prx := tieredProxy(primaryServer.URL, secondaryServer.URL)
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, newRequestHeadersClientRequest("/v1/responses", foreignReasoningRequest))
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	primaryGot := primary.received()
+	require.Len(t, primaryGot, 1)
+	assert.Contains(t, primaryGot[0], "encrypted_content")
+	got := secondary.received()
+	require.Len(t, got, 1)
+	assertNoReasoningHistory(t, got[0])
+}
+
+func TestReasoningKeptWhenCredentialServesIt(t *testing.T) {
+	primary := &recordingUpstream{answer: answerCompleted}
+	primaryServer := primary.server(t)
+	defer primaryServer.Close()
+	secondary := &recordingUpstream{answer: answerCompleted}
+	secondaryServer := secondary.server(t)
+	defer secondaryServer.Close()
+
+	prx := tieredProxy(primaryServer.URL, secondaryServer.URL)
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, newRequestHeadersClientRequest("/v1/responses", foreignReasoningRequest))
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	got := primary.received()
+	require.Len(t, got, 1)
+	assert.Contains(t, got[0], "encrypted_content")
+	assert.Contains(t, got[0], "fc_1")
+}
+
+func TestPlainReasoningKeptOnAnotherCredential(t *testing.T) {
+	const request = `{"model":"gpt-4","stream":true,"input":[` +
+		`{"role":"user","content":"hi"},` +
+		`{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"think"}]},` +
+		`{"type":"function_call","id":"fc_1","call_id":"call_1","name":"f","arguments":"{}"},` +
+		`{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`
+	primary := &recordingUpstream{answer: func(_ string, w http.ResponseWriter) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}}
+	primaryServer := primary.server(t)
+	defer primaryServer.Close()
+	secondary := &recordingUpstream{answer: answerCompleted}
+	secondaryServer := secondary.server(t)
+	defer secondaryServer.Close()
+
+	prx := tieredProxy(primaryServer.URL, secondaryServer.URL)
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, newRequestHeadersClientRequest("/v1/responses", request))
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	got := secondary.received()
+	require.Len(t, got, 1)
+	assert.Contains(t, got[0], `"think"`)
+	assert.Contains(t, got[0], "fc_1")
+}
+
+func TestForeignReasoningRetryAmongSameTierPeers(t *testing.T) {
+	first := &recordingUpstream{answer: rejectReasoning}
+	firstServer := first.server(t)
+	defer firstServer.Close()
+	second := &recordingUpstream{answer: rejectReasoning}
+	secondServer := second.server(t)
+	defer secondServer.Close()
+
+	prx := twoAccountProxy(firstServer.URL, secondServer.URL, 1)
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, newRequestHeadersClientRequest("/v1/responses", foreignReasoningRequest))
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	got := append(first.received(), second.received()...)
+	require.Len(t, got, 2)
+	withReasoning := 0
+	for _, body := range got {
+		if strings.Contains(body, "encrypted_content") {
+			withReasoning++
+			continue
+		}
+		assertNoReasoningHistory(t, body)
+	}
+	assert.Equal(t, 1, withReasoning)
+}
+
+func TestDropForeignReasoningOnlyForDirectPassthrough(t *testing.T) {
+	direct := &config.CredentialConfig{Name: "a", Type: config.ProviderTypeOpenAI}
+	peer := &config.CredentialConfig{Name: "b", Type: config.ProviderTypeProxy}
+	cases := []struct {
+		name               string
+		owner              string // "" = not a Responses request
+		refused            bool
+		cred               *config.CredentialConfig
+		passthrough, drops bool
+	}{
+		{"conversation's account", "a", false, direct, true, false},
+		{"another account", "x", false, direct, true, true},
+		{"conversation's account after a refusal", "a", true, direct, true, true},
+		{"converted request", "x", false, direct, false, false},
+		{"AIR peer", "x", false, peer, true, false},
+		{"not a Responses request", "", false, direct, true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			if tc.owner != "" {
+				r = withReasoningRoute(r, tc.owner)
+				reasoningRouteFrom(r.Context()).refused = tc.refused
+			}
+			req := credentialPreparedRequest{
+				body:                 []byte(foreignReasoningRequest),
+				proxyBody:            []byte(foreignReasoningRequest),
+				passthroughResponses: tc.passthrough,
+			}
+			req.dropForeignReasoning(r.Context(), tc.cred)
+			assert.Equal(t, foreignReasoningRequest, string(req.proxyBody))
+			if tc.drops {
+				assertNoReasoningHistory(t, string(req.body))
+				return
+			}
+			assert.Equal(t, foreignReasoningRequest, string(req.body))
+		})
+	}
+}
+
+func TestForeignReasoningRefusedInStreamRetriesWithoutReasoning(t *testing.T) {
+	for name, event := range map[string]string{
+		"error event":          foreignReasoningRejection,
+		"response.failed":      `{"type":"response.failed","sequence_number":0,"response":{"id":"resp_1","status":"failed","output":[],"error":{"code":"invalid_encrypted_content","message":"The encrypted content for item rs_1 could not be verified."}}}`,
+		"long response.failed": `{"type":"response.failed","sequence_number":0,"response":{"id":"resp_1","status":"failed","output":[],"instructions":"` + strings.Repeat("x", 9000) + `","error":{"code":"invalid_encrypted_content","message":"The encrypted content for item rs_1 could not be verified."}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			only := &recordingUpstream{answer: func(body string, w http.ResponseWriter) {
+				if strings.Contains(body, `"reasoning"`) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, "data: "+event+"\n\n")
+					return
+				}
+				answerCompleted(body, w)
+			}}
+			server := only.server(t)
+			defer server.Close()
+
+			prx := NewTestProxyBuilder().WithCredentials(config.CredentialConfig{
+				Name: "only", Type: config.ProviderTypeOpenAI, BaseURL: server.URL, APIKey: "only-key",
+				Priority: 1, RPM: 100, TPM: 100000,
+			}).WithMaxProviderRetries(3).Build()
+			w := httptest.NewRecorder()
+			prx.ProxyRequest(w, newRequestHeadersClientRequest("/v1/responses", foreignReasoningRequest))
+
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.Contains(t, w.Body.String(), "response.completed")
+			assert.NotContains(t, w.Body.String(), "invalid_encrypted_content")
+			bodies := only.received()
+			require.Len(t, bodies, 2)
+			assert.Contains(t, bodies[0], "encrypted_content")
+			assertNoReasoningHistory(t, bodies[1])
+		})
+	}
+}

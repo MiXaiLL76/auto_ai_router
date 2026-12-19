@@ -29,6 +29,9 @@ const (
 	RetryReasonNetErr     RetryReason = "network_error"
 	RetryReasonPaymentErr RetryReason = "payment_error"
 	RetryReasonEmpty      RetryReason = "empty_stream"
+	// RetryReasonForeignReasoning: the account refused reasoning another
+	// account encrypted; the request goes again without it.
+	RetryReasonForeignReasoning RetryReason = "foreign_reasoning"
 )
 
 // TriedCredentialsKey is the context key for tracking attempted credentials
