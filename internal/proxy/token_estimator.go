@@ -505,11 +505,7 @@ func tokenizerForEncoding(encoding tokenizer.Encoding) tokenizer.Codec {
 }
 
 func normalizeOpenAIModelName(model string) string {
-	model = strings.ToLower(strings.TrimSpace(model))
-	for _, prefix := range []string{"openai/", "azure/"} {
-		model = strings.TrimPrefix(model, prefix)
-	}
-	return model
+	return openai.NormalizeModelName(model)
 }
 
 type completionTokenAccumulator struct {

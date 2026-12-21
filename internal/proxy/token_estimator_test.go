@@ -51,6 +51,33 @@ func TestEstimatePromptTokensForModel_ResponsesAPIUsesTokenizer(t *testing.T) {
 	assert.Equal(t, expected, got)
 }
 
+func TestNormalizeOpenAIModelName_BedrockOpenAI(t *testing.T) {
+	tests := map[string]string{
+		"global.openai.gpt-6-luna":       "gpt-6-luna",
+		"us.openai.gpt-5.6-sol":          "gpt-5.6-sol",
+		"openai.gpt-oss-120b-1:0":        "gpt-oss-120b",
+		"global.openai.gpt-oss-120b-1:0": "gpt-oss-120b",
+		"openai/gpt-6-luna":              "gpt-6-luna",
+		"azure/gpt-5.6-luna":             "gpt-5.6-luna",
+		"openai:gpt-5":                   "gpt-5",
+		"ANTHROPIC/CLAUDE-OPUS":          "claude-opus",
+	}
+	for model, want := range tests {
+		t.Run(model, func(t *testing.T) {
+			assert.Equal(t, want, normalizeOpenAIModelName(model))
+		})
+	}
+}
+
+func TestEstimatePromptTokensForModel_BedrockOpenAIFamiliesUseTokenizer(t *testing.T) {
+	body := []byte(`{"messages":[{"role":"user","content":"hello"}]}`)
+	for _, model := range []string{"global.openai.gpt-6-luna", "us.openai.gpt-5.6-sol"} {
+		t.Run(model, func(t *testing.T) {
+			assert.Equal(t, 8, estimatePromptTokensForModel(body, model))
+		})
+	}
+}
+
 func TestCountTextTokens_LongUnbrokenText(t *testing.T) {
 	text := strings.Repeat("a", 280000)
 
