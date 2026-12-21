@@ -18,7 +18,6 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -252,14 +251,31 @@ func clientIDWithSource(reqBody map[string]goccyjson.RawMessage) (id, source str
 }
 
 // sessionIDHeaderPattern matches header names agents commonly use to carry a
-// session identifier when they don't put one in the JSON body, e.g.
-// "Session-Id", "X-Session-Id", "X-Codex-Session-Id".
-var sessionIDHeaderPattern = regexp.MustCompile(`(?i)^(x-.+-)?session[-_]id$`)
+// session identifier when they don't put one in the JSON body: a bare
+// "Session-Id", "X-Session-Id", "X-*-Session-Id" (e.g. "X-Claude-Code-Session-Id"),
+// and "X-Session-Affinity" / "X-*-Session-Affinity" (Kilo Code, Crush, OpenCode).
+var sessionIDHeaderPattern = regexp.MustCompile(`(?i)^(session[-_]id|x-(.+-)?session[-_](id|affinity))$`)
+
+// sessionHeaderRank orders matching headers from most to least specific: a bare
+// "Session-Id" (what a type: air hop forwards), then vendor "X-*-Session-Id",
+// then "X-*-Session-Affinity", then the generic "X-Session-Id".
+func sessionHeaderRank(name string) int {
+	name = strings.ToLower(name)
+	switch {
+	case !strings.HasPrefix(name, "x-"):
+		return 0
+	case name == "x-session-id":
+		return 3
+	case strings.HasSuffix(name, "affinity"):
+		return 2
+	default:
+		return 1
+	}
+}
 
 // extractSessionIDFromHeaders is the fallback used when the request body
 // carries no session identifier. Header iteration order is randomized by Go,
-// so matching keys are sorted for a deterministic pick: a bare "Session-Id"
-// sorts before any "X-...-Session-Id" variant and wins.
+// so matching keys are ordered by rank, then name, for a deterministic pick.
 func extractSessionIDFromHeaders(header http.Header) string {
 	var keys []string
 	for k := range header {
@@ -267,7 +283,12 @@ func extractSessionIDFromHeaders(header http.Header) string {
 			keys = append(keys, k)
 		}
 	}
-	sort.Strings(keys)
+	slices.SortFunc(keys, func(a, b string) int {
+		if r := sessionHeaderRank(a) - sessionHeaderRank(b); r != 0 {
+			return r
+		}
+		return strings.Compare(a, b)
+	})
 	for _, k := range keys {
 		if v := header.Get(k); v != "" {
 			return v
