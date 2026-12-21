@@ -28,16 +28,34 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestResponsesWebSocketModerationChecksNewInputOnly(t *testing.T) {
+func TestResponsesWebSocketModerationChecksUserHistory(t *testing.T) {
 	var guardCalls, upstreamCalls atomic.Int32
-	guard := newModerationTestGuard(t, func(_ context.Context, text string) (string, int) {
+	guard := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Input []moderation.InputBlock `json:"input"`
+		}
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&payload))
+		var texts []string
+		var hasImage bool
+		for _, block := range payload.Input {
+			if block.Type == "text" {
+				texts = append(texts, block.Text)
+			}
+			if block.Type == "image" {
+				hasImage = true
+			}
+		}
+		require.True(t, hasImage, "previous user attachment must remain in context")
+		text := strings.Join(texts, "\n")
+		require.NotContains(t, text, "ASSISTANT_SENTINEL")
 		guardCalls.Add(1)
 		if strings.Contains(text, moderationTestMatch) {
-			require.NotContains(t, text, moderationTestPhrase, "previous conversation must not be rechecked")
-			return moderationTestUnsafe, 200
+			require.Contains(t, text, moderationTestPhrase, "previous user input must remain in context")
+			_, _ = w.Write([]byte(`{"answers":{"sexual_content":{"type":"noul","noul":0.99}}}`))
+			return
 		}
-		return moderationTestSafe, 200
-	})
+		_, _ = w.Write([]byte(`{"answers":{"sexual_content":{"type":"noul","noul":0.01}}}`))
+	}))
 
 	t.Cleanup(guard.Close)
 	upstream := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -67,7 +85,7 @@ func TestResponsesWebSocketModerationChecksNewInputOnly(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 
-	wsWrite(t, conn, `{"type":"response.create","model":"gpt-6-astra","store":false,"input":"секретный документ"}`)
+	wsWrite(t, conn, `{"type":"response.create","model":"gpt-6-astra","store":false,"input":[{"role":"user","content":[{"type":"input_text","text":"секретный документ"},{"type":"input_image","image_url":"data:image/png;base64,eA=="}]},{"role":"assistant","content":"ASSISTANT_SENTINEL"}]}`)
 	wsEvent(t, conn, "response.completed")
 	wsWrite(t, conn, `{"type":"response.create","model":"gpt-6-astra","store":false,"previous_response_id":"resp_1","input":"обычный запрос"}`)
 	wsEvent(t, conn, "response.completed")
@@ -87,7 +105,7 @@ func TestNativeWebSocketModerationBlocksCreateAndSteer(t *testing.T) {
 			var guardCalls atomic.Int32
 			guard := newModerationTestGuard(t, func(_ context.Context, text string) (string, int) {
 				guardCalls.Add(1)
-				if text == "обычный запрос" {
+				if text == "обычный запрос" || text == "обычный запрос\nобычный запрос" {
 					return moderationTestSafe, http.StatusOK
 				}
 				require.Contains(t, text, moderationTestPhrase)

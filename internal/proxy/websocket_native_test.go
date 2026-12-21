@@ -592,7 +592,7 @@ func TestNativeWebSocketPrepareStripsHandshakeHeaders(t *testing.T) {
 		"Sec-Websocket-Extensions": {"permessage-deflate"},
 	}
 	s := &nativeWSSession{proxy: f.proxy, request: req, client: f.client}
-	turn, _, ok := s.prepare(map[string]json.RawMessage{"model": json.RawMessage(`"astra"`), "input": json.RawMessage(`"hi"`)}, 0)
+	turn, _, ok := s.prepare(map[string]json.RawMessage{"model": json.RawMessage(`"astra"`), "input": json.RawMessage(`"hi"`)}, 0, nil)
 	require.True(t, ok)
 	t.Cleanup(func() { f.proxy.reconcileBudgetAndRateLimits(turn.log, 0) })
 	assert.False(t, websocket.IsWebSocketUpgrade(turn.log.Request))

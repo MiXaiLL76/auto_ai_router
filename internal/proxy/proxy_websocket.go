@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"net/http"
 	"sync"
@@ -357,9 +356,6 @@ outerLoop:
 			if err := json.Unmarshal(merged, &reqMap); err != nil {
 				sendWSError(conn, "internal_error", "Failed to decode conversation input")
 				continue
-			}
-			if p.moderation.AppliesTo(r.URL.Path) {
-				ctx = context.WithValue(ctx, moderationInputKey{}, moderationInput{body: msg})
 			}
 		}
 

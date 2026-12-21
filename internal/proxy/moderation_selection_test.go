@@ -215,6 +215,38 @@ func TestNativeWebSocketImageOnlySelection(t *testing.T) {
 	require.EqualValues(t, 1, calls.Load())
 }
 
+func TestNativeWebSocketPreviousAttachmentRemainsInModerationContext(t *testing.T) {
+	var calls atomic.Int32
+	api := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Input []moderation.InputBlock `json:"input"`
+		}
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&payload))
+		calls.Add(1)
+		require.Equal(t, "image", payload.Input[0].Type)
+		if calls.Load() == 2 {
+			require.Len(t, payload.Input, 2)
+			require.Equal(t, "text", payload.Input[1].Type)
+		}
+		_, _ = w.Write([]byte(`{"answers":{"sexual_content":{"type":"noul","noul":0.01}}}`))
+	}))
+	t.Cleanup(api.Close)
+	m, err := newModerationTestClient(t, config.ModerationConfig{Enabled: true, Endpoint: api.URL})
+	require.NoError(t, err)
+	ws := newNativeWSFixture(t, config.ProviderTypeOpenAI, "", func(p *Proxy) {
+		p.moderation = m
+		p.LiteLLMDB.(*nativeWSTestDB).tokens["client-key"].OrganizationMetadata = map[string]any{moderationAttachmentsEnabledMetadataField: true}
+	})
+	wsWrite(t, ws.client, `{"type":"response.create","model":"astra","input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,eA=="}]}]}`)
+	upstream := ws.upstream(t)
+	wsEvent(t, upstream, "response.create")
+	wsWrite(t, upstream, wsCreated("resp_image"))
+	wsEvent(t, ws.client, "response.created")
+	wsWrite(t, ws.client, `{"type":"response.steer","previous_response_id":"resp_image","input":"describe the image"}`)
+	wsEvent(t, upstream, "response.steer")
+	require.EqualValues(t, 2, calls.Load())
+}
+
 func TestModerationImageFlagRequiresOrganizationBoolean(t *testing.T) {
 	for _, flag := range []any{nil, "true", 1, false} {
 		t.Run(fmt.Sprint(flag), func(t *testing.T) {

@@ -16,8 +16,8 @@ const (
 )
 
 // moderationInput describes a transformed request. Compact has already checked
-// its public input, while WebSocket continuations supply only the new frame
-// instead of the body with restored history.
+// its public input, while native WebSocket continuations supply user history
+// for moderation without changing the request forwarded upstream.
 type moderationInput struct {
 	eventID     string
 	body        []byte

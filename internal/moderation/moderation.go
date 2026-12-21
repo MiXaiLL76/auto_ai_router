@@ -14,6 +14,7 @@ import (
 	"regexp"
 
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
@@ -38,8 +39,10 @@ type Moderator struct {
 	client           *http.Client
 	questions        map[string]Question
 	questionsVersion string
-	tokenGate        chan struct{}
+	tokenMu          sync.Mutex
 	token            *oauth2.Token
+	refreshDone      chan struct{}
+	refreshErr       error
 }
 
 type Result struct {
@@ -91,7 +94,7 @@ func New(_ context.Context, cfg config.ModerationConfig) (*Moderator, error) {
 	sum := sha256.Sum256(data)
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	return &Moderator{config: cfg, adapter: adapter, client: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, questions: questions, questionsVersion: hex.EncodeToString(sum[:]), tokenGate: make(chan struct{}, 1)}, nil
+	return &Moderator{config: cfg, adapter: adapter, client: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, questions: questions, questionsVersion: hex.EncodeToString(sum[:])}, nil
 }
 
 func (m *Moderator) AppliesTo(path string) bool { return m != nil && m.config.AppliesTo(path) }
@@ -160,35 +163,79 @@ func (m *Moderator) Check(ctx context.Context, path string, body []byte) (result
 	return m.adapter.Decode(data, result, m.questions, m.config.ConfidenceThreshold, fail)
 }
 
-// Token refresh shares the request deadline and caches successful tokens across calls.
+// A still-valid token remains available while one refresh runs in the background.
 func (m *Moderator) accessToken(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	m.tokenMu.Lock()
+	if m.token != nil && m.token.Valid() {
+		value := m.token.AccessToken
+		if time.Until(m.token.Expiry) <= time.Minute && m.refreshDone == nil {
+			m.startTokenRefresh()
+		}
+		m.tokenMu.Unlock()
+		return value, nil
+	}
+	if m.refreshDone == nil {
+		m.startTokenRefresh()
+	}
+	done := m.refreshDone
+	m.tokenMu.Unlock()
 	select {
-	case m.tokenGate <- struct{}{}:
+	case <-done:
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
-	defer func() { <-m.tokenGate }()
-	if m.token != nil && m.token.Valid() && time.Until(m.token.Expiry) > time.Minute {
+	m.tokenMu.Lock()
+	defer m.tokenMu.Unlock()
+	if m.token != nil && m.token.Valid() {
 		return m.token.AccessToken, nil
 	}
+	return "", m.refreshErr
+}
+
+// Caller holds tokenMu. Refresh has its own deadline so one canceled request
+// cannot cancel the refresh needed by other requests.
+func (m *Moderator) startTokenRefresh() {
+	done := make(chan struct{})
+	m.refreshDone = done
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), m.config.Timeout)
+		defer cancel()
+		token, err := m.fetchToken(ctx)
+		m.tokenMu.Lock()
+		if err == nil {
+			monitoring.ModerationOAuthRefresh.WithLabelValues("success").Inc()
+			m.token = token
+		} else {
+			monitoring.ModerationOAuthRefresh.WithLabelValues("error").Inc()
+		}
+		m.refreshErr = err
+		m.refreshDone = nil
+		close(done)
+		m.tokenMu.Unlock()
+	}()
+}
+
+func (m *Moderator) fetchToken(ctx context.Context) (*oauth2.Token, error) {
 	data, err := os.ReadFile(m.config.CredentialsFile) // #nosec G304 -- service-account path is operator-supplied configuration
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	var identity struct {
 		Type string `json:"type"`
 	}
 	if json.Unmarshal(data, &identity) != nil || identity.Type != "service_account" {
-		return "", fmt.Errorf("expected service account credentials")
+		return nil, fmt.Errorf("expected service account credentials")
 	}
 	cfg, err := google.JWTConfigFromJSON(data, "https://www.googleapis.com/auth/cloud-platform")
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	token, err := cfg.TokenSource(context.WithValue(ctx, oauth2.HTTPClient, m.client)).Token()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	m.token = token
-	return token.AccessToken, nil
+	return token, nil
 }

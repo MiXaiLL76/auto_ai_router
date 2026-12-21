@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/monitoring"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
 )
@@ -163,6 +165,90 @@ func TestDecisionsTokensAreCachedRefreshedAndShared(t *testing.T) {
 	require.EqualValues(t, 2, tokens.Load())
 }
 
+func TestDecisionsValidTokenDoesNotWaitForRefresh(t *testing.T) {
+	m, _ := testModerator(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"answers":{"sexual_content":{"type":"noul","noul":0}}}`))
+	})
+	require.Equal(t, "allow", m.Check(t.Context(), "/v1/responses", []byte(`{"input":"request"}`)).Outcome)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	auth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			close(started)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		_, _ = w.Write([]byte(`{"access_token":"refreshed-token","token_type":"Bearer","expires_in":3600}`))
+	}))
+	defer auth.Close()
+	data, err := os.ReadFile(m.config.CredentialsFile)
+	require.NoError(t, err)
+	var identity map[string]string
+	require.NoError(t, json.Unmarshal(data, &identity))
+	identity["token_uri"] = auth.URL
+	data, err = json.Marshal(identity)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(m.config.CredentialsFile, data, 0600))
+	m.token.Expiry = time.Now().Add(30 * time.Second)
+	require.Equal(t, "allow", m.Check(t.Context(), "/v1/responses", []byte(`{"input":"request"}`)).Outcome)
+	<-started
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			defer cancel()
+			if result := m.Check(ctx, "/v1/responses", []byte(`{"input":"request"}`)); result.Outcome != "allow" {
+				t.Errorf("valid token should remain usable during refresh: %s", result.ErrorKind)
+			}
+		})
+	}
+	wg.Wait()
+	require.EqualValues(t, 1, calls.Load())
+	close(release)
+}
+
+func TestDecisionsBackgroundRefreshFailureIsObservable(t *testing.T) {
+	m, _ := testModerator(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"answers":{"sexual_content":{"type":"noul","noul":0}}}`))
+	})
+	require.Equal(t, "allow", m.Check(t.Context(), "/v1/responses", []byte(`{"input":"request"}`)).Outcome)
+	var attempts atomic.Int32
+	auth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer auth.Close()
+	data, err := os.ReadFile(m.config.CredentialsFile)
+	require.NoError(t, err)
+	var identity map[string]string
+	require.NoError(t, json.Unmarshal(data, &identity))
+	identity["token_uri"] = auth.URL
+	data, err = json.Marshal(identity)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(m.config.CredentialsFile, data, 0600))
+	m.token.Expiry = time.Now().Add(30 * time.Second)
+	before := testutil.ToFloat64(monitoring.ModerationOAuthRefresh.WithLabelValues("error"))
+	require.Equal(t, "allow", m.Check(t.Context(), "/v1/responses", []byte(`{"input":"request"}`)).Outcome)
+	m.tokenMu.Lock()
+	done := m.refreshDone
+	m.tokenMu.Unlock()
+	require.NotNil(t, done)
+	<-done
+	require.Equal(t, before+1, testutil.ToFloat64(monitoring.ModerationOAuthRefresh.WithLabelValues("error")))
+	require.Equal(t, "allow", m.Check(t.Context(), "/v1/responses", []byte(`{"input":"request"}`)).Outcome)
+	m.tokenMu.Lock()
+	done = m.refreshDone
+	m.tokenMu.Unlock()
+	if done != nil {
+		<-done
+	}
+	require.EqualValues(t, 2, attempts.Load(), "the next request should retry without a cooldown")
+}
+
 func TestDecisionsAuthTimeoutAndWaitingCancellation(t *testing.T) {
 	m, _ := testModerator(t, func(w http.ResponseWriter, _ *http.Request) { t.Error("API should not be called") })
 	auth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -184,12 +270,18 @@ func TestDecisionsAuthTimeoutAndWaitingCancellation(t *testing.T) {
 	result := m.Check(t.Context(), "/v1/responses", []byte(`{"input":"request"}`))
 	require.Equal(t, "timeout", result.ErrorKind)
 	require.Nil(t, result.Score)
-	m.tokenGate <- struct{}{}
+	m.tokenMu.Lock()
+	pending := m.refreshDone
+	m.tokenMu.Unlock()
+	if pending != nil {
+		<-pending
+	}
+	m.refreshDone = make(chan struct{})
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	_, err = m.accessToken(ctx)
 	require.Error(t, err)
-	<-m.tokenGate
+	m.refreshDone = nil
 }
 
 func TestDecisionsAllQuestionsMustHaveValidAnswers(t *testing.T) {

@@ -185,9 +185,13 @@ moderation:
 
 Keep the service-account JSON in Vault and mount it through Kubernetes Secret.
 The client obtains Google OAuth access tokens with the cloud-platform scope,
-caches valid tokens and refreshes them automatically. Token acquisition and the
-Decisions call share the moderation timeout. Missing credentials and Google
-OAuth errors produce an error result with no score and no blocking decision.
+caches valid tokens and refreshes them automatically. Requests waiting for a
+token and the Decisions call share the moderation timeout. A refresh also has
+its own moderation timeout. Missing credentials and Google OAuth errors produce
+an error result with no score and no blocking decision when no valid token remains.
+When a token nears expiry, one background refresh runs while requests continue
+using the still-valid token. Refresh failures are counted in
+`auto_ai_router_moderation_oauth_refresh_total` before requests are affected.
 
 The `global`, `us`, and `eu` locations select the corresponding Google Cloud
 Decisions endpoint. The optional `endpoint` overrides the full URL for a test
@@ -214,7 +218,8 @@ The Router sends user text and attachments in one Decisions request, preserving
 input order. Supported paths are `/v1/chat/completions`, `/v1/messages`,
 `/v1/responses`, `/v1/responses/compact` and legacy `/v1/completions`.
 System and assistant instructions are excluded. Responses WebSocket continuations
-check new input without rechecking restored history. The request parser passes
+check the new input together with earlier user messages and attachments from the
+same conversation. The request parser passes
 inline base64 data or a URL without downloading the attachment or extracting its
 contents. The Gemini adapter selects an image, audio, video or document block
 from the MIME type. Other MIME types are sent as document blocks so the model

@@ -73,31 +73,38 @@ func (s *nativeWSSession) drainTimeout() time.Duration {
 }
 
 type nativeWSTurn struct {
-	log         *RequestLogContext
-	id          string
-	body        []byte
-	accumulator *completionTokenAccumulator
-	finishKey   func(status int)
-	steerReply  []byte
+	log            *RequestLogContext
+	id             string
+	body           []byte
+	moderationNode *nativeWSModerationNode
+	accumulator    *completionTokenAccumulator
+	finishKey      func(status int)
+	steerReply     []byte
+}
+
+type nativeWSModerationNode struct {
+	previous *nativeWSModerationNode
+	input    []json.RawMessage
 }
 
 type nativeWSSession struct {
-	proxy            *Proxy
-	client, upstream *websocket.Conn
-	request          *http.Request
-	credential       *config.CredentialConfig
-	model            string
-	targetURL        string
-	actualCredential string
-	denylist         []string
-	realModel        string
-	active, pending  *nativeWSTurn
-	retiring         map[string]*nativeWSTurn
-	waitingForTools  bool
-	clientAborted    bool
-	template         map[string]json.RawMessage
-	completed        map[string]int
-	turns            int
+	proxy                *Proxy
+	client, upstream     *websocket.Conn
+	request              *http.Request
+	credential           *config.CredentialConfig
+	model                string
+	targetURL            string
+	actualCredential     string
+	denylist             []string
+	realModel            string
+	active, pending      *nativeWSTurn
+	retiring             map[string]*nativeWSTurn
+	waitingForTools      bool
+	clientAborted        bool
+	template             map[string]json.RawMessage
+	completed            map[string]int
+	turns                int
+	moderationByResponse map[string]*nativeWSModerationNode
 }
 
 func readNativeWS(ctx context.Context, conn *websocket.Conn, messages chan<- nativeWSMessage) {
@@ -290,7 +297,11 @@ func (s *nativeWSSession) create(event map[string]json.RawMessage) bool {
 		historyTokens = max(historyTokens, s.pending.log.promptTokensEstimate())
 		s.proxy.reconcileBudgetAndRateLimits(s.pending.log, 0)
 	}
-	turn, wire, ok := s.prepare(event, historyTokens)
+	history := s.moderationByResponse[previous]
+	if resuming {
+		history = s.pending.moderationNode
+	}
+	turn, wire, ok := s.prepare(event, historyTokens, history)
 	if !ok {
 		return s.upstream != nil
 	}
@@ -317,7 +328,10 @@ func (s *nativeWSSession) create(event map[string]json.RawMessage) bool {
 		return false
 	}
 	s.proxy.stampFirstUpstreamSend(turn.log)
-	return writeNativeWS(s.upstream, encoded) == nil
+	if err := writeNativeWS(s.upstream, encoded); err != nil {
+		return false
+	}
+	return true
 }
 
 func (s *nativeWSSession) steer(event map[string]json.RawMessage) bool {
@@ -348,7 +362,7 @@ func (s *nativeWSSession) steer(event map[string]json.RawMessage) bool {
 	request["input"] = event["input"]
 	delete(request, "previous_response_id")
 	historyTokens := s.active.log.promptTokensEstimate() + s.proxy.estimateCompletionTokens(s.active.body)
-	pending, _, ok := s.prepare(request, historyTokens)
+	pending, _, ok := s.prepare(request, historyTokens, s.active.moderationNode)
 	if !ok {
 		return true
 	}
@@ -359,10 +373,13 @@ func (s *nativeWSSession) steer(event map[string]json.RawMessage) bool {
 		return false
 	}
 	s.proxy.stampFirstUpstreamSend(pending.log)
-	return writeNativeWS(s.upstream, wire) == nil
+	if err := writeNativeWS(s.upstream, wire); err != nil {
+		return false
+	}
+	return true
 }
 
-func (s *nativeWSSession) prepare(event map[string]json.RawMessage, historyTokens int) (*nativeWSTurn, map[string]json.RawMessage, bool) {
+func (s *nativeWSSession) prepare(event map[string]json.RawMessage, historyTokens int, history *nativeWSModerationNode) (*nativeWSTurn, map[string]json.RawMessage, bool) {
 	if s.turns >= nativeWSMaxResponses {
 		s.sendError("websocket_limit", "Reconnect after 128 responses")
 		return nil, nil, false
@@ -382,6 +399,16 @@ func (s *nativeWSSession) prepare(event map[string]json.RawMessage, historyToken
 		routing.credential = s.credential.Name
 	}
 	ctx, finishKey := s.proxy.withKeyTurn(context.WithValue(s.request.Context(), nativeWSRoutingKey{}, routing))
+	moderationNode := &nativeWSModerationNode{previous: history, input: appendModerationInput(nil, event["input"])}
+	if history != nil {
+		moderationBody, err := json.Marshal(struct {
+			Input []json.RawMessage `json:"input"`
+		}{Input: moderationInputHistory(moderationNode)})
+		if err != nil {
+			return nil, nil, false
+		}
+		ctx = context.WithValue(ctx, moderationInputKey{}, moderationInput{body: moderationBody})
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "/v1/responses", bytes.NewReader(body))
 	if err != nil {
 		return nil, nil, false
@@ -442,7 +469,41 @@ func (s *nativeWSSession) prepare(event map[string]json.RawMessage, historyToken
 	logCtx.WebSearchRequested, logCtx.WebSearchContextSize = extractWebSearchRequestUsage(prepared.body, "application/json")
 	s.proxy.setPromptTokensEstimate(logCtx, prepared.body, prepared.realModelID)
 	logCtx.ActualCredentialName = s.actualCredential
-	return &nativeWSTurn{log: logCtx, body: prepared.body, accumulator: s.proxy.newCompletionTokenAccumulator(prepared.realModelID, logCtx), finishKey: finishKey}, wire, true
+	return &nativeWSTurn{log: logCtx, body: prepared.body, moderationNode: moderationNode, accumulator: s.proxy.newCompletionTokenAccumulator(prepared.realModelID, logCtx), finishKey: finishKey}, wire, true
+}
+
+func moderationInputHistory(node *nativeWSModerationNode) []json.RawMessage {
+	var nodes []*nativeWSModerationNode
+	for current := node; current != nil; current = current.previous {
+		nodes = append(nodes, current)
+	}
+	var input []json.RawMessage
+	for index := len(nodes) - 1; index >= 0; index-- {
+		input = append(input, nodes[index].input...)
+	}
+	return input
+}
+
+func appendModerationInput(history []json.RawMessage, raw json.RawMessage) []json.RawMessage {
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		message, _ := json.Marshal(struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		}{Role: "user", Content: text})
+		return append(history, message)
+	}
+	var items []json.RawMessage
+	if json.Unmarshal(raw, &items) == nil {
+		for _, item := range items {
+			history = appendModerationInput(history, item)
+		}
+		return history
+	}
+	if len(raw) > 0 {
+		history = append(history, bytes.Clone(raw))
+	}
+	return history
 }
 
 func nativeWebSocketURL(baseURL string) (string, error) {
@@ -570,6 +631,10 @@ func (s *nativeWSSession) upstreamEvent(body []byte) bool {
 		s.turns++
 		s.active.id = id
 		s.active.log.ClientResponseID = id
+		if s.moderationByResponse == nil {
+			s.moderationByResponse = make(map[string]*nativeWSModerationNode)
+		}
+		s.moderationByResponse[id] = s.active.moderationNode
 	}
 	if event.Type == "response.steer.pending" {
 		s.waitingForTools = true

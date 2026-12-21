@@ -30,6 +30,10 @@ var (
 		prometheus.CounterOpts{Name: "auto_ai_router_moderation_errors_total", Help: "Moderation failures by mode and error kind"},
 		[]string{"mode", "kind"},
 	)
+	ModerationOAuthRefresh = promauto.NewCounterVec(
+		prometheus.CounterOpts{Name: "auto_ai_router_moderation_oauth_refresh_total", Help: "Google moderation OAuth refresh attempts by outcome"},
+		[]string{"outcome"},
+	)
 	ModerationDecisions = promauto.NewCounterVec(
 		prometheus.CounterOpts{Name: "auto_ai_router_moderation_decisions_total", Help: "Checked requests by moderation mode and decision"},
 		[]string{"mode", "outcome"},
