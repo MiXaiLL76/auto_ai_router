@@ -2744,4 +2744,6 @@ func TestHandleSimulatedNativeNonStream_LogsProviderStop(t *testing.T) {
 	info := logCtx.stops().Snapshot()
 	assert.Equal(t, "incomplete", info.ProviderStopReason, "the provider's own status is what the log keeps")
 	assert.Equal(t, "max_output_tokens", info.StopCategory)
+	assert.Equal(t, "length", info.FinishReason, "the forced completed status must not overwrite the provider's answer ending")
+	assert.Equal(t, "max_tokens", info.Outcome(false))
 }

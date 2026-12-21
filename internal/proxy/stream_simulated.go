@@ -1120,9 +1120,11 @@ func (p *Proxy) finishSimulatedNativeNonStream(
 		}
 	}
 	logCtx.captureClientResponseID(finalBody)
-	// What ended the answer and how long it is, from the body the client gets.
+	// The answer's length, from the body the client gets. What ended the answer
+	// was already observed above, from the provider's own terminal object: the
+	// forced "completed" status below would overwrite its incomplete status with
+	// "stop" (a sample stopped at the output limit would read as a normal end).
 	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
-		logCtx.stops().ObserveBody(finalBody)
 		logCtx.outputChars = outputCharsFromBody(finalBody, endpointFromLogContext(logCtx))
 	}
 
