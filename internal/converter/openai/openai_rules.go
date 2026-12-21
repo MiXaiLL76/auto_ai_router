@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -261,31 +262,72 @@ var responsesSamplingParams = []string{"temperature", "top_p", "top_logprobs"}
 
 const responsesLogprobsInclude = "message.output_text.logprobs"
 
-// extractBaseModelName strips provider prefixes and known suffixes from a model ID.
-// Examples:
+// Bedrock's OpenAI model IDs carry the provider as a dot-separated namespace,
+// optionally behind a region/profile prefix (global, us, eu, ...):
 //
-//	"openai/gpt-5"      → "gpt-5"
-//	"openai:gpt-5"      → "gpt-5"
-//	"gpt-5_chat"        → "gpt-5"
-//	"gpt-5-chat"        → "gpt-5"
-//	"provider/o3-mini"   → "o3-mini"
-//	"gpt-4o"            → "gpt-4o"
-func extractBaseModelName(modelID string) string {
+//	openai.gpt-6-luna
+//	global.openai.gpt-6-luna
+//	us.openai.gpt-5.6-sol
+//	openai.gpt-oss-120b-1:0
+//
+// bedrockOpenAIPrefixPattern drops the namespace and profile. The profile is a
+// single dot-separated segment such as "global", "us" or "us-gov".
+var bedrockOpenAIPrefixPattern = regexp.MustCompile(`^(?:[a-z0-9-]+\.)?openai\.`)
+
+// bedrockOpenAIVersionPattern drops the "-<version>:<minor>" suffix Bedrock
+// puts on its OpenAI model IDs: "gpt-oss-120b-1:0" names gpt-oss-120b.
+var bedrockOpenAIVersionPattern = regexp.MustCompile(`-(?:v)?\d+:\d+$`)
+
+// NormalizeModelName returns the bare model name from an ID under any provider
+// spelling: slash prefixes ("openai/gpt-5", "vertex/o3"), colon prefixes
+// ("openai:gpt-5"), Bedrock's dot-separated namespace with an optional profile
+// ("global.openai.gpt-6-luna"), Bedrock's version suffix
+// ("openai.gpt-oss-120b-1:0"), and the "-chat"/"_chat" suffixes.
+func NormalizeModelName(modelID string) string {
+	modelID = strings.ToLower(strings.TrimSpace(modelID))
+
 	// Strip provider prefix: "openai/gpt-5" → "gpt-5", "vertex/o3" → "o3"
 	if idx := strings.LastIndex(modelID, "/"); idx >= 0 {
 		modelID = modelID[idx+1:]
 	}
 
-	// Strip provider prefix with colon: "openai:gpt-5" → "gpt-5"
-	if idx := strings.LastIndex(modelID, ":"); idx >= 0 {
-		modelID = modelID[idx+1:]
+	// Strip Bedrock's OpenAI namespace and version: "global.openai.gpt-6-luna"
+	// → "gpt-6-luna", "openai.gpt-oss-120b-1:0" → "gpt-oss-120b". The colon
+	// below is a LiteLLM provider separator, not Bedrock's version marker, so
+	// a Bedrock id skips it; another provider's id keeps its own spelling.
+	if stripped := bedrockOpenAIPrefixPattern.ReplaceAllString(modelID, ""); stripped != modelID {
+		modelID = bedrockOpenAIVersionPattern.ReplaceAllString(stripped, "")
+	} else if !strings.HasPrefix(modelID, "ft:") {
+		// Fine-tuned IDs ("ft:gpt-3.5-turbo-0125:org-id") carry colons of their
+		// own; stripping to the last one would leave just the org id and lose
+		// the base model the tokenizer selection needs.
+		// Strip provider prefix with colon: "openai:gpt-5" → "gpt-5"
+		if idx := strings.LastIndex(modelID, ":"); idx >= 0 {
+			modelID = modelID[idx+1:]
+		}
 	}
 
 	// Strip known suffixes: "_chat", "-chat"
 	modelID = strings.TrimSuffix(modelID, "_chat")
 	modelID = strings.TrimSuffix(modelID, "-chat")
 
-	return strings.ToLower(modelID)
+	return modelID
+}
+
+// extractBaseModelName strips provider prefixes and known suffixes from a model ID.
+// Examples:
+//
+//	"openai/gpt-5"                  → "gpt-5"
+//	"openai:gpt-5"                  → "gpt-5"
+//	"global.openai.gpt-6-luna"      → "gpt-6-luna"
+//	"us.openai.gpt-5.6-sol"         → "gpt-5.6-sol"
+//	"openai.gpt-oss-120b-1:0"       → "gpt-oss-120b"
+//	"gpt-5_chat"                    → "gpt-5"
+//	"gpt-5-chat"                    → "gpt-5"
+//	"provider/o3-mini"              → "o3-mini"
+//	"gpt-4o"                        → "gpt-4o"
+func extractBaseModelName(modelID string) string {
+	return NormalizeModelName(modelID)
 }
 
 // matchModelFamily checks if modelID belongs to a given model family.
