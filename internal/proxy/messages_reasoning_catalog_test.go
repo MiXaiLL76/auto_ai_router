@@ -36,6 +36,7 @@ func TestMessagesReasoningFromCatalog(t *testing.T) {
 		stream           bool
 		wantEffort       string
 		wantOutputConfig map[string]any
+		wantBeta         string
 		noPassthrough    bool
 		rejected         bool
 	}{
@@ -53,7 +54,7 @@ func TestMessagesReasoningFromCatalog(t *testing.T) {
 		{name: "MiniMax Chat uses adaptive route effort", model: "MiniMax-M4", thinking: `,"thinking":{"type":"adaptive"}`, profile: highProfile, wantEffort: "high"},
 		{name: "MiniMax Chat legacy client effort wins", model: "MiniMax-M4", thinking: `,"thinking":{"type":"adaptive","effort":"low"}`, profile: highProfile, wantEffort: "low"},
 		{name: "MiniMax passthrough uses adaptive route effort", model: "MiniMax-M4", provider: config.ProviderTypeAnthropic, thinking: `,"thinking":{"type":"adaptive"}`, profile: highProfile, wantThinking: true, wantOutputConfig: map[string]any{"effort": "high"}},
-		{name: "Claude passthrough adds effort to output config", model: "claude-sonnet-4-6", provider: config.ProviderTypeAnthropic, thinking: `,"thinking":{"type":"adaptive"}`, output: `,"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}}`, profile: highProfile, wantThinking: true, wantOutputConfig: map[string]any{"effort": "high", "format": map[string]any{"type": "json_schema", "schema": map[string]any{"type": "object"}}}},
+		{name: "Claude passthrough adds effort to output config", model: "claude-sonnet-4-6", provider: config.ProviderTypeAnthropic, thinking: `,"thinking":{"type":"adaptive"}`, output: `,"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}}`, profile: highProfile, wantThinking: true, wantOutputConfig: map[string]any{"effort": "high", "format": map[string]any{"type": "json_schema", "schema": map[string]any{"type": "object"}}}, wantBeta: "effort-2025-11-24"},
 		{name: "Claude passthrough client effort wins", model: "claude-sonnet-4-6", provider: config.ProviderTypeAnthropic, thinking: `,"thinking":{"type":"adaptive"}`, output: `,"output_config":{"effort":"low"}`, profile: highProfile, wantThinking: true, wantOutputConfig: map[string]any{"effort": "low"}},
 		{name: "Claude converted without passthrough keeps adaptive route effort", model: "claude-sonnet-4-6", provider: config.ProviderTypeAnthropic, thinking: `,"thinking":{"type":"adaptive"}`, profile: highProfile, wantThinking: true, wantOutputConfig: map[string]any{"effort": "high"}, noPassthrough: true},
 		{name: "Claude passthrough provider default omits effort", model: "claude-sonnet-4-6", provider: config.ProviderTypeAnthropic, thinking: `,"thinking":{"type":"adaptive"}`, profile: profile, wantThinking: true},
@@ -87,6 +88,7 @@ func TestMessagesReasoningFromCatalog(t *testing.T) {
 			}
 			messagesWire := provider == config.ProviderTypeAnthropic || provider == config.ProviderTypeAIR
 			upstreamBodies := make(chan map[string]any, 4)
+			upstreamBetas := make(chan string, 4)
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if messagesWire {
 					assert.Equal(t, "/v1/messages", r.URL.Path)
@@ -99,6 +101,7 @@ func TestMessagesReasoningFromCatalog(t *testing.T) {
 					return
 				}
 				upstreamBodies <- body
+				upstreamBetas <- r.Header.Get("anthropic-beta")
 				if test.stream {
 					w.Header().Set("Content-Type", "text/event-stream")
 					_, _ = io.WriteString(w, `data: {"id":"chat_1","object":"chat.completion.chunk","model":"provider-model","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}`+"\n\n"+
@@ -155,6 +158,10 @@ func TestMessagesReasoningFromCatalog(t *testing.T) {
 			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 			require.Len(t, upstreamBodies, 1)
 			body := <-upstreamBodies
+			betaHeader := <-upstreamBetas
+			if test.wantBeta != "" {
+				assert.Contains(t, betaHeader, test.wantBeta)
+			}
 			if test.wantEffort == "" {
 				assert.NotContains(t, body, "reasoning_effort")
 			} else {

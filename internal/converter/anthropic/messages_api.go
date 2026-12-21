@@ -373,6 +373,12 @@ func normalizePassthroughFields(request map[string]interface{}, model string, is
 			}
 			outputConfig["effort"] = routeEffort
 			effort = routeEffort
+			// An effort derived from the catalog needs the same side effects as
+			// an explicit one: applyThinkingSideEffects only adds the effort
+			// beta when it sees an output config.
+			if oc == nil {
+				oc = &AnthropicOutputConfig{Effort: routeEffort}
+			}
 		}
 	}
 	if err := validateBetweenTools(tc, effort); err != nil {
