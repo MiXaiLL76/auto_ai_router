@@ -617,6 +617,11 @@ func TestExtractBaseModelName(t *testing.T) {
 		{"global.openai.gpt-oss-120b-1:0", "gpt-oss-120b"},
 		{"bedrock/global.openai.gpt-6-luna", "gpt-6-luna"},
 
+		// Fine-tuned IDs keep their colons: "ft:gpt-3.5-turbo-0125:org-id" must not
+		// collapse to the org id.
+		{"ft:gpt-3.5-turbo-0125:org-id", "ft:gpt-3.5-turbo-0125:org-id"},
+		{"ft:gpt-4:org-id", "ft:gpt-4:org-id"},
+
 		// Case insensitive
 		{"GPT-5", "gpt-5"},
 		{"O1-Mini", "o1-mini"},

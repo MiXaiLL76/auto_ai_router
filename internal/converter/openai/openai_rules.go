@@ -297,9 +297,14 @@ func NormalizeModelName(modelID string) string {
 	// a Bedrock id skips it; another provider's id keeps its own spelling.
 	if stripped := bedrockOpenAIPrefixPattern.ReplaceAllString(modelID, ""); stripped != modelID {
 		modelID = bedrockOpenAIVersionPattern.ReplaceAllString(stripped, "")
-	} else if idx := strings.LastIndex(modelID, ":"); idx >= 0 {
+	} else if !strings.HasPrefix(modelID, "ft:") {
+		// Fine-tuned IDs ("ft:gpt-3.5-turbo-0125:org-id") carry colons of their
+		// own; stripping to the last one would leave just the org id and lose
+		// the base model the tokenizer selection needs.
 		// Strip provider prefix with colon: "openai:gpt-5" → "gpt-5"
-		modelID = modelID[idx+1:]
+		if idx := strings.LastIndex(modelID, ":"); idx >= 0 {
+			modelID = modelID[idx+1:]
+		}
 	}
 
 	// Strip known suffixes: "_chat", "-chat"

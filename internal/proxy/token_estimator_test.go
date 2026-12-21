@@ -11,6 +11,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tiktoken-go/tokenizer"
 )
 
 func TestEstimatePromptTokensForModel_OpenAIChatUsesTokenizer(t *testing.T) {
@@ -68,6 +69,20 @@ func TestNormalizeOpenAIModelName_BedrockOpenAI(t *testing.T) {
 		})
 	}
 }
+
+func TestTokenizerForModel_PreservesFineTunedID(t *testing.T) {
+	assert.Equal(t, "ft:gpt-3.5-turbo-0125:org-id", normalizeOpenAIModelName("ft:gpt-3.5-turbo-0125:org-id"))
+	// The fine-tuned base model keeps Cl100kBase: its count matches that encoding
+	// directly (a fallback to O200kBase gives a different count for this text).
+	cl100k := countTextTokens(tokenizerForEncoding(tokenizer.Cl100kBase), fineTunedSample)
+	for _, model := range []string{"ft:gpt-3.5-turbo-0125:org-id", "ft:gpt-4:org-id"} {
+		t.Run(model, func(t *testing.T) {
+			assert.Equal(t, cl100k, countTextTokensForModel(model, fineTunedSample))
+		})
+	}
+}
+
+const fineTunedSample = "hello world, this is a sample text for tokenizer selection"
 
 func TestEstimatePromptTokensForModel_BedrockOpenAIFamiliesUseTokenizer(t *testing.T) {
 	body := []byte(`{"messages":[{"role":"user","content":"hello"}]}`)
