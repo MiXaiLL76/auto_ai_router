@@ -72,6 +72,36 @@ func TestExtractSessionIDFromHeaders(t *testing.T) {
 			want: "sess-opencode",
 		},
 		{
+			name:    "bare Session-Affinity is not matched",
+			headers: map[string]string{"Session-Affinity": "sess-affinity"},
+			want:    "",
+		},
+		{
+			name: "bare Session-Id beats bare Session-Affinity",
+			headers: map[string]string{
+				"Session-Affinity": "sess-affinity",
+				"Session-Id":       "sess-bare",
+			},
+			want: "sess-bare",
+		},
+		{
+			name: "vendor X-*-Session-Id beats generic X-Session-Id and affinity",
+			headers: map[string]string{
+				"X-Session-Id":       "sess-generic",
+				"X-Session-Affinity": "sess-affinity",
+				"X-Zed-Session-Id":   "sess-zed",
+			},
+			want: "sess-zed",
+		},
+		{
+			name: "X-Session-Affinity beats generic X-Session-Id",
+			headers: map[string]string{
+				"X-Session-Id":       "sess-generic",
+				"X-Session-Affinity": "sess-affinity",
+			},
+			want: "sess-affinity",
+		},
+		{
 			name:    "empty header value is skipped",
 			headers: map[string]string{"Session-Id": ""},
 			want:    "",

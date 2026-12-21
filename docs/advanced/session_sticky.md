@@ -184,21 +184,19 @@ For multipart requests the proxy reads `session_id` or `user` from the form fiel
 ### Header Fallback
 
 If none of the body session fields above (everything before `user`) yield a session ID, the proxy
-scans request headers whose name matches `^(x-(.+-)?)?session[-_](id|affinity)$` (case-insensitive).
-This covers agents/SDKs that attach a session identifier to a header instead of the JSON body.
+scans request headers whose name matches `^(session[-_]id|x-(.+-)?session[-_](id|affinity))$`
+(case-insensitive). This covers agents/SDKs that attach a session identifier to a header instead of
+the JSON body.
 
-Headers are listed in priority order: when several are present, the first non-empty one from the
-top wins. All `X-...` headers are ranked by name, case-insensitively, so an `X-*-Session-Id` header
-whose middle segment sorts after `Session` (e.g. `X-Zed-Session-Id`) would rank below
-`X-Session-Affinity` and `X-Session-Id`.
+When several are present, the first non-empty one by priority wins; headers of the same priority
+are compared by name.
 
-| Priority | Header               | Sent by                                                                                                                          |
-| -------- | -------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| 1        | `Session-Id`         | Codex, OpenClaw (Responses API)                                                                                                  |
-| 2        | `Session_Id`         | OpenClaw (Responses API)                                                                                                         |
-| 3        | `X-*-Session-Id`     | Claude Code (`X-Claude-Code-Session-Id`), DeepSeek Harness (`X-Deepseek-Harness-Session-Id`), OpenCode (`X-Opencode-Session-Id`) |
-| 4        | `X-Session-Affinity` | Kilo Code, Crush, OpenCode                                                                                                       |
-| 5        | `X-Session-Id`       | Kilo Code, Crush, OpenCode                                                                                                       |
+| Priority | Header                                       | Sent by                                                                                                                          |
+| -------- | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| 1        | `Session-Id`, `Session_Id`                   | Codex, OpenClaw (Responses API)                                                                                                  |
+| 2        | `X-*-Session-Id`                             | Claude Code (`X-Claude-Code-Session-Id`), DeepSeek Harness (`X-Deepseek-Harness-Session-Id`), OpenCode (`X-Opencode-Session-Id`) |
+| 3        | `X-Session-Affinity`, `X-*-Session-Affinity` | Kilo Code, Crush, OpenCode                                                                                                       |
+| 4        | `X-Session-Id`                               | Kilo Code, Crush, OpenCode                                                                                                       |
 
 ## Configuration
 
