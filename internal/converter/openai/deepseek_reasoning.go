@@ -1,24 +1,11 @@
 package openai
 
-import (
-	"bytes"
-
-	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
-)
-
-var (
-	userRole              = []byte(`"user"`)
-	assistantRole         = []byte(`"assistant"`)
-	emptyReasoningContent = []byte(`""`)
-)
+import "github.com/mixaill76/auto_ai_router/internal/jsonscan"
 
 // FillMissingReasoningContent gives the assistant messages after the last user
-// message the string reasoning_content DeepSeek's thinking mode requires: their
-// "reasoning" text, else "" (null is refused).
+// message the string reasoning_content DeepSeek's thinking mode requires: the
+// text a client kept under "reasoning", else "" (null is refused).
 func FillMissingReasoningContent(body []byte) []byte {
-	if !bytes.Contains(body, assistantRole) {
-		return body
-	}
 	top, ok := jsonscan.ScanTop(body)
 	if !ok {
 		return body
@@ -33,13 +20,13 @@ func FillMissingReasoningContent(body []byte) []byte {
 	}
 	loopStart := 0
 	for i, role := range roles {
-		if bytes.Equal(role, userRole) {
+		if string(role) == `"user"` {
 			loopStart = i + 1
 		}
 	}
 	changed := false
 	for i := loopStart; i < len(messages); i++ {
-		if !bytes.Equal(roles[i], assistantRole) {
+		if string(roles[i]) != `"assistant"` {
 			continue
 		}
 		msg, ok := jsonscan.ScanTop(messages[i])
@@ -49,7 +36,7 @@ func FillMissingReasoningContent(body []byte) []byte {
 		if value, has := msg.Raw("reasoning_content"); has && value[0] == '"' {
 			continue
 		}
-		reasoning := emptyReasoningContent
+		reasoning := []byte(`""`)
 		if value, has := msg.Raw("reasoning"); has && value[0] == '"' {
 			reasoning = value
 		}

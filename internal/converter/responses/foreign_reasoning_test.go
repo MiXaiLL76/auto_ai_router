@@ -31,10 +31,7 @@ func TestDropReasoningHistoryRemovesEncryptedReasoningAndIDs(t *testing.T) {
 		`{"type":"mcp_approval_request","id":"mcpr_1","server_label":"s","name":"t","arguments":"{}"}` +
 		`],"include":["reasoning.encrypted_content"]}`)
 
-	out, changed := DropReasoningHistory(body)
-	if !changed {
-		t.Fatal("expected a change")
-	}
+	out := DropReasoningHistory(body)
 	input := decodeInput(t, out)
 	if len(input) != 7 {
 		t.Fatalf("expected 7 items, got %d: %s", len(input), out)
@@ -80,8 +77,7 @@ func TestDropReasoningHistoryLeavesBodyWithoutReasoning(t *testing.T) {
 		`{"model":"m"}`,
 		`not json`,
 	} {
-		out, changed := DropReasoningHistory([]byte(body))
-		if changed || string(out) != body {
+		if out := DropReasoningHistory([]byte(body)); string(out) != body {
 			t.Fatalf("body changed: %s -> %s", body, out)
 		}
 	}

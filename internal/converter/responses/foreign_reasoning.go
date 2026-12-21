@@ -9,25 +9,25 @@ import (
 // DropReasoningHistory removes from a Responses input the reasoning only the
 // account that made it can read (encrypted, id-only, rs_ references) and the
 // ids that pair messages and tool calls with it; plain-text reasoning stays.
-func DropReasoningHistory(body []byte) ([]byte, bool) {
+func DropReasoningHistory(body []byte) []byte {
 	top, ok := jsonscan.ScanTop(body)
 	if !ok {
-		return body, false
+		return body
 	}
 	inputRaw, offset, ok := top.RawSpan("input")
 	if !ok || len(inputRaw) == 0 || inputRaw[0] != '[' {
-		return body, false
+		return body
 	}
 	items, types, ok := jsonscan.ScanArrayMembers(inputRaw, "type")
 	if !ok {
-		return body, false
+		return body
 	}
 	kept := make([][]byte, 0, len(items))
 	dropped := false
 	for i, item := range items {
 		itemType, typeOK := codexItemType(types[i])
 		if !typeOK {
-			return body, false
+			return body
 		}
 		itemTop, scanned := jsonscan.ScanTop(item)
 		switch {
@@ -43,9 +43,9 @@ func DropReasoningHistory(body []byte) ([]byte, bool) {
 		}
 	}
 	if !dropped {
-		return body, false
+		return body
 	}
-	return jsonscan.SpliceArray(body, offset, len(inputRaw), kept), true
+	return jsonscan.SpliceArray(body, offset, len(inputRaw), kept)
 }
 
 // pairedWithReasoning lists the item types a provider ties by id to the reasoning before them.
@@ -66,7 +66,5 @@ func nonEmptyArray(item *jsonscan.Top, name string) bool {
 
 func referencesReasoning(item *jsonscan.Top) bool {
 	raw, ok := item.Raw("id")
-	return ok && bytes.HasPrefix(raw, reasoningIDPrefix)
+	return ok && bytes.HasPrefix(raw, []byte(`"rs_`))
 }
-
-var reasoningIDPrefix = []byte(`"rs_`)

@@ -45,20 +45,13 @@ func (req *credentialPreparedRequest) dropForeignReasoning(ctx context.Context, 
 	if route == nil || !req.passthroughResponses || cred.IsProxyLike() || (route.owner == cred.Name && !route.refused) {
 		return
 	}
-	if body, changed := responses.DropReasoningHistory(req.body); changed {
-		req.body = body
-	}
-}
-
-// isForeignReasoningRejection reads an error body or a stream's first error event.
-func isForeignReasoningRejection(statusCode int, body []byte) bool {
-	return statusCode >= http.StatusBadRequest && bytes.Contains(body, invalidEncryptedContentCode)
+	req.body = responses.DropReasoningHistory(req.body)
 }
 
 // retryAfterForeignReasoning makes the first refusal retry, refusing account included, without the reasoning.
 func retryAfterForeignReasoning(r *http.Request, cred *config.CredentialConfig, statusCode int, body []byte, triedCreds map[string]bool) bool {
 	route := reasoningRouteFrom(r.Context())
-	if route == nil || route.refused || !isForeignReasoningRejection(statusCode, body) {
+	if route == nil || route.refused || statusCode < http.StatusBadRequest || !bytes.Contains(body, invalidEncryptedContentCode) {
 		return false
 	}
 	route.refused = true
