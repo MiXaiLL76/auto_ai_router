@@ -253,8 +253,9 @@ func clientIDWithSource(reqBody map[string]goccyjson.RawMessage) (id, source str
 
 // sessionIDHeaderPattern matches header names agents commonly use to carry a
 // session identifier when they don't put one in the JSON body, e.g.
-// "Session-Id", "X-Session-Id", "X-Codex-Session-Id".
-var sessionIDHeaderPattern = regexp.MustCompile(`(?i)^(x-.+-)?session[-_]id$`)
+// "Session-Id", "X-Session-Id", "X-Claude-Code-Session-Id", and the
+// "X-Session-Affinity" header Kilo Code, Crush and OpenCode send.
+var sessionIDHeaderPattern = regexp.MustCompile(`(?i)^(x-(.+-)?)?session[-_](id|affinity)$`)
 
 // extractSessionIDFromHeaders is the fallback used when the request body
 // carries no session identifier. Header iteration order is randomized by Go,
