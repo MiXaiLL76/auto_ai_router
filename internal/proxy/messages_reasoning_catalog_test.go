@@ -36,6 +36,7 @@ func TestMessagesReasoningFromCatalog(t *testing.T) {
 		stream           bool
 		wantEffort       string
 		wantOutputConfig map[string]any
+		noPassthrough    bool
 		rejected         bool
 	}{
 		{name: "client effort wins over provider default then goes through effort map", thinking: `,"thinking":{"type":"adaptive"}`, output: `,"output_config":{"effort":"xhigh"}`, profile: profile, effortMap: map[string]string{"xhigh": "high"}, wantEffort: "high"},
@@ -54,6 +55,7 @@ func TestMessagesReasoningFromCatalog(t *testing.T) {
 		{name: "MiniMax passthrough uses adaptive route effort", model: "MiniMax-M4", provider: config.ProviderTypeAnthropic, thinking: `,"thinking":{"type":"adaptive"}`, profile: highProfile, wantThinking: true, wantOutputConfig: map[string]any{"effort": "high"}},
 		{name: "Claude passthrough adds effort to output config", model: "claude-sonnet-4-6", provider: config.ProviderTypeAnthropic, thinking: `,"thinking":{"type":"adaptive"}`, output: `,"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}}`, profile: highProfile, wantThinking: true, wantOutputConfig: map[string]any{"effort": "high", "format": map[string]any{"type": "json_schema", "schema": map[string]any{"type": "object"}}}},
 		{name: "Claude passthrough client effort wins", model: "claude-sonnet-4-6", provider: config.ProviderTypeAnthropic, thinking: `,"thinking":{"type":"adaptive"}`, output: `,"output_config":{"effort":"low"}`, profile: highProfile, wantThinking: true, wantOutputConfig: map[string]any{"effort": "low"}},
+		{name: "Claude converted without passthrough keeps adaptive route effort", model: "claude-sonnet-4-6", provider: config.ProviderTypeAnthropic, thinking: `,"thinking":{"type":"adaptive"}`, profile: highProfile, wantThinking: true, wantOutputConfig: map[string]any{"effort": "high"}, noPassthrough: true},
 		{name: "Claude passthrough provider default omits effort", model: "claude-sonnet-4-6", provider: config.ProviderTypeAnthropic, thinking: `,"thinking":{"type":"adaptive"}`, profile: profile, wantThinking: true},
 		{name: "Claude passthrough without thinking keeps defaults", model: "claude-sonnet-4-6", provider: config.ProviderTypeAnthropic, profile: highProfile},
 		{name: "Claude passthrough legacy model keeps existing budget conversion", model: "claude-sonnet-4-5", provider: config.ProviderTypeAnthropic, thinking: `,"thinking":{"type":"adaptive"}`, profile: highProfile, wantThinking: true},
@@ -128,6 +130,9 @@ func TestMessagesReasoningFromCatalog(t *testing.T) {
 				m, err := config.NewReasoningEffortMap(test.effortMap)
 				require.NoError(t, err)
 				row.ReasoningEffortMap = &m
+			}
+			if test.noPassthrough {
+				row.PassthroughMessages = new(false)
 			}
 			mm.UpdateDBModels([]config.ModelRPMConfig{row}, builder.config.Credentials, builder.config.Credentials)
 			prx := builder.Build()
@@ -224,4 +229,84 @@ func TestMessagesReasoningUsesReserveRouteProfileOnRetry(t *testing.T) {
 	assert.NotContains(t, first, "reasoning_effort")
 	assert.Equal(t, "provider-model", retried["model"])
 	assert.Equal(t, "high", retried["reasoning_effort"])
+}
+
+// A failed first route is retried on the next credential even when the first
+// one answered with the thinking-disabled refusal: the refusal belongs to the
+// route's profile, not to the request.
+func TestMessagesReasoningRetriesAcrossDisabledRefusal(t *testing.T) {
+	requests := make(chan map[string]any, 4)
+	upstream := func(status int, body string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var reqBody map[string]any
+			if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&reqBody)) {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			requests <- reqBody
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, body)
+		}))
+	}
+	primary := upstream(http.StatusBadRequest, `{"error":{"code":1210,"message":"This model always engages in thinking and cannot be disabled; please use low, high, or max"}}`)
+	reserve := upstream(http.StatusOK, `{"id":"chat_1","model":"provider-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}}`)
+	defer primary.Close()
+	defer reserve.Close()
+
+	mm := models.New(testhelpers.NewTestLogger(), 50, nil)
+	builder := NewTestProxyBuilder().WithCredentials(
+		config.CredentialConfig{Name: "primary", Type: config.ProviderTypeOpenAI, BaseURL: primary.URL + "/v1", APIKey: "k1", RPM: 100, Priority: 1},
+		config.CredentialConfig{Name: "reserve", Type: config.ProviderTypeOpenAI, BaseURL: reserve.URL + "/v1", APIKey: "k2", RPM: 100, Priority: 2},
+	).WithMasterKey("master-key").WithModelManager(mm).WithMaxProviderRetries(1)
+	mm.UpdateDBModels([]config.ModelRPMConfig{
+		{Name: "catalog-model", Model: "first-model", Credential: "primary", RPM: 100, TPM: -1},
+		{Name: "catalog-model", Model: "provider-model", Credential: "reserve", RPM: 100, TPM: -1},
+	}, builder.config.Credentials, builder.config.Credentials)
+	prx := builder.Build()
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(
+		`{"model":"catalog-model","messages":[{"role":"user","content":"hi"}],"max_tokens":8000,"thinking":{"type":"disabled"}}`))
+	req.Header.Set("Authorization", "Bearer master-key")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	prx.ProxyRequest(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Len(t, requests, 2)
+}
+
+// Before selection: a route whose profile forbids disabled thinking is skipped
+// for a thinking: disabled request so another route of the same model serves it.
+func TestMessagesReasoningExcludesDisabledRefusingRoute(t *testing.T) {
+	requests := make(chan string, 4)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		requests <- body["model"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chat_1","model":"provider-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}}`)
+	}))
+	defer upstream.Close()
+
+	mm := models.New(testhelpers.NewTestLogger(), 50, nil)
+	builder := NewTestProxyBuilder().WithCredentials(
+		config.CredentialConfig{Name: "primary", Type: config.ProviderTypeOpenAI, BaseURL: upstream.URL + "/v1", APIKey: "k1", RPM: 100, Priority: 1},
+		config.CredentialConfig{Name: "reserve", Type: config.ProviderTypeOpenAI, BaseURL: upstream.URL + "/v1", APIKey: "k2", RPM: 100, Priority: 2},
+	).WithMasterKey("master-key").WithModelManager(mm)
+	mm.UpdateDBModels([]config.ModelRPMConfig{
+		{Name: "catalog-model", Model: "first-model", Credential: "primary", RPM: 100, TPM: -1,
+			MessagesReasoning: &config.MessagesReasoning{AllowDisabled: new(false)}},
+		{Name: "catalog-model", Model: "provider-model", Credential: "reserve", RPM: 100, TPM: -1},
+	}, builder.config.Credentials, builder.config.Credentials)
+	prx := builder.Build()
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(
+		`{"model":"catalog-model","messages":[{"role":"user","content":"hi"}],"max_tokens":8000,"thinking":{"type":"disabled"}}`))
+	req.Header.Set("Authorization", "Bearer master-key")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	prx.ProxyRequest(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Len(t, requests, 1)
+	assert.Equal(t, "provider-model", <-requests, "the route that forbids disabled thinking must be skipped")
 }

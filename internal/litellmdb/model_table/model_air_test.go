@@ -103,6 +103,8 @@ func TestInvalidMessagesReasoningCatalogJSONLeavesRouteDefaults(t *testing.T) {
 		`{"adaptive_effort":"unsupported"}`,
 		`{"budget_tier":[]}`,
 		`{"budget_tiers":[{"min_tokens":0,"effort":"low","extra":true}]}`,
+		`{"budget_tiers":[{"effort":"max"}]}`,
+		`{"budget_tiers":[{"min_tokens":null,"effort":"max"}]}`,
 		`{"budget_tiers":[{"min_tokens":1,"effort":"low"}]}`,
 		`{"budget_tiers":[{"min_tokens":0,"effort":"low"},{"min_tokens":0,"effort":"high"}]}`,
 		`{"budget_tiers":[{"min_tokens":0,"effort":"unsupported"}]}`,

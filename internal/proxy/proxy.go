@@ -376,6 +376,17 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 			prepared.forceStreamForTTFTDisabled,
 		)
 		if prepErr != nil {
+			if isMessagesReasoningDisabledError(prepErr) {
+				// This route forbids disabled thinking while another route of
+				// the model may allow it: skip the candidate.
+				p.logger.DebugContext(r.Context(), "Retry credential skipped: thinking cannot be disabled on this route",
+					"credential", candidate.Name,
+					"provider", string(candidate.Type),
+					"model", modelID,
+					"attempt", attempt,
+					"error", prepErr)
+				continue
+			}
 			if isClientRequestFault(prepErr) {
 				// The request itself is at fault: no other credential can
 				// accept it either, so the client gets the classified error
@@ -2010,6 +2021,17 @@ func (p *Proxy) nextRetryCredential(
 			prepared.autoCacheControlDisabled,
 			prepared.forceStreamForTTFTDisabled,
 		)
+		if prepErr != nil && isMessagesReasoningDisabledError(prepErr) {
+			triedCreds[candidate.Name] = true
+			exclude[candidate.Name] = true
+			p.logger.DebugContext(r.Context(), "Retry credential skipped: thinking cannot be disabled on this route",
+				"credential", candidate.Name,
+				"provider", string(candidate.Type),
+				"model", modelID,
+				"attempt", attempt,
+				"error", prepErr)
+			continue
+		}
 		if prepErr != nil && isClientRequestFault(prepErr) {
 			// The request itself is at fault: no other credential can accept
 			// it either, so the client gets the classified error instead of

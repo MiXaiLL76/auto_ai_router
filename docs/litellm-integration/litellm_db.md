@@ -236,7 +236,9 @@ The effort map runs after conversion.
 
 The generic Messages-to-Chat conversion on OpenAI-compatible routes supports both effort settings.
 For Claude and native-adaptive models such as MiniMax M4 that support adaptive thinking, only
-`adaptive_effort` applies. Anthropic-compatible passthrough sends it as `output_config.effort`.
+`adaptive_effort` applies. Anthropic-compatible passthrough sends it as `output_config.effort`;
+converting Claude through Chat and back (`passthrough_messages: false`) keeps the same
+`adaptive_effort` effort.
 OpenAI-compatible routes send it as `reasoning_effort`; the upstream must support that field
 for the model. An explicit effort inside `thinking` also takes priority over the catalog default
 on these adaptive models. On the Chat path, the effort map sees the selected value as-is, so a

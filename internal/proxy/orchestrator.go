@@ -272,6 +272,21 @@ func (p *Proxy) orchestrateRequest(
 		routingExclusions[name] = true
 	}
 	if r.URL.Path == "/v1/messages" {
+		thinkingDisabled := anthropicconv.MessagesThinkingDisabled(bodyTop)
+		msgrExcluded := p.messagesReasoningExclusions(modelID, thinkingDisabled)
+		for name := range msgrExcluded {
+			if routingExclusions == nil {
+				routingExclusions = make(map[string]bool)
+			}
+			if reasoningExcluded == nil {
+				reasoningExcluded = make(map[string]bool)
+			}
+			routingExclusions[name] = true
+			reasoningExcluded[name] = true
+		}
+		if !p.admitMessagesReasoning(w, logCtx, modelID, thinkingDisabled, routingExclusions) {
+			return nil, false
+		}
 		fields, err := anthropicconv.InspectMessagesTools(bodyTop)
 		if err != nil {
 			logCtx.Status, logCtx.HTTPStatus, logCtx.ErrorMsg = "failure", http.StatusBadRequest, err.Error()
@@ -1000,8 +1015,15 @@ func (p *Proxy) buildCredentialRequestInner(
 			req.passthroughMessages = true
 			return req, nil
 		}
-		if effectiveType != config.ProviderTypeOpenAI {
-			messagesReasoning = nil
+		if effectiveType != config.ProviderTypeOpenAI && messagesReasoning != nil {
+			// Non-OpenAI providers go through the Chat form and are converted
+			// back to their own wire format. Only adaptive_effort applies
+			// there (Claude and native-adaptive models); budget tiers belong
+			// to the generic OpenAI-compatible Messages-to-Chat conversion.
+			messagesReasoning = &config.MessagesReasoning{AdaptiveEffort: messagesReasoning.AdaptiveEffort}
+			if messagesReasoning.AdaptiveEffort == "" {
+				messagesReasoning = nil
+			}
 		}
 		chatBody, metadata, err := anthropicconv.MessagesToChatWithReasoning(body, messagesReasoning)
 		if err != nil {

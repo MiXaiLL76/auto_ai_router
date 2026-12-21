@@ -28,24 +28,34 @@ type MessagesAdapterMetadata struct {
 	AnthropicBetas []string
 }
 
+// MessagesReasoningDisabledMessage is the refusal of thinking: disabled on a
+// route whose profile forbids it.
+const MessagesReasoningDisabledMessage = "Reasoning is mandatory for this model and cannot be disabled."
+
+// MessagesThinkingDisabled reports whether a scanned Messages request asks to
+// disable thinking.
+func MessagesThinkingDisabled(top *jsonscan.Top) bool {
+	if top == nil {
+		return false
+	}
+	raw, ok := top.Raw("thinking")
+	if !ok {
+		return false
+	}
+	var thinking map[string]any
+	return json.Unmarshal(raw, &thinking) == nil && thinking["type"] == "disabled"
+}
+
 // ValidateMessagesReasoning rejects thinking: disabled before forwarding a Messages request.
 func ValidateMessagesReasoning(body []byte, profile *config.MessagesReasoning) error {
 	if profile == nil || profile.AllowDisabled == nil || *profile.AllowDisabled {
 		return nil
 	}
 	top, ok := jsonscan.ScanTop(body)
-	if !ok {
+	if !ok || !MessagesThinkingDisabled(top) {
 		return nil
 	}
-	raw, ok := top.Raw("thinking")
-	if !ok {
-		return nil
-	}
-	var thinking map[string]any
-	if json.Unmarshal(raw, &thinking) == nil && thinking["type"] == "disabled" {
-		return converterutil.NewRequestValidationError("thinking.type", "Reasoning is mandatory for this model and cannot be disabled.")
-	}
-	return nil
+	return converterutil.NewRequestValidationError("thinking.type", MessagesReasoningDisabledMessage)
 }
 
 func MessagesToChat(body []byte) ([]byte, MessagesAdapterMetadata, error) {
