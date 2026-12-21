@@ -76,6 +76,35 @@ its thinking on `/v1/messages`. The endpoint has no Responses API
 for each Mistral model, since a `type: openai` credential forwards Responses requests natively by
 default, and leave `responses_only` off.
 
+## Z.AI (Zhipu GLM)
+
+Z.AI's OpenAI-compatible endpoint (`https://api.z.ai/api/paas/v4/`) ignores `thinking_blocks` on an
+assistant message and reads earlier reasoning only from `reasoning_content`.
+
+```yaml
+credentials:
+  - name: "zai"
+    type: "openai"
+    api_key: "os.environ/ZAI_API_KEY"
+    base_url: "https://api.z.ai/api/paas/v4/"
+
+models:
+  - name: "glm-5.4"
+    model: "glm-5.4"
+    credential: "zai"
+    passthrough_responses: false
+```
+
+For a credential on this host the router adds `reasoning_content` (the text of the message's
+`thinking_blocks` joined in order) to each assistant message that carries thinking blocks, and
+leaves the blocks in place so an Anthropic client can still replay them on `/v1/messages`. The
+prompt-token estimate counts that reasoning as input, as Z.AI bills it.
+
+Z.AI accepts only `low`, `high` and `max` as `reasoning_effort` and answers `400` to the other
+levels; a `reasoning_effort_map` on the model rewrites them (see
+[Retries and request cleanup](../advanced/retry.md#reasoning-effort-mapping)). The endpoint has no
+Responses API: set `passthrough_responses: false` for each Z.AI model.
+
 ## Per-Model Configuration
 
 Use the `models` section to control per-model behavior:

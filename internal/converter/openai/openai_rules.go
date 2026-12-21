@@ -923,6 +923,16 @@ func IsMistralOpenAIEndpoint(baseURL string) bool {
 	return ok && host == "api.mistral.ai" && (path == "/openai" || path == "/openai/v1")
 }
 
+// IsZAIOpenAIEndpoint reports whether baseURL points at Z.AI's (Zhipu GLM)
+// OpenAI-compatible endpoint, https://api.z.ai/api/paas/v4. Z.AI reads the
+// reasoning of the previous assistant turns from reasoning_content only: a
+// thinking_blocks field is ignored and the reasoning is not counted in the
+// input (see ReasoningToReasoningContentKeepBlocks).
+func IsZAIOpenAIEndpoint(baseURL string) bool {
+	host, _, ok := parseBaseURL(baseURL)
+	return ok && host == "api.z.ai"
+}
+
 // parseBaseURL returns the lowercased host and the path of a credential's
 // base_url; one written without a scheme is read as https.
 func parseBaseURL(baseURL string) (host, path string, ok bool) {
@@ -955,6 +965,20 @@ func parseBaseURL(baseURL string) (host, path string, ok bool) {
 // message that names one of the two fields (or has an escape that could spell
 // it) is decoded, and only a changed message is re-encoded.
 func ReasoningToReasoningContent(body []byte) []byte {
+	return rewriteReasoningContent(body, true)
+}
+
+// ReasoningToReasoningContentKeepBlocks adds reasoning_content to every
+// assistant message that carries thinking_blocks (or reasoning) and keeps
+// those fields as they are. Z.AI ignores thinking_blocks (a Messages client's
+// history reasoning is not counted in the input without reasoning_content),
+// while a later round trip to Claude still needs the blocks whole. A message
+// that already has reasoning_content keeps it, and nothing is dropped.
+func ReasoningToReasoningContentKeepBlocks(body []byte) []byte {
+	return rewriteReasoningContent(body, false)
+}
+
+func rewriteReasoningContent(body []byte, dropBlocks bool) []byte {
 	if !mayCarryReasoningFields(body) {
 		return body
 	}
@@ -977,12 +1001,12 @@ func ReasoningToReasoningContent(body []byte) []byte {
 		if err := json.Unmarshal(raw, &message); err != nil {
 			return body
 		}
-		if !moveReasoningToReasoningContent(message) {
+		if !moveReasoningToReasoningContent(message, dropBlocks) {
 			kept = append(kept, raw)
 			continue
 		}
 		changed = true
-		if isEmptyAssistantMessage(message) {
+		if dropBlocks && isEmptyAssistantMessage(message) {
 			continue
 		}
 		encoded, err := json.Marshal(message)
@@ -995,7 +1019,7 @@ func ReasoningToReasoningContent(body []byte) []byte {
 		return body
 	}
 	if !utf8.Valid(body) {
-		return reasoningToReasoningContentDecode(body) // see updateJSONFieldDecode
+		return reasoningToReasoningContentDecode(body, dropBlocks) // see updateJSONFieldDecode
 	}
 	obj.Fields["messages"] = jsonscan.JoinArray(kept)
 	return obj.Encode()
@@ -1013,7 +1037,7 @@ func mayCarryReasoningFields(data []byte) bool {
 // reasoningToReasoningContentDecode applies the same move to body decoded
 // and encoded again, which replaces invalid UTF-8 in every string; numbers
 // keep their literals, as in StripServerToolCalls.
-func reasoningToReasoningContentDecode(body []byte) []byte {
+func reasoningToReasoningContentDecode(body []byte, dropBlocks bool) []byte {
 	var data any
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.UseNumber()
@@ -1024,13 +1048,14 @@ func reasoningToReasoningContentDecode(body []byte) []byte {
 	if err != nil {
 		return body
 	}
-	return ReasoningToReasoningContent(repaired)
+	return rewriteReasoningContent(repaired, dropBlocks)
 }
 
 // moveReasoningToReasoningContent applies the move to one message and reports
 // whether it changed it: an assistant message with thinking_blocks or
-// reasoning.
-func moveReasoningToReasoningContent(message map[string]json.RawMessage) bool {
+// reasoning. dropBlocks drops those fields once their text is in
+// reasoning_content; otherwise they stay.
+func moveReasoningToReasoningContent(message map[string]json.RawMessage, dropBlocks bool) bool {
 	var role string
 	_ = json.Unmarshal(message["role"], &role)
 	_, hasBlocks := message["thinking_blocks"]
@@ -1040,6 +1065,7 @@ func moveReasoningToReasoningContent(message map[string]json.RawMessage) bool {
 	}
 	var current string
 	_ = json.Unmarshal(message["reasoning_content"], &current)
+	changed := false
 	if current == "" {
 		if text := thinkingBlocksText(message["thinking_blocks"]); text != "" {
 			current = text
@@ -1048,7 +1074,11 @@ func moveReasoningToReasoningContent(message map[string]json.RawMessage) bool {
 		}
 		if current != "" {
 			message["reasoning_content"], _ = json.Marshal(current)
+			changed = true
 		}
+	}
+	if !dropBlocks {
+		return changed
 	}
 	delete(message, "thinking_blocks")
 	delete(message, "reasoning")

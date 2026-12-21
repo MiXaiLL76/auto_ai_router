@@ -584,7 +584,7 @@ func (p *Proxy) setPromptTokensEstimate(logCtx *RequestLogContext, body []byte, 
 // input. Every other body is counted as is.
 func promptBodyForEstimate(cred *config.CredentialConfig, body []byte) []byte {
 	if cred != nil && converter.MovesReasoningToReasoningContent(cred.EffectiveProviderType(), cred.BaseURL) {
-		return openai.ReasoningToReasoningContent(body)
+		return converter.ReasoningToReasoningContentForDestination(cred.EffectiveProviderType(), cred.BaseURL, body)
 	}
 	return body
 }

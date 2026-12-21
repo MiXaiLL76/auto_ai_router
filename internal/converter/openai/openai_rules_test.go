@@ -1209,6 +1209,27 @@ func TestIsMistralOpenAIEndpoint(t *testing.T) {
 	}
 }
 
+func TestIsZAIOpenAIEndpoint(t *testing.T) {
+	tests := []struct {
+		name    string
+		baseURL string
+		want    bool
+	}{
+		{"Z.AI paas endpoint", "https://api.z.ai/api/paas/v4/", true},
+		{"Z.AI paas endpoint without slash", "https://api.z.ai/api/paas/v4", true},
+		{"no scheme", "api.z.ai/api/paas/v4", true},
+		{"other Z.AI path", "https://api.z.ai/api/coding/paas/v4", true},
+		{"other provider", "https://api.openai.com/v1", false},
+		{"lookalike host", "https://api.z.ai.evil.example.com/api/paas/v4", false},
+		{"empty", "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, IsZAIOpenAIEndpoint(tt.baseURL))
+		})
+	}
+}
+
 func TestReasoningToReasoningContent(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -1278,6 +1299,64 @@ func TestReasoningToReasoningContent(t *testing.T) {
 			assert.Equal(t, map[string]any{"role": "user", "content": "17*23?"}, messages[0])
 			assert.Equal(t, tt.want, messages[1])
 			assert.Equal(t, "mistral-large-4-0", result["model"])
+		})
+	}
+}
+
+// Z.AI ignores thinking_blocks and reads the history's reasoning from
+// reasoning_content only; the blocks stay for a later Claude round trip.
+func TestReasoningToReasoningContentKeepBlocks(t *testing.T) {
+	blocks := `[{"type":"thinking","thinking":"17*23","signature":""},{"type":"redacted_thinking","data":"x"},{"type":"thinking","thinking":"=391"}]`
+	tests := []struct {
+		name      string
+		assistant string
+		want      map[string]any
+	}{
+		{
+			name:      "thinking_blocks stay and reasoning_content is added",
+			assistant: `{"role":"assistant","content":"391","thinking_blocks":` + blocks + `}`,
+			want: map[string]any{
+				"role": "assistant", "content": "391", "reasoning_content": "17*23\n\n=391",
+				"thinking_blocks": []any{
+					map[string]any{"type": "thinking", "thinking": "17*23", "signature": ""},
+					map[string]any{"type": "redacted_thinking", "data": "x"},
+					map[string]any{"type": "thinking", "thinking": "=391"},
+				},
+			},
+		},
+		{
+			name:      "reasoning stays and reasoning_content is added",
+			assistant: `{"role":"assistant","content":"391","reasoning":"17*23=391"}`,
+			want:      map[string]any{"role": "assistant", "content": "391", "reasoning": "17*23=391", "reasoning_content": "17*23=391"},
+		},
+		{
+			name:      "reasoning_content already set is kept beside the blocks",
+			assistant: `{"role":"assistant","content":"391","reasoning_content":"own","thinking_blocks":` + blocks + `}`,
+			want: map[string]any{
+				"role": "assistant", "content": "391", "reasoning_content": "own",
+				"thinking_blocks": []any{
+					map[string]any{"type": "thinking", "thinking": "17*23", "signature": ""},
+					map[string]any{"type": "redacted_thinking", "data": "x"},
+					map[string]any{"type": "thinking", "thinking": "=391"},
+				},
+			},
+		},
+		{
+			name:      "empty redacted-only blocks add no reasoning_content",
+			assistant: `{"role":"assistant","content":"391","thinking_blocks":[{"type":"redacted_thinking","data":"x"}]}`,
+			want: map[string]any{
+				"role": "assistant", "content": "391",
+				"thinking_blocks": []any{map[string]any{"type": "redacted_thinking", "data": "x"}},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := []byte(`{"model":"glm-5.4","messages":[{"role":"user","content":"17*23?"},` + tt.assistant + `]}`)
+			result := bodyToMap(t, ReasoningToReasoningContentKeepBlocks(body))
+			messages := result["messages"].([]any)
+			assert.Equal(t, map[string]any{"role": "user", "content": "17*23?"}, messages[0])
+			assert.Equal(t, tt.want, messages[1])
 		})
 	}
 }

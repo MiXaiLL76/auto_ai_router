@@ -46,10 +46,11 @@ type RequestMode struct {
 	DisplayModelID      string // alias to echo in responses; falls back to ModelID when empty
 	ContentType         string // original request content type (needed for multipart endpoints)
 	// BaseURL is the credential's configured base_url. Only used to
-	// recognize genuine OpenRouter and Mistral among the third-party servers
-	// that merely speak OpenAI's wire protocol (see openaiconv.IsOpenRouterHost,
-	// openaiconv.IsMistralOpenAIEndpoint) -- provider Type alone can't tell them apart,
-	// since all are configured as type: "openai".
+	// recognize genuine OpenRouter, Mistral and Z.AI among the third-party
+	// servers that merely speak OpenAI's wire protocol (see
+	// openaiconv.IsOpenRouterHost, openaiconv.IsMistralOpenAIEndpoint,
+	// openaiconv.IsZAIOpenAIEndpoint) -- provider Type alone can't tell them
+	// apart, since all are configured as type: "openai".
 	BaseURL string
 	// ImageBudget bounds the image downloads performed while converting this
 	// request. A request may carry several image_url parts, and each one is
@@ -232,14 +233,33 @@ func (c *ProviderConverter) shouldStripOpenRouterOnlyFields() bool {
 }
 
 // MovesReasoningToReasoningContent reports whether a Chat Completions request
-// to an OpenAI-wire credential of providerType at baseURL gets
-// openaiconv.ReasoningToReasoningContent: Mistral's OpenAI-compatible endpoint
-// is the destination confirmed to reject thinking_blocks and reasoning on a
-// message. providerType is the credential's effective type
+// to an OpenAI-wire credential of providerType at baseURL gets the history's
+// assistant reasoning moved into reasoning_content: Mistral's
+// OpenAI-compatible endpoint rejects thinking_blocks on a message, and Z.AI
+// ignores them and reads the reasoning from reasoning_content. providerType is
+// the credential's effective type
 // (config.CredentialConfig.EffectiveProviderType); the prompt estimates use the
 // same check.
 func MovesReasoningToReasoningContent(providerType config.ProviderType, baseURL string) bool {
+	return providerType == config.ProviderTypeOpenAI &&
+		(openaiconv.IsMistralOpenAIEndpoint(baseURL) || openaiconv.IsZAIOpenAIEndpoint(baseURL))
+}
+
+// DropsReasoningBlocks reports whether the destination rejects thinking_blocks
+// and reasoning on an assistant message (Mistral). A destination that only
+// needs reasoning_content (Z.AI) keeps them.
+func DropsReasoningBlocks(providerType config.ProviderType, baseURL string) bool {
 	return providerType == config.ProviderTypeOpenAI && openaiconv.IsMistralOpenAIEndpoint(baseURL)
+}
+
+// ReasoningToReasoningContentForDestination applies the move the destination
+// needs: drop the blocks where it rejects them, keep them where they are only
+// overlooked.
+func ReasoningToReasoningContentForDestination(providerType config.ProviderType, baseURL string, body []byte) []byte {
+	if DropsReasoningBlocks(providerType, baseURL) {
+		return openaiconv.ReasoningToReasoningContent(body)
+	}
+	return openaiconv.ReasoningToReasoningContentKeepBlocks(body)
 }
 
 // RequestFrom converts an OpenAI-format request body to the provider-specific format.
@@ -410,7 +430,7 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 		}
 
 		if !c.mode.IsResponsesAPI && MovesReasoningToReasoningContent(c.providerType, c.mode.BaseURL) {
-			body = openaiconv.ReasoningToReasoningContent(body)
+			body = ReasoningToReasoningContentForDestination(c.providerType, c.mode.BaseURL, body)
 		}
 
 		// A provider that speaks the OpenAI wire protocol but fronts a
