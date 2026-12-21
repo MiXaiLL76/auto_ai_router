@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/scope"
 )
 
 // swrrNode holds the smooth weighted round-robin state for a single credential.
@@ -74,14 +75,36 @@ func (s *swrrState) currentOf(name string) int {
 
 // schedKeyFor builds the SWRR cycle key. The model is only part of the key when model
 // filtering is active; otherwise every model shares one candidate set, so they must share
-// one cycle too — keeping the key out avoids unbounded map growth from arbitrary model
-// names. Must be called with r.mu held.
+// one cycle too – keeping the key out avoids unbounded map growth from arbitrary model
+// names. overrideKey is the non-empty identity key for a scope that carries per-credential
+// priority/weight overrides, so identities with different overrides do not share one
+// rotation state; an empty overrideKey (no overrides) keeps the historical key exactly.
+// Must be called with r.mu held.
 func (r *RoundRobin) schedKeyFor(modelID string, allowOnlyFallback, allowOnlyProxy bool, requiredType config.ProviderType, excluding bool, scopeKey string) schedKey {
 	model := modelID
 	if model == "" || r.modelChecker == nil || !r.modelChecker.IsEnabled() {
 		model = ""
 	}
 	return schedKey{model: model, fallbackOnly: allowOnlyFallback, proxyOnly: allowOnlyProxy, reqType: requiredType, excluding: excluding, scopeKey: scopeKey}
+}
+
+// scopeOverrideKey returns an identity's non-empty override key when its scope carries
+// per-credential priority/weight overrides ("" otherwise, so override-free requests keep
+// sharing the historical SWRR cycles).
+func scopeOverrideKey(visibility scope.Context) string {
+	if !visibility.HasCredentialOverrides() {
+		return ""
+	}
+	return visibility.Key()
+}
+
+// withOverrideKey folds scopeOverrideKey into a SWRR cycle key base: an identity with
+// overrides keys its own cycle, while everyone without overrides shares the base.
+func withOverrideKey(keyBase schedKey, visibility scope.Context) schedKey {
+	if override := scopeOverrideKey(visibility); override != "" {
+		keyBase.scopeKey += "\x00ov:" + override
+	}
+	return keyBase
 }
 
 // swrrStateFor returns (creating if needed) the SWRR scheduler for a selection cycle.
@@ -174,15 +197,26 @@ func (r *RoundRobin) configuredModelPriority(cred *config.CredentialConfig, mode
 	return r.modelChecker.GetConfiguredModelPriorityForCredential(modelID, cred.Name)
 }
 
-// primaryPriority resolves the primary-pool priority group for cred: the learned
-// per-model proxy priority if any, else a per-model override, else the explicit
-// `priority:` field (Priority).
-// Unlike effectivePriority it never falls back to fallback_priority — that field is a
-// retry-only ordering knob (docs/advanced/balancing.md "fallback_priority"), and folding
-// it into primary-pool grouping silently turns every existing fallback_priority config
-// into hard primary priority steps on upgrade (a flat weighted pool becomes exclusive
-// tiers). Primary-pool grouping opts in only via the explicit priority: field.
-func (r *RoundRobin) primaryPriority(cred *config.CredentialConfig, modelID string) int {
+// primaryPriorityWithOverrides is primaryPriority with the identity's metadata
+// overrides (credential_priority from key/team/organization). The identity's
+// override is the most specific statement and wins over the router's own
+// cascade (learned proxy tier, models[].priority, then the credential's own
+// priority). It still does not apply to is_fallback credentials (pinned last)
+// or proxy/AIR credentials' learned cascade.
+func (r *RoundRobin) primaryPriorityWithOverrides(cred *config.CredentialConfig, modelID string, visibility scope.Context) int {
+	if cred == nil {
+		return 0
+	}
+	if priority, ok := visibility.CredentialPriorityFor(cred.Name); ok && !cred.IsFallback && !cred.IsProxyLike() {
+		return priority
+	}
+	return r.primaryPriorityBase(cred, modelID)
+}
+
+// primaryPriorityBase resolves the router's own primary-pool priority for a
+// credential: learned proxy tier, then models[].priority, then the explicit
+// priority field.
+func (r *RoundRobin) primaryPriorityBase(cred *config.CredentialConfig, modelID string) int {
 	if p, ok := r.learnedProxyPriority(cred, modelID); ok {
 		return p
 	}
@@ -192,11 +226,9 @@ func (r *RoundRobin) primaryPriority(cred *config.CredentialConfig, modelID stri
 	return cred.Priority
 }
 
-// effectivePriority resolves the priority tier for the retry cascade: the learned
-// per-model proxy priority if any, else a per-model override, else the credential's
-// static EffectivePriority() (which does include fallback_priority — retry ordering is
-// exactly what that field was always for).
-func (r *RoundRobin) effectivePriority(cred *config.CredentialConfig, modelID string) int {
+// effectivePriorityBase resolves the router's own retry-cascade tier for a
+// credential: learned proxy tier, then models[].priority, then EffectivePriority().
+func (r *RoundRobin) effectivePriorityBase(cred *config.CredentialConfig, modelID string) int {
 	if p, ok := r.learnedProxyPriority(cred, modelID); ok {
 		return p
 	}
@@ -206,22 +238,78 @@ func (r *RoundRobin) effectivePriority(cred *config.CredentialConfig, modelID st
 	return cred.EffectivePriority()
 }
 
-// candidateWeight is the SWRR weight for one selection candidate: a tier candidate
-// (Design B) uses its learned tier weight (the summed weight of the upstream leaf
-// credentials in that tier), everything else falls through to effectiveWeight.
-func (r *RoundRobin) candidateWeight(c candidateEntry, modelID string) int {
+// effectivePriorityWithOverrides is effectivePriority with the identity's
+// metadata overrides (credential_priority). Same precedence as
+// primaryPriorityWithOverrides; an override states the retry tier too, so a
+// key/team/organization can order the whole cascade.
+func (r *RoundRobin) effectivePriorityWithOverrides(cred *config.CredentialConfig, modelID string, visibility scope.Context) int {
+	if cred == nil {
+		return 0
+	}
+	if priority, ok := visibility.CredentialPriorityFor(cred.Name); ok && !cred.IsFallback && !cred.IsProxyLike() {
+		return priority
+	}
+	return r.effectivePriorityBase(cred, modelID)
+}
+
+// ResolvePrimaryPriorityInfo returns the primary-pool priority group the balancer
+// routes a credential on for this identity, and whether that tier is authoritative
+// (a stated per-credential metadata override, a learned upstream tier — including a
+// legitimate 0 — or a configured per-model override) rather than the credential's own
+// default. The /health view reports this exact resolution so the dashboard cannot
+// drift from what the balancer routes on.
+func (r *RoundRobin) ResolvePrimaryPriorityInfo(cred *config.CredentialConfig, modelID string, visibility scope.Context) (int, bool) {
+	if cred == nil {
+		return 0, false
+	}
+	if priority, ok := visibility.CredentialPriorityFor(cred.Name); ok && !cred.IsFallback && !cred.IsProxyLike() {
+		return priority, true
+	}
+	if p, ok := r.learnedProxyPriority(cred, modelID); ok {
+		return p, p >= 0
+	}
+	if p, ok := r.configuredModelPriority(cred, modelID); ok {
+		return p, true
+	}
+	return cred.Priority, false
+}
+
+// candidateWeightWithOverrides is candidateWeight with the identity's metadata
+// weight override (credential_weight). An explicit weight beats the learned
+// tier weight too: the operator named the share they want for this identity.
+func (r *RoundRobin) candidateWeightWithOverrides(c candidateEntry, modelID string, visibility scope.Context) int {
+	if weight, ok := visibility.CredentialWeightFor(c.cred.Name); ok {
+		return weight
+	}
 	if c.tier != nil && c.tier.weight > 0 {
 		return c.tier.weight
 	}
-	return r.effectiveWeight(c.cred, modelID)
+	return r.effectiveWeightBase(c.cred, modelID)
 }
 
-// effectiveWeight resolves the weight for a (credential, model) pair, mirroring how RPM
-// is resolved: model-level override first, then the credential default, then 1.
-func (r *RoundRobin) effectiveWeight(cred *config.CredentialConfig, modelID string) int {
+// effectiveWeightBase resolves the router's own weight for a (credential, model)
+// pair: model-level override first, then the credential default, then 1.
+func (r *RoundRobin) effectiveWeightBase(cred *config.CredentialConfig, modelID string) int {
 	modelWeight := 0
-	if modelID != "" && r.modelChecker != nil && r.modelChecker.IsEnabled() {
+	if cred != nil && modelID != "" && r.modelChecker != nil && r.modelChecker.IsEnabled() {
 		modelWeight = r.modelChecker.GetModelWeightForCredential(modelID, cred.Name)
 	}
+	if cred == nil {
+		return EffectiveWeight(modelWeight, 0)
+	}
 	return EffectiveWeight(modelWeight, cred.Weight)
+}
+
+// ResolveWeight returns the smooth-weighted-round-robin share the balancer uses for
+// a (credential, model) pair for this identity: the per-credential metadata override
+// (credential_weight) wins, then a model-level override, then the credential's own
+// weight, then 1. The /health view reports this exact resolution.
+func (r *RoundRobin) ResolveWeight(cred *config.CredentialConfig, modelID string, visibility scope.Context) int {
+	if cred == nil {
+		return EffectiveWeight(0, 0)
+	}
+	if weight, ok := visibility.CredentialWeightFor(cred.Name); ok {
+		return weight
+	}
+	return r.effectiveWeightBase(cred, modelID)
 }

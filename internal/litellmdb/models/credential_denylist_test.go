@@ -299,3 +299,89 @@ func TestCredentialAllowlistMalformedPermitsNothing(t *testing.T) {
 	require.Empty(t, list.Names)
 	require.Equal(t, []string{"key"}, list.Malformed)
 }
+
+func TestCredentialListOverrides(t *testing.T) {
+	t.Run("no override keeps the inherited union and intersection", func(t *testing.T) {
+		info := &TokenInfo{
+			Metadata:             map[string]interface{}{"credential_denylist": []string{"key-cred"}},
+			TeamMetadata:         map[string]interface{}{"credential_denylist": []string{"team-cred"}},
+			OrganizationMetadata: map[string]interface{}{"credential_denylist": []string{"org-cred"}},
+		}
+		require.Equal(t, []string{"key-cred", "org-cred", "team-cred"}, info.CredentialDenylist().Names)
+
+		info = &TokenInfo{
+			Metadata:             map[string]interface{}{"credential_allowlist": []string{"a", "b"}},
+			OrganizationMetadata: map[string]interface{}{"credential_allowlist": []string{"b", "c"}},
+		}
+		require.Equal(t, []string{"b"}, info.CredentialAllowlist().Names)
+	})
+
+	t.Run("a key denylist override replaces the inherited denylist", func(t *testing.T) {
+		info := &TokenInfo{
+			Metadata: map[string]interface{}{
+				"credential_denylist":          []string{"key-cred"},
+				"credential_denylist_override": []string{"only-this"},
+			},
+			TeamMetadata:         map[string]interface{}{"credential_denylist": []string{"team-cred"}},
+			OrganizationMetadata: map[string]interface{}{"credential_denylist": []string{"org-cred"}},
+		}
+		list := info.CredentialDenylist()
+		require.True(t, list.Configured)
+		require.Equal(t, []string{"only-this"}, list.Names)
+	})
+
+	t.Run("a team override beats the organization and is beaten by a key override", func(t *testing.T) {
+		info := &TokenInfo{
+			TeamMetadata: map[string]interface{}{
+				"credential_allowlist_override": []string{"team-a", "team-b"},
+			},
+			OrganizationMetadata: map[string]interface{}{
+				"credential_allowlist":          []string{"org-a"},
+				"credential_allowlist_override": []string{"org-only"},
+			},
+		}
+		require.Equal(t, []string{"team-a", "team-b"}, info.CredentialAllowlist().Names)
+
+		info.Metadata = map[string]interface{}{"credential_allowlist_override": []string{"key-only"}}
+		require.Equal(t, []string{"key-only"}, info.CredentialAllowlist().Names)
+	})
+
+	t.Run("an empty override is configured empty and permits nothing for an allowlist", func(t *testing.T) {
+		info := &TokenInfo{
+			Metadata:             map[string]interface{}{"credential_allowlist_override": []string{}},
+			OrganizationMetadata: map[string]interface{}{"credential_allowlist": []string{"org-a"}},
+		}
+		list := info.CredentialAllowlist()
+		require.True(t, list.Configured)
+		require.Empty(t, list.Names)
+	})
+
+	t.Run("null override is not configured and falls through", func(t *testing.T) {
+		info := &TokenInfo{
+			Metadata:             map[string]interface{}{"credential_denylist_override": nil},
+			OrganizationMetadata: map[string]interface{}{"credential_denylist": []string{"org-cred"}},
+		}
+		require.Equal(t, []string{"org-cred"}, info.CredentialDenylist().Names)
+	})
+
+	t.Run("malformed denylist override is reported and keeps the inherited denylist", func(t *testing.T) {
+		info := &TokenInfo{
+			Metadata:             map[string]interface{}{"credential_denylist_override": 42},
+			OrganizationMetadata: map[string]interface{}{"credential_denylist": []string{"org-cred"}},
+		}
+		list := info.CredentialDenylist()
+		require.Equal(t, []string{"org-cred"}, list.Names)
+		require.Equal(t, []string{"key"}, list.Malformed)
+	})
+
+	t.Run("malformed allowlist override fails closed and is reported", func(t *testing.T) {
+		info := &TokenInfo{
+			Metadata:             map[string]interface{}{"credential_allowlist_override": 42},
+			OrganizationMetadata: map[string]interface{}{"credential_allowlist": []string{"org-cred"}},
+		}
+		list := info.CredentialAllowlist()
+		require.True(t, list.Configured)
+		require.Empty(t, list.Names)
+		require.Equal(t, []string{"key"}, list.Malformed)
+	})
+}

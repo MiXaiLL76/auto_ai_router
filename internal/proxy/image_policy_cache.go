@@ -13,6 +13,7 @@ import (
 
 	goccyjson "github.com/goccy/go-json"
 	"github.com/mixaill76/auto_ai_router/internal/imagepolicycache"
+	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 	"github.com/mixaill76/auto_ai_router/internal/upstreamerror"
 )
 
@@ -135,8 +136,14 @@ func requestImageParts(endpoint string, body []byte) []goccyjson.RawMessage {
 	default:
 		return nil
 	}
-	// Avoid decoding text-only requests. Escaped JSON names still need inspection.
-	if !bytes.Contains(body, []byte(`"`+imageType+`"`)) && !bytes.Contains(body, []byte(`\u`)) {
+	// Avoid decoding text-only requests. Escaped JSON names still need
+	// inspection, but a literal search for a backslash-u escape marker used
+	// to stand in for that: it fires on any escaped non-ASCII text (Cyrillic,
+	// CJK, emoji -- whatever a client's JSON encoder escaped, e.g. Python's
+	// json.dumps with its default ensure_ascii=True), not just on an escaped
+	// imageType. HasEscapedASCII only reports an escape of a printable ASCII
+	// letter or digit, the only kind imageType's own name could be spelled with.
+	if !bytes.Contains(body, []byte(`"`+imageType+`"`)) && !jsonscan.HasEscapedASCII(body) {
 		return nil
 	}
 	var fields map[string]goccyjson.RawMessage

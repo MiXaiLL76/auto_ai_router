@@ -1067,3 +1067,61 @@ func TestHealthCheck_NoModelManager(t *testing.T) {
 	assert.Equal(t, 40, stats.Priority, "without a model manager the credential's tier is the resolved one")
 	assert.False(t, stats.PrioritySet)
 }
+
+// A token's metadata weight override is what /health must report, on the credential
+// card and on the model row alike, and the re-emitted tier breakdown must carry it too:
+// a downstream router rebuilds its shares from those tiers, so leaving them at the
+// upstream value would route the identity on a different share than this hop uses.
+func TestHealthCheck_ScopedWeightOverrideIsReportedEverywhere(t *testing.T) {
+	logger := testhelpers.NewTestLogger()
+	f2b := fail2ban.New(1, time.Hour, []int{500})
+	rl := ratelimit.New()
+
+	proxyCred := config.CredentialConfig{
+		Name:    "grant-pol01",
+		Type:    config.ProviderTypeProxy,
+		APIKey:  "sk-test",
+		BaseURL: "http://pol01.example",
+		RPM:     100,
+		Weight:  7,
+	}
+	rl.AddCredential(proxyCred.Name, 100)
+
+	bal := balancer.New([]config.CredentialConfig{proxyCred}, f2b, rl)
+	mm := models.New(logger, 50, []config.ModelRPMConfig{})
+	mm.ReplaceModelsForCredential(proxyCred.Name, []string{"gpt-4"})
+	mm.ReplaceModelPriorityTiersForCredential(proxyCred.Name, map[string][]httputil.ModelPriorityTier{
+		"gpt-4": {
+			{Priority: 1, Weight: 2, LimitRPM: 100},
+			{Priority: 5, Weight: 3, LimitRPM: 500},
+		},
+	})
+
+	prx := createProxyWithParams(bal, logger, 10, 30*time.Second, monitoring.New(false), "test-key", rl,
+		auth.NewVertexTokenManager(logger), mm, "test-version", "test-commit")
+
+	visibility := scope.NewContext([]string{"team-a"}, nil).
+		WithCredentialWeight(map[string]int{"grant-pol01": 11})
+
+	_, status := prx.HealthCheckScoped(visibility)
+
+	assert.Equal(t, 11, status.Credentials["grant-pol01"].Weight, "the credential card reports the identity override")
+	stats := status.Models["grant-pol01:gpt-4"]
+	assert.Equal(t, 11, stats.Weight)
+	assert.Equal(t, 1, stats.Priority, "a proxy credential's learned tier still owns its priority")
+	require.Len(t, stats.PriorityTiers, 2)
+	for _, tier := range stats.PriorityTiers {
+		assert.Equal(t, 11, tier.Weight, "a re-emitted tier carries the overriding weight (priority %d)", tier.Priority)
+	}
+
+	// The manager's stored tier snapshot must stay unmutated by the re-emit.
+	stored := mm.GetModelPriorityTiersForCredential("gpt-4", "grant-pol01")
+	require.Len(t, stored, 2)
+	assert.Equal(t, 2, stored[0].Weight)
+	assert.Equal(t, 3, stored[1].Weight)
+
+	// Without an override the configured values are reported, as before.
+	_, plain := prx.HealthCheck()
+	assert.Equal(t, 7, plain.Credentials["grant-pol01"].Weight)
+	assert.Equal(t, 7, plain.Models["grant-pol01:gpt-4"].Weight)
+}

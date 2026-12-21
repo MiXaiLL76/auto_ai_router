@@ -37,6 +37,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
 	"github.com/mixaill76/auto_ai_router/internal/httputil"
 	"github.com/mixaill76/auto_ai_router/internal/proxy/modelutils"
+	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
 )
 
 // simulatedNonStreamAttemptResult holds one buffered provider attempt and its client-facing outcome.
@@ -103,6 +104,7 @@ func (p *Proxy) attemptSimulatedNonStream(
 		ModelID:        converterModelID,
 		DisplayModelID: publicModel,
 		IsStreaming:    true,
+		Stops:          logCtx.stops(),
 	})
 	providerLabel := streamingProviderLabel(cred, prepared.convertedMessages)
 	tokenUsageOptions := tokenUsageExtractionOptionsForResponse(cred, resp.Header)
@@ -698,6 +700,7 @@ func (p *Proxy) finishSimulatedNonStream(
 		// response (see proxy.go's "Process final response" error branch), so the
 		// spend-log/analytics row matches what the client actually receives.
 		logCtx.ErrorMsg = classifiedErrorMessage(result.httpStatus, result.httpBody)
+		logCtx.noteErrorCode(result.httpStatus, result.httpBody)
 		logCtx.ErrorBodyRaw = extractErrorBodyRaw(result.httpBody)
 		// finalizeStreamingLog writes the spend row synchronously from logCtx
 		// (TargetURL -> api_base), so set it (and ClientResponseBody, below)
@@ -865,6 +868,13 @@ func (p *Proxy) finishSimulatedNonStream(
 	// saw. isStreamingResp stays false here, and the flag on the event
 	// records that the client had asked for a stream.
 	p.captureRouterResponse(logCtx, finalBody, false)
+	// The reassembled answer, read the way a buffered one is: what ended it and
+	// how long it is. The stream above also fed the completion accumulator, but
+	// this body is what the client received, and it is already in hand.
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		logCtx.stops().ObserveBody(finalBody)
+		logCtx.outputChars = outputCharsFromBody(finalBody, endpointFromLogContext(logCtx))
+	}
 	audioInputAlreadyExcludesCachedAudio := !tokenUsageOptions.AudioInputIncludesCachedAudio
 
 	// Stream-domain logging: usage extraction from the stream, spend log, TTFT
@@ -917,6 +927,11 @@ func (p *Proxy) attemptSimulatedNativeNonStream(
 	rawProviderStreamError := &proxyStreamErrorCapture{}
 	outputStreamError := &proxyStreamErrorCapture{}
 	providerReader := io.TeeReader(resp.Body, proxyStreamErrorObserver{capture: rawProviderStreamError})
+	// The provider's own stream, for what ended the answer: the native
+	// converters (Anthropic, Vertex) do not report a stop reason themselves,
+	// and the terminal object below has its status forced to "completed" for
+	// the client. As in handleTransformedStreaming's watchStops.
+	providerReader = stopinfo.NewObserver(logCtx.stops()).Tee(providerReader)
 
 	// Captured from StreamTo's terminal callback: the fully assembled non-stream
 	// Responses object the client asked for. Guarded by the WaitGroup below.
@@ -1058,6 +1073,13 @@ func (p *Proxy) finishSimulatedNativeNonStream(
 	captured := result.captured
 	publicModel := clientVisibleResponseModel(logCtx, modelID)
 	applyResponsesMetadata(captured, prepared.responsesMetadata)
+	// What the provider's own terminal object said, before the status is forced
+	// for the client below: status "incomplete" with incomplete_details is the
+	// end of the answer, and the forced "completed" would otherwise report a
+	// sample stopped at its output limit as an ordinary stop.
+	if raw, rawErr := json.Marshal(captured); rawErr == nil {
+		logCtx.stops().ObserveBody(raw)
+	}
 	// The client asked for a non-streaming response: it must not carry the
 	// streaming artifacts the converter stamps on the live path. Force the
 	// terminal status like the plain non-stream path does.
@@ -1098,6 +1120,13 @@ func (p *Proxy) finishSimulatedNativeNonStream(
 		}
 	}
 	logCtx.captureClientResponseID(finalBody)
+	// The answer's length, from the body the client gets. What ended the answer
+	// was already observed above, from the provider's own terminal object: the
+	// forced "completed" status below would overwrite its incomplete status with
+	// "stop" (a sample stopped at the output limit would read as a normal end).
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		logCtx.outputChars = outputCharsFromBody(finalBody, endpointFromLogContext(logCtx))
+	}
 
 	p.setPromptTokensEstimate(logCtx, requestBody, realModelID)
 	p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, resp.StatusCode, true)
@@ -1291,6 +1320,11 @@ func (p *Proxy) finishSimulatedPassthroughNonStream(
 	if len(result.completedEvent) > 0 {
 		finalChunk, finalParse = result.completedEvent, result.completedEventParse
 	}
+	// What ended the answer and how long it is, from the body the client gets.
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		logCtx.stops().ObserveBody(finalBody)
+		logCtx.outputChars = outputCharsFromBody(finalBody, endpointFromLogContext(logCtx))
+	}
 	p.setPromptTokensEstimate(logCtx, requestBody, realModelID)
 	p.finalizeStreamingLogParsed(logCtx, completionEstimate, finalChunk, finalParse, "openai", resp.StatusCode, true)
 
@@ -1419,7 +1453,11 @@ func resetSimulatedAttemptState(logCtx *RequestLogContext) (outcome string) {
 	logCtx.ClientResponseBody = ""
 	logCtx.ErrorOrigin = ""
 	logCtx.HTTPStatus = 0
+	logCtx.errorCodeHint = ""
 	logCtx.CompletionStartTime = time.Time{}
+	// The dead attempt's stop data (a refusal, a guardrail block) belongs to
+	// it, not to the attempt that succeeds next.
+	logCtx.stops().Reset()
 	// TokenUsage is accumulated via MergeNonZero (onChunk, below) -- a field
 	// a dead attempt's usage chunk reported (e.g. cached/web-search tokens)
 	// but the attempt that actually succeeds never does is NOT overwritten

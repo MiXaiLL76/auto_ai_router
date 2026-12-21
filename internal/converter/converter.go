@@ -24,6 +24,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	openaiconv "github.com/mixaill76/auto_ai_router/internal/converter/openai"
 	"github.com/mixaill76/auto_ai_router/internal/converter/vertex"
+	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
 )
 
 // RequestMode holds context parameters for a conversion session.
@@ -38,11 +39,8 @@ type RequestMode struct {
 	// provider's model id in it) and the reply comes back unconverted: no
 	// chat/messages/responses conversion and no chat-only field cleanup.
 	IsSystemOne bool
-	// MessagesPassthrough is true when an incoming /v1/messages request is being
-	// forwarded to an Anthropic-wire-compatible provider (Anthropic itself, or CometAPI
-	// in its default Anthropic-protocol mode) without the Messages->Chat->Messages
-	// round trip: body is already native Anthropic Messages JSON, so RequestFrom must
-	// not run it back through OpenAIToAnthropic.
+	// MessagesPassthrough marks a native Messages request. Bedrock still needs
+	// its InvokeModel envelope and binary stream decoding.
 	MessagesPassthrough bool
 	ModelID             string // real provider model name (URL construction, format detection)
 	DisplayModelID      string // alias to echo in responses; falls back to ModelID when empty
@@ -69,6 +67,13 @@ type RequestMode struct {
 	// vLLM deployment from any other OpenAI-compatible destination once inside
 	// RequestFrom; the vLLM-only exceptions below need this instead.
 	IsVLLM bool
+	// Stops, when set, receives what the provider said ended the answer: the
+	// finish_reason the client gets, the provider's own stop reason, the
+	// provider-specific refusal category and, on Bedrock, the guardrail
+	// action. The converters write it as they parse the response's terminal
+	// event, so nothing has to be buffered or re-read for the log. Nil when
+	// the caller has no log context to fill (tests, internal conversions).
+	Stops *stopinfo.Sink
 }
 
 // responseModel returns the model name to embed in response/streaming output.
@@ -145,10 +150,10 @@ type ProviderConverter struct {
 	rewrittenContentType string
 }
 
-// isAnthropicBedrockModel returns true for Anthropic Claude models accessed via Bedrock
+// IsAnthropicBedrockModel returns true for Anthropic Claude models accessed via Bedrock
 // (model IDs starting with "anthropic."). Other Bedrock-hosted models (GLM, Llama, etc.)
 // use OpenAI-compatible format and must not be wrapped in Anthropic's API envelope.
-func isAnthropicBedrockModel(modelID string) bool {
+func IsAnthropicBedrockModel(modelID string) bool {
 	return strings.HasPrefix(modelID, "anthropic.") || strings.Contains(modelID, ".anthropic.")
 }
 
@@ -337,7 +342,14 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 		if c.mode.IsImageGeneration {
 			return nil, converterutil.NewRequestValidationError("model", "model does not support image generation")
 		}
-		if isAnthropicBedrockModel(c.mode.ModelID) {
+		if IsAnthropicBedrockModel(c.mode.ModelID) {
+			if c.mode.MessagesPassthrough {
+				body = openaiconv.RequestRules{
+					StripCacheSalt:            c.shouldStripCacheSalt(),
+					StripOpenRouterOnlyFields: c.shouldStripOpenRouterOnlyFields(),
+				}.Apply(body)
+				return anthropic.MessagesToBedrock(body)
+			}
 			return anthropic.OpenAIToBedrock(body, c.mode.ModelID, c.mode.ImageBudget)
 		}
 		// No shouldStripVLLMOnlySamplingParams rule here: providerType is
@@ -485,12 +497,15 @@ func (c *ProviderConverter) ResponseTo(body []byte) ([]byte, error) {
 			// Imagen: native image generation endpoint
 			return vertex.VertexImageToOpenAI(body)
 		}
-		return vertex.VertexToOpenAI(body, c.mode.responseModel())
+		return vertex.VertexToOpenAIStops(c.mode.Stops, body, c.mode.responseModel())
 	case config.ProviderTypeAnthropic, config.ProviderTypeCometAPI, config.ProviderTypeProMan:
-		return anthropic.AnthropicToOpenAI(body, c.mode.responseModel())
+		return anthropic.AnthropicToOpenAIStops(c.mode.Stops, body, c.mode.responseModel())
 	case config.ProviderTypeBedrock:
-		if isAnthropicBedrockModel(c.mode.ModelID) {
-			return anthropic.AnthropicToOpenAI(body, c.mode.responseModel())
+		if IsAnthropicBedrockModel(c.mode.ModelID) {
+			if c.mode.Stops != nil {
+				c.mode.Stops.ObserveBody(body)
+			}
+			return anthropic.AnthropicToOpenAIStops(c.mode.Stops, body, c.mode.responseModel())
 		}
 		// OpenAI-compatible passthrough; fix provider's real model ID to the client alias.
 		if c.mode.DisplayModelID != "" && c.mode.DisplayModelID != c.mode.ModelID {
@@ -507,9 +522,9 @@ func (c *ProviderConverter) ResponseTo(body []byte) ([]byte, error) {
 func (c *ProviderConverter) StreamTo(reader io.Reader, writer io.Writer) error {
 	switch c.providerType {
 	case config.ProviderTypeVertexAI, config.ProviderTypeGemini:
-		return vertex.TransformVertexStreamToOpenAI(reader, c.mode.responseModel(), writer)
+		return vertex.TransformVertexStreamToOpenAIStops(c.mode.Stops, reader, c.mode.responseModel(), writer)
 	case config.ProviderTypeAnthropic, config.ProviderTypeCometAPI, config.ProviderTypeProMan:
-		return anthropic.TransformAnthropicStreamToOpenAI(reader, c.mode.responseModel(), writer)
+		return anthropic.TransformAnthropicStreamToOpenAIStops(c.mode.Stops, reader, c.mode.responseModel(), writer)
 	case config.ProviderTypeBedrock:
 		// Bedrock uses AWS Event Stream binary framing instead of SSE.
 		// Decode to SSE first, then route by model family.
@@ -517,8 +532,16 @@ func (c *ProviderConverter) StreamTo(reader io.Reader, writer io.Writer) error {
 		go func() {
 			pw.CloseWithError(DecodeEventStreamToSSE(reader, pw))
 		}()
-		if isAnthropicBedrockModel(c.mode.ModelID) {
-			return anthropic.TransformAnthropicStreamToOpenAI(pr, c.mode.responseModel(), writer)
+		// The observer sits on the DECODED SSE stream, not on the raw response:
+		// Bedrock's wire is AWS EventStream binary framing, which the observer
+		// cannot read. The decoded stream is where amazon-bedrock-guardrailAction
+		// (the only trace of a streamed guardrail block) becomes visible.
+		var decoded io.Reader = pr
+		if c.mode.Stops != nil {
+			decoded = stopinfo.NewObserver(c.mode.Stops).Tee(decoded)
+		}
+		if IsAnthropicBedrockModel(c.mode.ModelID) {
+			return anthropic.TransformAnthropicStreamToOpenAIStops(c.mode.Stops, decoded, c.mode.responseModel(), writer)
 		}
 		// Non-Anthropic models on Bedrock (GLM, Llama, etc.) return OpenAI-compatible
 		// SSE chunks after event stream decoding. Replace provider's real model ID with alias.
@@ -528,12 +551,12 @@ func (c *ProviderConverter) StreamTo(reader io.Reader, writer io.Writer) error {
 				oldModel: c.mode.ModelID,
 				newModel: c.mode.DisplayModelID,
 			}
-			if _, err := io.Copy(aliasWriter, pr); err != nil {
+			if _, err := io.Copy(aliasWriter, decoded); err != nil {
 				return err
 			}
 			return aliasWriter.Flush()
 		}
-		_, err := io.Copy(writer, pr)
+		_, err := io.Copy(writer, decoded)
 		return err
 	default:
 		_, err := io.Copy(writer, reader)
@@ -789,10 +812,21 @@ type tokenUsageShapeUsage struct {
 	// from PromptTokens+CompletionTokens rather than derived from them.
 	TotalTokens         int `json:"total_tokens,omitempty"`
 	PromptTokensDetails struct {
-		CachedTokens            int `json:"cached_tokens,omitempty"`
-		CachedAudioTokens       int `json:"cached_audio_tokens,omitempty"`
-		CacheCreationTokens     int `json:"cache_creation_tokens,omitempty"`
-		CacheWriteTokens        int `json:"cache_write_tokens,omitempty"`
+		CachedTokens        int `json:"cached_tokens,omitempty"`
+		CachedAudioTokens   int `json:"cached_audio_tokens,omitempty"`
+		CacheCreationTokens int `json:"cache_creation_tokens,omitempty"`
+		CacheWriteTokens    int `json:"cache_write_tokens,omitempty"`
+		// Aggregators such as Qlan (api.web-llm.qlan.ai — an Anthropic relay
+		// served over the OpenAI protocol) report the Anthropic cache-write
+		// TTL split as FLAT counters beside cache_write_tokens, not nested
+		// under cache_creation_token_details / cache_creation. Without them
+		// the aggregate is read but the 1h part is billed at the 5m rate.
+		CacheWrite5mTokens int `json:"cache_write_5m_tokens,omitempty"`
+		CacheWrite1hTokens int `json:"cache_write_1h_tokens,omitempty"`
+		// CachedCreationTokens is Qlan's spelling of the cache-write
+		// aggregate; read only when every other spelling is absent.
+		CachedCreationTokens int `json:"cached_creation_tokens,omitempty"`
+
 		CacheWriteTokensDetails struct {
 			TTL30mTokens int `json:"ttl_30m_tokens,omitempty"`
 			TTL12hTokens int `json:"ttl_12h_tokens,omitempty"`
@@ -1098,6 +1132,18 @@ func extractUsageCache(resp *tokenUsageResponseShape, nested *responsesUsageDeta
 	}
 	if cache.write == 0 {
 		cache.write = prompt.CacheWriteTokens
+	}
+	// Qlan (web-llm) spells the same 5m/1h split as flat counters beside
+	// cache_write_tokens instead of nesting it under
+	// cache_write_tokens_details, so it is read after the nested spellings
+	// and only while no split is known yet — a provider that reports both
+	// keeps the standard one.
+	if !cache.hasShortTTL() {
+		cache.write5m = prompt.CacheWrite5mTokens
+		cache.write1h = prompt.CacheWrite1hTokens
+	}
+	if cache.write == 0 {
+		cache.write = prompt.CachedCreationTokens
 	}
 	if !cache.hasWrite() {
 		cache.write, cache.write5m, cache.write1h = prompt.CachingWrite()

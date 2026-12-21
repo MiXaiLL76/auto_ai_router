@@ -16,6 +16,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
+	"github.com/mixaill76/auto_ai_router/internal/upstreamerror"
 )
 
 // ErrResponseBodyTooLarge is returned when a response body exceeds the configured size limit.
@@ -215,6 +216,20 @@ func extractErrorMessage(body []byte) string {
 // exists specifically so operators can see a provider failure in full,
 // where the short error_message got cut off.
 const maxErrorBodyRawBytes = 16 * 1024
+
+// noteErrorCode records the classifier's code for an upstream error from the
+// complete body. Called wherever a provider error body is in hand before
+// ErrorBodyRaw's bound cuts it: the decisive marker can sit past 16 KiB.
+func (logCtx *RequestLogContext) noteErrorCode(statusCode int, body []byte) {
+	if logCtx == nil || len(body) == 0 {
+		return
+	}
+	// The generic codes say only that the classifier recognized nothing; the
+	// contract is that error_code is omitted then, not filled with a placeholder.
+	if code := upstreamerror.LogErrorCode(statusCode, body); code != "" && code != "invalid_request" && code != "api_error" {
+		logCtx.errorCodeHint = code
+	}
+}
 
 // extractErrorBodyRaw returns the raw upstream error response body,
 // untruncated up to maxErrorBodyRawBytes. Only ever called from failure

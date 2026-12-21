@@ -2,11 +2,11 @@ package anthropic
 
 import (
 	"encoding/json"
-	"fmt"
 	"strings"
 
 	converterutil "github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
+	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 )
 
 // SamplingRemoved reports whether the Claude model rejects the sampling parameters
@@ -561,23 +561,29 @@ func toContentBlocks(content interface{}) []ContentBlock {
 //   - Adds "anthropic_version": "bedrock-2023-05-31"
 func OpenAIToBedrock(openAIBody []byte, model string, budget *converterutil.ImageFetchBudget) ([]byte, error) {
 	// Bedrock only ever serves Anthropic models here (converter.go gates this call
-	// behind isAnthropicBedrockModel), so the thinking-disable safeguard in
+	// behind IsAnthropicBedrockModel), so the thinking-disable safeguard in
 	// OpenAIToAnthropic never needs to fire.
 	anthropicBody, err := OpenAIToAnthropic(openAIBody, model, true, budget)
 	if err != nil {
 		return nil, err
 	}
 
-	var body map[string]interface{}
-	if err := json.Unmarshal(anthropicBody, &body); err != nil {
-		return nil, fmt.Errorf("failed to parse Anthropic request for Bedrock conversion: %w", err)
+	return MessagesToBedrock(anthropicBody)
+}
+
+// MessagesToBedrock moves model and streaming selection to the InvokeModel URL.
+// Keep the conversation and tool definitions intact, including repeated tool IDs.
+func MessagesToBedrock(body []byte) ([]byte, error) {
+	top, ok := jsonscan.ScanTop(body)
+	if !ok {
+		return nil, converterutil.NewRequestValidationError("messages", "Invalid Messages request")
 	}
-
-	delete(body, "model")
-	delete(body, "stream")
-	body["anthropic_version"] = "bedrock-2023-05-31"
-
-	return json.Marshal(body)
+	return top.Rewrite(
+		jsonscan.Edit{Name: "model"},
+		jsonscan.Edit{Name: "stream"},
+		jsonscan.Edit{Name: "stream_options"},
+		jsonscan.Edit{Name: "anthropic_version", Raw: []byte(`"bedrock-2023-05-31"`)},
+	), nil
 }
 
 // extractSystemBlocks extracts system/developer message content into ContentBlocks,

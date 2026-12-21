@@ -14,6 +14,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter"
 	promanutils "github.com/mixaill76/auto_ai_router/internal/converter/proman/utils"
 	"github.com/mixaill76/auto_ai_router/internal/proxy/modelutils"
+	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
 	"github.com/mixaill76/auto_ai_router/internal/upstreamerror"
 )
 
@@ -278,6 +279,7 @@ func markProxyProviderStreamError(logCtx *RequestLogContext, statusCode int, pay
 	logCtx.Status = "failure"
 	logCtx.HTTPStatus = statusCode
 	logCtx.ErrorMsg = payload
+	logCtx.noteErrorCode(statusCode, []byte(payload))
 	logCtx.ErrorBodyRaw = extractErrorBodyRaw([]byte(payload))
 	// The classifier reads THIS, not ErrorBodyRaw: the log copy above truncates
 	// at maxErrorBodyRawBytes, which cut a large provider event mid-string
@@ -630,8 +632,15 @@ func (p *Proxy) writeProxyStreamingResponseWithTokens(
 		}
 	}
 	completion := p.newCompletionTokenAccumulator(tokenizerModelID, logCtx)
+	// The provider's own stream lines, for what ended the answer: this path
+	// relays the provider's stream as it is (a proxy-like credential), so no
+	// converter reads its finish_reason for the log.
+	stops := stopinfo.NewObserver(logCtx.stops())
 	var payloadBuf [][]byte
 	onLine := func(chunk []byte) {
+		if stops != nil {
+			_, _ = stops.Write(chunk)
+		}
 		// Image-bearing usage events can span several HTTP reads.
 		payloadBuf = splitSSEPayloads(chunk, payloadBuf)
 		// Counted before the usage block so a usage object riding the same line as

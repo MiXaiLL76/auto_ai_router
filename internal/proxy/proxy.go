@@ -50,6 +50,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/responsestore"
 	"github.com/mixaill76/auto_ai_router/internal/scope"
 	"github.com/mixaill76/auto_ai_router/internal/security"
+	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
 	"github.com/mixaill76/auto_ai_router/internal/toolhttp"
 	"github.com/mixaill76/auto_ai_router/internal/upstreamerror"
 	"github.com/mixaill76/auto_ai_router/internal/utils"
@@ -619,6 +620,32 @@ type RequestLogContext struct {
 	lastUsageInfo           *StreamUsageInfo
 	lastUsageAnswerProgress int
 	answerProgress          int
+
+	// stopSink records what ended the answer: the finish_reason the client got,
+	// the provider's own stop reason, the refusal category and Bedrock's
+	// guardrail action. The converters write it as they parse a terminal event
+	// (see internal/stopinfo), so no stream is buffered for it; the spend event
+	// reads a snapshot once, at the end. Read it through stops(), which is safe
+	// on a nil context.
+	stopSink *stopinfo.Sink
+	// outputChars is the length of the answer text in characters, taken from the
+	// completion accumulator where its token count is read. It tells an answer
+	// the provider billed as zero output tokens apart from a request that
+	// produced nothing at all.
+	outputChars int
+	// inputMedia holds the images and documents of the CLIENT's request, as
+	// analyzed once at ingress (see input_media.go).
+	inputMedia *inputMediaInfo
+	// errorCodeHint is the classifier's code for the provider error, taken from
+	// the COMPLETE body before ErrorBodyRaw truncates it. The spend event reads
+	// it in preference to re-classifying the bounded copy.
+	errorCodeHint string
+	// outputCharsFn evaluates the answer's length in characters at log time,
+	// from the stream's own accumulator (see newCompletionTokenAccumulator).
+	// The accumulator outlives the request's goroutines (the finalizer joins
+	// them first), so this is a plain read at the point the spend event is
+	// built. nil on a buffered response, where output_chars is set directly.
+	outputCharsFn func() int
 
 	// keptEmbeddings of embeddingInputs: a failed fanned-out embeddings request
 	// was billed for the inputs the provider had already embedded (see
@@ -1702,6 +1729,12 @@ func (p *Proxy) executeProxyRequest(
 		targetURL += "?" + r.URL.RawQuery
 	}
 
+	// A new upstream attempt (see sendToCredential): clear the previous one's
+	// stop data and error code before this one is sent.
+	if logCtx != nil {
+		logCtx.stops().Reset()
+		logCtx.errorCodeHint = ""
+	}
 	// Create proxy request. The incoming request context carries the OTEL span,
 	// so the client span parents correctly and traceparent is propagated. By
 	// default the upstream call is also canceled if the client disconnects; see
@@ -2081,6 +2114,11 @@ func (p *Proxy) sendToCredential(
 	attemptedCreds map[string]bool,
 	embedFanOutReplies *embedContentFanOutReplies,
 ) (outcome credentialSendOutcome, done bool, isClientGone bool, shouldRetry bool, retryReason RetryReason, transportErr error) {
+	// A new upstream attempt: the previous attempt's classified error code
+	// belongs to it, not to the response this one produces (see logErrorCode).
+	if logCtx != nil {
+		logCtx.errorCodeHint = ""
+	}
 	// A retry or model switch may replay Gemini's signed tool IDs through an
 	// unrelated provider. Keep the suffix only for Gemini and downstream AIR.
 	body = stripThoughtSignaturesForCredential(body, cred.Type)
@@ -2105,6 +2143,7 @@ func (p *Proxy) sendToCredential(
 			DisplayModelID: modelID,
 			IsStreaming:    nativeStreaming,
 			ImageBudget:    prepared.imageBudget,
+			Stops:          logCtx.stops(),
 		}
 		provResponses = responses.NewProviderResponses(cred.EffectiveProviderType(), mode)
 		if provResponses == nil {
@@ -2178,12 +2217,13 @@ func (p *Proxy) sendToCredential(
 			// (unlike Chat Completions) actually supports.
 			IsResponsesAPI:      prepared.passthroughResponses || prepared.convertedToResponses,
 			IsSystemOne:         logCtx.IsSystemOne,
-			MessagesPassthrough: prepared.passthroughMessages,
+			MessagesPassthrough: prepared.convertedMessages && r.URL.Path == "/v1/messages",
 			ModelID:             realModelID,
 			DisplayModelID:      modelID,
 			ContentType:         r.Header.Get("Content-Type"),
 			BaseURL:             cred.BaseURL,
 			IsVLLM:              cred.Type == config.ProviderTypeVLLM,
+			Stops:               logCtx.stops(),
 		})
 		var convErr error
 		requestBody, convErr = conv.RequestFrom(body)
@@ -2460,6 +2500,9 @@ func (p *Proxy) sendToCredential(
 	// The attempt's number is what its outcome is reported for: the
 	// transport writes the round trip to that number, and the 429's kind
 	// lands on it by the same number (see reportHealth).
+	// A new upstream attempt: an earlier attempt's refusal or guardrail block
+	// must not leak into the row of the attempt this request ends on.
+	logCtx.stops().Reset()
 	attemptNumber := httputil.AttemptsFrom(proxyReq.Context()).Begin(cred.Name)
 	// useFastHeaderClient: true only when this attempt's body actually carries
 	// "stream": true to the provider — the client asked for it, or
@@ -2690,6 +2733,7 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		Request:        r,
 		Status:         "unknown",
 		IsProxyRequest: false,
+		stopSink:       stopinfo.New(),
 	}
 	// Arms w, if it is the LiteLLM response-compatibility writer, to re-add
 	// the router's own cost after that writer's transform has already run --
@@ -3147,6 +3191,7 @@ dispatch:
 				logCtx.Status = "failure"
 				logCtx.HTTPStatus = proxyResp.StatusCode
 				logCtx.ErrorMsg = classifiedErrorMessage(proxyResp.StatusCode, body)
+				logCtx.noteErrorCode(proxyResp.StatusCode, body)
 				logCtx.ErrorBodyRaw = extractErrorBodyRaw(body)
 				logCtx.ClientResponseBody = extractErrorBodyRaw(masked)
 				logCtx.TargetURL = cred.BaseURL
@@ -3328,6 +3373,13 @@ dispatch:
 				logCtx.observeImageResponseBody(proxyResp.Body)
 			}
 			p.setCredentialResponseHeader(w, logCtx, logCtx.ActualCredentialName)
+			// The provider's own body, before any masking: what ended the answer,
+			// and the answer's length. A relayed (proxy-like) response has no
+			// converter that would report either.
+			if proxyResp.StatusCode >= http.StatusOK && proxyResp.StatusCode < http.StatusMultipleChoices {
+				logCtx.stops().ObserveBody(proxyResp.Body)
+				logCtx.outputChars = outputCharsFromBody(proxyResp.Body, endpointFromLogContext(logCtx))
+			}
 			p.writeProxyResponse(w, proxyResp, r, cred, modelID, logCtx, usage, tokenUsageOptions)
 			tokens, usage = p.systemOneUsage(r.Context(), logCtx, cred.Name, proxyResp.StatusCode, proxyBody, realModelID, tokens, usage)
 			nonStreamingTokenUsage = usage
@@ -3394,6 +3446,7 @@ dispatch:
 			}
 			if proxyResp.StatusCode >= 400 {
 				logCtx.ErrorMsg = extractErrorMessage(proxyResp.Body)
+				logCtx.noteErrorCode(proxyResp.StatusCode, proxyResp.Body)
 				logCtx.ErrorBodyRaw = extractErrorBodyRaw(proxyResp.Body)
 			}
 		}
@@ -3996,6 +4049,7 @@ dispatch:
 			logCtx.Status = "failure"
 			logCtx.HTTPStatus = priorRetryResp.StatusCode
 			logCtx.ErrorMsg = extractErrorMessage(priorRetryResp.Body)
+			logCtx.noteErrorCode(priorRetryResp.StatusCode, priorRetryResp.Body)
 			logCtx.ErrorBodyRaw = extractErrorBodyRaw(priorRetryResp.Body)
 			logCtx.TargetURL = cred.BaseURL
 			// Retry-After from the same restored response: when it was first
@@ -4932,6 +4986,14 @@ func (p *Proxy) prepareDirectBufferedResponse(
 	}
 
 	resp.Body = io.NopCloser(bytes.NewReader(finalResponseBody))
+	// The answer's length in characters, read from the body the client is about
+	// to receive: a buffered response has no stream accumulator to take it from.
+	// The same body is where a provider that answers without a converter in
+	// between (an OpenAI-wire passthrough) says what ended the answer.
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		logCtx.outputChars = outputCharsFromBody(finalResponseBody, endpointFromLogContext(logCtx))
+		logCtx.stops().ObserveBody(finalResponseBody)
+	}
 
 	// Log to LiteLLM DB (non-streaming)
 	logCtx.TokenUsage = directProviderTokenUsage
@@ -4956,6 +5018,7 @@ func (p *Proxy) prepareDirectBufferedResponse(
 		// — keeps the spend-log/analytics record in sync with what the client
 		// actually saw instead of a generic placeholder.
 		logCtx.ErrorMsg = classifiedErrorMessage(resp.StatusCode, rawErrorBody)
+		logCtx.noteErrorCode(resp.StatusCode, rawErrorBody)
 		// This is the main non-streaming, non-retried direct-provider-error
 		// path -- found missing its ErrorBodyRaw capture via an actual
 		// end-to-end smoke test (docker-compose.kafka.yml): a request that

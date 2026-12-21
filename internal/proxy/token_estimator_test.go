@@ -11,6 +11,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tiktoken-go/tokenizer"
 )
 
 func TestEstimatePromptTokensForModel_OpenAIChatUsesTokenizer(t *testing.T) {
@@ -49,6 +50,47 @@ func TestEstimatePromptTokensForModel_ResponsesAPIUsesTokenizer(t *testing.T) {
 	expected := countTextTokensForModel("claude-sonnet-4", "hello world") +
 		countTextTokensForModel("claude-sonnet-4", "be brief")
 	assert.Equal(t, expected, got)
+}
+
+func TestNormalizeOpenAIModelName_BedrockOpenAI(t *testing.T) {
+	tests := map[string]string{
+		"global.openai.gpt-6-luna":       "gpt-6-luna",
+		"us.openai.gpt-5.6-sol":          "gpt-5.6-sol",
+		"openai.gpt-oss-120b-1:0":        "gpt-oss-120b",
+		"global.openai.gpt-oss-120b-1:0": "gpt-oss-120b",
+		"openai/gpt-6-luna":              "gpt-6-luna",
+		"azure/gpt-5.6-luna":             "gpt-5.6-luna",
+		"openai:gpt-5":                   "gpt-5",
+		"ANTHROPIC/CLAUDE-OPUS":          "claude-opus",
+	}
+	for model, want := range tests {
+		t.Run(model, func(t *testing.T) {
+			assert.Equal(t, want, normalizeOpenAIModelName(model))
+		})
+	}
+}
+
+func TestTokenizerForModel_PreservesFineTunedID(t *testing.T) {
+	assert.Equal(t, "ft:gpt-3.5-turbo-0125:org-id", normalizeOpenAIModelName("ft:gpt-3.5-turbo-0125:org-id"))
+	// The fine-tuned base model keeps Cl100kBase: its count matches that encoding
+	// directly (a fallback to O200kBase gives a different count for this text).
+	cl100k := countTextTokens(tokenizerForEncoding(tokenizer.Cl100kBase), fineTunedSample)
+	for _, model := range []string{"ft:gpt-3.5-turbo-0125:org-id", "ft:gpt-4:org-id"} {
+		t.Run(model, func(t *testing.T) {
+			assert.Equal(t, cl100k, countTextTokensForModel(model, fineTunedSample))
+		})
+	}
+}
+
+const fineTunedSample = "hello world, this is a sample text for tokenizer selection"
+
+func TestEstimatePromptTokensForModel_BedrockOpenAIFamiliesUseTokenizer(t *testing.T) {
+	body := []byte(`{"messages":[{"role":"user","content":"hello"}]}`)
+	for _, model := range []string{"global.openai.gpt-6-luna", "us.openai.gpt-5.6-sol"} {
+		t.Run(model, func(t *testing.T) {
+			assert.Equal(t, 8, estimatePromptTokensForModel(body, model))
+		})
+	}
 }
 
 func TestCountTextTokens_LongUnbrokenText(t *testing.T) {
@@ -299,17 +341,19 @@ func TestProxy_SetPromptTokensEstimate_NoOpWhenTiktokenDisabled(t *testing.T) {
 	assert.Equal(t, 0, logCtx.promptTokensEstimate())
 }
 
-func TestProxy_NewCompletionTokenAccumulator_NilWhenTiktokenDisabled(t *testing.T) {
+// With tiktoken_enabled=false the accumulator still collects the answer text --
+// the spend log's output_chars is its length, and that is reported whatever the
+// tokenizer setting -- but TokenCount stays 0: an estimate the deployment
+// turned off must not be billed.
+func TestProxy_NewCompletionTokenAccumulator_NoTokenCountWhenTiktokenDisabled(t *testing.T) {
 	prx := NewTestProxyBuilder().WithTiktokenEnabled(false).Build()
 
 	acc := prx.newCompletionTokenAccumulator("gpt-4o-mini", nil)
-	require.Nil(t, acc)
+	require.NotNil(t, acc)
 
-	// AddChunk/TokenCount on a nil accumulator must stay safe no-ops — this is how
-	// the streaming hot path skips the per-chunk delta-text JSON decode entirely
-	// when tiktoken_enabled=false, rather than just discarding its result.
 	acc.AddChunk([]byte(`data: {"choices":[{"delta":{"content":"hello"}}]}` + "\n\n"))
-	assert.Equal(t, 0, acc.TokenCount())
+	assert.Equal(t, 0, acc.TokenCount(), "no tokenizer when tiktoken is off")
+	assert.Equal(t, 5, acc.OutputChars(), "the answer's length is still counted")
 }
 
 func TestProxy_NewCompletionTokenAccumulator_ActiveWhenTiktokenEnabled(t *testing.T) {

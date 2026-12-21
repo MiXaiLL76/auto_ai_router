@@ -2685,3 +2685,65 @@ func TestHandleSimulatedNativeNonStream_RateLimitErrorReturns429(t *testing.T) {
 	assert.NotEmpty(t, w.Header().Get("Retry-After"), "a 429 must tell the client when to come back")
 	assert.Equal(t, http.StatusTooManyRequests, logCtx.HTTPStatus)
 }
+
+// TestHandleSimulatedNativeNonStream_LogsProviderStop pins that force_stream
+// for a native Responses request reports what the PROVIDER's stream said, not
+// the status forced onto the client's object. The client is answered
+// "completed" (the plain non-stream path's rule), but a sample the provider
+// stopped at its output limit must still read as max_tokens in the spend row.
+func TestHandleSimulatedNativeNonStream_LogsProviderStop(t *testing.T) {
+	prx := NewTestProxyBuilder().Build()
+	req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"claude-haiku-4.5","input":"hi"}`))
+	req.Header.Set("Authorization", "Bearer master-key")
+	req.Header.Set("Content-Type", "application/json")
+
+	provResponses := &stubProviderResponses{final: &responses.Response{
+		ID:     "resp_1",
+		Object: "response",
+		Model:  "claude-haiku-4.5",
+		Status: "incomplete",
+		IncompleteDetails: &responses.IncompleteDetails{
+			Reason: "max_output_tokens",
+		},
+		Output: []responses.OutputItem{{
+			Type:   "message",
+			ID:     "msg_1",
+			Status: "completed",
+			Role:   "assistant",
+			Content: []responses.OutputContent{
+				{Type: "output_text", Text: "partial"},
+			},
+		}},
+		Usage: &responses.Usage{InputTokens: 10, OutputTokens: 16, TotalTokens: 26},
+	}}
+
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader("event: message_start\ndata: {\"type\":\"message_start\"}\n\n")),
+	}
+
+	logCtx := &RequestLogContext{StartTime: time.Now(), RequestID: "test-native-stop", Request: req}
+	cred := &config.CredentialConfig{Name: "anthropic", Type: config.ProviderTypeAnthropic, BaseURL: "http://upstream"}
+	prepared := &orchestratedRequest{streaming: false, nativeResponses: true, forcedNativeNonStream: true, body: []byte(`{"model":"claude-haiku-4.5","input":"hi"}`)}
+	w := httptest.NewRecorder()
+
+	prx.handleSimulatedNonStream(w, req, resp, prepared, cred, provResponses, "claude-haiku-4.5", "claude-haiku-4.5",
+		logCtx, nil, "http://upstream", prepared.body,
+		false, false, false, time.Now(), map[string]bool{}, map[string]bool{}, 0)
+
+	require.Equal(t, http.StatusOK, w.Code)
+
+	// The client still gets the non-stream object the plain path would send.
+	var out struct {
+		Status string `json:"status"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &out))
+	assert.Equal(t, "completed", out.Status, "the client's non-stream response keeps the forced status")
+
+	info := logCtx.stops().Snapshot()
+	assert.Equal(t, "incomplete", info.ProviderStopReason, "the provider's own status is what the log keeps")
+	assert.Equal(t, "max_output_tokens", info.StopCategory)
+	assert.Equal(t, "length", info.FinishReason, "the forced completed status must not overwrite the provider's answer ending")
+	assert.Equal(t, "max_tokens", info.Outcome(false))
+}

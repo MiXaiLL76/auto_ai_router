@@ -60,12 +60,80 @@ identity out of every credential over one typo. An allowlist that names nothing 
 for the same reason an allowlist that silently widened would hand out credentials the operator
 meant to withhold. This is why `allowed_cred` — the neutral-ID allowlist — fails closed too.
 
+## Per-identity allowlist and denylist overrides
+
+The across-level rules above are safe defaults, but sometimes a team or key needs a
+completely different list — a shorter denylist than its organization, or an allowlist
+outside the parent's. An override field replaces the inherited lists instead of combining
+with them:
+
+```json
+{
+  "credential_allowlist_override": ["premium-openai-account"],
+  "credential_denylist_override": ["aggregator-01"]
+}
+```
+
+- The most specific level that sets an override wins: key over team over organization.
+  The plain `credential_allowlist` / `credential_denylist` fields at any level are ignored
+  for that identity once an override is set; without an override they combine as before
+  (denylist union, allowlist intersection).
+- Both fields are independent: overriding only the denylist keeps the inherited allowlist
+  (and vice versa).
+- An empty override list is configured and names nothing: an empty allowlist override
+  permits nothing, an empty denylist override denies nothing.
+- A malformed override is reported with a warning naming the level. For the allowlist it
+  still wins and fails closed (permits nothing); for the denylist it is ignored, leaving
+  the inherited denylist in force so a typo cannot silently lift parent exclusions.
+- An override is still a metadata-level restriction: `allowed_cred`, the
+  `organization_policies` denylist and the inbound `Air-Credential-Denylist` header still
+  apply on top of it.
+
+## Per-identity cascade overrides
+
+Besides allowing or denying credentials, an identity's metadata can reorder the cascade
+and change each credential's share for requests made through that identity:
+
+```json
+{
+  "credential_priority": { "cheap-gateway": 10, "premium-openai": 200 },
+  "credential_weight": { "cheap-gateway": 3 }
+}
+```
+
+- `credential_priority` maps a credential name to its primary-cascade group: lower is
+  tried first, `0` is the default group (credentials it does not name keep the router's
+  own cascade — learned proxy tier, `models[].priority`, then the credential's
+  `priority`). It applies to the primary pool and the retry cascade.
+- `credential_weight` maps a credential name to its positive weighted round-robin
+  share. It wins over the model-level weight, the credential's own `weight` and the
+  default `1`.
+- Both are read from the key's, team's and organization's metadata. Levels do **not**
+  union: per credential, the most specific level that names it wins — key over team
+  over organization — and a credential a level omits falls through to the next level
+  and then to the router default. This is how an organization gets one cascade, a team
+  inside it a different one, and a single key its own.
+- Overrides are preferences, not restrictions: they never hide a credential. A
+  credential named by an override is still selected whenever it is the one that can
+  serve the request.
+- Overrides do not apply to `is_fallback` credentials (pinned to the last group) or to
+  proxy/AIR credentials' primary/retry grouping (their tier is learned from the
+  upstream's `/health`); weights still apply to every credential.
+- Names match credentials' configured names case-insensitively, values are integers
+  (`priority >= 0`, `weight > 0`, at most `1_000_000` so the SWRR counters cannot
+  overflow). Malformed values or entries are dropped with a warning naming the level, like
+  the allow/denylist values: a number beyond `2^53` (where JSON-as-float64 has already
+  lost precision), a conflicting pair of names differing only by case (neither entry is
+  kept), and any out-of-range value all drop the entry and warn.
+
 ## How the fields combine with the other restrictions
 
 | Restriction                      | Source                                  | Effect                                                  |
 | -------------------------------- | --------------------------------------- | ------------------------------------------------------- |
 | `credential_denylist`            | key / team / org metadata               | unions across levels, removes credentials               |
 | `credential_allowlist`           | key / team / org metadata               | intersects across levels, keeps only listed credentials |
+| `credential_denylist_override`   | key / team / org metadata               | replaces inherited denylist, most specific level wins   |
+| `credential_allowlist_override`  | key / team / org metadata               | replaces inherited allowlist, most specific level wins  |
 | `credential_denylist`            | `organization_policies` in AIR's config | unions with the metadata entries                        |
 | `allowed_cred`                   | key / team / org metadata               | intersects across levels, keeps only listed routing IDs |
 | `Air-Credential-Denylist` header | a chained AIR peer (master key only)    | unions with the above                                   |

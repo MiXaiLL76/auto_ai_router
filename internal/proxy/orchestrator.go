@@ -13,6 +13,7 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/balancer"
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/converter"
 	anthropicconv "github.com/mixaill76/auto_ai_router/internal/converter/anthropic"
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
@@ -206,14 +207,25 @@ func (p *Proxy) orchestrateRequest(
 	if logCtx.TokenInfo != nil {
 		denylist := logCtx.TokenInfo.CredentialDenylist()
 		metadataDenylist = denylist.Names
-		p.warnMalformedCredentialRestriction(r.Context(), logCtx, "credential_denylist", denylist.Malformed)
+		p.warnMalformedCredentialRestriction(r.Context(), logCtx, models.CredentialDenylistMetadataField, denylist.Malformed)
 	}
 	if logCtx.TokenInfo != nil {
 		allowlist := logCtx.TokenInfo.CredentialAllowlist()
-		p.warnMalformedCredentialRestriction(r.Context(), logCtx, "credential_allowlist", allowlist.Malformed)
+		p.warnMalformedCredentialRestriction(r.Context(), logCtx, models.CredentialAllowlistMetadataField, allowlist.Malformed)
 		if allowlist.Configured {
 			logCtx.Scope = logCtx.Scope.RestrictCredentialNames(allowlist.Names)
 		}
+	}
+	// Per-credential cascade overrides were parsed once into logCtx.Scope when the
+	// identity's scope was built (scopeContextFromTokenInfo); only the malformed
+	// levels need a line here, so the metadata is not read a second time.
+	if logCtx.TokenInfo != nil {
+		p.warnMalformedCredentialRestriction(
+			r.Context(), logCtx, models.CredentialPriorityMetadataField, logCtx.Scope.CredentialPriorityMalformed(),
+		)
+		p.warnMalformedCredentialRestriction(
+			r.Context(), logCtx, models.CredentialWeightMetadataField, logCtx.Scope.CredentialWeightMalformed(),
+		)
 	}
 	effectiveDenylist := mergeCredentialDenylists(inboundDenylist, policyDenylist, metadataDenylist)
 	r = withEffectiveCredentialDenylist(r, effectiveDenylist)
@@ -258,6 +270,20 @@ func (p *Proxy) orchestrateRequest(
 			routingExclusions = make(map[string]bool)
 		}
 		routingExclusions[name] = true
+	}
+	if r.URL.Path == "/v1/messages" {
+		fields, err := anthropicconv.InspectMessagesTools(bodyTop)
+		if err != nil {
+			logCtx.Status, logCtx.HTTPStatus, logCtx.ErrorMsg = "failure", http.StatusBadRequest, err.Error()
+			WriteErrorBadRequest(w, err.Error())
+			return nil, false
+		}
+		if fields.Async && !p.admitAsyncTools(w, logCtx, modelID, realModelID, routingExclusions) {
+			return nil, false
+		}
+		if fields.Async || fields.HasErrorFlag {
+			r = r.WithContext(context.WithValue(r.Context(), messagesToolFieldsKey{}, fields))
+		}
 	}
 	triedCreds := GetTried(r.Context())
 	for name := range routingExclusions {
@@ -373,6 +399,17 @@ func (p *Proxy) orchestrateRequest(
 	case isMessagesAPI:
 		visionFormat = visionFormatMessages
 	}
+	// The media the CLIENT sent, read once here from the base body -- before the
+	// vision fallback rewrites the images into placeholders, and independent of
+	// the credential that ends up serving the request. Only the log reads it, so
+	// nothing here waits on the hashes (they are calculated in the background
+	// once the request is on its way).
+	logCtx.inputMedia = analyzeInputMedia(baseBody, visionFormat)
+	// The fingerprints start now, before the credential is picked: a request
+	// rejected here (a vision-fallback refusal, a cached image-policy refusal)
+	// never reaches sendToCredential, and a fingerprint cannot be calculated
+	// retroactively.
+	logCtx.inputMedia.hashInBackground()
 	visionBody, ok := p.applyVisionFallbackToBase(w, r, logCtx, baseBody, modelID, visionFormat)
 	if !ok {
 		return nil, false
@@ -917,38 +954,30 @@ func (p *Proxy) buildCredentialRequestInner(
 		cacheControlOutcome: string(cacheControlOutcome),
 	}
 	if basePath == "/v1/messages" {
+		fields, _ := r.Context().Value(messagesToolFieldsKey{}).(anthropicconv.MessagesToolFields)
+		// A catalog refresh can change a credential's protocol between attempts.
+		if fields.Async && !p.supportsAsyncTools(cred, modelID, realModelID) {
+			return req, converterutil.NewRequestValidationError("tools", noAsyncToolsRoute)
+		}
 		if cred.IsProxyLike() {
 			// Proxy-like credentials (AIR-to-AIR chaining) forward the original
 			// Anthropic-shaped request/path as-is; the downstream peer does its
 			// own routing and conversion, same as the Responses API passthrough.
 			return req, nil
 		}
-		if p.modelManager != nil && p.modelManager.IsPassthroughMessagesForProvider(modelID, cred.Name, cred.EffectiveProviderType()) {
-			// Anthropic-wire-compatible provider (Anthropic itself, or CometAPI in its
-			// default Anthropic-protocol mode): the client and the upstream already
-			// speak the same wire format, so skip the Messages->Chat->Messages round
-			// trip and forward body (already carrying realModelID) as-is, aside from
-			// the thinking/anthropic_beta normalization real Anthropic API requests
-			// still need (see NormalizeMessagesForPassthrough).
-			// The response goes back to the client as the provider sent it (model
-			// renamed): proxy.go and handleMessagesAPIStreaming skip ChatToMessages
-			// when passthroughMessages is set; non-stream billing still reads the
-			// Chat form ResponseTo builds.
-			passthroughBody, err := anthropicconv.NormalizeMessagesForPassthrough(body, realModelID, cred.Type == config.ProviderTypeAnthropic)
-			if err != nil {
-				return req, err
-			}
-			req.body = passthroughBody
+		if effectiveType == config.ProviderTypeBedrock && (fields.Async || fields.HasErrorFlag) && converter.IsAnthropicBedrockModel(realModelID) {
+			// Only the request is native. Responses still need AWS EventStream decoding.
+			req.convertedMessages = true
+			var err error
+			req.body, err = anthropicconv.NormalizeMessagesForBedrock(body, realModelID)
+			return req, err
+		}
+		if fields.Async || (p.modelManager != nil && p.modelManager.IsPassthroughMessagesForProvider(modelID, cred.Name, effectiveType)) {
 			req.convertedMessages = true
 			req.passthroughMessages = true
-			// messagesMetadata.AnthropicBetas is deliberately left unset here: RequestFrom
-			// forwards passthroughBody unchanged as requestBody, and proxy.go's dispatch
-			// loop unconditionally re-derives betas from that same body via
-			// ExtractBetaHeader moments later — populating it here would just be a second,
-			// thrown-away JSON unmarshal of the same field. (The non-passthrough branch
-			// below still needs to populate it: MessagesToChat drops anthropic_beta when
-			// building the Chat-shaped body, so that's the only place it survives.)
-			return req, nil
+			var err error
+			req.body, err = anthropicconv.NormalizeMessagesForPassthrough(body, realModelID, cred.Type == config.ProviderTypeAnthropic)
+			return req, err
 		}
 		chatBody, metadata, err := anthropicconv.MessagesToChat(body)
 		if err != nil {

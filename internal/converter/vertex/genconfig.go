@@ -147,18 +147,18 @@ func uniqueModalities(modalities []genai.Modality) []genai.Modality {
 }
 
 func applyChatResponseFormat(cfg *genai.GenerationConfig, format interface{}) {
-	if format == nil {
-		return
-	}
-	if schema := convertOpenAIResponseFormatToGenaiSchema(format); schema != nil {
-		cfg.ResponseSchema = schema
-	}
-	if fields, ok := format.(map[string]interface{}); ok {
-		kind, _ := fields["type"].(string)
-		switch kind {
-		case "json_schema", "json_object":
-			cfg.ResponseMIMEType = "application/json"
+	fields, _ := format.(map[string]any)
+	switch fields["type"] {
+	case "json_object":
+		cfg.ResponseMIMEType = "application/json"
+	case "json_schema":
+		cfg.ResponseMIMEType = "application/json"
+		wrapper, _ := fields["json_schema"].(map[string]any)
+		if HasNumericEnum(wrapper["schema"]) {
+			cfg.ResponseJsonSchema = wrapper["schema"]
+			return
 		}
+		cfg.ResponseSchema = convertOpenAIResponseFormatToGenaiSchema(format)
 	}
 }
 

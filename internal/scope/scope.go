@@ -15,6 +15,18 @@ type Context struct {
 
 	credentialIDs   map[string]struct{} // nil means unrestricted, empty means no credentials
 	credentialNames map[string]struct{}
+
+	// Per-credential overrides taken from the identity's metadata
+	// (credential_priority / credential_weight on its key, team and
+	// organization). They are routing preferences, not restrictions: they do
+	// not hide a credential, they only reorder the cascade and change weights.
+	// Keys are lowercased credential names. The malformed lists name the levels
+	// whose value was unusable when they were read, so the request path can warn
+	// without parsing the metadata a second time.
+	credentialPriority          map[string]int
+	credentialWeight            map[string]int
+	credentialPriorityMalformed []string
+	credentialWeightMalformed   []string
 }
 
 func AdminContext() Context {
@@ -97,6 +109,12 @@ func (c Context) Key() string {
 	if c.credentialNames != nil {
 		prefix += "n:" + encodeKeyValues(setToList(c.credentialNames)) + "|"
 	}
+	if len(c.credentialPriority) > 0 {
+		prefix += "p:" + encodeIntMap(c.credentialPriority) + "|"
+	}
+	if len(c.credentialWeight) > 0 {
+		prefix += "w:" + encodeIntMap(c.credentialWeight) + "|"
+	}
 	if c.Admin {
 		return prefix + "admin"
 	}
@@ -106,6 +124,24 @@ func (c Context) Key() string {
 		return prefix + "public"
 	}
 	return prefix + "a:" + encodeKeyValues(allowed) + "|d:" + encodeKeyValues(denied)
+}
+
+func encodeIntMap(values map[string]int) string {
+	names := make([]string, 0, len(values))
+	for name := range values {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var key strings.Builder
+	for _, name := range names {
+		key.WriteString(strconv.Itoa(len(name)))
+		key.WriteByte(':')
+		key.WriteString(name)
+		key.WriteByte('=')
+		key.WriteString(strconv.Itoa(values[name]))
+		key.WriteByte(';')
+	}
+	return key.String()
 }
 
 func encodeKeyValues(values []string) string {

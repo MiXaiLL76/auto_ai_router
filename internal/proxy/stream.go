@@ -23,6 +23,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/loopgate"
 	"github.com/mixaill76/auto_ai_router/internal/proxy/modelutils"
 	"github.com/mixaill76/auto_ai_router/internal/sse"
+	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
 )
 
 // streamChunkWriteTimeout is the per-chunk write deadline for streaming responses.
@@ -205,10 +206,18 @@ type chatCompletionStreamUsage struct {
 	PromptTokens        *int `json:"prompt_tokens"`
 	CompletionTokens    *int `json:"completion_tokens"`
 	PromptTokensDetails struct {
-		CachedTokens            int `json:"cached_tokens,omitempty"`
-		CachedAudioTokens       int `json:"cached_audio_tokens,omitempty"`
-		CacheCreationTokens     int `json:"cache_creation_tokens,omitempty"`
-		CacheWriteTokens        int `json:"cache_write_tokens,omitempty"`
+		CachedTokens        int `json:"cached_tokens,omitempty"`
+		CachedAudioTokens   int `json:"cached_audio_tokens,omitempty"`
+		CacheCreationTokens int `json:"cache_creation_tokens,omitempty"`
+		CacheWriteTokens    int `json:"cache_write_tokens,omitempty"`
+		// Qlan (web-llm) reports the Anthropic cache-write TTL split as flat
+		// counters beside cache_write_tokens — see
+		// converter.tokenUsageShapeUsage.PromptTokensDetails.
+		CacheWrite5mTokens int `json:"cache_write_5m_tokens,omitempty"`
+		CacheWrite1hTokens int `json:"cache_write_1h_tokens,omitempty"`
+		// CachedCreationTokens is Qlan's spelling of the write aggregate.
+		CachedCreationTokens int `json:"cached_creation_tokens,omitempty"`
+
 		CacheWriteTokensDetails struct {
 			TTL30mTokens int `json:"ttl_30m_tokens,omitempty"`
 			TTL12hTokens int `json:"ttl_12h_tokens,omitempty"`
@@ -279,6 +288,15 @@ func (o *openAIStreamUsageExtractor) chatCompletionUsageInfo(usage *chatCompleti
 	if cacheCreation5mTokens == 0 && cacheCreation1hTokens == 0 {
 		cacheCreation5mTokens = usage.PromptTokensDetails.CacheCreation.Ephemeral5mInputTokens
 		cacheCreation1hTokens = usage.PromptTokensDetails.CacheCreation.Ephemeral1hInputTokens
+	}
+	// Qlan (web-llm) reports the same split as flat counters beside
+	// cache_write_tokens; see converter.extractUsageCache.
+	if cacheCreation5mTokens == 0 && cacheCreation1hTokens == 0 {
+		cacheCreation5mTokens = usage.PromptTokensDetails.CacheWrite5mTokens
+		cacheCreation1hTokens = usage.PromptTokensDetails.CacheWrite1hTokens
+	}
+	if cacheCreationTokens == 0 {
+		cacheCreationTokens = usage.PromptTokensDetails.CachedCreationTokens
 	}
 	if cacheCreationTokens == 0 {
 		cacheCreationTokens = cacheCreation5mTokens + cacheCreation1hTokens + cacheCreation12hTokens
@@ -761,15 +779,15 @@ func (p *Proxy) handleProviderStreaming(
 }
 
 func (p *Proxy) handleVertexStreaming(w http.ResponseWriter, resp *http.Response, credName, modelID, displayModelID string, logCtx *RequestLogContext) error {
-	conv := converter.New(config.ProviderTypeVertexAI, converter.RequestMode{ModelID: modelID, DisplayModelID: displayModelID, IsStreaming: true})
+	conv := converter.New(config.ProviderTypeVertexAI, converter.RequestMode{ModelID: modelID, DisplayModelID: displayModelID, IsStreaming: true, Stops: logCtx.stops()})
 	transformer := func(r io.Reader, _ string, w io.Writer) error {
 		return conv.StreamTo(r, w)
 	}
-	return p.handleTransformedStreaming(w, resp, credName, modelID, "Vertex AI", transformer, logCtx)
+	return p.handleTransformedStreaming(w, resp, credName, modelID, "Vertex AI", transformer, logCtx, false)
 }
 
 func (p *Proxy) handleAnthropicCompatibleStreaming(w http.ResponseWriter, resp *http.Response, cred *config.CredentialConfig, modelID, displayModelID string, providerType config.ProviderType, providerLabel string, logCtx *RequestLogContext) error {
-	conv := converter.New(providerType, converter.RequestMode{ModelID: modelID, DisplayModelID: displayModelID, IsStreaming: true})
+	conv := converter.New(providerType, converter.RequestMode{ModelID: modelID, DisplayModelID: displayModelID, IsStreaming: true, Stops: logCtx.stops()})
 	transformer := func(r io.Reader, _ string, w io.Writer) error {
 		// Sanitize unconditionally, matching handleTransformedStreaming's output-side pass:
 		// the converter can fold a raw upstream error event's message into a plain
@@ -780,15 +798,15 @@ func (p *Proxy) handleAnthropicCompatibleStreaming(w http.ResponseWriter, resp *
 		r = promanutils.NewSanitizingSSEReader(r, displayModelID)
 		return conv.StreamTo(r, w)
 	}
-	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, providerLabel, transformer, logCtx)
+	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, providerLabel, transformer, logCtx, false)
 }
 
 func (p *Proxy) handleBedrockStreaming(w http.ResponseWriter, resp *http.Response, credName, modelID, displayModelID string, logCtx *RequestLogContext) error {
-	conv := converter.New(config.ProviderTypeBedrock, converter.RequestMode{ModelID: modelID, DisplayModelID: displayModelID, IsStreaming: true})
+	conv := converter.New(config.ProviderTypeBedrock, converter.RequestMode{ModelID: modelID, DisplayModelID: displayModelID, IsStreaming: true, Stops: logCtx.stops()})
 	transformer := func(r io.Reader, _ string, w io.Writer) error {
 		return conv.StreamTo(r, w)
 	}
-	return p.handleTransformedStreaming(w, resp, credName, modelID, "Bedrock", transformer, logCtx)
+	return p.handleTransformedStreaming(w, resp, credName, modelID, "Bedrock", transformer, logCtx, false)
 }
 
 type tokenCapturingWriter struct {
@@ -888,6 +906,7 @@ func (p *Proxy) handleTransformedStreaming(
 	providerName string,
 	transformFunc streamTransformer,
 	logCtx *RequestLogContext,
+	watchStops bool,
 ) error {
 	p.logger.DebugContext(respCtx(resp), "Starting streaming response", "provider", providerName, "credential", credName)
 
@@ -929,6 +948,16 @@ func (p *Proxy) handleTransformedStreaming(
 		defer loopGate.finish()
 		loopGate.keepalive = pw
 		providerReader = loopGate.wrap(resp.Body)
+	}
+	if watchStops {
+		// The provider's own stream, for what ended the answer, on the routes
+		// whose converter does not report a stop reason itself (a Messages
+		// passthrough, a Responses conversion, a relayed stream). The tee sits
+		// AFTER the loop gate's wrap: the gate replaces the reader, and a
+		// refusal read through the gate (or a restarted attempt it serves)
+		// would otherwise bypass the observer. A chunk without a non-null
+		// terminal marker costs one substring scan and no JSON decode.
+		providerReader = stopinfo.NewObserver(logCtx.stops()).Tee(providerReader)
 	}
 	if detectProviderStreamError {
 		// Some converters normalize a provider error event into an apparently
@@ -1103,8 +1132,15 @@ func (p *Proxy) handleStreamingWithTokens(w http.ResponseWriter, resp *http.Resp
 		providerReader = io.TeeReader(providerReader, proxyStreamErrorObserver{capture: providerStreamError})
 	}
 
+	// The provider's own stream lines, for what ended the answer: this path
+	// forwards an OpenAI-wire stream without a converter, so nothing else reads
+	// its finish_reason (and Azure's content_filter_results) for the log.
+	stops := stopinfo.NewObserver(logCtx.stops())
 	var payloadBuf [][]byte
 	onLine := func(chunk []byte) {
+		if stops != nil {
+			_, _ = stops.Write(chunk)
+		}
 		// Parse complete SSE lines, not individual HTTP reads: a large image
 		// event may carry its usage after several stream buffer boundaries.
 		payloadBuf = splitSSEPayloads(chunk, payloadBuf)
@@ -1411,6 +1447,7 @@ func (p *Proxy) finalizeStreamingLogParsed(logCtx *RequestLogContext, fallbackCo
 		if logCtx.ErrorMsg == "" {
 			logCtx.ErrorMsg = extractErrorMessage(lastChunk)
 		}
+		logCtx.noteErrorCode(statusCode, lastChunk)
 		if logCtx.ErrorBodyRaw == "" {
 			// lastChunk was already streamed to the client live as it arrived
 			// -- nothing to mask in hindsight, the client saw exactly this.
@@ -1425,6 +1462,7 @@ func (p *Proxy) finalizeStreamingLogParsed(logCtx *RequestLogContext, fallbackCo
 		logCtx.Status = "failure"
 		logCtx.ErrorMsg = streamErr
 		logCtx.ErrorBodyRaw = extractErrorBodyRaw([]byte(streamErr))
+		logCtx.noteErrorCode(statusCode, []byte(streamErr))
 		logCtx.StreamErrorPayload = streamErr
 		logCtx.ClientResponseBody = logCtx.ErrorBodyRaw
 		p.logUpstreamError(logCtx.Context(), "Provider sent error event in stream", statusCode,
@@ -2082,6 +2120,7 @@ func (p *Proxy) handleResponsesAPIStreaming(
 		ModelID:        converterModelID,
 		DisplayModelID: publicModel,
 		IsStreaming:    true,
+		Stops:          logCtx.stops(),
 	})
 
 	// Extract optional metadata for field echoing (nil is fine — echoing is skipped)
@@ -2145,7 +2184,7 @@ func (p *Proxy) handleResponsesAPIStreaming(
 		return transformErr
 	}
 
-	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, string(cred.Type), transformer, logCtx)
+	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, string(cred.Type), transformer, logCtx, conv.IsPassthrough())
 }
 
 func (p *Proxy) handleMessagesAPIStreaming(
@@ -2164,7 +2203,7 @@ func (p *Proxy) handleMessagesAPIStreaming(
 		transformer := func(reader io.Reader, _ string, writer io.Writer) error {
 			return anthropicconv.PassthroughMessagesStream(reader, writer, publicModel)
 		}
-		return p.handleTransformedStreaming(w, resp, cred.Name, modelID, "messages", transformer, logCtx)
+		return p.handleTransformedStreaming(w, resp, cred.Name, modelID, "messages", transformer, logCtx, true)
 	}
 	converterModelID := modelID
 	if logCtx != nil && logCtx.RealModelID != "" {
@@ -2174,6 +2213,7 @@ func (p *Proxy) handleMessagesAPIStreaming(
 		ModelID:        converterModelID,
 		DisplayModelID: publicModel,
 		IsStreaming:    true,
+		Stops:          logCtx.stops(),
 	})
 	cacheWrite5m, cacheWrite1h := kimiCacheWriteTTLFromHeaders(resp.Header)
 	transformer := func(reader io.Reader, _ string, writer io.Writer) error {
@@ -2204,7 +2244,7 @@ func (p *Proxy) handleMessagesAPIStreaming(
 		}
 		return providerErr
 	}
-	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, "messages", transformer, logCtx)
+	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, "messages", transformer, logCtx, conv.IsPassthrough())
 }
 
 // handleChatFromResponsesStreaming handles a responses_only model's streaming
@@ -2227,7 +2267,7 @@ func (p *Proxy) handleChatFromResponsesStreaming(
 	transformer := func(reader io.Reader, _ string, writer io.Writer) error {
 		return responses.TransformResponsesStreamToChat(reader, publicModel, writer)
 	}
-	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, "chat_from_responses", transformer, logCtx)
+	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, "chat_from_responses", transformer, logCtx, true)
 }
 
 // handleNativeResponsesStreaming handles Responses API streaming via the Phase 4
@@ -2249,7 +2289,7 @@ func (p *Proxy) handleNativeResponsesStreaming(
 	transformer := func(r io.Reader, _ string, ww io.Writer) error {
 		return provResponses.StreamTo(r, ww, clientVisibleResponseModel(logCtx, modelID), meta, onComplete)
 	}
-	return p.handleTransformedStreaming(w, resp, credName, modelID, "native_responses", transformer, logCtx)
+	return p.handleTransformedStreaming(w, resp, credName, modelID, "native_responses", transformer, logCtx, true)
 }
 
 // handlePassthroughResponsesStreaming handles Responses API streaming for codex models
@@ -2350,6 +2390,9 @@ func (p *Proxy) handlePassthroughResponsesStreaming(
 			if jsonData == nil {
 				return
 			}
+			// The stream is relayed as it is (Codex passthrough): its status and
+			// incomplete_details.reason are what ended the answer.
+			logCtx.stops().ObservePayload(jsonData)
 
 			// The terminal event is decoded once: its typed usage, the usage
 			// finalizeStreamingLog would otherwise extract from it again, and

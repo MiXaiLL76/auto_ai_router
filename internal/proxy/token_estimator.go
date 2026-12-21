@@ -505,11 +505,7 @@ func tokenizerForEncoding(encoding tokenizer.Encoding) tokenizer.Codec {
 }
 
 func normalizeOpenAIModelName(model string) string {
-	model = strings.ToLower(strings.TrimSpace(model))
-	for _, prefix := range []string{"openai/", "azure/"} {
-		model = strings.TrimPrefix(model, prefix)
-	}
-	return model
+	return openai.NormalizeModelName(model)
 }
 
 type completionTokenAccumulator struct {
@@ -528,23 +524,32 @@ type completionTokenAccumulator struct {
 	// finalizer can compare it with the progress a usage frame was seen at
 	// without re-tokenizing the whole text (see AnswerProgress).
 	progress *int
+	// countTokens gates the tokenizer: with tiktoken_enabled=false the text is
+	// still accumulated (the spend log's output_chars reads it), but TokenCount
+	// stays 0 rather than paying for a tokenizer the deployment turned off.
+	countTokens bool
 }
 
 func newCompletionTokenAccumulator(model string) *completionTokenAccumulator {
-	return &completionTokenAccumulator{model: model}
+	return &completionTokenAccumulator{model: model, countTokens: true}
 }
 
-// newCompletionTokenAccumulator returns nil when tiktoken_enabled=false, so the per-chunk
-// AddChunk/TokenCount calls in the streaming hot path become no-ops (both are already
-// nil-safe) instead of doing a wasted per-chunk JSON decode whose result is then discarded.
+// newCompletionTokenAccumulator returns an accumulator for every stream, even
+// when tiktoken_enabled=false: the spend log's output_chars is the length of the
+// answer text, and it has to be reported for a deployment that turned token
+// counting off. Only the tokenizer call is gated (see countTokens), so what a
+// tiktoken-off deployment pays for is the per-chunk delta-text parse it used to
+// skip -- the same parse the token count itself is read from.
 func (p *Proxy) newCompletionTokenAccumulator(model string, logCtx *RequestLogContext) *completionTokenAccumulator {
-	if !p.tiktokenEnabled {
-		return nil
-	}
 	a := newCompletionTokenAccumulator(model)
+	a.countTokens = p.tiktokenEnabled
 	a.skipVisionMarkers = logCtx != nil && logCtx.visionInject != nil
 	if logCtx != nil {
 		a.progress = &logCtx.answerProgress
+		// The spend event reads the answer's length in characters from here:
+		// the accumulator is the only place that holds the answer text, and the
+		// finalizer has already joined the goroutines that write it.
+		logCtx.outputCharsFn = a.OutputChars
 	}
 	return a
 }
@@ -625,8 +630,23 @@ func (a *completionTokenAccumulator) AnswerProgress() int {
 	return a.text.Len()
 }
 
-func (a *completionTokenAccumulator) TokenCount() int {
+// OutputChars is the length of the answer text in characters, with the vision
+// fallback's injected markers excluded (they were not the model's answer). It
+// is what the spend log records as output_chars, so an answer a provider billed
+// as zero output tokens is told apart from a request that produced nothing.
+func (a *completionTokenAccumulator) OutputChars() int {
 	if a == nil || a.text.Len() == 0 {
+		return 0
+	}
+	text := a.text.String()
+	if a.skipVisionMarkers {
+		text, _ = stripVisionMarkerText(text)
+	}
+	return utf8.RuneCountInString(text)
+}
+
+func (a *completionTokenAccumulator) TokenCount() int {
+	if a == nil || !a.countTokens || a.text.Len() == 0 {
 		return 0
 	}
 	text := a.text.String()
