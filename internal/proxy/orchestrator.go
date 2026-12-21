@@ -901,8 +901,15 @@ func (p *Proxy) buildCredentialRequestInner(
 		}, nil
 	}
 	requestAPI := anthropicconv.ChatAPI
+	var messagesReasoning *config.MessagesReasoning
 	if basePath == "/v1/messages" {
 		requestAPI = anthropicconv.MessagesAPI
+		if p.modelManager != nil {
+			messagesReasoning = p.modelManager.GetMessagesReasoning(modelID, cred.Name)
+		}
+		if err := anthropicconv.ValidateMessagesReasoning(body, messagesReasoning); err != nil {
+			return credentialPreparedRequest{}, err
+		}
 	} else if isResponsesAPI {
 		requestAPI = anthropicconv.ResponsesAPI
 	}
@@ -973,13 +980,30 @@ func (p *Proxy) buildCredentialRequestInner(
 			return req, err
 		}
 		if fields.Async || (p.modelManager != nil && p.modelManager.IsPassthroughMessagesForProvider(modelID, cred.Name, effectiveType)) {
+			// Anthropic-wire-compatible provider (Anthropic itself, or CometAPI in its
+			// default Anthropic-protocol mode): the client and the upstream already
+			// speak the same wire format, so skip the Messages->Chat->Messages round
+			// trip and forward body (already carrying realModelID) as-is, aside from
+			// the thinking/anthropic_beta normalization real Anthropic API requests
+			// still need (see NormalizeMessagesForPassthrough).
+			// The response goes back to the client as the provider sent it (model
+			// renamed): proxy.go and handleMessagesAPIStreaming skip ChatToMessages
+			// when passthroughMessages is set; non-stream billing still reads the
+			// Chat form ResponseTo builds.
+			passthroughBody, err := anthropicconv.NormalizeMessagesForPassthroughWithReasoning(
+				body, realModelID, cred.Type == config.ProviderTypeAnthropic, messagesReasoning)
+			if err != nil {
+				return req, err
+			}
+			req.body = passthroughBody
 			req.convertedMessages = true
 			req.passthroughMessages = true
-			var err error
-			req.body, err = anthropicconv.NormalizeMessagesForPassthrough(body, realModelID, cred.Type == config.ProviderTypeAnthropic)
-			return req, err
+			return req, nil
 		}
-		chatBody, metadata, err := anthropicconv.MessagesToChat(body)
+		if effectiveType != config.ProviderTypeOpenAI {
+			messagesReasoning = nil
+		}
+		chatBody, metadata, err := anthropicconv.MessagesToChatWithReasoning(body, messagesReasoning)
 		if err != nil {
 			return req, err
 		}

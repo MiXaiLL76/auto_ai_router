@@ -221,6 +221,32 @@ same rule `config.yaml` uses. Values that are real keys are encrypted by LiteLLM
 | `air_passthrough_responses`, `air_passthrough_messages`, `air_websocket_responses`, `air_supports_vision`                                              | tri-state: a pointer, so `false` is a statement, not "inherit" |
 | `air_drain_upstream_on_abort`                                                                                                                          | per-model, overriding the credential's; absent = inherit it    |
 | `air_reasoning_effort_map`                                                                                                                             | `{client_effort: sent_effort, default: ...}`                   |
+| `air_messages_reasoning`                                                                                                                               | Messages thinking overrides for the model route                |
+
+`air_messages_reasoning` can set `adaptive_effort` to an effort or `provider_default` (omit the
+upstream effort), `allow_disabled: false` to reject disabled thinking in Messages, and
+`budget_tiers` to an ascending array of `{min_tokens, effort}` entries starting at zero.
+An empty array uses the router's built-in budget thresholds.
+
+`adaptive_effort` applies only to explicit `thinking.type: adaptive` and only when the client omits
+`output_config.effort`. Without either effort setting, the router uses its normal conversion default.
+`provider_default` omits the upstream effort when the client hasn't chosen one. `budget_tiers`
+applies to `thinking.type: enabled`. A request without `thinking` keeps its existing behavior.
+The effort map runs after conversion.
+
+The generic Messages-to-Chat conversion on OpenAI-compatible routes supports both effort settings.
+For Claude and native-adaptive models such as MiniMax M4 that support adaptive thinking, only
+`adaptive_effort` applies. Anthropic-compatible passthrough sends it as `output_config.effort`.
+OpenAI-compatible routes send it as `reasoning_effort`; the upstream must support that field
+for the model. An explicit effort inside `thinking` also takes priority over the catalog default
+on these adaptive models. On the Chat path, the effort map sees the selected value as-is, so a
+mapping like `minimal: high` can match a catalog default of `minimal`. Anthropic passthrough
+normalizes `minimal` to `low` and sends it without applying the Chat effort map. AIR-to-AIR proxy
+routes leave effort selection to the downstream router. The `allow_disabled` check also applies
+on passthrough and proxy routes.
+
+The catalog loader logs invalid profiles, including unknown fields, with the model and credential.
+It discards the invalid profile's effort settings and preserves a valid explicit `allow_disabled: false`.
 
 `model_info.mode: "responses"` and `model_info.supports_vision` keep their LiteLLM meaning and are read as before;
 `air_*` is only for what LiteLLM itself does not read.

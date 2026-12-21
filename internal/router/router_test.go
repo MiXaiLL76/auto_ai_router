@@ -624,6 +624,45 @@ func TestServeHTTP_MessagesUsesAnthropicErrorShape(t *testing.T) {
 	}`, result.Body.String())
 }
 
+func TestServeHTTP_MessagesDisabledThinkingUsesAnthropicErrorShape(t *testing.T) {
+	upstream := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("disabled thinking request reached the provider")
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer upstream.Close()
+
+	for _, provider := range []config.ProviderType{config.ProviderTypeOpenAI, config.ProviderTypeAnthropic, config.ProviderTypeAIR} {
+		t.Run(string(provider), func(t *testing.T) {
+			logger := testhelpers.NewTestLogger()
+			creds := []config.CredentialConfig{{Name: "test", Type: provider, BaseURL: upstream.URL, APIKey: "test-key", RPM: 100}}
+			mm := models.New(logger, 100, nil)
+			mm.UpdateDBModels([]config.ModelRPMConfig{{
+				Name: "test-model", Credential: "test", RPM: 100, TPM: -1,
+				MessagesReasoning: &config.MessagesReasoning{AllowDisabled: new(false)},
+			}}, creds, creds)
+			prx := proxy.NewTestProxyBuilder().WithCredentials(creds...).WithModelManager(mm).
+				WithMasterKey("test-master-key").Build()
+			router := New(prx, nil, testhelpers.NewTestMonitoringConfig("/health", false, ""), logger, nil)
+
+			for _, stream := range []string{"false", "true"} {
+				req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{
+					"model":"test-model","max_tokens":64,"messages":[{"role":"user","content":"hi"}],
+					"thinking":{"type":"disabled"},"stream":`+stream+`
+				}`))
+				req.Header.Set("Authorization", "Bearer test-master-key")
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+				assert.JSONEq(t, `{
+					"type":"error",
+					"error":{"type":"invalid_request_error","message":"thinking.type: Reasoning is mandatory for this model and cannot be disabled."}
+				}`, rec.Body.String())
+			}
+		})
+	}
+}
+
 func TestServeHTTP_NotFound(t *testing.T) {
 	prx := createTestProxy()
 	router := New(prx, nil, testhelpers.NewTestMonitoringConfig("/health", false, ""), testhelpers.NewTestLogger(), nil)

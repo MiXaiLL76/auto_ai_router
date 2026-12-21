@@ -1,12 +1,16 @@
 package modeltable
 
 import (
+	"bytes"
+	"encoding/json"
+	"log/slog"
 	"testing"
 	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/queries"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // A deployment's catalog fields live in litellm_params as `air_*`; each must land where the router reads it.
@@ -19,7 +23,7 @@ func TestApplyAirModelParams(t *testing.T) {
 	yes, no := true, false
 
 	cfg := config.ModelRPMConfig{}
-	applyAirModelParams(&cfg, &queries.GenericLiteLLMParams{
+	require.NoError(t, applyAirModelParams(&cfg, &queries.GenericLiteLLMParams{
 		AirWeight:                &weight,
 		AirPriority:              &priority,
 		AirServiceTier:           &tier,
@@ -35,7 +39,7 @@ func TestApplyAirModelParams(t *testing.T) {
 		AirSupportsVision:        &no,
 		AirDrainOnAbort:          &yes,
 		AirReasoningEffortMap:    map[string]string{"high": "medium", "default": "low"},
-	})
+	}))
 
 	assert.Equal(t, weight, cfg.Weight)
 	if assert.NotNil(t, cfg.Priority) {
@@ -67,10 +71,94 @@ func TestApplyAirModelParams(t *testing.T) {
 	}
 }
 
+func TestMessagesReasoningCatalogJSON(t *testing.T) {
+	var params queries.GenericLiteLLMParams
+	assert.NoError(t, json.Unmarshal([]byte(`{
+		"air_messages_reasoning":{
+			"adaptive_effort":"provider_default",
+			"allow_disabled":false,
+			"budget_tiers":[{"min_tokens":0,"effort":"low"},{"min_tokens":4096,"effort":"high"}]
+		},
+		"air_reasoning_effort_map":{"medium":"low"}
+	}`), &params))
+
+	var deployment config.ModelRPMConfig
+	require.NoError(t, applyAirModelParams(&deployment, &params))
+	if assert.NotNil(t, deployment.MessagesReasoning) {
+		assert.Equal(t, config.MessagesAdaptiveProviderDefault, deployment.MessagesReasoning.AdaptiveEffort)
+		assert.Equal(t, new(false), deployment.MessagesReasoning.AllowDisabled)
+		assert.Equal(t, []config.MessagesBudgetTier{{MinTokens: 0, Effort: "low"}, {MinTokens: 4096, Effort: "high"}}, deployment.MessagesReasoning.BudgetTiers)
+	}
+	if assert.NotNil(t, deployment.ReasoningEffortMap) {
+		effort, changed := deployment.ReasoningEffortMap.Resolve("medium")
+		assert.True(t, changed)
+		assert.Equal(t, "low", effort)
+	}
+}
+
+func TestInvalidMessagesReasoningCatalogJSONLeavesRouteDefaults(t *testing.T) {
+	for _, raw := range []string{
+		`null`,
+		`"broken"`,
+		`{"adaptive_effort":"unsupported"}`,
+		`{"budget_tier":[]}`,
+		`{"budget_tiers":[{"min_tokens":0,"effort":"low","extra":true}]}`,
+		`{"budget_tiers":[{"min_tokens":1,"effort":"low"}]}`,
+		`{"budget_tiers":[{"min_tokens":0,"effort":"low"},{"min_tokens":0,"effort":"high"}]}`,
+		`{"budget_tiers":[{"min_tokens":0,"effort":"unsupported"}]}`,
+	} {
+		var deployment config.ModelRPMConfig
+		assert.Error(t, applyAirModelParams(&deployment, &queries.GenericLiteLLMParams{AirMessagesReasoning: json.RawMessage(raw)}), raw)
+		assert.Nil(t, deployment.MessagesReasoning, raw)
+	}
+}
+
+func TestMessagesReasoningEmptyBudgetTiersKeepDisabledPolicy(t *testing.T) {
+	var deployment config.ModelRPMConfig
+	require.NoError(t, applyAirModelParams(&deployment, &queries.GenericLiteLLMParams{
+		AirMessagesReasoning: json.RawMessage(`{"allow_disabled":false,"budget_tiers":[]}`),
+	}))
+	require.NotNil(t, deployment.MessagesReasoning)
+	assert.Equal(t, new(false), deployment.MessagesReasoning.AllowDisabled)
+	assert.Empty(t, deployment.MessagesReasoning.BudgetTiers)
+}
+
+func TestCatalogWarnsOnInvalidMessagesReasoningAndKeepsDisabledPolicy(t *testing.T) {
+	for _, invalid := range []struct {
+		field string
+		value any
+	}{
+		{"budget_tier", []any{}},
+		{"budget_tiers", []map[string]any{{"min_tokens": 1, "effort": "low"}}},
+	} {
+		t.Run(invalid.field, func(t *testing.T) {
+			params := catalogParams(t, "openai", "glm-5.4", "zai-route")
+			params["air_messages_reasoning"] = map[string]any{"allow_disabled": false, invalid.field: invalid.value}
+			row := modelRow(t, "model-id", "z-ai/glm-5.4", params, chatInfo(), false)
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&logs, nil))
+
+			creds := []queries.CredentialTable{catalogCredential(t, "zai-route",
+				map[string]any{"api_key": "test-key", "api_base": "https://example.test/v1"},
+				map[string]any{"custom_llm_provider": "openai"})}
+			_, deployments, _, _ := buildAIRModels(logger, creds, []queries.ModelTable{row}, queries.RouterSettings{}, fixtureSigningKey)
+			require.Len(t, deployments, 1)
+			require.NotNil(t, deployments[0].MessagesReasoning)
+			assert.Equal(t, new(false), deployments[0].MessagesReasoning.AllowDisabled)
+			assert.Empty(t, deployments[0].MessagesReasoning.BudgetTiers)
+			assert.Contains(t, logs.String(), "level=WARN")
+			assert.Contains(t, logs.String(), "Invalid air_messages_reasoning")
+			assert.Contains(t, logs.String(), "model=z-ai/glm-5.4")
+			assert.Contains(t, logs.String(), "credential=zai-route")
+			assert.Contains(t, logs.String(), invalid.field)
+		})
+	}
+}
+
 // Absent air model params leave the router's defaults alone.
 func TestApplyAirModelParamsLeavesAbsentAtDefaults(t *testing.T) {
 	cfg := config.ModelRPMConfig{}
-	applyAirModelParams(&cfg, &queries.GenericLiteLLMParams{})
+	require.NoError(t, applyAirModelParams(&cfg, &queries.GenericLiteLLMParams{}))
 	assert.Zero(t, cfg.Weight)
 	assert.Nil(t, cfg.Priority, "absent air_priority inherits the credential's priority")
 	assert.Zero(t, cfg.ServiceTier)
@@ -84,13 +172,13 @@ func TestApplyAirModelParamsLeavesAbsentAtDefaults(t *testing.T) {
 func TestApplyAirModelParamsPriority(t *testing.T) {
 	zero := 0
 	cfg := config.ModelRPMConfig{}
-	applyAirModelParams(&cfg, &queries.GenericLiteLLMParams{AirPriority: &zero})
+	require.NoError(t, applyAirModelParams(&cfg, &queries.GenericLiteLLMParams{AirPriority: &zero}))
 	if assert.NotNil(t, cfg.Priority) {
 		assert.Equal(t, 0, *cfg.Priority)
 	}
 
 	negative := -1
 	cfg = config.ModelRPMConfig{}
-	applyAirModelParams(&cfg, &queries.GenericLiteLLMParams{AirPriority: &negative})
+	require.NoError(t, applyAirModelParams(&cfg, &queries.GenericLiteLLMParams{AirPriority: &negative}))
 	assert.Nil(t, cfg.Priority)
 }
