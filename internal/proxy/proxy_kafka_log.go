@@ -352,6 +352,7 @@ func (p *Proxy) buildKafkaSpendEvent(
 		OrganizationAlias: organizationAlias,
 
 		RequesterIP: getClientIP(logCtx.Request),
+		UserAgent:   getClientUserAgent(logCtx.Request),
 		SessionID:   logCtx.SessionID,
 		OverheadMs:  overheadMs,
 

@@ -181,6 +181,7 @@ type SpendEvent struct {
 	OrganizationAlias string `json:"organization_alias,omitempty"`
 
 	RequesterIP string  `json:"requester_ip"`
+	UserAgent   string  `json:"user_agent"`
 	SessionID   string  `json:"session_id"`
 	OverheadMs  float64 `json:"overhead_ms"`
 

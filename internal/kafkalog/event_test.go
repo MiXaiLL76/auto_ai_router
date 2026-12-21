@@ -55,6 +55,16 @@ func TestSpendEvent_JSONMarshal_IncludesAirEventID(t *testing.T) {
 	assert.Equal(t, "evt-456", raw["air_event_id"])
 }
 
+func TestSpendEvent_JSONMarshal_KeepsEmptyUserAgent(t *testing.T) {
+	data, err := json.Marshal(&SpendEvent{RequestID: "req-1"})
+	require.NoError(t, err)
+
+	var raw map[string]interface{}
+	require.NoError(t, json.Unmarshal(data, &raw))
+	assert.Contains(t, raw, "user_agent")
+	assert.Equal(t, "", raw["user_agent"])
+}
+
 func TestRawBodyEvent_Key(t *testing.T) {
 	e := &RawBodyEvent{RequestID: "req-123"}
 	assert.Equal(t, []byte("req-123"), e.Key())

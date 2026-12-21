@@ -269,7 +269,8 @@ func TestNativeWebSocketHandshakeAppliesCredentialRequestHeaders(t *testing.T) {
 	prx := NewTestProxyBuilder().WithCredentials(cred).Build()
 	prx.modelManager = models.New(prx.logger, 100, []config.ModelRPMConfig{{Name: "gpt-6-astra", Credential: "upstream", WebSocketResponses: true}})
 	prx.modelManager.LoadModelsFromConfig([]config.CredentialConfig{cred})
-	prx.LiteLLMDB = &nativeWSTestDB{clientAuthTestDB: &clientAuthTestDB{}, entries: make(chan *dbmodels.SpendLogEntry, 1)}
+	db := &nativeWSTestDB{clientAuthTestDB: &clientAuthTestDB{}, entries: make(chan *dbmodels.SpendLogEntry, 1)}
+	prx.LiteLLMDB = db
 	setTestModelPrice(prx, "gpt-6-astra", &models.ModelPrice{InputCostPerToken: 1, OutputCostPerToken: 2})
 	server := httptest.NewServer(http.HandlerFunc(prx.HandleWebSocketResponses))
 	defer server.Close()
@@ -287,6 +288,13 @@ func TestNativeWebSocketHandshakeAppliesCredentialRequestHeaders(t *testing.T) {
 		assert.Equal(t, "Bearer upstream-key", handshake.Get("Authorization"))
 	case <-time.After(5 * time.Second):
 		t.Fatal("no upstream handshake")
+	}
+	// The spend record keeps the client's own User-Agent, not the one sent upstream.
+	select {
+	case entry := <-db.entries:
+		assert.Equal(t, blockedClientUserAgent, decodeMetadata(t, entry.Metadata)["user_agent"])
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing spend log")
 	}
 }
 
