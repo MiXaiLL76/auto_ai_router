@@ -267,6 +267,36 @@ func TestGetClientIP(t *testing.T) {
 	}
 }
 
+func TestGetClientUserAgent(t *testing.T) {
+	latin := strings.Repeat("a", 256)
+	cyrillic := strings.Repeat("я", 256)
+	tests := []struct {
+		name      string
+		userAgent string
+		want      string
+	}{
+		{name: "as_sent", userAgent: "curl/8.4.0 (x86_64-pc-linux-gnu)", want: "curl/8.4.0 (x86_64-pc-linux-gnu)"},
+		{name: "at_limit", userAgent: latin, want: latin},
+		{name: "over_limit_cut", userAgent: latin + "b", want: latin},
+		{name: "multibyte_at_limit", userAgent: cyrillic, want: cyrillic},
+		{name: "multibyte_over_limit_cut", userAgent: cyrillic + "ж", want: cyrillic},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req, _ := http.NewRequest("GET", "/", nil)
+			req.Header.Set("User-Agent", tt.userAgent)
+			assert.Equal(t, tt.want, getClientUserAgent(req))
+		})
+	}
+	t.Run("absent", func(t *testing.T) {
+		req, _ := http.NewRequest("GET", "/", nil)
+		assert.Equal(t, "", getClientUserAgent(req))
+	})
+	t.Run("nil_request", func(t *testing.T) {
+		assert.Equal(t, "", getClientUserAgent(nil))
+	})
+}
+
 func TestBuildMetadata(t *testing.T) {
 	t.Run("nil_tokenInfo", func(t *testing.T) {
 		result := buildMetadata("hashed123", nil, "", 0, nil, "", nil, "", 0, 0, "", "")
@@ -472,6 +502,26 @@ func TestAddRequestSpendMetadata(t *testing.T) {
 		assert.NotContains(t, spendMetadata, "reasoning_source")
 		assert.Equal(t, thinkingModeUnspecified, spendMetadata["thinking_mode"])
 		assert.Equal(t, "/v1/messages", spendMetadata["request_endpoint"])
+	})
+
+	t.Run("client user agent", func(t *testing.T) {
+		req, _ := http.NewRequest("POST", "/v1/chat/completions", nil)
+		req.Header.Set("User-Agent", "OpenAI/Python 1.99.0")
+		metadata := addRequestSpendMetadata("{}", &RequestLogContext{Request: req})
+
+		var doc map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(metadata), &doc))
+		assert.Equal(t, "OpenAI/Python 1.99.0", doc["user_agent"])
+	})
+
+	t.Run("no user agent is recorded as empty", func(t *testing.T) {
+		req, _ := http.NewRequest("POST", "/v1/chat/completions", nil)
+		metadata := addRequestSpendMetadata("{}", &RequestLogContext{Request: req})
+
+		var doc map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(metadata), &doc))
+		assert.Contains(t, doc, "user_agent")
+		assert.Equal(t, "", doc["user_agent"])
 	})
 }
 

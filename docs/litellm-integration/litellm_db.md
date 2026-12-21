@@ -152,6 +152,10 @@ email is never used as an end user. The headers affect statistics only: authenti
 budget checks keep using the key's own user. They are taken on trust, so expose service keys
 only to clients that set them honestly (typically behind OpenWebUI or another gateway).
 
+Spend rows also keep the `User-Agent` of the request the router received in `metadata.user_agent`,
+cut to 256 characters (`""` when there is none), as LiteLLM does. Yandex search and video rows do
+not carry it. The value is client-supplied text and may hold personal data.
+
 ## Model names in spend records
 
 As in LiteLLM, `model` holds the deployment's provider-facing name and `model_group` the name

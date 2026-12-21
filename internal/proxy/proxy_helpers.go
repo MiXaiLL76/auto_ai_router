@@ -1176,6 +1176,7 @@ func addRequestSpendMetadata(metadata string, logCtx *RequestLogContext) string 
 	if logCtx.ActualCredentialName != "" {
 		doc["credential_name"] = logCtx.ActualCredentialName
 	}
+	doc["user_agent"] = getClientUserAgent(logCtx.Request)
 	spendMetadata, _ := doc["spend_logs_metadata"].(map[string]interface{})
 	if spendMetadata == nil {
 		spendMetadata = make(map[string]interface{})
@@ -1299,6 +1300,28 @@ func getClientIP(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// maxUserAgentLen bounds the User-Agent kept in spend records, in characters. Unlike an
+// identity header, a longer value is cut rather than dropped: its start names the client.
+const maxUserAgentLen = 256
+
+// getClientUserAgent returns the client's User-Agent as sent, cut to maxUserAgentLen
+// characters, or "" when there is none.
+func getClientUserAgent(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	value := r.Header.Get("User-Agent")
+	runes := 0
+	for i := range value {
+		if runes == maxUserAgentLen {
+			// Copy the prefix so a queued record does not pin the whole header.
+			return strings.Clone(value[:i])
+		}
+		runes++
+	}
+	return value
 }
 
 // extractVersionSuffix returns the version segment (e.g. "/v1", "/v4") from the

@@ -100,6 +100,7 @@ func setTestModelPrice(prx *Proxy, modelID string, price *pricingmodels.ModelPri
 func TestBuildKafkaSpendEvent_BasicMapping(t *testing.T) {
 	prx := NewTestProxyBuilder().Build()
 	logCtx := testLogCtx(t)
+	logCtx.Request.Header.Set("User-Agent", "OpenAI/Python 1.99.0")
 	endTime := logCtx.StartTime.Add(1230 * time.Millisecond)
 
 	event := prx.buildKafkaSpendEvent(logCtx, "openai_primary", "openai_primary:gpt-4o-mini", "hashed-token",
@@ -132,6 +133,7 @@ func TestBuildKafkaSpendEvent_BasicMapping(t *testing.T) {
 	assert.Equal(t, 0.00057, event.TotalCost)
 	assert.Equal(t, "hashed-token", event.APIKeyHash)
 	assert.Equal(t, "user-1", event.UserID)
+	assert.Equal(t, "OpenAI/Python 1.99.0", event.UserAgent)
 	assert.Equal(t, "session-1", event.SessionID)
 	assert.Equal(t, 4.2, event.OverheadMs)
 
