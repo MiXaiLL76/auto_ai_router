@@ -7,6 +7,7 @@ import (
 	"mime"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 )
 
@@ -115,7 +116,7 @@ func contentBlocks(ctx context.Context, raw json.RawMessage, compact bool) ([]In
 	}
 	var blocks []InputBlock
 	var notes []string
-	for _, part := range parts {
+	for index, part := range parts {
 		var partValue map[string]json.RawMessage
 		if err := json.Unmarshal(part, &partValue); err != nil {
 			return nil, nil, err
@@ -147,14 +148,39 @@ func contentBlocks(ctx context.Context, raw json.RawMessage, compact bool) ([]In
 			if err != nil {
 				// An unreadable attachment must not abort the screening of the
 				// rest: its text is still checked, and the attachment is
-				// reported as a note for the audit row.
-				notes = append(notes, "attachment skipped: "+err.Error())
+				// reported as a note for the audit row -- named by its position
+				// and type so an operator can tell WHICH one was left out.
+				notes = append(notes, attachmentNote(index, kind, partValue, err))
 				continue
 			}
 			blocks = append(blocks, block)
 		}
 	}
 	return blocks, notes, nil
+}
+
+// attachmentNote names an attachment that was not screened: its position in the
+// message's content array, its type, and a best-effort label (the filename or
+// the reference's host) -- never the attachment's own bytes.
+func attachmentNote(index int, kind string, part map[string]json.RawMessage, reason error) string {
+	label := ""
+	var filename string
+	if json.Unmarshal(part["filename"], &filename) == nil && filename != "" {
+		label = " filename=" + filename
+	} else {
+		var reference string
+		if json.Unmarshal(part["file_id"], &reference) == nil && reference != "" {
+			label = " file_id=" + reference
+		} else if json.Unmarshal(part["url"], &reference) == nil && reference != "" {
+			if parsed, err := url.Parse(reference); err == nil && parsed.Host != "" {
+				label = " host=" + parsed.Host
+			}
+		}
+	}
+	if kind == "" {
+		kind = "attachment"
+	}
+	return "content[" + strconv.Itoa(index) + "] " + kind + label + ": " + reason.Error()
 }
 
 // A content part is an attachment when it carries media data or a media reference.

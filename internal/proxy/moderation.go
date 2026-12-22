@@ -64,10 +64,12 @@ func (p *Proxy) rejectModeratedRequest(w http.ResponseWriter, r *http.Request, l
 	}
 	outcome := result.Outcome
 	observing := p.moderation.Observes()
-	if observing {
-		if result.Block {
-			outcome = "would_block"
-		}
+	if observing && result.Block {
+		// The published outcome says what actually happened to the request:
+		// observe mode forwards it, so the verdict is a would-block, not a
+		// block. The metrics label and the audit row use the same value, and
+		// would_block stays true either way.
+		outcome = "would_block"
 	}
 	// Retain the observation in both modes. Enforcement publishes it too: a
 	// blocked or allowed request must leave a record of the score and questions
@@ -83,7 +85,7 @@ func (p *Proxy) rejectModeratedRequest(w http.ResponseWriter, r *http.Request, l
 			// LiteLLM resolves the organization metadata from the key first,
 			// then from the team. Use the same organization for the audit row.
 			OrganizationID: cmp.Or(logCtx.TokenInfo.DirectOrganizationID, logCtx.TokenInfo.TeamOrganizationID, logCtx.TokenInfo.OrganizationID),
-			RequestPath:    r.URL.Path, Source: result.Source, Outcome: result.Outcome, RuleID: result.RuleID,
+			RequestPath:    r.URL.Path, Source: result.Source, Outcome: outcome, RuleID: result.RuleID,
 			Safety: result.Safety, Categories: result.Categories, DurationMS: duration.Milliseconds(), WouldBlock: result.Block,
 			SkippedAttachments: result.SkippedAttachments,
 		}

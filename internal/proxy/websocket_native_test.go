@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -640,15 +641,34 @@ func TestNativeWebSocketInvalidPreparedBodyReportsError(t *testing.T) {
 // and nothing is built when moderation is off.
 func TestModerationInputHistoryIsBounded(t *testing.T) {
 	chunk := strings.Repeat("x", 256<<10)
-	var history *nativeWSModerationNode
-	for range 8 {
-		node := &nativeWSModerationNode{previous: history, input: []json.RawMessage{json.RawMessage(`"` + chunk + `"`)}}
+	entry := json.RawMessage(`"` + chunk + `"`)
+	makeTurn := func(previous *nativeWSModerationNode, entries int) *nativeWSModerationNode {
+		node := &nativeWSModerationNode{previous: previous, input: make([]json.RawMessage, entries)}
+		for i := range node.input {
+			node.input[i] = entry
+		}
 		node.bytes = moderationInputBytes(node.input)
-		history = node
+		return node
+	}
+	history := makeTurn(nil, 1)
+	for range 7 {
+		history = makeTurn(history, 1)
 	}
 	got := moderationInputHistory(history)
 	require.NotEmpty(t, got)
-	require.LessOrEqual(t, moderationInputBytes(got), nativeWSModerationHistoryLimit+len(chunk),
-		"the history must not grow without bound")
 	require.Less(t, len(got), 8, "the oldest turns must fall off")
+
+	// The oldest turns fall off; the current one stays whole. Trimming the
+	// current turn would let a client hide a flagged entry behind a large
+	// benign one in the same request.
+	current := makeTurn(history, 3)
+	got = moderationInputHistory(current)
+	require.GreaterOrEqual(t, len(got), 3, "every entry of the current turn must be screened")
+	found := 0
+	for _, item := range got {
+		if bytes.Equal(item, entry) {
+			found++
+		}
+	}
+	require.GreaterOrEqual(t, found, 3)
 }

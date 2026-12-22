@@ -27,7 +27,7 @@ func TestModerationObservationPairsVerdictWithProviderReply(t *testing.T) {
 		providerDisconnect, captureText, streaming, compact, wouldBlock            bool
 	}{
 		{name: "would block but provider responds", verdict: moderationTestUnsafe, input: moderationTestMatch, providerBody: answer,
-			httpStatus: 200, wantModeration: "block", wantProvider: "response", wouldBlock: true, wantBody: "the provider answered", captureText: true},
+			httpStatus: 200, wantModeration: "would_block", wantProvider: "response", wouldBlock: true, wantBody: "the provider answered", captureText: true},
 		{name: "safe but provider rejects", verdict: moderationTestSafe, input: moderationTestMatch, providerBody: providerError,
 			httpStatus: 400, wantModeration: "allow", wantProvider: "content_policy_refusal"},
 		{name: "safe but provider refuses with 200", verdict: moderationTestSafe, input: moderationTestMatch, providerBody: refusal,
@@ -39,9 +39,9 @@ func TestModerationObservationPairsVerdictWithProviderReply(t *testing.T) {
 		{name: "classifier error still pairs with provider answer", input: moderationTestMatch, providerBody: answer,
 			httpStatus: 200, wantModeration: "error", wantProvider: "response", wantBody: routerResponseRedactedPlaceholder},
 		{name: "stream passes with redacted content", verdict: moderationTestUnsafe, input: moderationTestMatch, providerBody: stream,
-			httpStatus: 200, wantModeration: "block", wantProvider: "response", wouldBlock: true, streaming: true, wantBody: routerResponseRedactedPlaceholder},
+			httpStatus: 200, wantModeration: "would_block", wantProvider: "response", wouldBlock: true, streaming: true, wantBody: routerResponseRedactedPlaceholder},
 		{name: "compact logs the original verdict and the final reply once", verdict: moderationTestUnsafe, input: moderationTestMatch, providerBody: answer,
-			httpStatus: 200, wantModeration: "block", wantProvider: "response", wouldBlock: true, compact: true, wantBody: "response.compaction"},
+			httpStatus: 200, wantModeration: "would_block", wantProvider: "response", wouldBlock: true, compact: true, wantBody: "response.compaction"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			guard := newModerationTestGuard(t, func(_ context.Context, text string) (string, int) {

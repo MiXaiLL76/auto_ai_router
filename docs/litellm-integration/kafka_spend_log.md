@@ -334,24 +334,28 @@ requires `kafka.enabled` for moderation, so the record always has a destination)
 It includes `air_event_id` for correlation and deduplication, the organization
 and `request_path`, and the verdict:
 
-| Field                                                                         | Meaning                                                                       |
-| ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| `moderation_mode`                                                             | `observe` or `enforce`                                                        |
-| `moderation_model`                                                            | the classifier model that produced the verdict                                |
-| `moderation_score`                                                            | the highest per-question score, 0-100                                         |
-| `moderation_scores`                                                           | every configured question's score, keyed by question                          |
-| `moderation_threshold`                                                        | the score at which a question counts as a violation                           |
-| `moderation_questions_version`                                                | hash of the questions file the verdict used                                   |
-| `moderation_source`                                                           | where the verdict came from                                                   |
-| `moderation_outcome`                                                          | `allow`, `block`, `no_input`, `would_block` (observe mode's block) or `error` |
-| `moderation_categories`                                                       | the questions that met the threshold, comma-joined                            |
-| `moderation_error_kind`, `moderation_error_message`, `moderation_http_status` | set when the check failed                                                     |
-| `moderation_duration_ms`                                                      | how long the check took                                                       |
-| `moderation_skipped_attachments`                                              | attachments the router could not read, so they were not screened              |
-| `would_block`                                                                 | the verdict, whether or not the mode enforces it                              |
+| Field                                               | Meaning                                                                                                                                                                 |
+| --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `moderation_mode`                                   | `observe` or `enforce`                                                                                                                                                  |
+| `moderation_model`                                  | the classifier model that produced the verdict                                                                                                                          |
+| `moderation_score`                                  | the highest per-question score, 0-100                                                                                                                                   |
+| `moderation_scores`                                 | every configured question's score, keyed by question                                                                                                                    |
+| `moderation_threshold`                              | the score at which a question counts as a violation                                                                                                                     |
+| `moderation_questions_version`                      | hash of the questions file the verdict used                                                                                                                             |
+| `moderation_source`                                 | where the verdict came from                                                                                                                                             |
+| `moderation_outcome`                                | `allow`, `block`, `would_block` (observe mode) or `error`                                                                                                               |
+| `moderation_categories`                             | the questions that met the threshold, comma-joined                                                                                                                      |
+| `moderation_error_kind`, `moderation_error_message` | set when the check failed                                                                                                                                               |
+| `moderation_http_status`                            | the Decisions HTTP status, always emitted: `0` when none was obtained                                                                                                   |
+| `moderation_duration_ms`                            | how long the check took                                                                                                                                                 |
+| `moderation_skipped_attachments`                    | attachments the router could not read, so they were not screened; omitted when none were. Each entry names the position, type and a label (filename, `file_id` or host) |
+| `would_block`                                       | the verdict, whether or not the mode enforces it                                                                                                                        |
 
-`observe` mode never blocks: a violating request records `moderation_outcome: would_block` and `would_block: true` and is forwarded. `enforce` mode answers
-such a request with a 400 and records `moderation_outcome: block`.
+`moderation_outcome` follows what happened to the request, not only the verdict:
+`observe` mode never blocks, so a violating request records `would_block` with
+`would_block: true` and is forwarded; `enforce` mode answers it with a 400 and
+records `block`. A clean request records `allow` in either mode, and a request
+with nothing to screen records `no_input`.
 
 `provider_outcome` records `response`, `content_policy_refusal`, `rate_limited`,
 `timeout`, `error`, `client_aborted` or `not_called`.

@@ -421,6 +421,15 @@ func (s *nativeWSSession) prepare(event map[string]json.RawMessage, historyToken
 			input:    appendModerationInput(nil, event["input"]),
 		}
 		moderationNode.bytes = moderationInputBytes(moderationNode.input)
+		// The current turn is screened whole. Trimming it would drop entries
+		// that are still forwarded upstream, so a client could put a
+		// policy-violating message before a large benign one in the same turn
+		// and have only the benign one screened. A turn too large to screen is
+		// refused instead.
+		if moderationNode.bytes > nativeWSModerationHistoryLimit {
+			s.sendError("input_too_large", "Input is too large to moderate; split the request")
+			return nil, nil, false
+		}
 		if history != nil || moderationNode.bytes > 0 {
 			moderationBody, err := json.Marshal(struct {
 				Input []json.RawMessage `json:"input"`
@@ -496,10 +505,19 @@ func (s *nativeWSSession) prepare(event map[string]json.RawMessage, historyToken
 
 // moderationInputHistory walks the chain newest-first and stops once the
 // cumulative size reaches the limit: the newest turns stay, the oldest fall off.
+//
+// Only whole earlier turns are dropped -- the current turn (node) is kept in
+// full, since every entry of it goes upstream and screening must see them all.
+// The caller refuses a current turn that cannot fit by itself.
 func moderationInputHistory(node *nativeWSModerationNode) []json.RawMessage {
 	var newestFirst [][]json.RawMessage
 	total := 0
 	for current := node; current != nil; current = current.previous {
+		// The current turn is never trimmed: include it whole even when it is
+		// the one that reaches the limit.
+		if len(newestFirst) > 0 && total+current.bytes > nativeWSModerationHistoryLimit {
+			break
+		}
 		newestFirst = append(newestFirst, current.input)
 		total += current.bytes
 		if total >= nativeWSModerationHistoryLimit {
@@ -509,16 +527,6 @@ func moderationInputHistory(node *nativeWSModerationNode) []json.RawMessage {
 	var input []json.RawMessage
 	for index := len(newestFirst) - 1; index >= 0; index-- {
 		input = append(input, newestFirst[index]...)
-	}
-	if len(input) == 0 {
-		return nil
-	}
-	// One turn can exceed the limit on its own: keep its tail, which is where
-	// the current request is.
-	if size := moderationInputBytes(input); size > nativeWSModerationHistoryLimit {
-		for len(input) > 1 && moderationInputBytes(input[1:]) >= nativeWSModerationHistoryLimit/2 {
-			input = input[1:]
-		}
 	}
 	return input
 }

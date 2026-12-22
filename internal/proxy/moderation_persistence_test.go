@@ -91,6 +91,13 @@ func TestModerationPersistenceInBothModes(t *testing.T) {
 					if scenario == "block" || scenario == "attachment_block" {
 						require.Equal(t, 99.0, *event.Score)
 						require.True(t, event.WouldBlock)
+						// The published outcome says what happened: observe mode
+						// forwarded the request, so it is a would-block.
+						wantOutcome := "block"
+						if mode == config.ModerationObserve {
+							wantOutcome = "would_block"
+						}
+						require.Equal(t, wantOutcome, event.Outcome)
 					} else {
 						require.Zero(t, *event.Score)
 					}

@@ -106,3 +106,21 @@ func TestAttachmentReferencesForwardedWithoutFetching(t *testing.T) {
 		})
 	}
 }
+
+// A skipped attachment is named by position, type and a label, so an operator
+// can tell WHICH one was left out in a multi-attachment request.
+func TestSkippedAttachmentIsIdentified(t *testing.T) {
+	body := []byte(`{"input":[{"role":"user","content":[` +
+		`{"type":"input_text","text":"check"},` +
+		`{"type":"input_image","file_id":"file-abc"},` +
+		`{"type":"input_file","filename":"a.pdf"}]}]}`)
+	blocks, notes, err := inputForRequest(t.Context(), "/v1/responses", body)
+	require.NoError(t, err)
+	require.Len(t, blocks, 1)
+	require.Len(t, notes, 2)
+	require.Contains(t, notes[0], "content[1]")
+	require.Contains(t, notes[0], "input_image")
+	require.Contains(t, notes[0], "file-abc")
+	require.Contains(t, notes[1], "content[2]")
+	require.Contains(t, notes[1], "a.pdf")
+}

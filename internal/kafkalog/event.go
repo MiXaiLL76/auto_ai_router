@@ -500,7 +500,9 @@ type ModerationObservation struct {
 	ProviderHTTPStatus   int                `json:"provider_http_status,omitempty"`
 	// SkippedAttachments names the attachments that could not be read and so
 	// were not screened, so a consumer can tell "the text was clean" apart from
-	// "part of this request was never looked at".
+	// "part of this request was never looked at". Each entry is the content
+	// position, the part's type and a label (filename, file_id or host), never
+	// the attachment's own bytes.
 	SkippedAttachments []string `json:"moderation_skipped_attachments,omitempty"`
 }
 
