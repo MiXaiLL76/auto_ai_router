@@ -2330,19 +2330,28 @@ func (p *Proxy) handlePassthroughResponsesStreaming(
 		if readErr != nil {
 			body = nil
 		}
-		masked := maskedUpstreamErrorBody(resp.StatusCode, logContextRequestID(logCtx), body)
+		// A content-policy refusal is the request's fault, so the client is
+		// answered 400 whatever status the provider used -- the same mapping
+		// the non-streaming and native-streaming paths apply.
+		statusCode := resp.StatusCode
+		if readErr == nil {
+			if mapped, ok := statusCodeFromProviderBodyError(statusCode, body); ok {
+				statusCode = mapped
+			}
+		}
+		masked := maskedUpstreamErrorBody(statusCode, logContextRequestID(logCtx), body)
 		p.logger.WarnContext(respCtx(resp), "Passthrough Responses API request completed with error status",
-			"credential", credName, "model", modelID, "status_code", resp.StatusCode)
+			"credential", credName, "model", modelID, "status_code", statusCode)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(masked)))
 		dropRepresentationIntegrityHeaders(w.Header())
-		p.rememberImagePolicyRefusal(logCtx, resp.StatusCode, body)
-		w.WriteHeader(resp.StatusCode)
+		p.rememberImagePolicyRefusal(logCtx, statusCode, body)
+		w.WriteHeader(statusCode)
 		_, writeErr := w.Write(masked)
 		if logCtx != nil {
 			logCtx.Status = "failure"
-			logCtx.HTTPStatus = resp.StatusCode
-			logCtx.ErrorMsg = classifiedErrorMessage(resp.StatusCode, body)
+			logCtx.HTTPStatus = statusCode
+			logCtx.ErrorMsg = classifiedErrorMessage(statusCode, body)
 			logCtx.ErrorBodyRaw = extractErrorBodyRaw(body)
 			logCtx.ClientResponseBody = extractErrorBodyRaw(masked)
 		}

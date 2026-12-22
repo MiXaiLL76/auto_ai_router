@@ -32,6 +32,20 @@ func TestIsContentPolicyRefusal(t *testing.T) {
 			want: true,
 		},
 		{
+			// CometAPI answers this for some requests to Claude models.
+			name: "CometAPI's Terms Of Service wording",
+			body: `{"error":{"type":"403","message":"The request is prohibited due to a violation of provider Terms Of Service. ({\"previous_errors\":[],\"provider_name\":null})"},"type":"error"}`,
+			want: true,
+		},
+		{
+			// The same words without "provider" name the account, not the
+			// content: a disabled account is the credential's fault and stays
+			// retryable.
+			name: "a disabled account named by the same words",
+			body: `{"error":{"message":"This service has been disabled in this account for violation of Terms of Service"}}`,
+			want: false,
+		},
+		{
 			name: "a revoked key",
 			body: `{"error":{"code":"401","message":"Access denied due to invalid subscription key or wrong API endpoint."}}`,
 			want: false,

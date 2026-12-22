@@ -504,10 +504,20 @@ func (p *Proxy) handleSimulatedNonStream(
 				httpResp := sendOutcome.resp
 				errBody, readErr := p.readLimitedResponseBody(httpResp.Body)
 				_ = httpResp.Body.Close()
+				// A content-policy refusal behind a 403 is the request's fault:
+				// the client is answered 400, as in the main loop. The mapped
+				// status is also what the credential and the health worker are
+				// judged by, so a refusal is not a ban.
+				statusCode := httpResp.StatusCode
+				if readErr == nil {
+					if mapped, ok := statusCodeFromProviderBodyError(statusCode, errBody); ok {
+						statusCode = mapped
+					}
+				}
 				// Mirror the main loop: a failed attempt counts against the
 				// credential (ban signal + per-attempt error metric).
-				p.recordBanSignal(cred, modelID, httpResp.StatusCode, errBody)
-				p.reportHealth(r.Context(), sendOutcome.attempt, cred, modelID, httpResp.StatusCode,
+				p.recordBanSignal(cred, modelID, statusCode, errBody)
+				p.reportHealth(r.Context(), sendOutcome.attempt, cred, modelID, statusCode,
 					httputil.RetryAfterSeconds(httpResp.Header.Get("Retry-After")), errBody)
 				p.metrics.RecordCredentialAttemptError(cred.Name)
 				if readErr != nil {
@@ -521,18 +531,18 @@ func (p *Proxy) handleSimulatedNonStream(
 					resp = nil
 					continue
 				}
-				if retry, reason := p.shouldRetry(cred, httpResp.StatusCode, errBody); retry {
+				if retry, reason := p.shouldRetry(cred, statusCode, errBody); retry {
 					p.logger.WarnContext(r.Context(), "Retried credential returned retryable error, will retry",
-						"error_code", httpResp.StatusCode, "credential", cred.Name, "reason", reason,
+						"error_code", statusCode, "credential", cred.Name, "reason", reason,
 						"model", modelID, "attempt", attempt+1, "max_attempts", p.maxProviderRetries+1)
-					markStreamFailure(logCtx, fmt.Errorf("simulated retry: upstream %d", httpResp.StatusCode))
+					markStreamFailure(logCtx, fmt.Errorf("simulated retry: upstream %d", statusCode))
 					// Keep this error as the terminal outcome until (and unless) a
 					// later attempt succeeds: if no further credential is available
 					// the loop breaks with this result and the client gets the real
 					// upstream status, not a generic 502.
 					resp = nil
 					result = simulatedNonStreamAttemptResult{
-						httpStatus:    httpResp.StatusCode,
+						httpStatus:    statusCode,
 						httpBody:      errBody,
 						providerLabel: providerLabel,
 					}
@@ -541,7 +551,7 @@ func (p *Proxy) handleSimulatedNonStream(
 				// Non-retryable upstream error -- this is the terminal outcome.
 				resp = nil
 				result = simulatedNonStreamAttemptResult{
-					httpStatus:    httpResp.StatusCode,
+					httpStatus:    statusCode,
 					httpBody:      errBody,
 					providerLabel: providerLabel,
 				}

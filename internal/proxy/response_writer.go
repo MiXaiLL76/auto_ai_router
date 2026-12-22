@@ -141,6 +141,12 @@ func statusCodeFromProviderBodyError(statusCode int, body []byte) (int, bool) {
 		if mappedStatus == http.StatusTooManyRequests && statusCode != http.StatusTooManyRequests {
 			return mappedStatus, true
 		}
+		// A content-policy refusal is the request's fault: the client gets
+		// 400, as for any other refusal. A 403 about the key or the account
+		// keeps its status.
+		if statusCode == http.StatusForbidden && upstreamerror.IsContentPolicyRefusal(body) {
+			return http.StatusBadRequest, true
+		}
 	}
 
 	return 0, false

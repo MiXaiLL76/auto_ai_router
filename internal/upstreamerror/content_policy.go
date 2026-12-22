@@ -97,6 +97,11 @@ var ContentPolicyMarkers = []string{
 	// requests, and the bare subsystem name added only 46 more, nearly all
 	// of them overlapping with it.
 	"rejected by the safety system",
+	// CometAPI answers 403 "The request is prohibited due to a violation of
+	// provider Terms Of Service." Keep "provider": a bare "violation of terms
+	// of service" also names a disabled account, which is the credential's
+	// fault.
+	"violation of provider terms of service",
 }
 
 // IsContentPolicySignal reports whether a provider signal describes a

@@ -803,6 +803,16 @@ func TestClassifyStatus_NonBadRequest(t *testing.T) {
 			wantCode: "session_blocked",
 		},
 		{
+			// The refusal is the request's fault, so the client is told the
+			// content-policy message even though the provider used a 403.
+			name:     "a content refusal behind a 403",
+			status:   http.StatusForbidden,
+			body:     `{"error":{"type":"403","message":"The request is prohibited due to a violation of provider Terms Of Service."},"type":"error"}`,
+			wantOK:   true,
+			wantMsg:  "The prompt was blocked by the provider's content policy",
+			wantCode: "content_policy_violation",
+		},
+		{
 			// The URL is NOT reported as a rejected parameter: in production
 			// none of these requests carry a URL at all -- it comes from the
 			// provider's own grounding configuration. Blaming the client for

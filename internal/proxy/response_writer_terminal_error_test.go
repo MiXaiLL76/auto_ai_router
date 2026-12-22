@@ -266,6 +266,28 @@ func TestStatusCodeFromProviderBodyError(t *testing.T) {
 			body:       `{"error":{"code":"invalid_request_error","message":"invalid parameter"}}`,
 			wantOK:     false,
 		},
+		{
+			// A content-policy refusal is the request's fault, so the client
+			// is answered 400 whatever status the provider used -- CometAPI
+			// words it as a 403.
+			name:       "content refusal behind a 403 becomes a 400",
+			statusCode: http.StatusForbidden,
+			body:       `{"error":{"type":"403","message":"The request is prohibited due to a violation of provider Terms Of Service."},"type":"error"}`,
+			wantStatus: http.StatusBadRequest,
+			wantOK:     true,
+		},
+		{
+			name:       "a revoked key behind a 403 keeps its status",
+			statusCode: http.StatusForbidden,
+			body:       `{"error":{"message":"AccessDeniedException: Authentication failed: Please make sure your API Key is valid."}}`,
+			wantOK:     false,
+		},
+		{
+			name:       "a banned organization behind a 403 keeps its status",
+			statusCode: http.StatusForbidden,
+			body:       `{"error":{"message":"organization has been banned (request id: 1)"}}`,
+			wantOK:     false,
+		},
 	}
 
 	for _, tt := range tests {
