@@ -27,10 +27,12 @@ func (t *Transformer) Transform(ctx Context, response Response) Response {
 		return response
 	}
 
+	rest, toolUsage := cutHostedToolUsage(response.Body)
 	var body map[string]any
-	if err := json.Unmarshal(response.Body, &body); err != nil {
+	if err := json.Unmarshal(rest, &body); err != nil {
 		return internalError(response.Headers, "Unable to get json response")
 	}
+	toolUsage.restore(body)
 
 	if meaningfulError, ok := body["error"]; ok && hasMeaningfulError(meaningfulError) {
 		status := errorStatus(meaningfulError)

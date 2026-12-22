@@ -305,7 +305,8 @@ func isUnstartedClientAbort(logCtx *RequestLogContext) bool {
 		usage.OutputImageTokens > 0 ||
 		usage.ReasoningTokens > 0 ||
 		usage.WebSearchRequests > 0 ||
-		usage.ImageCount > 0 {
+		usage.ImageCount > 0 ||
+		!usage.ImageToolTokens.IsZero() {
 		return false
 	}
 	return usage.PromptTokens > 0

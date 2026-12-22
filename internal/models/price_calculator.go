@@ -630,21 +630,36 @@ func (p *ModelPrice) toolCostPerCall(tool string) float64 {
 	return 0
 }
 
-// imageGenerationToolCost prices the images a built-in image_generation tool
-// produced, at ImageGenerationToolModel's tariff with its default request
-// parameters (the tool takes no size or quality). Each edit is priced as its
-// own images-endpoint edit request: the tier for edits plus one source image,
-// with the row's free source-image allowance applying to every edit.
+// imageGenerationToolCost prices a built-in image_generation tool at
+// ImageGenerationToolModel's tariff. When the provider reports the tool's
+// tokens, they are priced at that row's token rates if it has them for every
+// reported category, and a report of zero tokens costs nothing. Otherwise the
+// produced images are priced per image at the row's default request parameters
+// (such a tool reports no size or quality): each edit as its own images-endpoint
+// edit request, the tier for edits plus one source image, with the row's free
+// source-image allowance applying to every edit.
 func (p *ModelPrice) imageGenerationToolCost(usage *converter.TokenUsage, resolve PriceResolver) float64 {
+	tokens := usage.ImageToolTokens
 	generations := converterutil.NonNegativeTokenCount(usage.ImageToolGenerations)
 	edits := converterutil.NonNegativeTokenCount(usage.ImageToolEdits)
 	model := strings.TrimSpace(p.ImageGenerationToolModel)
-	if generations+edits == 0 || model == "" || resolve == nil {
+	if tokens.Reported && tokens.IsZero() {
+		return 0
+	}
+	if (!tokens.Reported && generations+edits == 0) || model == "" || resolve == nil {
 		return 0
 	}
 	imagePrice := resolve(model)
 	if imagePrice == nil || imagePrice == p {
 		return 0
+	}
+	if tokens.Reported && imagePrice.pricesImageToolTokens(tokens) {
+		// The tool's tariff is the row's base rates: the report is not a
+		// request of its own, so long-context tiers do not apply to it.
+		return float64(tokens.InputText)*imagePrice.InputCostPerToken +
+			float64(tokens.InputImage)*imagePrice.InputCostPerImageToken +
+			float64(tokens.OutputImage)*imagePrice.OutputCostPerImageToken +
+			float64(tokens.OutputText)*imagePrice.OutputCostPerToken
 	}
 	cost := imagePrice.outputImageCost(generations, &converter.ImageBillingDetails{
 		Operation: converter.ImageOperationGeneration,
@@ -654,6 +669,20 @@ func (p *ModelPrice) imageGenerationToolCost(usage *converter.TokenUsage, resolv
 		cost += imagePrice.outputImageCost(edits, edit) + float64(edits)*imagePrice.inputImageCost(edit)
 	}
 	return cost
+}
+
+// pricesImageToolTokens reports whether the row can price a built-in
+// image_generation tool's token report: it has an image token rate, and a rate
+// of its own for every category the report counts. A row priced only per image
+// cannot, so the tool's images are priced per image instead.
+func (p *ModelPrice) pricesImageToolTokens(tokens converter.ImageToolTokens) bool {
+	if p == nil || tokens.IsZero() || (p.InputCostPerImageToken <= 0 && p.OutputCostPerImageToken <= 0) {
+		return false
+	}
+	return (tokens.InputText == 0 || p.InputCostPerToken > 0) &&
+		(tokens.InputImage == 0 || p.InputCostPerImageToken > 0) &&
+		(tokens.OutputImage == 0 || p.OutputCostPerImageToken > 0) &&
+		(tokens.OutputText == 0 || p.OutputCostPerToken > 0)
 }
 
 // CalculateCost is a convenience method on ModelPrice that calculates total cost

@@ -120,6 +120,9 @@ type OpenAIResponse struct {
 	ServiceTier       string         `json:"service_tier,omitempty"`
 	Choices           []OpenAIChoice `json:"choices"`
 	Usage             *OpenAIUsage   `json:"usage,omitempty"`
+	// ToolUsage is a Responses upstream's hosted tool usage (tool_usage), kept
+	// verbatim on a Responses-to-Chat conversion; not set by other converters.
+	ToolUsage json.RawMessage `json:"tool_usage,omitempty"`
 }
 
 type OpenAIChoice struct {
@@ -268,6 +271,8 @@ type OpenAIStreamingChunk struct {
 	ServiceTier       string                  `json:"service_tier,omitempty"`
 	Choices           []OpenAIStreamingChoice `json:"choices"`
 	Usage             *OpenAIUsage            `json:"usage,omitempty"`
+	// ToolUsage: see OpenAIResponse.ToolUsage.
+	ToolUsage json.RawMessage `json:"tool_usage,omitempty"`
 }
 
 type OpenAIStreamingChoice struct {

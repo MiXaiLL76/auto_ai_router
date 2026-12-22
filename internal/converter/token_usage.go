@@ -104,6 +104,10 @@ type TokenUsage struct {
 	// at the image model's own tariff (ModelPrice.ImageGenerationToolModel).
 	ImageToolGenerations int
 	ImageToolEdits       int
+	// ImageToolTokens is the provider's own token meter for that tool when it
+	// reports one (OpenAI Responses tool_usage.image_gen); it is billed at the
+	// image model's token rates instead of per image.
+	ImageToolTokens ImageToolTokens
 	// ReasoningAccounting is how this response counted reasoning tokens
 	// (ReasoningAccountingIncluded/Additive), detected from its total_tokens;
 	// empty when the response does not tell. Prices opt into using it with
@@ -118,6 +122,22 @@ type TokenUsage struct {
 	// then sums every request's prompt, which re-reads the output so far, while
 	// this stays the size of the context the client sent. Logged, never billed.
 	InitialPromptTokens int
+}
+
+// ImageToolTokens is a built-in image_generation tool's token usage, which
+// the provider reports outside the main model's usage.
+type ImageToolTokens struct {
+	InputText   int
+	InputImage  int
+	OutputImage int
+	OutputText  int
+	// Reported marks a report seen; its zeros are authoritative.
+	Reported bool
+}
+
+// IsZero reports whether the report counts no tokens at all.
+func (t ImageToolTokens) IsZero() bool {
+	return t.InputText == 0 && t.InputImage == 0 && t.OutputImage == 0 && t.OutputText == 0
 }
 
 // HasServerToolUsage reports whether the per-tool counters are worth logging:
@@ -251,6 +271,7 @@ func (tu *TokenUsage) IsZero() bool {
 	usage := *tu
 	usage.ServerToolUsageReported = false
 	usage.WebSearchRequestsReported = false
+	usage.ImageToolTokens.Reported = false
 	usage.ReasoningAccounting = ""
 	return usage == TokenUsage{}
 }
@@ -374,8 +395,12 @@ func (tu *TokenUsage) MergeUsageExtensions(src *TokenUsage) {
 // earlier non-zero value would override the provider's authoritative zero.
 // Once such an object was seen, counts derived from output items or
 // citations of later chunks no longer apply. Without one, a non-zero count
-// replaces the earlier one, as in MergeNonZero.
+// replaces the earlier one, as in MergeNonZero. The image_generation tool's
+// token report is cumulative the same way and replaces the earlier one.
 func (tu *TokenUsage) mergeToolUsage(src *TokenUsage) {
+	if src.ImageToolTokens.Reported {
+		tu.ImageToolTokens = src.ImageToolTokens
+	}
 	replaceSearch := src.WebSearchRequestsReported || src.ServerToolUsageReported
 	if replaceSearch || !tu.WebSearchRequestsReported && !tu.ServerToolUsageReported {
 		mergeToolCounter(&tu.WebSearchRequests, src.WebSearchRequests, replaceSearch)

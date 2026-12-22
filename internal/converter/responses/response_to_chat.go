@@ -7,6 +7,7 @@ import (
 
 	converterutil "github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
+	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 )
 
 // ResponseToChat converts a Responses API response body into a Chat
@@ -99,9 +100,9 @@ func ResponseToChat(body []byte) ([]byte, error) {
 			}
 			// web_search_call, file_search_call, code_interpreter_call, etc.:
 			// hosted tool calls with no Chat Completions message-visible
-			// equivalent. Their token cost is already reflected in
-			// resp.Usage.ServerToolUse (see responsesUsageToChat) if the
-			// provider reports one; nothing further to surface here.
+			// equivalent. Their usage, if the provider reports it, travels in
+			// resp.Usage.ServerToolUse (see responsesUsageToChat) and in
+			// resp.ToolUsage below; nothing further to surface here.
 		}
 	}
 
@@ -145,19 +146,18 @@ func ResponseToChat(body []byte) ([]byte, error) {
 			},
 		},
 		Usage: responsesUsageToChat(resp.Usage),
+		// The provider's hosted tool usage (e.g. image_gen tokens) is outside
+		// usage; it is passed on verbatim so the billing hop can price it.
+		ToolUsage: nonNullJSON(resp.ToolUsage),
+	}
+
+	if len(thinkingBlocks) > 0 {
+		openAIResp.Choices[0].Message.ThinkingBlocks = thinkingBlocks
 	}
 
 	result, err := json.Marshal(openAIResp)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal chat completions response: %w", err)
-	}
-	if len(thinkingBlocks) > 0 {
-		if patched, err := injectThinkingBlocks(result, thinkingBlocks); err == nil {
-			result = patched
-		}
-		// On a patch failure, fall through and return the unpatched result --
-		// losing reasoning continuity is a quality regression, not a reason
-		// to fail the whole response.
 	}
 	return result, nil
 }
@@ -180,7 +180,7 @@ func responsesErrorMessage(err interface{}) string {
 const responsesReasoningBlockType = "responses_reasoning"
 
 // responsesReasoningBlock is this round trip's own thinking_blocks entry
-// shape (see injectThinkingBlocks / chatAssistantMessageToInputItems). Chat
+// shape (see ResponseToChat / chatAssistantMessageToInputItems). Chat
 // Completions has no native field for an opaque, must-echo-back reasoning
 // item, so -- following the same convention this codebase already uses for
 // Anthropic's thinking+signature blocks (openai.OpenAIMessage.ThinkingBlocks,
@@ -238,30 +238,6 @@ func nonNilSummary(s []OutputContent) []OutputContent {
 		return []OutputContent{}
 	}
 	return s
-}
-
-// injectThinkingBlocks patches "thinking_blocks" onto choices[0].message in
-// an already-marshaled Chat Completions response body (this predates
-// openai.OpenAIResponseMessage.ThinkingBlocks, which the Anthropic converter fills).
-func injectThinkingBlocks(body []byte, blocks []responsesReasoningBlock) ([]byte, error) {
-	var resp map[string]interface{}
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return body, err
-	}
-	choices, ok := resp["choices"].([]interface{})
-	if !ok || len(choices) == 0 {
-		return body, nil
-	}
-	choice, ok := choices[0].(map[string]interface{})
-	if !ok {
-		return body, nil
-	}
-	message, ok := choice["message"].(map[string]interface{})
-	if !ok {
-		return body, nil
-	}
-	message["thinking_blocks"] = blocks
-	return json.Marshal(resp)
 }
 
 // chatCompletionIDFromResponses exposes a Chat-Completions-shaped response
@@ -345,4 +321,13 @@ func responsesUsageToChat(usage *Usage) *openai.OpenAIUsage {
 	}
 
 	return result
+}
+
+// nonNullJSON returns raw, or nil for an absent or explicit null value, so a
+// field passed on verbatim keeps its omitempty behavior.
+func nonNullJSON(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 || jsonscan.IsNull(raw) {
+		return nil
+	}
+	return raw
 }

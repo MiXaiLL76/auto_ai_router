@@ -222,7 +222,7 @@ func chatAssistantMessageToInputItems(msg map[string]interface{}) []interface{} 
 	var items []interface{}
 
 	// Reasoning items must come first, in their original relative order --
-	// see ResponseToChat's injectThinkingBlocks, which packs them into
+	// see ResponseToChat, which packs them into
 	// "thinking_blocks" specifically so a reasoning model's tool-calling
 	// loop keeps its chain of thought across Chat Completions turns (this
 	// feature always runs the Responses API in stateless/store:false mode,
@@ -263,7 +263,7 @@ func chatAssistantMessageToInputItems(msg map[string]interface{}) []interface{} 
 
 // chatThinkingBlocksToReasoningItems reconstructs Responses API "reasoning"
 // input items from an assistant message's "thinking_blocks" field -- the
-// inverse of ResponseToChat's injectThinkingBlocks. Only entries this
+// inverse of what ResponseToChat writes there. Only entries this
 // package itself wrote (type == responsesReasoningBlockType) are consumed;
 // anything else (e.g. an Anthropic-flavored openai.OpenAIThinkingBlock
 // entry, should one somehow arrive on this route) is ignored rather than

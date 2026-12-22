@@ -385,6 +385,32 @@ func (l *RequestLogContext) observeImageStreamPayloads(payloads [][]byte) {
 	}
 }
 
+// observeImageToolTokens records a built-in image_generation tool's token
+// report from a Responses terminal event, with the event's image count for a
+// row priced only per image, and nothing else from it: the paths that call it
+// bill the event's other usage extensions (xAI's per-tool counters among them)
+// by their own rules, or not at all. An event that cannot carry a report is
+// not decoded.
+func (l *RequestLogContext) observeImageToolTokens(payload []byte) {
+	if !bytes.Contains(payload, sseToolUsageNeedle) && !jsonscan.HasEscapedASCII(payload) {
+		return
+	}
+	usage := converter.ExtractTokenUsageWithOptions(payload, converter.TokenUsageExtractionOptions{})
+	if usage == nil || !usage.ImageToolTokens.Reported {
+		return
+	}
+	if l.TokenUsage == nil {
+		l.TokenUsage = &converter.TokenUsage{}
+	}
+	// Merged by the rules the event's usage extensions follow elsewhere: the
+	// report replaces the earlier one, an omitted image count keeps it.
+	l.TokenUsage.MergeUsageExtensions(&converter.TokenUsage{
+		ImageToolTokens:      usage.ImageToolTokens,
+		ImageToolGenerations: usage.ImageToolGenerations,
+		ImageToolEdits:       usage.ImageToolEdits,
+	})
+}
+
 // imageUsageReported reports whether an image request's response has
 // reported image counts, which finalizeImageUsage bills.
 func (l *RequestLogContext) imageUsageReported() bool {

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/converter"
 	pricing "github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -205,4 +206,17 @@ func TestProxyRequest_ImageStreamThroughProxyCredentialUsesGeneratedImages(t *te
 	require.Equal(t, http.StatusOK, w.Code)
 	require.Len(t, dbStub.loggedEntries, 1)
 	assert.InDelta(t, 2*testImagePrice+2*0.01, dbStub.loggedEntries[0].Spend, 1e-9)
+}
+
+// A repeated terminal event carrying the tool's report but not the output
+// keeps the image count read before it, as the merged usage of a terminal
+// event with model usage does.
+func TestObserveImageToolTokensKeepsOmittedImageCount(t *testing.T) {
+	const report = `"tool_usage":{"image_gen":{"input_tokens":33,"output_tokens":824}}`
+	logCtx := &RequestLogContext{}
+	logCtx.observeImageToolTokens([]byte(`{"type":"response.completed","response":{"output":[{"type":"image_generation_call","id":"ig_1","status":"completed"}],` + report + `}}`))
+	logCtx.observeImageToolTokens([]byte(`{"type":"response.completed","response":{` + report + `}}`))
+	require.NotNil(t, logCtx.TokenUsage)
+	assert.Equal(t, 1, logCtx.TokenUsage.ImageToolGenerations)
+	assert.Equal(t, converter.ImageToolTokens{InputText: 33, OutputImage: 824, Reported: true}, logCtx.TokenUsage.ImageToolTokens)
 }

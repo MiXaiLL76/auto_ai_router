@@ -455,8 +455,10 @@ Limitations of the `/v1/chat/completions` conversion:
   become `input_file` (`file_data`, or `file_url` for a document given by URL).
 - **Hosted tools** (`image_generation`, `web_search`, `file_search`, `code_interpreter`,
   `mcp`, ...) are forwarded as-is. Only `image_generation` results reach the client (as
-  `message.images` / `delta.images`); other hosted-tool calls are not shown, but their cost
-  is in `usage`.
+  `message.images` / `delta.images`); other hosted-tool calls are not shown. The provider's
+  hosted-tool usage outside `usage` (`tool_usage`) is passed on as a top-level `tool_usage` in
+  the Chat response and its last stream chunk; its `image_gen` tokens and `web_search` requests
+  are billed.
 - **Reasoning continuity**: each turn is sent with `store: false`, and the reasoning items
   come back to the client as `thinking_blocks` with `encrypted_content`. The client has to
   send the assistant message back with `thinking_blocks` unchanged. Encrypted reasoning

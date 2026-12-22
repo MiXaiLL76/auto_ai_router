@@ -984,6 +984,14 @@ func buildMetadata(hashedToken string, tokenInfo *litellmdb.TokenInfo, errorMsg 
 		if usage.MoonshotFetchRequests > 0 {
 			serverToolUse["moonshot_fetch_requests"] = usage.MoonshotFetchRequests
 		}
+		if tokens := usage.ImageToolTokens; tokens.Reported {
+			serverToolUse["image_generation_tool_tokens"] = map[string]int{
+				"input_text_tokens":   tokens.InputText,
+				"input_image_tokens":  tokens.InputImage,
+				"output_image_tokens": tokens.OutputImage,
+				"output_text_tokens":  tokens.OutputText,
+			}
+		}
 		if usage.HasServerToolUsage() {
 			serverToolUse["x_search_calls"] = usage.XSearchCalls
 			serverToolUse["x_posts_fetched"] = usage.XSearchPosts

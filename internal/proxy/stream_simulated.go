@@ -1205,6 +1205,11 @@ func (p *Proxy) attemptSimulatedPassthroughNonStream(
 			completedEvent = bytes.Clone(jsonData) // line is only valid during this call
 			completedEventParse = event.finalChunkParse(completedEvent, true)
 			finalBody = terminalResponseJSON(completedEvent)
+			// The per-read usage extraction above misses a terminal event split
+			// across reads; the tool's token report is read from it whole.
+			if logCtx != nil {
+				logCtx.observeImageToolTokens(completedEvent)
+			}
 		})
 	})
 	lastReadErr = deadline.stop(lastReadErr)

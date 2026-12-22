@@ -207,10 +207,7 @@ func (s *responsesToChatStream) finish(response *Response) error {
 		return nil
 	}
 	if s.streamErrorReported {
-		if usage := responsesUsageToChat(response.Usage); usage != nil {
-			return writeChatUsageChunk(s.output, s.ensureChatID(), s.model, s.timestamp, usage)
-		}
-		return nil
+		return writeChatUsageChunk(s.output, s.ensureChatID(), s.model, s.timestamp, responsesUsageToChat(response.Usage), nonNullJSON(response.ToolUsage))
 	}
 
 	// Surface a bare failure as text. Existing visible output or tool calls
@@ -237,7 +234,7 @@ func (s *responsesToChatStream) finish(response *Response) error {
 		}
 	}
 	reason := responsesFinishReason(response.Status, response.IncompleteDetails, s.nextToolCallIdx > 0)
-	return writeChatTerminalChunks(s.output, s.ensureChatID(), s.model, s.timestamp, reason, responsesUsageToChat(response.Usage))
+	return writeChatTerminalChunks(s.output, s.ensureChatID(), s.model, s.timestamp, reason, responsesUsageToChat(response.Usage), nonNullJSON(response.ToolUsage))
 }
 
 func (s *responsesToChatStream) reportError(message string) error {
@@ -311,28 +308,31 @@ func writeThinkingBlocksChunk(output io.Writer, chatID, model string, timestamp 
 // writeChatTerminalChunks keeps the OpenAI terminal contract in one place:
 // a finish_reason chunk, then an optional usage-only chunk (no choices) --
 // the caller writes [DONE] after the stream loop ends.
-func writeChatTerminalChunks(output io.Writer, chatID, model string, timestamp int64, reason string, usage *openai.OpenAIUsage) error {
+func writeChatTerminalChunks(output io.Writer, chatID, model string, timestamp int64, reason string, usage *openai.OpenAIUsage, toolUsage json.RawMessage) error {
 	if err := writeChatStreamChunk(output, chatID, model, timestamp, openai.OpenAIStreamingDelta{}, &reason); err != nil {
 		return err
 	}
-	if usage == nil {
-		return nil
-	}
-	return writeChatUsageChunk(output, chatID, model, timestamp, usage)
+	return writeChatUsageChunk(output, chatID, model, timestamp, usage, toolUsage)
 }
 
 // writeChatUsageChunk writes the usage-only chunk (no choices) half of the terminal
 // contract on its own -- split out of writeChatTerminalChunks for the
 // streamErrorReported case above, which needs usage without a second finish_reason
-// chunk (a standalone "error" event already sent one).
-func writeChatUsageChunk(output io.Writer, chatID, model string, timestamp int64, usage *openai.OpenAIUsage) error {
+// chunk (a standalone "error" event already sent one). The provider's hosted
+// tool usage (tool_usage) rides along so a downstream hop can bill it; the
+// chunk is written when either is present.
+func writeChatUsageChunk(output io.Writer, chatID, model string, timestamp int64, usage *openai.OpenAIUsage, toolUsage json.RawMessage) error {
+	if usage == nil && toolUsage == nil {
+		return nil
+	}
 	chunk := openai.OpenAIStreamingChunk{
-		ID:      chatID,
-		Object:  "chat.completion.chunk",
-		Created: timestamp,
-		Model:   model,
-		Choices: []openai.OpenAIStreamingChoice{},
-		Usage:   usage,
+		ID:        chatID,
+		Object:    "chat.completion.chunk",
+		Created:   timestamp,
+		Model:     model,
+		Choices:   []openai.OpenAIStreamingChoice{},
+		Usage:     usage,
+		ToolUsage: toolUsage,
 	}
 	data, err := json.Marshal(chunk)
 	if err != nil {
