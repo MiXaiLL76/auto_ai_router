@@ -67,6 +67,21 @@ server:
   response_headers:
     mode: passthrough  # Use allowlist to expose only standard response metadata
 
+# For Qwen3Guard or chat models replace this section using examples/moderation/.
+moderation:
+  enabled: false
+  provider: google_decisions
+  mode: observe
+  # project_id: your-gcp-project
+  location: global
+  model: gemini-decision-2
+  # credentials_file: /app/creds/your-gcp-project.json
+  # questions_file: /app/moderation-questions.json
+  timeout: 3s
+  confidence_threshold: 90
+  # capture_response_text: false
+  # paths: ["/v1/chat/completions"]  # omitted checks all supported generation paths
+
 # The limits on the images the router fetches for a client: a request may
 # carry an image by URL, and the router downloads it itself, base64-encodes
 # it and sends it upstream. These bound that work.

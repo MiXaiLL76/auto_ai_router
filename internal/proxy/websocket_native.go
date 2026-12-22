@@ -73,30 +73,50 @@ func (s *nativeWSSession) drainTimeout() time.Duration {
 }
 
 type nativeWSTurn struct {
-	log         *RequestLogContext
-	id          string
-	body        []byte
-	accumulator *completionTokenAccumulator
-	finishKey   func(status int)
+	log            *RequestLogContext
+	id             string
+	body           []byte
+	moderationNode *nativeWSModerationNode
+	accumulator    *completionTokenAccumulator
+	finishKey      func(status int)
+	steerReply     []byte
 }
 
+type nativeWSModerationNode struct {
+	previous *nativeWSModerationNode
+	input    []json.RawMessage
+	// bytes is the marshaled size of input, so the cumulative size of a chain
+	// is O(1) to read instead of re-marshaling the whole history every turn.
+	bytes int
+}
+
+// nativeWSModerationHistoryLimit bounds the input history resent to moderation.
+// Every turn of a WebSocket session used to concatenate and marshal the whole
+// conversation, which grows quadratically over up to 128 responses and could
+// push a Decisions call past its own size limit or timeout -- after which the
+// check fails open and the turn goes unscreened. Past the limit the older turns
+// are dropped: their verdicts were already taken, and the current turn is what
+// a new check is about.
+const nativeWSModerationHistoryLimit = 1 << 20
+
 type nativeWSSession struct {
-	proxy            *Proxy
-	client, upstream *websocket.Conn
-	request          *http.Request
-	credential       *config.CredentialConfig
-	model            string
-	targetURL        string
-	actualCredential string
-	denylist         []string
-	realModel        string
-	active, pending  *nativeWSTurn
-	retiring         map[string]*nativeWSTurn
-	waitingForTools  bool
-	clientAborted    bool
-	template         map[string]json.RawMessage
-	completed        map[string]int
-	turns            int
+	proxy                *Proxy
+	client, upstream     *websocket.Conn
+	request              *http.Request
+	credential           *config.CredentialConfig
+	model                string
+	targetURL            string
+	actualCredential     string
+	denylist             []string
+	realModel            string
+	active, pending      *nativeWSTurn
+	retiring             map[string]*nativeWSTurn
+	waitingForTools      bool
+	clientAborted        bool
+	template             map[string]json.RawMessage
+	completed            map[string]int
+	turns                int
+	moderationByResponse map[string]*nativeWSModerationNode
 }
 
 func readNativeWS(ctx context.Context, conn *websocket.Conn, messages chan<- nativeWSMessage) {
@@ -209,11 +229,11 @@ func (s *nativeWSSession) close() {
 		outcome = "client_aborted"
 	}
 	if s.active != nil {
-		s.finish(s.active, nil, outcome)
+		s.finish(s.active, nil, nil, outcome)
 		s.active = nil
 	}
 	for id, turn := range s.retiring {
-		s.finish(turn, nil, outcome)
+		s.finish(turn, nil, nil, outcome)
 		delete(s.retiring, id)
 	}
 	status := http.StatusBadGateway
@@ -228,6 +248,11 @@ func (s *nativeWSSession) close() {
 // client request like any other).
 func (s *nativeWSSession) releasePending(status int) {
 	if s.pending != nil {
+		var event []byte
+		if status == http.StatusOK || status == http.StatusConflict {
+			event = s.pending.steerReply
+		}
+		s.publishModerationTurn(s.pending.log, status, event)
 		s.proxy.reconcileBudgetAndRateLimits(s.pending.log, 0)
 		s.pending.finishKey(status)
 		s.pending = nil
@@ -284,7 +309,11 @@ func (s *nativeWSSession) create(event map[string]json.RawMessage) bool {
 		historyTokens = max(historyTokens, s.pending.log.promptTokensEstimate())
 		s.proxy.reconcileBudgetAndRateLimits(s.pending.log, 0)
 	}
-	turn, wire, ok := s.prepare(event, historyTokens)
+	history := s.moderationByResponse[previous]
+	if resuming {
+		history = s.pending.moderationNode
+	}
+	turn, wire, ok := s.prepare(event, historyTokens, history)
 	if !ok {
 		return s.upstream != nil
 	}
@@ -296,7 +325,7 @@ func (s *nativeWSSession) create(event map[string]json.RawMessage) bool {
 		if err := s.connect(turn.log); err != nil {
 			turn.log.ErrorMsg = "Upstream WebSocket handshake failed"
 			turn.log.promptTokensEstimateFn = nil
-			s.finish(turn, nil, "stream_error")
+			s.finish(turn, nil, nil, "stream_error")
 			s.sendError("upstream_websocket_unavailable", "Upstream WebSocket handshake failed")
 			return false
 		}
@@ -311,7 +340,10 @@ func (s *nativeWSSession) create(event map[string]json.RawMessage) bool {
 		return false
 	}
 	s.proxy.stampFirstUpstreamSend(turn.log)
-	return writeNativeWS(s.upstream, encoded) == nil
+	if err := writeNativeWS(s.upstream, encoded); err != nil {
+		return false
+	}
+	return true
 }
 
 func (s *nativeWSSession) steer(event map[string]json.RawMessage) bool {
@@ -342,7 +374,7 @@ func (s *nativeWSSession) steer(event map[string]json.RawMessage) bool {
 	request["input"] = event["input"]
 	delete(request, "previous_response_id")
 	historyTokens := s.active.log.promptTokensEstimate() + s.proxy.estimateCompletionTokens(s.active.body)
-	pending, _, ok := s.prepare(request, historyTokens)
+	pending, _, ok := s.prepare(request, historyTokens, s.active.moderationNode)
 	if !ok {
 		return true
 	}
@@ -353,10 +385,13 @@ func (s *nativeWSSession) steer(event map[string]json.RawMessage) bool {
 		return false
 	}
 	s.proxy.stampFirstUpstreamSend(pending.log)
-	return writeNativeWS(s.upstream, wire) == nil
+	if err := writeNativeWS(s.upstream, wire); err != nil {
+		return false
+	}
+	return true
 }
 
-func (s *nativeWSSession) prepare(event map[string]json.RawMessage, historyTokens int) (*nativeWSTurn, map[string]json.RawMessage, bool) {
+func (s *nativeWSSession) prepare(event map[string]json.RawMessage, historyTokens int, history *nativeWSModerationNode) (*nativeWSTurn, map[string]json.RawMessage, bool) {
 	if s.turns >= nativeWSMaxResponses {
 		s.sendError("websocket_limit", "Reconnect after 128 responses")
 		return nil, nil, false
@@ -376,6 +411,41 @@ func (s *nativeWSSession) prepare(event map[string]json.RawMessage, historyToken
 		routing.credential = s.credential.Name
 	}
 	ctx, finishKey := s.proxy.withKeyTurn(context.WithValue(s.request.Context(), nativeWSRoutingKey{}, routing))
+	// The moderation history exists only for a connection that moderates.
+	// Building it for every session made each turn re-serialize a growing
+	// conversation even with moderation off.
+	var moderationNode *nativeWSModerationNode
+	if s.proxy.moderation != nil {
+		moderationNode = &nativeWSModerationNode{
+			previous: history,
+			input:    appendModerationInput(nil, event["input"]),
+		}
+		moderationNode.bytes = moderationInputBytes(moderationNode.input)
+		// The current turn is screened whole. Trimming it would drop entries
+		// that are still forwarded upstream, so a client could put a
+		// policy-violating message before a large benign one in the same turn
+		// and have only the benign one screened.
+		//
+		// A turn too large to screen is NOT refused here: whether that matters
+		// depends on the organization's settings and on the mode, and neither is
+		// known until the request reaches the moderation hook. The size is
+		// handed along and decided there (see rejectModeratedRequest), so a
+		// moderator configured for one organization cannot narrow anybody
+		// else's WebSocket turns.
+		oversized := moderationNode.bytes > nativeWSModerationHistoryLimit
+		if oversized {
+			ctx = context.WithValue(ctx, moderationInputKey{}, moderationInput{oversized: true, size: moderationNode.bytes})
+			moderationNode = nil
+		} else if history != nil || moderationNode.bytes > 0 {
+			moderationBody, err := json.Marshal(struct {
+				Input []json.RawMessage `json:"input"`
+			}{Input: moderationInputHistory(moderationNode)})
+			if err != nil {
+				return nil, nil, false
+			}
+			ctx = context.WithValue(ctx, moderationInputKey{}, moderationInput{body: moderationBody})
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "/v1/responses", bytes.NewReader(body))
 	if err != nil {
 		return nil, nil, false
@@ -420,6 +490,7 @@ func (s *nativeWSSession) prepare(event map[string]json.RawMessage, historyToken
 		s.proxy.reconcileBudgetAndRateLimits(logCtx, 0)
 		finishKey(recorder.statusCode)
 		s.sendHTTPError(recorder)
+		s.proxy.finishModerationResponse(logCtx, recorder.statusCode, recorder.body.Bytes(), false)
 		return nil, nil, false
 	}
 	wireBody := prepared.body
@@ -428,13 +499,74 @@ func (s *nativeWSSession) prepare(event map[string]json.RawMessage, historyToken
 	}
 	wire, ok := s.prepareWireBody(logCtx, wireBody)
 	if !ok {
+		s.proxy.finishModerationResponse(logCtx, http.StatusInternalServerError, nil, true)
 		return nil, nil, false
 	}
 	logCtx.TargetURL = s.targetURL
 	logCtx.WebSearchRequested, logCtx.WebSearchContextSize = extractWebSearchRequestUsage(prepared.body, "application/json")
 	s.proxy.setPromptTokensEstimate(logCtx, prepared.body, prepared.realModelID)
 	logCtx.ActualCredentialName = s.actualCredential
-	return &nativeWSTurn{log: logCtx, body: prepared.body, accumulator: s.proxy.newCompletionTokenAccumulator(prepared.realModelID, logCtx), finishKey: finishKey}, wire, true
+	return &nativeWSTurn{log: logCtx, body: prepared.body, moderationNode: moderationNode, accumulator: s.proxy.newCompletionTokenAccumulator(prepared.realModelID, logCtx), finishKey: finishKey}, wire, true
+}
+
+// moderationInputHistory walks the chain newest-first and stops once the
+// cumulative size reaches the limit: the newest turns stay, the oldest fall off.
+//
+// Only whole earlier turns are dropped -- the current turn (node) is kept in
+// full, since every entry of it goes upstream and screening must see them all.
+// The caller refuses a current turn that cannot fit by itself.
+func moderationInputHistory(node *nativeWSModerationNode) []json.RawMessage {
+	var newestFirst [][]json.RawMessage
+	total := 0
+	for current := node; current != nil; current = current.previous {
+		// The current turn is never trimmed: include it whole even when it is
+		// the one that reaches the limit.
+		if len(newestFirst) > 0 && total+current.bytes > nativeWSModerationHistoryLimit {
+			break
+		}
+		newestFirst = append(newestFirst, current.input)
+		total += current.bytes
+		if total >= nativeWSModerationHistoryLimit {
+			break
+		}
+	}
+	var input []json.RawMessage
+	for index := len(newestFirst) - 1; index >= 0; index-- {
+		input = append(input, newestFirst[index]...)
+	}
+	return input
+}
+
+// moderationInputBytes is the marshaled size of input, the measure the Decisions
+// request is bounded by.
+func moderationInputBytes(input []json.RawMessage) int {
+	total := 0
+	for _, item := range input {
+		total += len(item) + 1
+	}
+	return total
+}
+
+func appendModerationInput(history []json.RawMessage, raw json.RawMessage) []json.RawMessage {
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		message, _ := json.Marshal(struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		}{Role: "user", Content: text})
+		return append(history, message)
+	}
+	var items []json.RawMessage
+	if json.Unmarshal(raw, &items) == nil {
+		for _, item := range items {
+			history = appendModerationInput(history, item)
+		}
+		return history
+	}
+	if len(raw) > 0 {
+		history = append(history, bytes.Clone(raw))
+	}
+	return history
 }
 
 func nativeWebSocketURL(baseURL string) (string, error) {
@@ -493,6 +625,15 @@ func (s *nativeWSSession) connect(logCtx *RequestLogContext) error {
 		_ = response.Body.Close()
 	}
 	if err != nil {
+		if observation := logCtx.moderationObservation; observation != nil {
+			if response != nil {
+				observation.ProviderHTTPStatus = response.StatusCode
+			} else if isTimeoutError(err) {
+				observation.ProviderOutcome = "timeout"
+			} else {
+				observation.ProviderOutcome = "error"
+			}
+		}
 		return err
 	}
 	conn.SetReadLimit(s.proxy.websocketReadLimit())
@@ -553,13 +694,13 @@ func (s *nativeWSSession) upstreamEvent(body []byte) bool {
 		s.turns++
 		s.active.id = id
 		s.active.log.ClientResponseID = id
+		if s.moderationByResponse == nil {
+			s.moderationByResponse = make(map[string]*nativeWSModerationNode)
+		}
+		s.moderationByResponse[id] = s.active.moderationNode
 	}
 	if event.Type == "response.steer.pending" {
 		s.waitingForTools = true
-	}
-	if event.Type == "response.steer.failed" {
-		// Upstream refused to apply the steer to the active response.
-		s.releasePending(http.StatusConflict)
 	}
 	turn := s.active
 	if retiring := s.retiring[id]; retiring != nil {
@@ -593,12 +734,19 @@ func (s *nativeWSSession) upstreamEvent(body []byte) bool {
 		s.clientAborted = true
 	}
 	switch event.Type {
+	case "response.steer.pending", "response.steer.failed":
+		if s.pending != nil && s.pending.log.tracksModerationResponse() {
+			s.pending.steerReply = bytes.Clone(body[:min(len(body), maxRouterResponseBodyBytes)])
+		}
+		if event.Type == "response.steer.failed" {
+			s.releasePending(http.StatusConflict)
+		}
 	case "response.completed", "response.done", "response.incomplete", "response.failed":
 		if turn == nil || id == "" {
 			return false
 		}
 		turn.log.RequestCompleted = delivered
-		s.finish(turn, original, "completed")
+		s.finish(turn, original, body, "completed")
 		s.completed[id] = turn.log.TokenUsage.PromptTokens + turn.log.TokenUsage.CompletionTokens
 		if s.pending != nil && turn == s.active {
 			var output []struct {
@@ -618,7 +766,7 @@ func (s *nativeWSSession) upstreamEvent(body []byte) bool {
 		delete(s.retiring, id)
 	case "error", "response.error":
 		if turn != nil {
-			s.finish(turn, original, "stream_error")
+			s.finish(turn, original, body, "stream_error")
 			if turn == s.active {
 				s.active = nil
 			}
@@ -629,7 +777,7 @@ func (s *nativeWSSession) upstreamEvent(body []byte) bool {
 	return delivered || (s.clientAborted && s.proxy.drainUpstreamOnAbort)
 }
 
-func (s *nativeWSSession) finish(turn *nativeWSTurn, event []byte, outcome string) {
+func (s *nativeWSSession) finish(turn *nativeWSTurn, event, clientEvent []byte, outcome string) {
 	if turn.log.Logged {
 		return
 	}
@@ -652,6 +800,7 @@ func (s *nativeWSSession) finish(turn *nativeWSTurn, event []byte, outcome strin
 	if outcome == "client_aborted" {
 		keyStatus = StatusClientClosedRequest
 	}
+	s.publishModerationTurn(turn.log, keyStatus, clientEvent)
 	turn.finishKey(keyStatus)
 	if turn.log.Credential != nil && turn.log.TokenUsage != nil {
 		tokens := turn.log.TokenUsage.PromptTokens + turn.log.TokenUsage.CompletionTokens
@@ -659,6 +808,16 @@ func (s *nativeWSSession) finish(turn *nativeWSTurn, event []byte, outcome strin
 		s.proxy.rateLimiter.ConsumeModelTokens(turn.log.Credential.Name, turn.log.ModelID, tokens)
 	}
 	s.proxy.reconcileBudgetAndRateLimits(turn.log, 0)
+}
+
+func (s *nativeWSSession) publishModerationTurn(logCtx *RequestLogContext, status int, event []byte) {
+	if !logCtx.tracksModerationResponse() {
+		return
+	}
+	if len(event) != 0 {
+		event = sseDataFrame(event)
+	}
+	s.proxy.finishModerationResponse(logCtx, status, event, true)
 }
 
 func (s *nativeWSSession) hasCompleted(id string) bool {

@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
+	"github.com/mixaill76/auto_ai_router/internal/requestid"
 )
 
 // captureResponseWriter is a simple http.ResponseWriter that buffers the response.
@@ -33,6 +35,10 @@ func (cw *captureResponseWriter) Write(b []byte) (int, error) { return cw.body.W
 // It summarizes the provided conversation via the LLM and returns a CompactResource
 // containing a single compaction output item that can be reused as input context.
 func (p *Proxy) HandleCompactResponse(w http.ResponseWriter, r *http.Request) {
+	p.withModerationResponseCapture(w, r, p.handleCompactResponse)
+}
+
+func (p *Proxy) handleCompactResponse(w http.ResponseWriter, r *http.Request) {
 	// Authorize the public compact operation before reading or transforming its
 	// body. The inner chat request inherits this in-process identity rather than
 	// re-checking allowed_routes against the implementation-detail chat path.
@@ -60,6 +66,14 @@ func (p *Proxy) HandleCompactResponse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	logCtx := &RequestLogContext{
+		Token: rawToken, TokenInfo: tokenInfo, RequestID: requestid.FromContext(r.Context()), EventID: requestid.New(),
+		StartTime: time.Now(), Request: r, ModelID: model, Status: "unknown",
+	}
+	if p.rejectModeratedRequest(w, r, logCtx, body) {
+		return
+	}
+
 	// Build a chat completions request that asks the model to compact the conversation.
 	chatReq := map[string]interface{}{
 		"model":    model,
@@ -71,7 +85,10 @@ func (p *Proxy) HandleCompactResponse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	internalReq, err := http.NewRequestWithContext(r.Context(), "POST", "http://internal/v1/chat/completions", bytes.NewReader(chatBody))
+	ctx := context.WithValue(r.Context(), moderationInputKey{}, moderationInput{
+		checked: true, observation: logCtx.moderationObservation, eventID: logCtx.EventID,
+	})
+	internalReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://internal/v1/chat/completions", bytes.NewReader(chatBody))
 	if err != nil {
 		WriteErrorInternal(w, "Failed to create internal request")
 		return
@@ -123,6 +140,11 @@ func (p *Proxy) HandleCompactResponse(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		respBody = decompressed
+	}
+
+	// A compaction response drops the chat reply's finish reason.
+	if audit := moderationResponseCaptureFrom(r.Context()); audit != nil && audit.logCtx != nil {
+		audit.logCtx.moderationUpstreamRefusal = moderationReplyRefused(respBody)
 	}
 
 	if err := json.Unmarshal(respBody, &ccResp); err != nil {

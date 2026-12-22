@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -592,7 +593,7 @@ func TestNativeWebSocketPrepareStripsHandshakeHeaders(t *testing.T) {
 		"Sec-Websocket-Extensions": {"permessage-deflate"},
 	}
 	s := &nativeWSSession{proxy: f.proxy, request: req, client: f.client}
-	turn, _, ok := s.prepare(map[string]json.RawMessage{"model": json.RawMessage(`"astra"`), "input": json.RawMessage(`"hi"`)}, 0)
+	turn, _, ok := s.prepare(map[string]json.RawMessage{"model": json.RawMessage(`"astra"`), "input": json.RawMessage(`"hi"`)}, 0, nil)
 	require.True(t, ok)
 	t.Cleanup(func() { f.proxy.reconcileBudgetAndRateLimits(turn.log, 0) })
 	assert.False(t, websocket.IsWebSocketUpgrade(turn.log.Request))
@@ -633,4 +634,41 @@ func TestNativeWebSocketInvalidPreparedBodyReportsError(t *testing.T) {
 			assert.True(t, <-reconciled)
 		})
 	}
+}
+
+// Each WebSocket turn used to re-serialize the whole conversation for
+// moderation, which grows quadratically over a session. The chain is bounded,
+// and nothing is built when moderation is off.
+func TestModerationInputHistoryIsBounded(t *testing.T) {
+	chunk := strings.Repeat("x", 256<<10)
+	entry := json.RawMessage(`"` + chunk + `"`)
+	makeTurn := func(previous *nativeWSModerationNode, entries int) *nativeWSModerationNode {
+		node := &nativeWSModerationNode{previous: previous, input: make([]json.RawMessage, entries)}
+		for i := range node.input {
+			node.input[i] = entry
+		}
+		node.bytes = moderationInputBytes(node.input)
+		return node
+	}
+	history := makeTurn(nil, 1)
+	for range 7 {
+		history = makeTurn(history, 1)
+	}
+	got := moderationInputHistory(history)
+	require.NotEmpty(t, got)
+	require.Less(t, len(got), 8, "the oldest turns must fall off")
+
+	// The oldest turns fall off; the current one stays whole. Trimming the
+	// current turn would let a client hide a flagged entry behind a large
+	// benign one in the same request.
+	current := makeTurn(history, 3)
+	got = moderationInputHistory(current)
+	require.GreaterOrEqual(t, len(got), 3, "every entry of the current turn must be screened")
+	found := 0
+	for _, item := range got {
+		if bytes.Equal(item, entry) {
+			found++
+		}
+	}
+	require.GreaterOrEqual(t, found, 3)
 }
