@@ -3853,17 +3853,24 @@ dispatch:
 			}
 			if payload != "" {
 				status := statusCodeFromProviderStreamError(payload)
-				if retry, reason := ShouldRetryWithFallback(status, []byte(payload)); retry {
+				raw := []byte(payload)
+				retry, reason := ShouldRetryWithFallback(status, raw)
+				// A matched input refusal must be classified before the SSE
+				// sanitizer replaces its message with "Request failed".
+				if retry || (streaming && status == http.StatusBadRequest && terminalProviderMessage(raw)) {
 					closeBody()
 					isStreamingResp = false
 					resp.StatusCode = status
 					resp.Header.Set("Content-Type", "application/json")
 					resp.Header.Del("Content-Length")
-					responseBody = []byte(payload)
+					responseBody = raw
 					// Status was 200, so the per-attempt error check above didn't count it.
 					p.metrics.RecordCredentialAttemptError(cred.Name)
 					p.recordProviderResponse(r.Context(), attemptNumber, cred, modelID, realModelID, status, resp.Header, responseBody)
-					shouldRetry, retryReason = true, reason
+					shouldRetry, retryReason = retry, reason
+					if !shouldRetry {
+						break
+					}
 					retryLogArgs := []any{
 						"error_code", status, "credential", cred.Name,
 						"reason", retryReason, "model", modelID,

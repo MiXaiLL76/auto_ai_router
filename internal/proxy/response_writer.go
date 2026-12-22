@@ -317,6 +317,16 @@ func statusCodeFromProviderStreamError(payload string) int {
 		return http.StatusBadGateway
 	}
 
+	// A Responses error may carry code and message directly on the event.
+	// Only match rules on the envelope when there is no nested error.
+	if evt.Type == "error" && len(evt.Error) == 0 && len(evt.Response.Error) == 0 {
+		if flat, ok := upstreamerror.ExtractProviderErrorInfo([]byte(payload)); ok {
+			if rule, matched := upstreamerror.ClassifyProviderMessage(flat); matched {
+				return rule.Status
+			}
+		}
+	}
+
 	// The same single reader the other paths use, so a terminal stream event
 	// is read exactly like the body of a failed request: a nested "detail"
 	// and a machine-readable reason are read here too, and a rule that names

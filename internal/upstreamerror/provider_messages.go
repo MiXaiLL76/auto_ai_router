@@ -179,23 +179,9 @@ type ProviderMessageRule struct {
 	Retryable *bool
 }
 
-// builtinProviderMessages are the provider messages the router relays out of
-// the box -- the ones production produced, in the shape "<400>
-// InternalError.Algo.InvalidParameter: <explanation>".
-//
-// They match on the explanation only, and not on the provider's code: the
-// same refusal is worth reporting whether the provider calls it
-// "InvalidParameter" or something else.
-//
-// A limit that belongs to a model (the thinking budget below) is written out
-// as it was observed. Should the provider change the limit, the rule stops
-// matching and the client gets the generic wording again -- the status stays
-// the 400 the provider stated, so the request is still reported as the
-// provider's own refusal of it.
-//
-// All three are about the REQUEST's own fault -- the model cannot do what
-// was asked of it -- so they are not retryable: every credential refuses
-// them identically, and replaying them only multiplies the attempts.
+// builtinProviderMessages maps known input errors to actionable responses.
+// Limits are matched as observed. A different limit may be specific to a
+// provider and should still go through the normal retry policy.
 func builtinProviderMessages() []ProviderMessageRule {
 	notRetryable := false
 	return []ProviderMessageRule{
@@ -219,6 +205,16 @@ func builtinProviderMessages() []ProviderMessageRule {
 			Message:   "The thinking_budget parameter must be a positive integer and not greater than 131072",
 			Status:    http.StatusBadRequest,
 			Retryable: &notRetryable,
+		},
+		{
+			// invalid_value alone also covers unrelated input and account errors.
+			// Match the image refusal in both HTTP and Responses stream errors.
+			ProviderCode: "invalid_value",
+			Match:        "limit of 30000. please resize the image",
+			Code:         "invalid_request",
+			Message:      "The input image exceeds the 30,000-patch limit. Reduce its width and height and try again.",
+			Status:       http.StatusBadRequest,
+			Retryable:    &notRetryable,
 		},
 	}
 }
