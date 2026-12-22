@@ -85,7 +85,19 @@ type nativeWSTurn struct {
 type nativeWSModerationNode struct {
 	previous *nativeWSModerationNode
 	input    []json.RawMessage
+	// bytes is the marshaled size of input, so the cumulative size of a chain
+	// is O(1) to read instead of re-marshaling the whole history every turn.
+	bytes int
 }
+
+// nativeWSModerationHistoryLimit bounds the input history resent to moderation.
+// Every turn of a WebSocket session used to concatenate and marshal the whole
+// conversation, which grows quadratically over up to 128 responses and could
+// push a Decisions call past its own size limit or timeout -- after which the
+// check fails open and the turn goes unscreened. Past the limit the older turns
+// are dropped: their verdicts were already taken, and the current turn is what
+// a new check is about.
+const nativeWSModerationHistoryLimit = 1 << 20
 
 type nativeWSSession struct {
 	proxy                *Proxy
@@ -399,15 +411,25 @@ func (s *nativeWSSession) prepare(event map[string]json.RawMessage, historyToken
 		routing.credential = s.credential.Name
 	}
 	ctx, finishKey := s.proxy.withKeyTurn(context.WithValue(s.request.Context(), nativeWSRoutingKey{}, routing))
-	moderationNode := &nativeWSModerationNode{previous: history, input: appendModerationInput(nil, event["input"])}
-	if history != nil {
-		moderationBody, err := json.Marshal(struct {
-			Input []json.RawMessage `json:"input"`
-		}{Input: moderationInputHistory(moderationNode)})
-		if err != nil {
-			return nil, nil, false
+	// The moderation history exists only for a connection that moderates.
+	// Building it for every session made each turn re-serialize a growing
+	// conversation even with moderation off.
+	var moderationNode *nativeWSModerationNode
+	if s.proxy.moderation != nil {
+		moderationNode = &nativeWSModerationNode{
+			previous: history,
+			input:    appendModerationInput(nil, event["input"]),
 		}
-		ctx = context.WithValue(ctx, moderationInputKey{}, moderationInput{body: moderationBody})
+		moderationNode.bytes = moderationInputBytes(moderationNode.input)
+		if history != nil || moderationNode.bytes > 0 {
+			moderationBody, err := json.Marshal(struct {
+				Input []json.RawMessage `json:"input"`
+			}{Input: moderationInputHistory(moderationNode)})
+			if err != nil {
+				return nil, nil, false
+			}
+			ctx = context.WithValue(ctx, moderationInputKey{}, moderationInput{body: moderationBody})
+		}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "/v1/responses", bytes.NewReader(body))
 	if err != nil {
@@ -472,16 +494,43 @@ func (s *nativeWSSession) prepare(event map[string]json.RawMessage, historyToken
 	return &nativeWSTurn{log: logCtx, body: prepared.body, moderationNode: moderationNode, accumulator: s.proxy.newCompletionTokenAccumulator(prepared.realModelID, logCtx), finishKey: finishKey}, wire, true
 }
 
+// moderationInputHistory walks the chain newest-first and stops once the
+// cumulative size reaches the limit: the newest turns stay, the oldest fall off.
 func moderationInputHistory(node *nativeWSModerationNode) []json.RawMessage {
-	var nodes []*nativeWSModerationNode
+	var newestFirst [][]json.RawMessage
+	total := 0
 	for current := node; current != nil; current = current.previous {
-		nodes = append(nodes, current)
+		newestFirst = append(newestFirst, current.input)
+		total += current.bytes
+		if total >= nativeWSModerationHistoryLimit {
+			break
+		}
 	}
 	var input []json.RawMessage
-	for index := len(nodes) - 1; index >= 0; index-- {
-		input = append(input, nodes[index].input...)
+	for index := len(newestFirst) - 1; index >= 0; index-- {
+		input = append(input, newestFirst[index]...)
+	}
+	if len(input) == 0 {
+		return nil
+	}
+	// One turn can exceed the limit on its own: keep its tail, which is where
+	// the current request is.
+	if size := moderationInputBytes(input); size > nativeWSModerationHistoryLimit {
+		for len(input) > 1 && moderationInputBytes(input[1:]) >= nativeWSModerationHistoryLimit/2 {
+			input = input[1:]
+		}
 	}
 	return input
+}
+
+// moderationInputBytes is the marshaled size of input, the measure the Decisions
+// request is bounded by.
+func moderationInputBytes(input []json.RawMessage) int {
+	total := 0
+	for _, item := range input {
+		total += len(item) + 1
+	}
+	return total
 }
 
 func appendModerationInput(history []json.RawMessage, raw json.RawMessage) []json.RawMessage {

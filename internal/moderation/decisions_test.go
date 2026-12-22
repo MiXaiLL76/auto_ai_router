@@ -339,3 +339,21 @@ func TestDecisionsUnavailableAPIAndInvalidCredentials(t *testing.T) {
 		require.False(t, result.Block)
 	}
 }
+
+// The decisions metric labels each matched question separately, so its series
+// stay bounded by the configured questions instead of growing with every
+// combination of them.
+func TestClassifierDecisionsLabelEachQuestion(t *testing.T) {
+	m, _ := testModerator(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"answers":{"sexual_content":{"type":"noul","noul":0.95}}}`))
+	})
+	result := m.Check(t.Context(), "/v1/chat/completions", []byte(`{"messages":[{"role":"user","content":"hi"}]}`))
+	require.Equal(t, []string{"sexual_content"}, result.MatchedQuestions)
+	require.Equal(t, "sexual_content", result.Categories)
+
+	clean, _ := testModerator(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"answers":{"sexual_content":{"type":"noul","noul":0.01}}}`))
+	})
+	none := clean.Check(t.Context(), "/v1/chat/completions", []byte(`{"messages":[{"role":"user","content":"hi"}]}`))
+	require.Empty(t, none.MatchedQuestions)
+}

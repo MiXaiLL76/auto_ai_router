@@ -46,22 +46,29 @@ type Moderator struct {
 }
 
 type Result struct {
-	Mode             config.ModerationMode
-	Model            string
-	Outcome          string
-	Source           string
-	RuleID           string // Retained for the existing observation event until its schema is extended.
-	Block            bool
-	Safety           string
-	Categories       string
-	Score            *float64
-	Scores           map[string]float64
-	Threshold        float64
-	QuestionsVersion string
-	ErrorKind        string
-	ErrorMessage     string
-	HTTPStatus       int
-	DurationMS       int64
+	Mode       config.ModerationMode
+	Model      string
+	Outcome    string
+	Source     string
+	RuleID     string // Retained for the existing observation event until its schema is extended.
+	Block      bool
+	Safety     string
+	Categories string
+	// MatchedQuestions are the question keys whose score met the threshold, one
+	// entry per key: the metrics label uses each alone, so it stays bounded by
+	// the configured question set instead of growing with every combination.
+	MatchedQuestions []string
+	// SkippedAttachments records the attachments that could not be read and so
+	// were not screened (a provider-native file id, a malformed reference).
+	SkippedAttachments []string
+	Score              *float64
+	Scores             map[string]float64
+	Threshold          float64
+	QuestionsVersion   string
+	ErrorKind          string
+	ErrorMessage       string
+	HTTPStatus         int
+	DurationMS         int64
 }
 
 func New(_ context.Context, cfg config.ModerationConfig) (*Moderator, error) {
@@ -92,8 +99,12 @@ func New(_ context.Context, cfg config.ModerationConfig) (*Moderator, error) {
 		return nil, err
 	}
 	sum := sha256.Sum256(data)
+	// The clone keeps http.DefaultTransport's ProxyFromEnvironment, so the
+	// Decisions call and the OAuth token fetch honor HTTPS_PROXY/NO_PROXY like
+	// every other outbound call. Clearing it made moderation fail open (with a
+	// transport error, forwarded unmoderated) on a deployment that can reach
+	// Google only through an egress proxy.
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
 	return &Moderator{config: cfg, adapter: adapter, client: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, questions: questions, questionsVersion: hex.EncodeToString(sum[:])}, nil
 }
 
@@ -107,11 +118,12 @@ func (m *Moderator) Check(ctx context.Context, path string, body []byte) (result
 	defer func() {
 		result.DurationMS = time.Since(started).Milliseconds()
 		monitoring.ModerationClassifierCalls.WithLabelValues(result.Outcome).Inc()
-		category := result.Categories
-		if category == "" {
-			category = "none"
+		if len(result.MatchedQuestions) == 0 {
+			monitoring.ModerationClassifierDecisions.WithLabelValues(m.config.Model, "none", result.Outcome).Inc()
 		}
-		monitoring.ModerationClassifierDecisions.WithLabelValues(m.config.Model, category, result.Outcome).Inc()
+		for _, question := range result.MatchedQuestions {
+			monitoring.ModerationClassifierDecisions.WithLabelValues(m.config.Model, question, result.Outcome).Inc()
+		}
 	}()
 	ctx, cancel := context.WithTimeout(ctx, m.config.Timeout)
 	defer cancel()
@@ -125,10 +137,14 @@ func (m *Moderator) Check(ctx context.Context, path string, body []byte) (result
 		}
 		return result
 	}
-	input, err := inputForRequest(ctx, path, body)
+	input, skipped, err := inputForRequest(ctx, path, body)
 	if err != nil {
 		return fail("input", "cannot prepare moderation input")
 	}
+	// An attachment the router cannot read is a note on the result, not a
+	// reason to skip the rest: the request's text is still screened, and an
+	// operator can see in the audit row what was left out.
+	result.SkippedAttachments = skipped
 	if len(input) == 0 {
 		result.Outcome = "no_input"
 		return result

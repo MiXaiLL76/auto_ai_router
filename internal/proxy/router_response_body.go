@@ -43,12 +43,22 @@ var routerResponseTextFields = map[string]struct{}{
 	"thinking": {},
 	// A refusal is the model's own words too.
 	"refusal": {},
-	// Scalar content in Responses events, Messages deltas, and compaction.
+	// Scalar content in Responses events, Messages deltas, and compaction:
+	// the model's answer on wire shapes the keys above do not name, so they
+	// belong to every router-response capture.
 	"delta":             {},
 	"partial_json":      {},
 	"encrypted_content": {},
 	"output_text":       {},
 	"summary":           {},
+}
+
+// moderationResponseTextFields are the extra keys masked in a body captured
+// for a moderation observation. They are deliberately NOT part of
+// routerResponseTextFields: "message" is also a provider's error text, and
+// masking it in every router-response event would hide the failure reason the
+// event's error fields are meant to be read next to.
+var moderationResponseTextFields = map[string]struct{}{
 	// Error messages can contain the provider's text or echo the request.
 	"message": {},
 }
@@ -112,6 +122,14 @@ var routerResponseLoggableFields = map[string]struct{}{
 // it unredacted would leak the model's output on the one path where this
 // function could not tell output from structure.
 func redactRouterResponseBody(body []byte) (string, bool) {
+	return redactRouterResponseBodyWith(body, nil)
+}
+
+// redactRouterResponseBodyWith is redactRouterResponseBody with extra text
+// keys masked on top of the shared set. A body captured for a moderation
+// observation passes moderationResponseTextFields here instead of widening the
+// set every router-response event is masked with.
+func redactRouterResponseBodyWith(body []byte, extra map[string]struct{}) (string, bool) {
 	if len(body) == 0 {
 		return "", true
 	}
@@ -119,7 +137,7 @@ func redactRouterResponseBody(body []byte) (string, bool) {
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return "", false
 	}
-	masked := maskRouterResponseValue(parsed)
+	masked := maskRouterResponseValueWith(parsed, extra)
 	out, err := json.Marshal(masked)
 	if err != nil {
 		return "", false
@@ -141,14 +159,21 @@ func redactRouterResponseBody(body []byte) (string, bool) {
 // The one thing the walk must not destroy is the STRUCTURE: the part types,
 // the tool names, the ids, the usage. Those are what an operator reads.
 func maskRouterResponseValue(value any) any {
+	return maskRouterResponseValueWith(value, nil)
+}
+
+// maskRouterResponseValueWith is maskRouterResponseValue with extra text keys
+// treated as the model's own text as well.
+func maskRouterResponseValueWith(value any, extra map[string]struct{}) any {
 	switch typed := value.(type) {
 	case map[string]any:
 		out := make(map[string]any, len(typed))
 		for key, child := range typed {
+			_, extraText := extra[key]
 			switch {
 			case routerResponseIsLoggableField(key):
 				out[key] = child
-			case routerResponseIsTextField(key) && routerResponseIsTextValue(child):
+			case (routerResponseIsTextField(key) || extraText) && routerResponseIsTextValue(child):
 				// A text field whose value IS text: the model's own output,
 				// replaced outright.
 				out[key] = routerResponseRedactedPlaceholder
@@ -173,14 +198,14 @@ func maskRouterResponseValue(value any) any {
 				// destroy the part types an operator reads, so the walk
 				// goes into it instead and masks the text inside each
 				// part.
-				out[key] = maskRouterResponseValue(child)
+				out[key] = maskRouterResponseValueWith(child, extra)
 			}
 		}
 		return out
 	case []any:
 		out := make([]any, 0, len(typed))
 		for _, item := range typed {
-			out = append(out, maskRouterResponseValue(item))
+			out = append(out, maskRouterResponseValueWith(item, extra))
 		}
 		return out
 	default:
@@ -321,6 +346,12 @@ func routerResponseIsLoggableField(key string) bool {
 // An embedding or an image answer is NOT captured at all: see
 // isBulkBinaryAnswer.
 func captureRouterResponseBody(body []byte, redact bool) string {
+	return captureRouterResponseBodyWith(body, redact, nil)
+}
+
+// captureRouterResponseBodyWith is captureRouterResponseBody with extra text
+// keys masked, for a moderation observation's own capture.
+func captureRouterResponseBodyWith(body []byte, redact bool, extra map[string]struct{}) string {
 	if len(body) == 0 {
 		return ""
 	}
@@ -330,7 +361,7 @@ func captureRouterResponseBody(body []byte, redact bool) string {
 		return ""
 	}
 	if redact {
-		masked, ok := redactRouterResponseBody(body)
+		masked, ok := redactRouterResponseBodyWith(body, extra)
 		if !ok {
 			// Fails closed: an unparseable body is not shipped unredacted.
 			return routerResponseRedactedPlaceholder

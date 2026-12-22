@@ -28,7 +28,11 @@ type moderationInput struct {
 type moderationInputKey struct{}
 
 func (p *Proxy) rejectModeratedRequest(w http.ResponseWriter, r *http.Request, logCtx *RequestLogContext, body []byte) bool {
-	if !p.moderation.AppliesTo(r.URL.Path) || logCtx.TokenInfo == nil || logCtx.TokenInfo.IsMasterKey {
+	// Moderation being off leaves p.moderation nil, and the hooks run on every
+	// generation and compact request: return before anything dereferences it.
+	// (AppliesTo and Observes are nil-safe too, but the rest of this function
+	// reads the moderator's config directly.)
+	if p.moderation == nil || !p.moderation.AppliesTo(r.URL.Path) || logCtx.TokenInfo == nil || logCtx.TokenInfo.IsMasterKey {
 		return false
 	}
 	enabled, _ := logCtx.TokenInfo.OrganizationMetadata[moderationEnabledMetadataField].(bool)
@@ -65,7 +69,12 @@ func (p *Proxy) rejectModeratedRequest(w http.ResponseWriter, r *http.Request, l
 			outcome = "would_block"
 		}
 	}
-	if observing || p.routerResponsesEnabled {
+	// Retain the observation in both modes. Enforcement publishes it too: a
+	// blocked or allowed request must leave a record of the score and questions
+	// that decided it, whatever the router-response switch says. The publish
+	// still needs that switch (see finishModerationResponse), so an
+	// enforce-only deployment keeps it on the log line below.
+	{
 		logCtx.moderationObservation = &kafkalog.ModerationObservation{
 			Mode: string(result.Mode), ModerationModel: result.Model,
 			Score: result.Score, Scores: result.Scores, Threshold: &result.Threshold,
@@ -94,7 +103,10 @@ func (p *Proxy) rejectModeratedRequest(w http.ResponseWriter, r *http.Request, l
 		return false
 	}
 	p.logger.InfoContext(r.Context(), "Request blocked by moderation policy",
-		"request_id", logCtx.RequestID, "source", result.Source, "rule_id", result.RuleID)
+		"request_id", logCtx.RequestID, "source", result.Source, "rule_id", result.RuleID,
+		"moderation_score", result.Score, "moderation_threshold", result.Threshold,
+		"moderation_categories", result.Categories,
+		"moderation_questions_version", result.QuestionsVersion)
 
 	const message = "Request blocked by content moderation"
 	code := "content_policy_violation"

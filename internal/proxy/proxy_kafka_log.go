@@ -386,6 +386,7 @@ func (p *Proxy) buildKafkaSpendEvent(
 		event.OutputChars = logCtx.outputCharsFn()
 	}
 	event.UsageSource = outcome.usageSource
+	event.ModerationObservation = logCtx.moderationObservation
 	if outcome.isFailure() {
 		event.ErrorCode = outcome.errorCode
 	}

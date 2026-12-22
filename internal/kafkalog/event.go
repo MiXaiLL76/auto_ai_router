@@ -287,6 +287,13 @@ type SpendEvent struct {
 	// UsageSource is where the billed usage came from: provider, estimated or
 	// missing.
 	UsageSource string `json:"usage_source,omitempty"`
+
+	// ModerationObservation is the verdict or error of the request's content
+	// moderation, when the request was screened. The spend row carries it so
+	// that an enforce-mode deployment without the router-response topic still
+	// has a record of the score and questions behind a blocked or allowed
+	// request; the router-response event carries the same observation.
+	*ModerationObservation
 }
 
 // Attempt is one upstream attempt of a request.

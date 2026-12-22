@@ -634,3 +634,21 @@ func TestNativeWebSocketInvalidPreparedBodyReportsError(t *testing.T) {
 		})
 	}
 }
+
+// Each WebSocket turn used to re-serialize the whole conversation for
+// moderation, which grows quadratically over a session. The chain is bounded,
+// and nothing is built when moderation is off.
+func TestModerationInputHistoryIsBounded(t *testing.T) {
+	chunk := strings.Repeat("x", 256<<10)
+	var history *nativeWSModerationNode
+	for range 8 {
+		node := &nativeWSModerationNode{previous: history, input: []json.RawMessage{json.RawMessage(`"` + chunk + `"`)}}
+		node.bytes = moderationInputBytes(node.input)
+		history = node
+	}
+	got := moderationInputHistory(history)
+	require.NotEmpty(t, got)
+	require.LessOrEqual(t, moderationInputBytes(got), nativeWSModerationHistoryLimit+len(chunk),
+		"the history must not grow without bound")
+	require.Less(t, len(got), 8, "the oldest turns must fall off")
+}

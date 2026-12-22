@@ -94,6 +94,7 @@ func (geminiAdapter) Decode(data []byte, result Result, questions map[string]Que
 	}
 	sort.Strings(categories)
 	result.Score, result.Scores = &maximum, scores
+	result.MatchedQuestions = categories
 	result.Outcome = "allow"
 	if len(categories) > 0 {
 		result.Outcome = "block"

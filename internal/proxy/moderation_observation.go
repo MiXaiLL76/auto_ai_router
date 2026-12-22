@@ -184,7 +184,7 @@ func captureModerationReply(body []byte, streaming, redact, storeBody bool) (str
 	if !streaming {
 		var captured string
 		if storeBody {
-			captured = captureRouterResponseBody(body, redact)
+			captured = captureRouterResponseBodyWith(body, redact, moderationResponseTextFields)
 		}
 		return captured, moderationReplyRefused(body)
 	}
@@ -201,7 +201,7 @@ func captureModerationReply(body []byte, streaming, redact, storeBody bool) (str
 		if !storeBody {
 			return nil
 		}
-		entry := captureRouterResponseBody(payload, redact)
+		entry := captureRouterResponseBodyWith(payload, redact, moderationResponseTextFields)
 		if entry != "" && captured.Len()+len(entry)+1 <= maxRouterResponseBodyBytes {
 			captured.WriteString(entry)
 			captured.WriteByte('\n')

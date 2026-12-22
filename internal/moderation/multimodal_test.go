@@ -3,6 +3,7 @@ package moderation
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,7 +23,9 @@ func TestMultimodalInputFormats(t *testing.T) {
 		{"assistant image ignored", "/v1/responses", `{"input":[{"role":"assistant","content":[{"type":"input_image","image_url":"data:image/png;base64,aGVsbG8="}]},{"role":"user","content":"check"}]}`, 0, 1, false},
 		{"compact image", "/v1/responses/compact", `{"input":{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,aGVsbG8="}]}}`, 1, 0, false},
 		{"legacy batch", "/v1/completions", `{"prompt":["one","two"]}`, 0, 2, false},
-		{"unresolved file", "/v1/responses", `{"input":[{"role":"user","content":[{"type":"input_image","file_id":"file-test"}]}]}`, 0, 0, true},
+		// A provider-native file id cannot be read, but it no longer aborts the
+		// extraction: it becomes a note and the rest is screened.
+		{"unresolved file", "/v1/responses", `{"input":[{"role":"user","content":[{"type":"input_image","file_id":"file-test"}]}]}`, 0, 0, false},
 		{"base64 forwarded without decoding", "/v1/messages", `{"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"!"}}]}]}`, 1, 0, false},
 		{"MIME forwarded without filtering", "/v1/messages", `{"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/gif","data":"aGVsbG8="}}]}]}`, 1, 0, false},
 		{"malformed body", "/v1/responses", `{`, 0, 0, true},
@@ -30,12 +33,15 @@ func TestMultimodalInputFormats(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
-			blocks, err := inputForRequest(ctx, tc.path, []byte(tc.body))
+			blocks, notes, err := inputForRequest(ctx, tc.path, []byte(tc.body))
 			if tc.invalid {
 				require.Error(t, err)
 				return
 			}
 			require.NoError(t, err)
+			if strings.Contains(tc.body, "file_id") && !strings.Contains(tc.body, "file_data") {
+				require.NotEmpty(t, notes, "an unreadable attachment is reported as a note")
+			}
 			var attachments, texts int
 			for _, block := range blocks {
 				if block.Type == "attachment" {
@@ -52,13 +58,31 @@ func TestMultimodalInputFormats(t *testing.T) {
 	}
 }
 
-func TestUnresolvableImageDoesNotCallGoogle(t *testing.T) {
+// An attachment the router cannot resolve is skipped, not fatal: with nothing
+// else to screen the request has no input, and Google is not called.
+func TestUnresolvableAttachmentAloneIsNoInput(t *testing.T) {
 	m, tokens := testModerator(t, func(_ http.ResponseWriter, _ *http.Request) { t.Error("Google must not receive incomplete input") })
 	result := m.Check(t.Context(), "/v1/responses", []byte(`{"input":[{"role":"user","content":[{"type":"input_image","file_id":"file-test"}]}]}`))
-	require.Equal(t, "input", result.ErrorKind)
+	require.Equal(t, "no_input", result.Outcome)
+	require.NotEmpty(t, result.SkippedAttachments)
 	require.False(t, result.Block)
 	require.Nil(t, result.Score)
 	require.Zero(t, tokens.Load())
+}
+
+// An unresolvable attachment must not let the accompanying text skip
+// screening: the text still reaches Google, and the skipped attachment is
+// reported alongside the verdict.
+func TestUnresolvableAttachmentDoesNotSkipTextScreening(t *testing.T) {
+	m, tokens := testModerator(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"answers":{"sexual_content":{"type":"noul","noul":0.99}}}`))
+	})
+	result := m.Check(t.Context(), "/v1/responses", []byte(`{"input":[{"role":"user","content":[`+
+		`{"type":"input_text","text":"policy-violating text"},`+
+		`{"type":"input_file","file_id":"file-test"}]}]}`))
+	require.EqualValues(t, 1, tokens.Load(), "the text must still be screened")
+	require.True(t, result.Block)
+	require.NotEmpty(t, result.SkippedAttachments)
 }
 
 func TestAttachmentReferencesForwardedWithoutFetching(t *testing.T) {
@@ -76,7 +100,7 @@ func TestAttachmentReferencesForwardedWithoutFetching(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.True(t, ContainsAttachments(tc.path, []byte(tc.body)))
-			blocks, err := inputForRequest(t.Context(), tc.path, []byte(tc.body))
+			blocks, _, err := inputForRequest(t.Context(), tc.path, []byte(tc.body))
 			require.NoError(t, err)
 			require.Equal(t, []InputBlock{tc.want}, blocks)
 		})

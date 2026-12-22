@@ -18,16 +18,20 @@ type InputBlock struct {
 	URL      string `json:"uri,omitempty"`
 }
 
-func inputForRequest(ctx context.Context, path string, body []byte) ([]InputBlock, error) {
+// inputForRequest collects the blocks to screen. notes holds the attachments
+// that could not be read (a provider-native file id, a malformed reference):
+// they are reported to the caller instead of aborting the extraction, so the
+// rest of the request -- its text above all -- is still screened.
+func inputForRequest(ctx context.Context, path string, body []byte) ([]InputBlock, []string, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var request struct {
 		Messages json.RawMessage `json:"messages"`
 		Input    json.RawMessage `json:"input"`
 	}
 	if err := json.Unmarshal(body, &request); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if path == "/v1/completions" {
 		texts, err := legacyPrompts(body)
@@ -35,7 +39,7 @@ func inputForRequest(ctx context.Context, path string, body []byte) ([]InputBloc
 		for _, text := range texts {
 			blocks = append(blocks, InputBlock{Type: "text", Text: text})
 		}
-		return blocks, err
+		return blocks, nil, err
 	}
 	raw := request.Messages
 	compact := path == "/v1/responses/compact"
@@ -44,7 +48,7 @@ func inputForRequest(ctx context.Context, path string, body []byte) ([]InputBloc
 	}
 	raw = json.RawMessage(strings.TrimSpace(string(raw)))
 	if len(raw) == 0 || string(raw) == "null" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if raw[0] == '"' {
 		return contentBlocks(ctx, raw, compact)
@@ -53,20 +57,22 @@ func inputForRequest(ctx context.Context, path string, body []byte) ([]InputBloc
 	if raw[0] == '{' {
 		items = []json.RawMessage{raw}
 	} else if err := json.Unmarshal(raw, &items); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var result []InputBlock
+	var notes []string
 	for _, item := range items {
 		item = json.RawMessage(strings.TrimSpace(string(item)))
 		if len(item) == 0 {
 			continue
 		}
 		if compact && item[0] == '"' {
-			blocks, err := contentBlocks(ctx, item, true)
+			blocks, skipped, err := contentBlocks(ctx, item, true)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			result = append(result, blocks...)
+			notes = append(notes, skipped...)
 			continue
 		}
 		var message struct {
@@ -75,40 +81,44 @@ func inputForRequest(ctx context.Context, path string, body []byte) ([]InputBloc
 			Content json.RawMessage `json:"content"`
 		}
 		if err := json.Unmarshal(item, &message); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if message.Role != "user" || (message.Type != "" && message.Type != "message") {
 			continue
 		}
-		blocks, err := contentBlocks(ctx, message.Content, compact)
+		blocks, skipped, err := contentBlocks(ctx, message.Content, compact)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		result = append(result, blocks...)
+		notes = append(notes, skipped...)
 	}
-	return result, nil
+	return result, notes, nil
 }
 
-func contentBlocks(ctx context.Context, raw json.RawMessage, compact bool) ([]InputBlock, error) {
+// contentBlocks collects the screenable blocks of one message's content, plus
+// a note for each attachment it could not read.
+func contentBlocks(ctx context.Context, raw json.RawMessage, compact bool) ([]InputBlock, []string, error) {
 	if len(raw) == 0 || string(raw) == "null" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	var text string
 	if json.Unmarshal(raw, &text) == nil {
 		if strings.TrimSpace(text) == "" {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return []InputBlock{{Type: "text", Text: text}}, nil
+		return []InputBlock{{Type: "text", Text: text}}, nil, nil
 	}
 	var parts []json.RawMessage
 	if err := json.Unmarshal(raw, &parts); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var blocks []InputBlock
+	var notes []string
 	for _, part := range parts {
 		var partValue map[string]json.RawMessage
 		if err := json.Unmarshal(part, &partValue); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		var kind, textValue string
 		_ = json.Unmarshal(partValue["type"], &kind)
@@ -123,23 +133,28 @@ func contentBlocks(ctx context.Context, raw json.RawMessage, compact bool) ([]In
 				blocks = append(blocks, InputBlock{Type: "text", Text: textValue})
 			}
 		case "tool_result":
-			nested, err := contentBlocks(ctx, partValue["content"], compact)
+			nested, nestedNotes, err := contentBlocks(ctx, partValue["content"], compact)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			blocks = append(blocks, nested...)
+			notes = append(notes, nestedNotes...)
 		default:
 			if !isAttachmentPart(partValue, kind) {
 				continue
 			}
 			block, err := attachmentBlock(partValue)
 			if err != nil {
-				return nil, err
+				// An unreadable attachment must not abort the screening of the
+				// rest: its text is still checked, and the attachment is
+				// reported as a note for the audit row.
+				notes = append(notes, "attachment skipped: "+err.Error())
+				continue
 			}
 			blocks = append(blocks, block)
 		}
 	}
-	return blocks, nil
+	return blocks, notes, nil
 }
 
 // A content part is an attachment when it carries media data or a media reference.

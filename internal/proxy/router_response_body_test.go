@@ -364,3 +364,17 @@ func TestCaptureRouterResponseBody_EmptyBody(t *testing.T) {
 	assert.Empty(t, captureRouterResponseBody(nil, true))
 	assert.Empty(t, captureRouterResponseBody([]byte{}, false))
 }
+
+// "message" is masked in a moderation capture only. In a regular
+// router-response event it is the provider's error text, which the event's
+// error fields are meant to be read next to.
+func TestRedactRouterResponseBody_MessageMaskedOnlyForModeration(t *testing.T) {
+	body := []byte(`{"error":{"type":"invalid_request_error","message":"provider said no"}}`)
+
+	masked, ok := redactRouterResponseBody(body)
+	require.True(t, ok)
+	assert.Contains(t, masked, "provider said no", "a router-response error message stays readable")
+
+	moderated := captureRouterResponseBodyWith(body, true, moderationResponseTextFields)
+	assert.NotContains(t, moderated, "provider said no", "a moderation capture masks the message")
+}

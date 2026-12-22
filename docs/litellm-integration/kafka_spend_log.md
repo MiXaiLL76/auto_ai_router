@@ -328,12 +328,30 @@ The proxy/chain-audit traffic is excluded, exactly as it is for the raw bodies.
 
 ### Moderation observations
 
-In `moderation.mode: observe`, the same topic carries one event for each
-checked request. It includes `air_event_id` for correlation and deduplication,
-the organization and request path, and the moderation source, outcome, rule ID,
-Qwen safety and categories, duration and `would_block` decision. The Qwen fields
-describe the verdict selected by request moderation. They are empty when the
-dictionary did not match or no valid verdict was returned.
+When `moderation.enabled` is on, each checked request carries one observation on
+its events, in **both** `observe` and `enforce` mode (the configuration guide
+requires `kafka.enabled` for moderation, so the record always has a destination).
+It includes `air_event_id` for correlation and deduplication, the organization
+and `request_path`, and the verdict:
+
+| Field | Meaning |
+| --- | --- |
+| `moderation_mode` | `observe` or `enforce` |
+| `moderation_model` | the classifier model that produced the verdict |
+| `moderation_score` | the highest per-question score, 0-100 |
+| `moderation_scores` | every configured question's score, keyed by question |
+| `moderation_threshold` | the score at which a question counts as a violation |
+| `moderation_questions_version` | hash of the questions file the verdict used |
+| `moderation_source` | where the verdict came from |
+| `moderation_outcome` | `allow`, `block`, `no_input`, `would_block` (observe mode's block) or `error` |
+| `moderation_categories` | the questions that met the threshold, comma-joined |
+| `moderation_error_kind`, `moderation_error_message`, `moderation_http_status` | set when the check failed |
+| `moderation_duration_ms` | how long the check took |
+| `would_block` | the verdict, whether or not the mode enforces it |
+
+`observe` mode never blocks: a violating request records `moderation_outcome:
+would_block` and `would_block: true` and is forwarded. `enforce` mode answers
+such a request with a 400 and records `moderation_outcome: block`.
 
 `provider_outcome` records `response`, `content_policy_refusal`, `rate_limited`,
 `timeout`, `error`, `client_aborted` or `not_called`.

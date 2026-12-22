@@ -48,7 +48,7 @@ func TestModerationInput(t *testing.T) {
 		{"legacy token IDs", "/v1/completions", `{"prompt":[[1,2],[3,4]]}`, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			blocks, err := inputForRequest(t.Context(), tc.path, []byte(tc.body))
+			blocks, _, err := inputForRequest(t.Context(), tc.path, []byte(tc.body))
 			var got []string
 			for _, block := range blocks {
 				got = append(got, block.Text)
