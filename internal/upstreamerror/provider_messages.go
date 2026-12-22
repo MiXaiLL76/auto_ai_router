@@ -287,58 +287,27 @@ func buildProviderMessageRuleSet(rules []ProviderMessageRule) providerMessageRul
 	return set
 }
 
-// SetProviderMessageRules adds the deployment's own rules to the built-in
-// ones.
-//
-// It is called once, at startup, with the router's provider_messages config
-// section: from then on the rules are read on the request path, and a config
-// change needs a restart (the deployment rolls the pods when the config
-// changes).
-//
-// A configured rule that names the same text as a built-in one REPLACES it,
-// in place: the deployment may reword what the router says about a failure
-// the router already knows. A rule that names something else is added after
-// the built-in ones, so it cannot shadow one of them by being broader.
-//
-// A rule that names no text matches every failure carrying its code, so
-// another such rule with the same code REPLACES it rather than shadowing it:
-// two of them are the same rule twice, and the second would never fire. The
-// config validation refuses that outright, so this is the belt to that
-// braces.
+// SetProviderMessageRules installs the deployment's rules before the built-ins
+// at startup. A configured rule with the same text replaces a built-in only
+// if it also covers the built-in's provider code.
 func SetProviderMessageRules(rules []ProviderMessageRule) {
-	// The deployment's own rules come FIRST.
-	//
-	// The order is the order the rules are tried in, and a rule that comes
-	// first wins. A deployment's rule has to be able to say something
-	// DIFFERENT about a failure the router already knows -- reword it, or
-	// (the case this exists for) say that it must not be replayed on another
-	// credential. A rule behind the built-in one could never do either: the
-	// built-in rule matched first, and the operator's wording and its
-	// retryable answer were both lost -- the operator saw their rule in the
-	// config and a different answer on the wire.
-	//
-	// A rule that names the same text as a built-in one still REPLACES it
-	// rather than sitting beside it: the same text is the same rule, and
-	// two rules for one failure would be one of them dead.
-	merged := make([]ProviderMessageRule, 0, len(rules)+len(builtinProviderMessages()))
+	builtins := builtinProviderMessages()
+	merged := make([]ProviderMessageRule, 0, len(rules)+len(builtins))
 	merged = append(merged, rules...)
 
-	for _, builtin := range builtinProviderMessages() {
-		// A built-in rule whose text a deployment rule already names is NOT
-		// added: the deployment's rule is the same rule, and the
-		// deployment's wording (and its retryable answer) is the one that
-		// must stand.
-		alreadyNamed := false
-		for i := range merged {
-			if merged[i].Match == "" || builtin.Match == "" {
+	for _, builtin := range builtins {
+		replaced := false
+		text := normalizeProviderMessageText(builtin.Match)
+		for _, configured := range rules {
+			if configured.ProviderCode != "" && !strings.EqualFold(configured.ProviderCode, builtin.ProviderCode) {
 				continue
 			}
-			if normalizeProviderMessageText(merged[i].Match) == normalizeProviderMessageText(builtin.Match) {
-				alreadyNamed = true
+			if text != "" && normalizeProviderMessageText(configured.Match) == text {
+				replaced = true
 				break
 			}
 		}
-		if !alreadyNamed {
+		if !replaced {
 			merged = append(merged, builtin)
 		}
 	}

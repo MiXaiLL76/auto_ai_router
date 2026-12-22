@@ -139,6 +139,29 @@ const maxSignalDepth = 5
 // body.
 const maxProviderErrorSignals = 32
 
+// hasNestedStreamError checks the two error locations of a Responses event.
+// An empty placeholder does not supersede a flat code and message.
+func hasNestedStreamError(event map[string]any) bool {
+	response, _ := event["response"].(map[string]any)
+	for _, raw := range []any{event["error"], response["error"]} {
+		switch v := raw.(type) {
+		case float64:
+			return true
+		case string:
+			if strings.TrimSpace(v) != "" {
+				return true
+			}
+		case map[string]any:
+			var nested ProviderErrorInfo
+			collectProviderErrorInfo(v, 1, &nested)
+			if len(nested.Signals) != 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // collectProviderErrorInfo gathers the signals, the codes and the parameter
 // of one level of a provider's error object, and of the objects nested in it.
 //
@@ -153,6 +176,9 @@ func collectProviderErrorInfo(fields map[string]any, depth int, info *ProviderEr
 		return
 	}
 
+	// Use the same error for retries and client wording as for the stream
+	// status. A conflicting flat description must not mask a nested 429.
+	nested := depth == 0 && fields["type"] == "error" && fields["message"] != nil && hasNestedStreamError(fields)
 	for _, key := range []string{"message", "type", "code", "status", "reason", "error_type"} {
 		raw, exists := mapValueFold(fields, key)
 		if !exists {
@@ -160,6 +186,9 @@ func collectProviderErrorInfo(fields map[string]any, depth int, info *ProviderEr
 		}
 		text, ok := raw.(string)
 		if !ok {
+			continue
+		}
+		if nested && (key == "message" || key == "code") && !IsContentPolicySignal(text) {
 			continue
 		}
 		if key == "message" && info.ProviderMessage == "" {

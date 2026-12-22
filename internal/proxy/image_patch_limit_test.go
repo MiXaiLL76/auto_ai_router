@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/upstreamerror"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -37,7 +38,10 @@ const imageLimitEvent = `{"type":"error","error":` + imageLimitProblem + `}`
 func TestProxyImagePatchLimit(t *testing.T) {
 	const body = `{"error":` + imageLimitProblem + `}`
 	const failed = `{"type":"response.failed","response":{"status":"failed","error":` + imageLimitProblem + `}}`
-	const flat = `{"type":"error","code":"invalid_value","message":"Image patches exceed the limit of 30000. Please resize the image."}`
+	const flatFields = `"type":"error","code":"invalid_value","message":"Image patches exceed the limit of 30000. Please resize the image."`
+	const flat = `{` + flatFields + `}`
+	const flatNull = `{` + flatFields + `,"error":null}`
+	const flatEmpty = `{` + flatFields + `,"error":{},"response":{"error":null}}`
 	badInput := clientErrorTransport{status: 400, body: body}
 	streamError := inMemoryUpstream{sse: forcedSSE(imageLimitEvent)}
 	transient := inMemoryUpstream{sse: forcedSSE(`{"type":"error","error":{"message":"Temporary failure"}}`)}
@@ -57,6 +61,8 @@ func TestProxyImagePatchLimit(t *testing.T) {
 		{"stream_before_commit", true, []http.RoundTripper{streamError}, 1},
 		{"flat", false, []http.RoundTripper{inMemoryUpstream{sse: forcedSSE(flat)}}, 1},
 		{"flat_before_commit", true, []http.RoundTripper{inMemoryUpstream{sse: forcedSSE(flat)}}, 1},
+		{"flat_null_error", false, []http.RoundTripper{inMemoryUpstream{sse: forcedSSE(flatNull)}}, 1},
+		{"flat_empty_errors_before_commit", true, []http.RoundTripper{inMemoryUpstream{sse: forcedSSE(flatEmpty)}}, 1},
 		{"after_transient_errors", false, []http.RoundTripper{transient, gateway, transient, badInput, badInput, streamError}, 4},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -89,23 +95,74 @@ func TestProxyImagePatchLimit(t *testing.T) {
 	}
 }
 
+func TestImagePatchLimitNestedErrorTakesPrecedence(t *testing.T) {
+	for _, nested := range []string{
+		`"error":{"code":"rate_limit_exceeded"}`,
+		`"error":null,"response":{"error":{"code":"rate_limit_exceeded"}}`,
+	} {
+		payload := `{"type":"error","code":"invalid_value","message":"Image patches exceed the limit of 30000. Please resize the image.",` + nested + `}`
+		status := statusCodeFromProviderStreamError(payload)
+		assert.Equal(t, http.StatusTooManyRequests, status)
+		retry, _ := ShouldRetryWithFallback(status, []byte(payload))
+		assert.True(t, retry)
+		assert.NotContains(t, string(maskedUpstreamErrorBody(status, "", []byte(payload))), "30,000-patch")
+	}
+}
+
+func TestImagePatchLimitConfiguredRules(t *testing.T) {
+	for _, tt := range []struct {
+		name, providerCode string
+		override           bool
+	}{
+		{"different_code", "other_code", false},
+		{"same_code", "INVALID_VALUE", true},
+		{"any_code", "", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Cleanup(func() { upstreamerror.SetProviderMessageRules(nil) })
+			allowRetry := true
+			upstreamerror.SetProviderMessageRules([]upstreamerror.ProviderMessageRule{{
+				ProviderCode: tt.providerCode, Match: "Limit of 30000. Please resize the image.",
+				Code: "invalid_request", Message: "Configured message", Status: http.StatusBadRequest,
+				Retryable: &allowRetry,
+			}})
+			assert.Equal(t, http.StatusBadRequest, statusCodeFromProviderStreamError(imageLimitEvent))
+			retry, _ := ShouldRetryWithFallback(http.StatusBadRequest, []byte(imageLimitEvent))
+			assert.Equal(t, tt.override, retry)
+			if tt.providerCode == "other_code" {
+				other := strings.Replace(imageLimitEvent, "invalid_value", "other_code", 1)
+				assert.Contains(t, string(maskedUpstreamErrorBody(http.StatusBadRequest, "", []byte(other))), "Configured message")
+			}
+		})
+	}
+}
+
 func TestImagePatchLimitAfterStreamStarted(t *testing.T) {
-	for _, live := range []bool{false, true} {
-		t.Run(fmt.Sprintf("stream=%t", live), func(t *testing.T) {
+	const flat = `{"type":"error","error":null,"code":"invalid_value","message":"Image patches exceed the limit of 30000. Please resize the image. Private provider detail."}`
+	for _, tt := range []struct {
+		name, event string
+		live        bool
+	}{
+		{"nested_buffered", imageLimitEvent, false},
+		{"nested_live", imageLimitEvent, true},
+		{"flat_buffered", flat, false},
+		{"flat_live", flat, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
 			p := NewTestProxyBuilder().
 				WithSingleCredential("fixture", config.ProviderTypeOpenAI, "https://fixture.invalid", "synthetic").
 				WithForceStreamForTTFT(true).Build()
 			seq := &imageAttemptSequence{
 				prefix: forcedSSE(`{"type":"response.created","response":{"id":"resp_fixture","status":"in_progress"}}`),
-				steps:  []http.RoundTripper{inMemoryUpstream{sse: forcedSSE(imageLimitEvent)}},
+				steps:  []http.RoundTripper{inMemoryUpstream{sse: forcedSSE(tt.event)}},
 			}
 			p.client.Transport = seq
 			rec := httptest.NewRecorder()
-			req := fmt.Sprintf(`{"model":"gpt-test","stream":%t,"input":"fixture"}`, live)
+			req := fmt.Sprintf(`{"model":"gpt-test","stream":%t,"input":"fixture"}`, tt.live)
 			p.ProxyRequest(rec, forcedStreamRequest("/v1/responses", req))
 			assert.Equal(t, 1, seq.calls)
 			assert.NotContains(t, rec.Body.String(), "Private provider detail")
-			if live {
+			if tt.live {
 				assert.Equal(t, http.StatusOK, rec.Code)
 				assert.Contains(t, rec.Body.String(), "response.created")
 				assert.Contains(t, rec.Body.String(), `"type":"error"`)

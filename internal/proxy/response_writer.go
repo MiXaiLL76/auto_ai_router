@@ -317,9 +317,11 @@ func statusCodeFromProviderStreamError(payload string) int {
 		return http.StatusBadGateway
 	}
 
-	// A Responses error may carry code and message directly on the event.
-	// Only match rules on the envelope when there is no nested error.
-	if evt.Type == "error" && len(evt.Error) == 0 && len(evt.Response.Error) == 0 {
+	// A Responses error can carry code and message on the event itself.
+	// Null or empty placeholders contain no signals. A real nested error wins.
+	top, hasTop := upstreamerror.ExtractProviderErrorInfo(evt.Error)
+	response, hasResponse := upstreamerror.ExtractProviderErrorInfo(evt.Response.Error)
+	if evt.Type == "error" && !hasTop && !hasResponse {
 		if flat, ok := upstreamerror.ExtractProviderErrorInfo([]byte(payload)); ok {
 			if rule, matched := upstreamerror.ClassifyProviderMessage(flat); matched {
 				return rule.Status
@@ -338,12 +340,8 @@ func statusCodeFromProviderStreamError(payload string) int {
 	if evt.Response.Status != "" {
 		info.AddSignal(evt.Response.Status)
 	}
-	if top, ok := upstreamerror.ExtractProviderErrorInfo(evt.Error); ok {
-		info.Merge(top)
-	}
-	if response, ok := upstreamerror.ExtractProviderErrorInfo(evt.Response.Error); ok {
-		info.Merge(response)
-	}
+	info.Merge(top)
+	info.Merge(response)
 	return upstreamerror.ClassifyProviderErrorInfo(info)
 }
 

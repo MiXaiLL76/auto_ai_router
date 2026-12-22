@@ -142,6 +142,10 @@ func mayNeedSanitizing(body []byte, displayModel string) bool {
 		switch string(field) {
 		case "error", "stop_reason", "stop_details":
 			return true
+		case "type":
+			if bytes.HasPrefix(bytes.TrimLeft(body[1:], " \t\r\n"), []byte(`"error"`)) {
+				return true
+			}
 		}
 		if isInternalJSONField(string(field)) {
 			return true
@@ -275,7 +279,14 @@ func sanitizeJSONEnvelope(value *any, displayModel string) bool {
 	if !ok {
 		return false
 	}
-	return sanitizeEnvelopeMap(obj, displayModel)
+	changed := sanitizeEnvelopeMap(obj, displayModel)
+	// A flat Responses error carries the provider's message on the event
+	// itself. Once streaming has started the proxy cannot replace the body.
+	if _, hasMessage := obj["message"]; hasMessage && obj["type"] == "error" {
+		obj["message"] = "Request failed"
+		return true
+	}
+	return changed
 }
 
 func sanitizeEnvelopeMap(obj map[string]any, displayModel string) bool {

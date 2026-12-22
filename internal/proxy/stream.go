@@ -1633,6 +1633,13 @@ func (g *streamInitialCommitGate) Observe(chunk []byte) (payload string, ready b
 	if looksLikeEventStream(trimmed) {
 		return "", nextSSEFrameEnd(g.pending) >= 0
 	}
+	// A read may stop in the first SSE field name. Committing on "da" or
+	// "eve" would lose the chance to classify the first error before masking.
+	for _, field := range [...]string{"data:", "event:", "id:", "retry:"} {
+		if len(trimmed) < len(field) && bytes.HasPrefix([]byte(field), trimmed) {
+			return "", false
+		}
+	}
 	if frameMayCarryStreamError(trimmed) {
 		if payload := extractStreamErrorEvent(trimmed); payload != "" {
 			return payload, false
