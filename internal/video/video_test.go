@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -112,6 +113,11 @@ func TestVideoEndToEnd(t *testing.T) {
 		h.ServeHTTP(rec, req)
 		return rec
 	}
+	body = `{"model":"runway/gen4.5","prompt":"a calm sea","duration_seconds":5,"negative_prompt":"dog"}`
+	if rec := request("key-a", "negative"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("negative_prompt status %d body %s", rec.Code, rec.Body.String())
+	}
+	body = `{"model":"runway/gen4.5","prompt":"a calm sea","duration_seconds":5}`
 	first := request("key-a", "stable")
 	if first.Code != http.StatusOK {
 		t.Fatalf("create status %d body %s", first.Code, first.Body.String())
@@ -263,6 +269,7 @@ func TestRunwayRequestValidationPrecedesBilling(t *testing.T) {
 		RatePerSecond: "0.07", Currency: "USD",
 	}
 
+	negativeSeed, bigSeed, maxSeed := int64(-1), int64(math.MaxUint32)+1, int64(math.MaxUint32)
 	invalid := []CreateRequest{
 		{Model: "runway/gen4_turbo", Prompt: "image required", DurationSeconds: 5, AspectRatio: "16:9"},
 		{Model: "runway/gen4.5", Prompt: "too short", DurationSeconds: 1, AspectRatio: "16:9"},
@@ -271,6 +278,14 @@ func TestRunwayRequestValidationPrecedesBilling(t *testing.T) {
 		{Model: "runway/gen4_turbo", Prompt: "unknown file", DurationSeconds: 5, AspectRatio: "1:1", InputImageID: "file_123"},
 		{Model: "runway/gen4_turbo", Prompt: "legacy reference is not image input", DurationSeconds: 5, AspectRatio: "1:1", InputReference: map[string]any{"file_id": "file_123"}},
 		{Model: "runway/unsupported", Prompt: "unsupported", DurationSeconds: 5, AspectRatio: "16:9"},
+		{Model: "runway/gen4_turbo", Prompt: "upscaled size", DurationSeconds: 2, Size: "1920x1080", InputImageURL: "https://example.com/frame.png"},
+		{Model: "runway/gen4.5", Prompt: "high quality", DurationSeconds: 5, Quality: "high"},
+		{Model: "runway/gen4.5", Prompt: "size and ratio", DurationSeconds: 5, Size: "1280x720", AspectRatio: "16:9"},
+		{Model: "runway/gen4.5", Prompt: "negative", DurationSeconds: 5, NegativePrompt: "dog"},
+		{Model: "runway/gen4.5", Prompt: strings.Repeat("a", 1001), DurationSeconds: 5},
+		{Model: "runway/gen4.5", Prompt: strings.Repeat("😀", 501), DurationSeconds: 5},
+		{Model: "runway/gen4.5", Prompt: "negative seed", DurationSeconds: 5, Seed: &negativeSeed},
+		{Model: "runway/gen4.5", Prompt: "seed over uint32", DurationSeconds: 5, Seed: &bigSeed},
 	}
 	for index, request := range invalid {
 		_, _, createErr := service.Create(t.Context(), principal, "invalid-"+strconv.Itoa(index), request)
@@ -283,12 +298,21 @@ func TestRunwayRequestValidationPrecedesBilling(t *testing.T) {
 		{Model: "runway/gen4.5", Prompt: "text portrait", DurationSeconds: 10, AspectRatio: "9:16"},
 		{Model: "runway/gen4.5", Prompt: "image square", DurationSeconds: 5, AspectRatio: "1:1", InputImageURL: "https://example.com/frame.png"},
 		{Model: "runway/gen4_turbo", Prompt: "image wide", DurationSeconds: 5, AspectRatio: "1584:672", InputImageURL: "https://example.com/frame.png"},
+		{Model: "runway/gen4_turbo", Prompt: "image size", DurationSeconds: 5, Size: "720x1280", Quality: "standard", InputImageURL: "https://example.com/frame.png"},
+		{Model: "runway/gen4.5", Prompt: strings.Repeat("😀", 500), DurationSeconds: 5, Seed: &maxSeed},
 	}
 	for index, request := range valid {
 		_, _, createErr := service.Create(t.Context(), principal, "valid-"+strconv.Itoa(index), request)
 		require.NoError(t, createErr, "request %d", index)
 	}
 	require.Equal(t, len(valid), billing.reserved)
+}
+
+func TestRunwaySupportsExplainsRejection(t *testing.T) {
+	err := runwaySupports(CreateRequest{Prompt: "p", Size: "1920x1080"})
+	require.ErrorIs(t, err, ErrInvalid)
+	require.Contains(t, err.Error(), `size "1920x1080" is not supported by Runway`)
+	require.NoError(t, runwaySupports(CreateRequest{Prompt: "p", Size: "720p", Quality: "standard"}))
 }
 
 func TestUploadedImageDataURILimit(t *testing.T) {

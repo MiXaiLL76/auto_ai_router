@@ -208,7 +208,18 @@ func (r CreateRequest) normalized() (CreateRequest, error) {
 	if !validVideoRatio(hasImage, ratio) {
 		return r, ErrInvalid
 	}
-	return r, nil
+	provider, _, _ := strings.Cut(r.Model, "/")
+	supports := providerSupports[provider]
+	if supports == nil {
+		return r, ErrInvalid
+	}
+	return r, supports(r)
+}
+
+// providerSupports returns an ErrInvalid-wrapped reason when a provider cannot honour a value of an
+// accepted request, so values it would silently drop are rejected before billing. Keyed by the model prefix.
+var providerSupports = map[string]func(CreateRequest) error{
+	"runway": runwaySupports,
 }
 
 func validVideoRatio(hasImage bool, ratio string) bool {
