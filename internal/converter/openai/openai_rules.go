@@ -959,12 +959,14 @@ var zaiGLMVersionPattern = regexp.MustCompile(`^glm-(\d+)(?:\.(\d+))?`)
 // budget. The request itself always carries the reasoning (see
 // ReasoningToReasoningContentKeepBlocks) -- only the count is narrowed here.
 //
-// A body that asks for preserved thinking with thinking.clear_thinking: false
-// keeps it whatever the model and endpoint. An unparsed or absent thinking
-// object and a model the pattern does not match both leave the defaults above.
+// A body that states thinking.clear_thinking decides for itself: false keeps
+// the history whatever the model and endpoint, true asks Z.AI to clear it even
+// where it would keep it by default. Without that field, an unparsed or absent
+// thinking object and a model the pattern does not match both leave the
+// defaults above.
 func ZAIPreservesHistoryReasoning(baseURL, model string, body []byte) bool {
-	if zaiClearThinkingDisabled(body) {
-		return true
+	if clearThinking, present := zaiClearThinking(body); present {
+		return !clearThinking
 	}
 	if major, minor, ok := zaiGLMVersion(model); ok && (major > 5 || major == 5 && minor >= 4) {
 		return true
@@ -972,27 +974,28 @@ func ZAIPreservesHistoryReasoning(baseURL, model string, body []byte) bool {
 	return IsZAICodingEndpoint(baseURL)
 }
 
-// zaiClearThinkingDisabled reports whether the body's thinking object states
-// clear_thinking: false, the request to keep the history's reasoning.
-func zaiClearThinkingDisabled(body []byte) bool {
+// zaiClearThinking reads thinking.clear_thinking out of the body. present is
+// false when the body has no boolean clear_thinking (no thinking object, no
+// such field, or a non-boolean value).
+func zaiClearThinking(body []byte) (value, present bool) {
 	if !bytes.Contains(body, clearThinkingKey) {
-		return false
+		return false, false
 	}
 	top, ok := jsonscan.ScanTop(body)
 	if !ok {
-		return false
+		return false, false
 	}
-	raw, present := top.Raw("thinking")
-	if !present {
-		return false
+	raw, found := top.Raw("thinking")
+	if !found {
+		return false, false
 	}
 	var thinking struct {
 		ClearThinking *bool `json:"clear_thinking"`
 	}
 	if json.Unmarshal(raw, &thinking) != nil || thinking.ClearThinking == nil {
-		return false
+		return false, false
 	}
-	return !*thinking.ClearThinking
+	return *thinking.ClearThinking, true
 }
 
 // zaiGLMVersion reads the generation number out of a Z.AI model id: "glm-5.4",

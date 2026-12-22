@@ -1274,7 +1274,9 @@ func TestZAIPreservesHistoryReasoning(t *testing.T) {
 		{"GLM-5.3 on the Coding Plan endpoint", coding, "glm-5.3", nil, true},
 		{"GLM-4.7 on the Coding Plan endpoint", coding, "glm-4.7", nil, true},
 		{"clear_thinking false on an older standard-API model", standard, "glm-4.7", keep, true},
-		{"clear_thinking true on GLM-5.4", standard, "glm-5.4", clear, true},
+		{"clear_thinking false on the Coding Plan endpoint", coding, "glm-5.4", keep, true},
+		{"clear_thinking true on GLM-5.4", standard, "glm-5.4", clear, false},
+		{"clear_thinking true on the Coding Plan endpoint", coding, "glm-4.7", clear, false},
 		{"no thinking object on an older standard-API model", standard, "glm-5.2", []byte(`{"messages":[]}`), false},
 		{"unparsed thinking object on an older standard-API model", standard, "glm-5.2", []byte(`{"thinking":"x"}`), false},
 	} {

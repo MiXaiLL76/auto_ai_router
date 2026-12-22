@@ -105,3 +105,46 @@ func TestEstimateRequestCostCountsReasoningZAIIsSent(t *testing.T) {
 	assert.InDelta(t, estimate(zai, "glm-5.4", asChat), estimate(zai, "glm-4.7", keepThinking), 1e-9)
 	assert.Less(t, estimate(zai, "glm-4.7", withBlocks), estimate(zai, "glm-4.7", keepThinking))
 }
+
+// Narrowing the estimate must not narrow the request: an older model on the
+// standard API still gets the history reasoning in reasoning_content, even
+// though the estimate leaves it out.
+func TestProxyRequest_OldZAIModelStillGetsHistoryReasoning(t *testing.T) {
+	sent := make(chan []byte, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		sent <- body
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","created":1,"model":"glm-4.7",` +
+			`"choices":[{"index":0,"message":{"role":"assistant","content":"391"},"finish_reason":"stop"}],` +
+			`"usage":{"prompt_tokens":40,"completion_tokens":5,"total_tokens":45}}`))
+	}))
+	defer upstream.Close()
+	target, err := url.Parse(upstream.URL)
+	require.NoError(t, err)
+
+	prx := NewTestProxyBuilder().
+		WithCredentials(config.CredentialConfig{
+			Name: "zai", Type: config.ProviderTypeOpenAI, BaseURL: "https://api.z.ai/api/paas/v4/",
+			APIKey: "upstream-key", RPM: 100, TPM: -1,
+		}).
+		WithMasterKey("master-key").
+		Build()
+	prx.client = &http.Client{Transport: rewriteHostTransport{target: target}}
+
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, forcedStreamRequest("/v1/messages", `{"model":"glm-4.7","max_tokens":300,`+
+		`"messages":[`+
+		`{"role":"user","content":"17*23?"},`+
+		`{"role":"assistant","content":[{"type":"thinking","thinking":"17*23=391","signature":""},{"type":"text","text":"391"}]},`+
+		`{"role":"user","content":"And 3*391?"}]}`))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	var body struct {
+		Messages []map[string]any `json:"messages"`
+	}
+	require.NoError(t, json.Unmarshal(<-sent, &body))
+	require.Len(t, body.Messages, 3)
+	assert.Equal(t, "17*23=391", body.Messages[1]["reasoning_content"],
+		"an old model that clears history on the standard API still receives it")
+}
