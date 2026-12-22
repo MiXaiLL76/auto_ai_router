@@ -317,3 +317,80 @@ func TestMessagesReasoningExcludesDisabledRefusingRoute(t *testing.T) {
 	require.Len(t, requests, 1)
 	assert.Equal(t, "provider-model", <-requests, "the route that forbids disabled thinking must be skipped")
 }
+
+// A denied credential must not turn an unrelated routing exclusion into the
+// model's disabled-thinking refusal: with no reasoning policy on the route, a
+// thinking: disabled request sees the same routing status as a plain one.
+func TestMessagesReasoningDenylistDoesNotReportDisabledRefusal(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("denied provider was contacted")
+	}))
+	defer upstream.Close()
+
+	mm := models.New(testhelpers.NewTestLogger(), 50, nil)
+	builder := NewTestProxyBuilder().
+		WithSingleCredential("provider", config.ProviderTypeOpenAI, upstream.URL+"/v1", "key").
+		WithMasterKey("master-key").WithModelManager(mm)
+	mm.UpdateDBModels([]config.ModelRPMConfig{
+		{Name: "catalog-model", Model: "provider-model", Credential: "provider", RPM: 100, TPM: -1},
+	}, builder.config.Credentials, builder.config.Credentials)
+	prx := builder.Build()
+
+	var control int
+	for _, thinking := range []string{"", `,"thinking":{"type":"disabled"}`} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(
+			`{"model":"catalog-model","messages":[{"role":"user","content":"hi"}],"max_tokens":8000`+thinking+`}`))
+		req.Header.Set("Authorization", "Bearer master-key")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(HeaderAIRProxyClient, "1")
+		req.Header.Set(HeaderAIRCredentialDenylist, `["provider"]`)
+		rec := httptest.NewRecorder()
+		prx.ProxyRequest(rec, req)
+		if thinking == "" {
+			control = rec.Code
+		}
+		assert.Equal(t, control, rec.Code)
+		assert.NotContains(t, rec.Body.String(), "Reasoning is mandatory")
+	}
+}
+
+// The disabled-thinking refusal is only for a request whose every permitted
+// route forbids it; a denied credential leaves an empty pool, not a refusal.
+func TestMessagesReasoningAdmissionIgnoresExcludedRoutes(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("upstream must not be contacted")
+	}))
+	defer upstream.Close()
+
+	mm := models.New(testhelpers.NewTestLogger(), 50, nil)
+	builder := NewTestProxyBuilder().
+		WithSingleCredential("provider", config.ProviderTypeOpenAI, upstream.URL+"/v1", "key").
+		WithMasterKey("master-key").WithModelManager(mm)
+	mm.UpdateDBModels([]config.ModelRPMConfig{
+		{Name: "catalog-model", Model: "provider-model", Credential: "provider", RPM: 100, TPM: -1,
+			MessagesReasoning: &config.MessagesReasoning{AllowDisabled: new(false)}},
+	}, builder.config.Credentials, builder.config.Credentials)
+	prx := builder.Build()
+
+	// Without the denylist the single permitting route forbids disabled thinking.
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(
+		`{"model":"catalog-model","messages":[{"role":"user","content":"hi"}],"max_tokens":8000,"thinking":{"type":"disabled"}}`))
+	req.Header.Set("Authorization", "Bearer master-key")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	prx.ProxyRequest(rec, req)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "Reasoning is mandatory")
+
+	// With the route denied the pool is empty: the normal routing error, not the refusal.
+	req = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(
+		`{"model":"catalog-model","messages":[{"role":"user","content":"hi"}],"max_tokens":8000,"thinking":{"type":"disabled"}}`))
+	req.Header.Set("Authorization", "Bearer master-key")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(HeaderAIRProxyClient, "1")
+	req.Header.Set(HeaderAIRCredentialDenylist, `["provider"]`)
+	rec = httptest.NewRecorder()
+	prx.ProxyRequest(rec, req)
+	require.NotEqual(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.NotContains(t, rec.Body.String(), "Reasoning is mandatory")
+}

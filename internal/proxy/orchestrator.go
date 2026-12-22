@@ -274,6 +274,9 @@ func (p *Proxy) orchestrateRequest(
 	if r.URL.Path == "/v1/messages" {
 		thinkingDisabled := anthropicconv.MessagesThinkingDisabled(bodyTop)
 		msgrExcluded := p.messagesReasoningExclusions(modelID, thinkingDisabled)
+		if !p.admitMessagesReasoning(w, logCtx, modelID, thinkingDisabled, routingExclusions, msgrExcluded) {
+			return nil, false
+		}
 		for name := range msgrExcluded {
 			if routingExclusions == nil {
 				routingExclusions = make(map[string]bool)
@@ -283,9 +286,6 @@ func (p *Proxy) orchestrateRequest(
 			}
 			routingExclusions[name] = true
 			reasoningExcluded[name] = true
-		}
-		if !p.admitMessagesReasoning(w, logCtx, modelID, thinkingDisabled, routingExclusions) {
-			return nil, false
 		}
 		fields, err := anthropicconv.InspectMessagesTools(bodyTop)
 		if err != nil {

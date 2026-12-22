@@ -792,7 +792,7 @@ func TestNormalizeMessagesForPassthrough_ExplicitEffortKept(t *testing.T) {
 
 // An effort derived from the route catalog gets the same side effects as an explicit one:
 // the native Anthropic passthrough must carry the effort beta header, and the model's
-// required temperature. The client's own effort still wins and keeps its beta.
+// required temperature. The client's own effort still wins over the route default.
 func TestNormalizeMessagesForPassthrough_RouteEffortAddsBeta(t *testing.T) {
 	profile := &config.MessagesReasoning{AdaptiveEffort: "high"}
 	body := `{"model":"m","max_tokens":100,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"adaptive"}}`

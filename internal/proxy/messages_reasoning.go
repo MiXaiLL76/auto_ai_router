@@ -40,15 +40,16 @@ func (p *Proxy) admitMessagesReasoning(
 	logCtx *RequestLogContext,
 	modelID string,
 	disabled bool,
-	excluded map[string]bool,
+	excluded, forbidden map[string]bool,
 ) bool {
-	if !disabled || p.modelManager == nil || !p.isConfiguredModel(modelID) {
+	if !disabled || len(forbidden) == 0 || p.modelManager == nil || !p.isConfiguredModel(modelID) {
 		return true
 	}
 	candidates := p.modelManager.GetCredentialsForModel(modelID)
 	if len(candidates) == 0 {
 		return true
 	}
+	hasPermittedRoute := false
 	for _, name := range candidates {
 		if excluded[name] {
 			continue
@@ -60,6 +61,13 @@ func (p *Proxy) admitMessagesReasoning(
 		if p.modelManager.IsEnabled() && !p.modelManager.HasModelScoped(name, modelID, logCtx.Scope) {
 			continue
 		}
+		hasPermittedRoute = true
+		if !forbidden[name] {
+			return true
+		}
+	}
+	// Leave an empty pool to the normal routing error path.
+	if !hasPermittedRoute {
 		return true
 	}
 	validationErr := &converterutil.RequestValidationError{
