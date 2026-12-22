@@ -254,8 +254,12 @@ func DropsReasoningBlocks(providerType config.ProviderType, baseURL string) bool
 
 // ReasoningToReasoningContentForDestination applies the move the destination
 // needs: drop the blocks where it rejects them, keep them where they are only
-// overlooked.
+// overlooked. A destination that gets no move at all leaves the body untouched,
+// so a caller need not check MovesReasoningToReasoningContent itself.
 func ReasoningToReasoningContentForDestination(providerType config.ProviderType, baseURL string, body []byte) []byte {
+	if !MovesReasoningToReasoningContent(providerType, baseURL) {
+		return body
+	}
 	if DropsReasoningBlocks(providerType, baseURL) {
 		return openaiconv.ReasoningToReasoningContent(body)
 	}
@@ -429,10 +433,10 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 			}
 		}
 
-		if !c.mode.IsResponsesAPI && MovesReasoningToReasoningContent(c.providerType, c.mode.BaseURL) {
+		if !c.mode.IsResponsesAPI {
+			// The helper is a no-op for a destination that gets no move.
 			body = ReasoningToReasoningContentForDestination(c.providerType, c.mode.BaseURL, body)
 		}
-
 		// A provider that speaks the OpenAI wire protocol but fronts a
 		// Claude model does not read "reasoning_effort": "none" as "no
 		// reasoning" -- measured against Requesty with

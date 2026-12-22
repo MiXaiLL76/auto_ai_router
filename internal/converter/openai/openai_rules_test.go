@@ -1279,6 +1279,11 @@ func TestZAIPreservesHistoryReasoning(t *testing.T) {
 		{"clear_thinking true on the Coding Plan endpoint", coding, "glm-4.7", clear, false},
 		{"no thinking object on an older standard-API model", standard, "glm-5.2", []byte(`{"messages":[]}`), false},
 		{"unparsed thinking object on an older standard-API model", standard, "glm-5.2", []byte(`{"thinking":"x"}`), false},
+		// An escaped key is the same key: the fast path must not skip it.
+		{"escaped clear_thinking false on an older standard-API model", standard, "glm-4.7",
+			[]byte(`{"thinking":{"clear\u005fthinking":false}}`), true},
+		{"escaped clear_thinking true on GLM-5.4", standard, "glm-5.4",
+			[]byte(`{"thinking":{"clear\u005fthinking":true}}`), false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, ZAIPreservesHistoryReasoning(tt.baseURL, tt.model, tt.body))

@@ -978,7 +978,7 @@ func ZAIPreservesHistoryReasoning(baseURL, model string, body []byte) bool {
 // false when the body has no boolean clear_thinking (no thinking object, no
 // such field, or a non-boolean value).
 func zaiClearThinking(body []byte) (value, present bool) {
-	if !bytes.Contains(body, clearThinkingKey) {
+	if !bytes.Contains(body, clearThinkingKey) && !jsonscan.HasEscapedASCII(body) {
 		return false, false
 	}
 	top, ok := jsonscan.ScanTop(body)

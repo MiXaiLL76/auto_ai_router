@@ -2964,6 +2964,9 @@ dispatch:
 					break
 				}
 				useRetryCredential(nextCred, nextReq)
+				if !p.adjustReservationForRetry(w, r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body) {
+					return
+				}
 				httputil.AttemptsFrom(r.Context()).Next(httputil.AttemptRetry, string(retryReason))
 				p.logger.WarnContext(r.Context(), "Retrying with next credential",
 					"credential", cred.Name, "model", modelID,
@@ -3605,6 +3608,9 @@ dispatch:
 			responseBody = nil
 
 			useRetryCredential(nextCred, nextReq)
+			if !p.adjustReservationForRetry(w, r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body) {
+				return
+			}
 			httputil.AttemptsFrom(r.Context()).Next(httputil.AttemptRetry, string(retryReason))
 
 			p.logger.InfoContext(r.Context(), "Retrying with next credential",
