@@ -13,4 +13,9 @@ type reserveBackend interface {
 
 	// reconcile adjusts a previously reserved amount by delta.
 	reconcile(ctx context.Context, entity string, delta float64) error
+
+	// reconcileOnce adjusts a previously reserved amount by delta at most once
+	// per operationID, so a caller can retry a call whose reply was lost without
+	// subtracting twice. An empty operationID behaves as reconcile.
+	reconcileOnce(ctx context.Context, entity string, delta float64, operationID string) error
 }

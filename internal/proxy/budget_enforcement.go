@@ -21,6 +21,15 @@ type reservedEntity struct {
 	amount float64
 }
 
+// pendingRelease is a retry-time release that has not been confirmed applied.
+// The final reconciliation retries it with the same operation ID, so a call that
+// did land after all is not subtracted twice.
+type pendingRelease struct {
+	key         string
+	delta       float64
+	operationID string
+}
+
 type budgetLevel struct {
 	entity    string
 	level     dbmodels.BudgetLevel
@@ -485,16 +494,21 @@ func (p *Proxy) adjustReservationForRetry(
 			// only what it needs, so a long stream does not keep budget the
 			// request will not use.
 			//
-			// The tracked amount follows the decrement even when Reconcile
-			// reports an error: the command may have applied and only its reply
-			// been lost, and this operation is not idempotent. Assuming it
-			// applied can at worst leave the counter over-reserved (a false 402
-			// until the key expires), while assuming it did not would subtract
-			// the same difference again at the final reconciliation and let the
-			// request spend budget the account does not have.
-			if err := p.budgetReserver.Reconcile(r.Context(), entity.key, delta); err != nil {
-				p.logger.WarnContext(r.Context(), "Failed to reduce the retry reservation; tracking it as applied",
+			// The release is idempotent per (request, entity, amount), so a
+			// failed call can be retried without subtracting twice. Until it is
+			// known to have landed, the tracked amount keeps the larger figure
+			// and the release waits for the final reconciliation: an unapplied
+			// release must not let the final subtraction take the difference
+			// twice, and guessing "applied" would leave the counter too high
+			// with nothing left to correct it.
+			opID := releaseOpID(logCtx, entity.key, delta)
+			if err := p.budgetReserver.ReconcileOnce(r.Context(), entity.key, delta, opID); err != nil {
+				p.logger.WarnContext(r.Context(), "Failed to reduce the retry reservation; retrying at final reconciliation",
 					"entity_kind", entityKind(entity.key), "error", err)
+				logCtx.pendingReleases = append(logCtx.pendingReleases, pendingRelease{
+					key: entity.key, delta: delta, operationID: opID,
+				})
+				continue
 			}
 			entity.amount += delta
 			reserved[entity.key] = needed
@@ -533,6 +547,13 @@ func (p *Proxy) adjustReservationForRetry(
 	return true
 }
 
+// releaseOpID names one retry-time release for the idempotent path: the same
+// request, entity and amount map to the same ID, so a retry of the call cannot
+// subtract twice.
+func releaseOpID(logCtx *RequestLogContext, entity string, delta float64) string {
+	return "retry-release:" + logCtx.EventID + ":" + entity + ":" + strconv.FormatFloat(delta, 'f', -1, 64)
+}
+
 // reservationLevel finds the budget level behind a reserved entity key, for the
 // limits a top-up has to respect.
 func reservationLevel(info *dbmodels.TokenInfo, entity string) (budgetLevel, bool) {
@@ -562,15 +583,30 @@ func (p *Proxy) reconcileBudgetAndRateLimits(logCtx *RequestLogContext, actualCo
 		return
 	}
 	logCtx.budgetReconciled = true
-	if len(logCtx.reservedEntities) == 0 && len(logCtx.rateLimitedTPMEntities) == 0 {
+	if len(logCtx.reservedEntities) == 0 && len(logCtx.pendingReleases) == 0 && len(logCtx.rateLimitedTPMEntities) == 0 {
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if p.budgetReserver != nil {
+		// Retry the unconfirmed reductions first, idempotently: a release that
+		// did land after all is a no-op here, so the final subtraction below
+		// still sees the amounts the counter really holds.
+		released := make(map[string]float64, len(logCtx.pendingReleases))
+		for _, release := range logCtx.pendingReleases {
+			if err := p.budgetReserver.ReconcileOnce(ctx, release.key, release.delta, release.operationID); err != nil {
+				p.logger.WarnContext(ctx, "Failed to reduce the reservation at final reconciliation",
+					"entity_kind", entityKind(release.key), "error", err)
+				continue
+			}
+			released[release.key] += release.delta
+		}
+		logCtx.pendingReleases = nil
 		for _, entity := range logCtx.reservedEntities {
-			if err := p.budgetReserver.Reconcile(ctx, entity.key, actualCost-entity.amount); err != nil {
+			// The entity.amount was never reduced for a pending release, so take
+			// whatever of it did land off the target before reconciling.
+			if err := p.budgetReserver.Reconcile(ctx, entity.key, actualCost-entity.amount-released[entity.key]); err != nil {
 				p.logger.WarnContext(ctx, "Failed to reconcile budget reservation",
 					"entity_kind", entityKind(entity.key), "error", err)
 			}

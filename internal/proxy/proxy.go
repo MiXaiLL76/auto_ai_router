@@ -653,7 +653,11 @@ type RequestLogContext struct {
 	keptEmbeddings  int
 	embeddingInputs int
 
-	reservedEntities       []reservedEntity
+	reservedEntities []reservedEntity
+	// pendingReleases are retry-time reductions that did not confirm: the final
+	// reconciliation retries each with its stored operation ID, so one that did
+	// land after all is not subtracted twice.
+	pendingReleases        []pendingRelease
 	rateLimitedTPMEntities []string
 	// budgetReconciled guards against double reconciliation: the first call (from
 	// logSpendToLiteLLMDB with the real cost, or the ProxyRequest defer safety-net

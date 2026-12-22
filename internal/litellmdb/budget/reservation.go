@@ -77,6 +77,18 @@ func (r *Reserver) Reconcile(ctx context.Context, entity string, delta float64) 
 	return r.backend.reconcile(ctx, entity, delta)
 }
 
+// ReconcileOnce is Reconcile for an adjustment a caller may retry: the same
+// operationID is applied at most once, so a call whose reply was lost after the
+// server ran it does not subtract twice. A caller that retries must pass the
+// same operationID every time. An empty operationID means "not retryable" and
+// behaves as Reconcile.
+func (r *Reserver) ReconcileOnce(ctx context.Context, entity string, delta float64, operationID string) error {
+	if r == nil || r.backend == nil || delta == 0 {
+		return nil
+	}
+	return r.backend.reconcileOnce(ctx, entity, delta, operationID)
+}
+
 // closer is implemented by backends that own background goroutines (currently
 // only HybridBackend) and need to stop them during server shutdown.
 type closer interface{ Close() }
