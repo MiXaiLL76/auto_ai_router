@@ -199,9 +199,20 @@ func (p *Proxy) recordProviderResponse(
 	statusCode int,
 	headers http.Header,
 	body []byte,
+	providerStatusCode ...int,
 ) bool {
 	if credential == nil {
 		return false
+	}
+
+	// providerStatusCode states the status the provider itself answered with,
+	// for a caller that already mapped it into the client-facing statusCode:
+	// a content refusal behind a 403 is answered as a 400, and the event must
+	// keep the provider's 403 beside it (see reportHealthStatus). Zero means
+	// "the same as statusCode" -- the ordinary case.
+	eventProviderStatus := 0
+	if len(providerStatusCode) > 0 {
+		eventProviderStatus = providerStatusCode[0]
 	}
 
 	classificationBody := body
@@ -265,7 +276,7 @@ func (p *Proxy) recordProviderResponse(
 		// puts the pair in the worker's ban window; see the banreader guard in
 		// reconcile, which must not lift this longer local ban when the
 		// worker's short one expires.
-		p.reportHealth(ctx, attempt, credential, model, statusCode, retryAfterSeconds, classificationBody)
+		p.reportHealthStatus(ctx, attempt, credential, model, statusCode, eventProviderStatus, retryAfterSeconds, classificationBody)
 		return true
 	}
 
@@ -273,7 +284,7 @@ func (p *Proxy) recordProviderResponse(
 		p.bedrockDailyQuota.reset(credential.Name, bedrockDailyQuotaProviderModelKey(model, providerModel))
 	}
 	p.recordBanSignal(credential, model, statusCode, classificationBody)
-	p.reportHealth(ctx, attempt, credential, model, statusCode, retryAfterSeconds, classificationBody)
+	p.reportHealthStatus(ctx, attempt, credential, model, statusCode, eventProviderStatus, retryAfterSeconds, classificationBody)
 	return false
 }
 

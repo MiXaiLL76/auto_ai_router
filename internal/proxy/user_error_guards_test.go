@@ -35,6 +35,30 @@ func TestRetryPolicy_VLLMDoesNotRetry400ByDefault(t *testing.T) {
 	assert.True(t, retry, "other providers keep retrying 400 unless a marker matches")
 }
 
+// TestRetryPolicy_ProviderTermsOfServiceRefusal pins the classification of
+// CometAPI's 403 "The request is prohibited due to a violation of provider
+// Terms Of Service.": it is a content-policy refusal, so the cascade stops
+// before a serving credential is tried and the credential is not banned. The
+// credential-scoped 403s beside it must stay retryable -- a key or an account
+// that is restricted is fixed by moving on.
+func TestRetryPolicy_ProviderTermsOfServiceRefusal(t *testing.T) {
+	rp := newRetryPolicy(config.RetryConfig{})
+	cred := &config.CredentialConfig{Name: "comet", Type: config.ProviderTypeAnthropic}
+
+	refusal := []byte(`{"error":{"message":"The request is prohibited due to a violation of provider Terms Of Service. (request id: 1)"}}`)
+	retry, _ := rp.shouldRetry(cred, http.StatusForbidden, refusal)
+	assert.False(t, retry, "a content-policy refusal must not be replayed on another credential")
+
+	invalidKey := []byte(`{"error":{"message":"AccessDeniedException: Authentication failed: Please make sure your API Key is valid."}}`)
+	retry, reason := rp.shouldRetry(cred, http.StatusForbidden, invalidKey)
+	assert.True(t, retry, "a revoked key is the credential's fault and must move on")
+	assert.Equal(t, RetryReasonAuthErr, reason)
+
+	bannedOrg := []byte(`{"error":{"message":"organization has been banned (request id: 1)"}}`)
+	retry, _ = rp.shouldRetry(cred, http.StatusForbidden, bannedOrg)
+	assert.True(t, retry, "a banned account is the credential's fault and must move on")
+}
+
 func TestRetryPolicy_Overrides(t *testing.T) {
 	rp := newRetryPolicy(config.RetryConfig{
 		StatusCodes: []int{429, 500, 502, 503},

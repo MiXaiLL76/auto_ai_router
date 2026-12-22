@@ -97,6 +97,11 @@ func ClassifyStatus(statusCode int, rawBody []byte) (StatusError, bool) {
 			return StatusError{Message: accountBlockedMessage, Code: accountBlockedCode}, true
 		case hasSignal(joined, sessionBlockedSignal):
 			return StatusError{Message: sessionBlockedMessage, Code: sessionBlockedCode}, true
+		case IsContentPolicyRefusal(rawBody):
+			return StatusError{
+				Message: fixedErrorMessages["content_policy_violation"],
+				Code:    "content_policy_violation",
+			}, true
 		}
 	case http.StatusNotFound:
 		// The failing URL can come from the provider's own configuration.

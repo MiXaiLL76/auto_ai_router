@@ -3956,7 +3956,17 @@ dispatch:
 			responseBody = continuation.complete(responseBody)
 		}
 
+		// The provider's own status stays in the attempt record when the
+		// client is answered with a mapped status of another kind: a content
+		// refusal behind a 403 is still the provider's 403, and the event
+		// carries it beside the 400 the client saw. A 429 the provider hid in
+		// a 2xx body is the rate limit itself, so that record keeps the
+		// mapped 429.
+		eventProviderStatus := 0
 		if mappedStatus, ok := statusCodeFromProviderBodyError(resp.StatusCode, responseBody); ok {
+			if resp.StatusCode == http.StatusForbidden && mappedStatus == http.StatusBadRequest {
+				eventProviderStatus = resp.StatusCode
+			}
 			resp.StatusCode = mappedStatus
 		}
 
@@ -3986,7 +3996,7 @@ dispatch:
 			providerRequestRejectedCred = cred
 		}
 
-		p.recordProviderResponse(r.Context(), attemptNumber, cred, modelID, realModelID, resp.StatusCode, resp.Header, responseBody)
+		p.recordProviderResponse(r.Context(), attemptNumber, cred, modelID, realModelID, resp.StatusCode, resp.Header, responseBody, eventProviderStatus)
 		if loopGateForced == nil && !streaming && resp.StatusCode == http.StatusOK {
 			p.observeLoopGateBody(r.Context(), logCtx, modelID, responseBody)
 		}
@@ -5454,6 +5464,16 @@ func (p *Proxy) recordBanSignal(cred *config.CredentialConfig, modelID string, s
 // in the body of a 200 is a 429 the router read out of the body, and the
 // attempt's status stays the 200 the provider answered).
 func (p *Proxy) reportHealth(ctx context.Context, attempt int, cred *config.CredentialConfig, model string, statusCode int, retryAfterSeconds int, body []byte, reason ...string) {
+	p.reportHealthStatus(ctx, attempt, cred, model, statusCode, 0, retryAfterSeconds, body, reason...)
+}
+
+// reportHealthStatus is reportHealth with the provider's own status stated
+// separately, for a caller that already answered the client with a mapped
+// status: providerStatusCode 0 means "the same as statusCode". The worker
+// judges the credential by statusCode (a content refusal maps to a 400
+// inside), while the event keeps providerStatusCode, so an operator reading
+// the topic can still see what the provider actually answered.
+func (p *Proxy) reportHealthStatus(ctx context.Context, attempt int, cred *config.CredentialConfig, model string, statusCode, providerStatusCode int, retryAfterSeconds int, body []byte, reason ...string) {
 	provider, credential := "", ""
 	if cred != nil {
 		provider, credential = string(cred.Type), cred.Name
@@ -5503,6 +5523,9 @@ func (p *Proxy) reportHealth(ctx context.Context, attempt int, cred *config.Cred
 		provider = "unknown"
 	}
 	providerStatus := statusCode
+	if providerStatusCode != 0 {
+		providerStatus = providerStatusCode
+	}
 	if mapped, ok := statusForHealthWorker(statusCode, body); ok {
 		statusCode = mapped
 	}

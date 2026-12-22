@@ -46,6 +46,13 @@ func TestStatusForHealthWorker(t *testing.T) {
 			wantOK:     false,
 		},
 		{
+			name:       "CometAPI's Terms Of Service wording behind a 403 is a refusal",
+			statusCode: http.StatusForbidden,
+			body:       `{"error":{"type":"403","message":"The request is prohibited due to a violation of provider Terms Of Service."},"type":"error"}`,
+			want:       http.StatusBadRequest,
+			wantOK:     true,
+		},
+		{
 			name:       "a revoked key behind a 401 stays a 401",
 			statusCode: http.StatusUnauthorized,
 			body:       `{"error":{"code":"401","message":"Access denied due to invalid subscription key or wrong API endpoint."}}`,
