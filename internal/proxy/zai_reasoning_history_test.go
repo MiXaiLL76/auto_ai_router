@@ -64,11 +64,12 @@ func TestProxyRequest_MessagesHistoryReasoningReachesZAIAsReasoningContent(t *te
 
 // For Z.AI the prompt estimate counts the history reasoning (moved into
 // reasoning_content) as input, exactly like the same history already sent as
-// reasoning_content on /v1/chat/completions.
+// reasoning_content on /v1/chat/completions -- where Z.AI keeps it.
 func TestEstimateRequestCostCountsReasoningZAIIsSent(t *testing.T) {
 	registry := routermodels.NewModelPriceRegistry()
 	registry.Update(map[string]*routermodels.ModelPrice{
 		"glm-5.4": {InputCostPerToken: 0.01, OutputCostPerToken: 0.02},
+		"glm-4.7": {InputCostPerToken: 0.01, OutputCostPerToken: 0.02},
 	})
 	reasoning := strings.Repeat("seventeen times twenty three ", 20)
 	withBlocks := []byte(`{"messages":[{"role":"assistant","content":"391","thinking_blocks":[{"type":"thinking","thinking":"` +
@@ -76,14 +77,31 @@ func TestEstimateRequestCostCountsReasoningZAIIsSent(t *testing.T) {
 	asChat := []byte(`{"messages":[{"role":"assistant","content":"391","reasoning_content":"` + reasoning + `"}],"max_completion_tokens":10}`)
 	prx := NewTestProxyBuilder().WithTiktokenEnabled(true).Build()
 	prx.priceRegistry = registry
-	estimate := func(baseURL string, body []byte) float64 {
+	estimate := func(baseURL, model string, body []byte) float64 {
 		logCtx := &RequestLogContext{Credential: &config.CredentialConfig{Type: config.ProviderTypeOpenAI, BaseURL: baseURL}}
-		cost, ok := prx.estimateRequestCost(logCtx, "glm-5.4", "glm-5.4", "glm-5.4", body)
+		cost, ok := prx.estimateRequestCost(logCtx, model, model, model, body)
 		require.True(t, ok)
 		return cost
 	}
 
 	zai := "https://api.z.ai/api/paas/v4/"
-	assert.InDelta(t, estimate(zai, asChat), estimate(zai, withBlocks), 1e-9)
-	assert.Less(t, estimate("https://api.cometapi.com/v1", withBlocks), estimate(zai, withBlocks))
+	coding := "https://api.z.ai/api/coding/paas/v4"
+	// GLM-5.4 preserves the history everywhere, on both Z.AI endpoints.
+	assert.InDelta(t, estimate(zai, "glm-5.4", asChat), estimate(zai, "glm-5.4", withBlocks), 1e-9)
+	assert.InDelta(t, estimate(coding, "glm-5.4", asChat), estimate(coding, "glm-5.4", withBlocks), 1e-9)
+	assert.Less(t, estimate("https://api.cometapi.com/v1", "glm-5.4", withBlocks), estimate(zai, "glm-5.4", withBlocks))
+
+	// An older model clears the history on the standard API, so the reasoning is
+	// not billed input there; the Coding Plan endpoint keeps it.
+	plain := []byte(`{"messages":[{"role":"assistant","content":"391"}],"max_completion_tokens":10}`)
+	assert.InDelta(t, estimate(zai, "glm-4.7", plain), estimate(zai, "glm-4.7", withBlocks), 1e-9)
+	assert.Less(t, estimate(zai, "glm-4.7", withBlocks), estimate(zai, "glm-5.4", withBlocks))
+	assert.InDelta(t, estimate(coding, "glm-4.7", asChat), estimate(coding, "glm-4.7", withBlocks), 1e-9)
+
+	// thinking.clear_thinking: false asks for preserved thinking on the standard API,
+	// so the reasoning is counted there again -- as it is for GLM-5.4.
+	keepThinking := []byte(`{"messages":[{"role":"assistant","content":"391","thinking_blocks":[{"type":"thinking","thinking":"` +
+		reasoning + `"}]}],"max_completion_tokens":10,"thinking":{"type":"enabled","clear_thinking":false}}`)
+	assert.InDelta(t, estimate(zai, "glm-5.4", asChat), estimate(zai, "glm-4.7", keepThinking), 1e-9)
+	assert.Less(t, estimate(zai, "glm-4.7", withBlocks), estimate(zai, "glm-4.7", keepThinking))
 }

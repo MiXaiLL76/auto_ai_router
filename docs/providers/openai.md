@@ -97,8 +97,18 @@ models:
 
 For a credential on this host the router adds `reasoning_content` (the text of the message's
 `thinking_blocks` joined in order) to each assistant message that carries thinking blocks, and
-leaves the blocks in place so an Anthropic client can still replay them on `/v1/messages`. The
-prompt-token estimate counts that reasoning as input, as Z.AI bills it.
+leaves the blocks in place so an Anthropic client can still replay them on `/v1/messages`.
+
+Whether Z.AI itself keeps that history reasoning ("preserved thinking") decides what the
+prompt-token estimate counts, so a request is not rejected for input the provider drops. Z.AI
+keeps it on GLM-5.4 and newer on every endpoint; older models keep it only on the Coding Plan
+endpoint (`https://api.z.ai/api/coding/paas/v4`), and on the standard API only when the request
+sends `"thinking": {"clear_thinking": false}`. A Chat Completions client's `thinking` object is
+forwarded as written, so to preserve history on an older model over the standard API, have the
+client set `clear_thinking: false`; the reasoning is then counted as input too. A `/v1/messages`
+client cannot ask for it: its `thinking` controls become `reasoning_effort` for these models, so
+there preservation follows the model's own default. On a model that does not preserve it, the
+request still carries `reasoning_content` (Z.AI ignores it) and the estimate leaves it out.
 
 Z.AI accepts only `low`, `high` and `max` as `reasoning_effort` and answers `400` to the other
 levels; a `reasoning_effort_map` on the model rewrites them (see

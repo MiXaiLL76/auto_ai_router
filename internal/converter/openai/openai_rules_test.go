@@ -1230,6 +1230,83 @@ func TestIsZAIOpenAIEndpoint(t *testing.T) {
 	}
 }
 
+func TestIsZAICodingEndpoint(t *testing.T) {
+	for _, tt := range []struct {
+		baseURL string
+		want    bool
+	}{
+		{"https://api.z.ai/api/coding/paas/v4", true},
+		{"https://api.z.ai/api/coding/paas/v4/", true},
+		{"api.z.ai/api/coding/paas/v4", true},
+		{"https://api.z.ai/api/paas/v4/", false},
+		{"https://api.z.ai/api/anthropic", false},
+		{"https://api.z.ai.evil.example.com/api/coding/paas/v4", false},
+		{"https://api.openai.com/v1", false},
+		{"", false},
+	} {
+		t.Run(tt.baseURL, func(t *testing.T) {
+			assert.Equal(t, tt.want, IsZAICodingEndpoint(tt.baseURL))
+		})
+	}
+}
+
+// Z.AI keeps the history's reasoning on GLM-5.4 and newer everywhere, on the
+// Coding Plan endpoint for older models too, and on the standard API only when
+// the request asks for it with thinking.clear_thinking: false.
+func TestZAIPreservesHistoryReasoning(t *testing.T) {
+	const standard = "https://api.z.ai/api/paas/v4/"
+	const coding = "https://api.z.ai/api/coding/paas/v4"
+	keep := []byte(`{"model":"m","messages":[],"thinking":{"type":"enabled","clear_thinking":false}}`)
+	clear := []byte(`{"model":"m","messages":[],"thinking":{"type":"enabled","clear_thinking":true}}`)
+	for _, tt := range []struct {
+		name    string
+		baseURL string
+		model   string
+		body    []byte
+		want    bool
+	}{
+		{"GLM-5.4 on the standard API", standard, "glm-5.4", nil, true},
+		{"GLM-5.4 variant on the standard API", standard, "z-ai/glm-5.4-air", nil, true},
+		{"newer than GLM-5.4 on the standard API", standard, "glm-6.1", nil, true},
+		{"GLM-5.3 on the standard API", standard, "glm-5.3", nil, false},
+		{"GLM-4.7 on the standard API", standard, "glm-4.7", nil, false},
+		{"model without a generation on the standard API", standard, "glm-flash", nil, false},
+		{"GLM-5.3 on the Coding Plan endpoint", coding, "glm-5.3", nil, true},
+		{"GLM-4.7 on the Coding Plan endpoint", coding, "glm-4.7", nil, true},
+		{"clear_thinking false on an older standard-API model", standard, "glm-4.7", keep, true},
+		{"clear_thinking true on GLM-5.4", standard, "glm-5.4", clear, true},
+		{"no thinking object on an older standard-API model", standard, "glm-5.2", []byte(`{"messages":[]}`), false},
+		{"unparsed thinking object on an older standard-API model", standard, "glm-5.2", []byte(`{"thinking":"x"}`), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, ZAIPreservesHistoryReasoning(tt.baseURL, tt.model, tt.body))
+		})
+	}
+}
+
+// DropReasoningContent takes reasoning_content off the assistant messages of
+// the estimate body, and leaves every other message and field as it was.
+func TestDropReasoningContent(t *testing.T) {
+	body := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"},` +
+		`{"role":"assistant","content":"391","reasoning_content":"17*23=391","thinking_blocks":[{"type":"thinking","thinking":"17*23=391"}]}],` +
+		`"max_completion_tokens":10}`)
+	got := bodyToMap(t, DropReasoningContent(body))
+	assert.Equal(t, []any{
+		map[string]any{"role": "user", "content": "hi"},
+		map[string]any{"role": "assistant", "content": "391",
+			"thinking_blocks": []any{map[string]any{"type": "thinking", "thinking": "17*23=391"}}},
+	}, got["messages"])
+	assert.Equal(t, float64(10), got["max_completion_tokens"])
+
+	// A user message's reasoning_content is not the history's reasoning.
+	userOnly := []byte(`{"messages":[{"role":"user","content":"hi","reasoning_content":"keep"}]}`)
+	assert.Equal(t, string(userOnly), string(DropReasoningContent(userOnly)))
+
+	// A body without the field is returned as the same bytes.
+	plain := []byte(`{"messages":[{"role":"assistant","content":"ok"}]}`)
+	assert.Equal(t, string(plain), string(DropReasoningContent(plain)))
+}
+
 func TestReasoningToReasoningContent(t *testing.T) {
 	tests := []struct {
 		name      string

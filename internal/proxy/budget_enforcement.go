@@ -250,7 +250,7 @@ func (p *Proxy) estimateRequestCost(logCtx *RequestLogContext, publicModelID, mo
 	// With local tokenization disabled, reserve for completion tokens only.
 	var promptTokens, completionTokens int
 	if p.tiktokenEnabled {
-		raw, decoded := decodeRequestBody(promptBodyForEstimate(logCtx.Credential, body))
+		raw, decoded := decodeRequestBody(promptBodyForEstimate(logCtx.Credential, realModelID, body))
 		if decoded {
 			promptTokens = estimatePromptTokensBySample(raw, realModelID)
 		}

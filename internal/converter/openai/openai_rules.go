@@ -933,6 +933,90 @@ func IsZAIOpenAIEndpoint(baseURL string) bool {
 	return ok && host == "api.z.ai"
 }
 
+// IsZAICodingEndpoint reports whether baseURL points at Z.AI's Coding Plan
+// endpoint, https://api.z.ai/api/coding/paas/v4. It serves the same models as
+// the standard API endpoint but keeps the history's reasoning by default on
+// older models too (see ZAIPreservesHistoryReasoning).
+func IsZAICodingEndpoint(baseURL string) bool {
+	host, path, ok := parseBaseURL(baseURL)
+	return ok && host == "api.z.ai" && strings.HasPrefix(strings.TrimSuffix(path, "/")+"/", "/api/coding/")
+}
+
+var zaiGLMVersionPattern = regexp.MustCompile(`^glm-(\d+)(?:\.(\d+))?`)
+
+// ZAIPreservesHistoryReasoning reports whether the request the router is about
+// to send to a Z.AI endpoint at baseURL keeps the reasoning_content of the
+// earlier assistant turns in the model's context. Z.AI enables that
+// ("preserved thinking") by default from GLM-5.4 on, on every endpoint;
+// earlier models enable it only on the Coding Plan endpoint, and on the
+// standard API it is off unless the request asks for it with
+// thinking.clear_thinking: false. A model above GLM-5.4 in the same numbering
+// (GLM-6.x, GLM-10.x) is newer, so it is read as preserving too.
+//
+// The prompt estimate uses this to decide whether the reasoning it moved into
+// reasoning_content is billed input: Z.AI drops it for a request that does not
+// preserve it, and reserving for it would reject a request that fits the
+// budget. The request itself always carries the reasoning (see
+// ReasoningToReasoningContentKeepBlocks) -- only the count is narrowed here.
+//
+// A body that asks for preserved thinking with thinking.clear_thinking: false
+// keeps it whatever the model and endpoint. An unparsed or absent thinking
+// object and a model the pattern does not match both leave the defaults above.
+func ZAIPreservesHistoryReasoning(baseURL, model string, body []byte) bool {
+	if zaiClearThinkingDisabled(body) {
+		return true
+	}
+	if major, minor, ok := zaiGLMVersion(model); ok && (major > 5 || major == 5 && minor >= 4) {
+		return true
+	}
+	return IsZAICodingEndpoint(baseURL)
+}
+
+// zaiClearThinkingDisabled reports whether the body's thinking object states
+// clear_thinking: false, the request to keep the history's reasoning.
+func zaiClearThinkingDisabled(body []byte) bool {
+	if !bytes.Contains(body, clearThinkingKey) {
+		return false
+	}
+	top, ok := jsonscan.ScanTop(body)
+	if !ok {
+		return false
+	}
+	raw, present := top.Raw("thinking")
+	if !present {
+		return false
+	}
+	var thinking struct {
+		ClearThinking *bool `json:"clear_thinking"`
+	}
+	if json.Unmarshal(raw, &thinking) != nil || thinking.ClearThinking == nil {
+		return false
+	}
+	return !*thinking.ClearThinking
+}
+
+// zaiGLMVersion reads the generation number out of a Z.AI model id: "glm-5.4",
+// "GLM-5", a vendor prefix ("z-ai/glm-5.4") and a suffix ("glm-5.4-air") all
+// read alike. A model without a generation returns ok=false.
+func zaiGLMVersion(model string) (major, minor int, ok bool) {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	if slash := strings.LastIndexByte(lower, '/'); slash >= 0 {
+		lower = lower[slash+1:]
+	}
+	match := zaiGLMVersionPattern.FindStringSubmatch(lower)
+	if match == nil {
+		return 0, 0, false
+	}
+	major, err := strconv.Atoi(match[1])
+	if err != nil {
+		return 0, 0, false
+	}
+	if match[2] != "" {
+		minor, _ = strconv.Atoi(match[2])
+	}
+	return major, minor, true
+}
+
 // parseBaseURL returns the lowercased host and the path of a credential's
 // base_url; one written without a scheme is read as https.
 func parseBaseURL(baseURL string) (host, path string, ok bool) {
@@ -976,6 +1060,55 @@ func ReasoningToReasoningContent(body []byte) []byte {
 // that already has reasoning_content keeps it, and nothing is dropped.
 func ReasoningToReasoningContentKeepBlocks(body []byte) []byte {
 	return rewriteReasoningContent(body, false)
+}
+
+// DropReasoningContent removes reasoning_content from every assistant message.
+// It is how the prompt estimate stops counting history reasoning a Z.AI
+// request does not preserve (see ZAIPreservesHistoryReasoning); the request
+// itself keeps the field.
+func DropReasoningContent(body []byte) []byte {
+	if !bytes.Contains(body, reasoningContentKey) && !jsonscan.HasEscapedASCII(body) {
+		return body
+	}
+	obj, ok := jsonscan.ParseObject(body)
+	if !ok {
+		return body
+	}
+	messages, ok := jsonscan.ScanArray(obj.Fields["messages"])
+	if !ok {
+		return body // absent or not an array
+	}
+	changed := false
+	kept := messages[:0]
+	for _, raw := range messages {
+		if len(raw) == 0 || raw[0] != '{' ||
+			(!bytes.Contains(raw, reasoningContentKey) && !jsonscan.HasEscapedASCII(raw)) {
+			kept = append(kept, raw)
+			continue
+		}
+		var message map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &message); err != nil {
+			return body
+		}
+		var role string
+		_ = json.Unmarshal(message["role"], &role)
+		if _, present := message["reasoning_content"]; role != "assistant" || !present {
+			kept = append(kept, raw)
+			continue
+		}
+		delete(message, "reasoning_content")
+		changed = true
+		encoded, err := json.Marshal(message)
+		if err != nil {
+			return body
+		}
+		kept = append(kept, encoded)
+	}
+	if !changed {
+		return body
+	}
+	obj.Fields["messages"] = jsonscan.JoinArray(kept)
+	return obj.Encode()
 }
 
 func rewriteReasoningContent(body []byte, dropBlocks bool) []byte {
@@ -1026,8 +1159,10 @@ func rewriteReasoningContent(body []byte, dropBlocks bool) []byte {
 }
 
 var (
-	thinkingBlocksKey = []byte(`"thinking_blocks"`)
-	reasoningKey      = []byte(`"reasoning"`)
+	thinkingBlocksKey   = []byte(`"thinking_blocks"`)
+	reasoningKey        = []byte(`"reasoning"`)
+	reasoningContentKey = []byte(`"reasoning_content"`)
+	clearThinkingKey    = []byte(`"clear_thinking"`)
 )
 
 func mayCarryReasoningFields(data []byte) bool {
