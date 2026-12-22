@@ -435,6 +435,9 @@ func (p *Proxy) enforceBudgetAndRateLimits(
 // Returns false, having written the 402 and released every reservation of this
 // request, when the remaining budget cannot cover the more expensive route --
 // the request is not sent there.
+//
+// A failed release of a negative delta is tracked as applied: see the comment at
+// that branch.
 func (p *Proxy) adjustReservationForRetry(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -481,10 +484,17 @@ func (p *Proxy) adjustReservationForRetry(
 			// The retry route is cheaper than the one reserved for: hold back
 			// only what it needs, so a long stream does not keep budget the
 			// request will not use.
+			//
+			// The tracked amount follows the decrement even when Reconcile
+			// reports an error: the command may have applied and only its reply
+			// been lost, and this operation is not idempotent. Assuming it
+			// applied can at worst leave the counter over-reserved (a false 402
+			// until the key expires), while assuming it did not would subtract
+			// the same difference again at the final reconciliation and let the
+			// request spend budget the account does not have.
 			if err := p.budgetReserver.Reconcile(r.Context(), entity.key, delta); err != nil {
-				p.logger.WarnContext(r.Context(), "Failed to reduce the retry reservation",
+				p.logger.WarnContext(r.Context(), "Failed to reduce the retry reservation; tracking it as applied",
 					"entity_kind", entityKind(entity.key), "error", err)
-				continue
 			}
 			entity.amount += delta
 			reserved[entity.key] = needed

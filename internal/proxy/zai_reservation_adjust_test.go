@@ -122,3 +122,35 @@ func TestAdjustReservationForRetryTracksTheEstimate(t *testing.T) {
 	prx.reconcileBudgetAndRateLimits(logCtx, 7)
 	assert.InDelta(t, 7.0, prx.read(t, entity), 1e-9)
 }
+
+// A release whose Redis reply is lost may still have applied. The tracked amount
+// follows it anyway: assuming the decrement did not apply would subtract the same
+// difference again at the final reconciliation and let the request spend budget
+// the account does not have.
+func TestAdjustReservationForRetryTracksAFailedRelease(t *testing.T) {
+	prx := newReservationProxy(t)
+
+	logCtx := testLogCtx(t)
+	logCtx.TokenInfo = &dbmodels.TokenInfo{Token: "lost", MaxBudget: pointerTo(1000.0)}
+	logCtx.Credential = &config.CredentialConfig{Name: "route", Type: config.ProviderTypeOpenAI}
+
+	w := httptest.NewRecorder()
+	request := httptest.NewRequest("POST", "/v1/chat/completions", nil)
+	large := []byte(`{"messages":[],"max_tokens":70}`)
+	small := []byte(`{"messages":[],"max_tokens":10}`)
+	require.True(t, prx.enforceBudgetAndRateLimits(w, request, logCtx, "model-a", "model-a", large))
+	require.Len(t, logCtx.reservedEntities, 1)
+	before := logCtx.reservedEntities[0].amount
+
+	smallCost, known := prx.estimateRequestCost(logCtx, "model-a", "model-a", "model-a", small)
+	require.True(t, known)
+
+	// A closed client makes the decrement fail locally, as a lost reply does.
+	prx.client.Close()
+	require.True(t, prx.adjustReservationForRetry(w, request, logCtx, logCtx.Credential, "model-a", "model-a", small))
+
+	require.Len(t, logCtx.reservedEntities, 1)
+	assert.InDelta(t, smallCost, logCtx.reservedEntities[0].amount, 1e-9,
+		"a failed release must still be tracked as applied")
+	assert.Less(t, logCtx.reservedEntities[0].amount, before)
+}
