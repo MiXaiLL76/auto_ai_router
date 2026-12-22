@@ -248,10 +248,7 @@ func (p *Proxy) estimateRequestCost(logCtx *RequestLogContext, publicModelID, mo
 	if modelPrice == nil {
 		return 0, false
 	}
-	promptTokens, completionTokens, ok := p.estimateRequestTokens(logCtx, logCtx.Credential, realModelID, body)
-	if !ok {
-		return 0, false
-	}
+	promptTokens, completionTokens := p.estimateRequestTokens(logCtx, logCtx.Credential, realModelID, body)
 	usage := &converter.TokenUsage{
 		PromptTokens:     promptTokens,
 		CompletionTokens: completionTokens,
@@ -267,12 +264,13 @@ func (p *Proxy) estimateRequestCost(logCtx *RequestLogContext, publicModelID, mo
 // estimateRequestTokens counts the prompt and completion tokens the request to
 // cred is reserved for. The prompt count depends on the destination (see
 // promptBodyForEstimate), so a retry on another route can need a different
-// reservation for the same client body. ok is false when the body could not be
-// decoded and no prompt count is available.
-func (p *Proxy) estimateRequestTokens(logCtx *RequestLogContext, cred *config.CredentialConfig, realModelID string, body []byte) (promptTokens, completionTokens int, ok bool) {
+// reservation for the same client body. A body that is not JSON -- a multipart
+// image edit, for one -- has no prompt count to read, but still reserves the
+// default completion estimate, as it always did.
+func (p *Proxy) estimateRequestTokens(logCtx *RequestLogContext, cred *config.CredentialConfig, realModelID string, body []byte) (promptTokens, completionTokens int) {
 	// With local tokenization disabled, reserve for completion tokens only.
 	if !p.tiktokenEnabled {
-		return 0, p.estimateCompletionTokens(body), true
+		return 0, p.estimateCompletionTokens(body)
 	}
 	raw, decoded := decodeRequestBody(promptBodyForEstimate(cred, realModelID, body))
 	if decoded {
@@ -280,7 +278,7 @@ func (p *Proxy) estimateRequestTokens(logCtx *RequestLogContext, cred *config.Cr
 	}
 	promptTokens = addNativeWSHistoryTokens(logCtx.Context(), promptTokens)
 	completionTokens = p.estimateCompletionTokensFromRaw(raw)
-	return promptTokens, completionTokens, decoded
+	return promptTokens, completionTokens
 }
 
 func (p *Proxy) spendTrackingEnabled() bool {
@@ -434,9 +432,9 @@ func (p *Proxy) enforceBudgetAndRateLimits(
 // negative one is released. RPM is not touched: the retry candidate already
 // took its own rate-limit slot at selection time.
 //
-// Returns false, having written the 402, when the remaining budget cannot cover
-// the more expensive route -- the request is not sent there. Nothing is changed
-// on a refusal.
+// Returns false, having written the 402 and released every reservation of this
+// request, when the remaining budget cannot cover the more expensive route --
+// the request is not sent there.
 func (p *Proxy) adjustReservationForRetry(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -461,10 +459,7 @@ func (p *Proxy) adjustReservationForRetry(
 	if modelPrice == nil {
 		return true
 	}
-	promptTokens, completionTokens, ok := p.estimateRequestTokens(logCtx, cred, realModelID, body)
-	if !ok {
-		return true
-	}
+	promptTokens, completionTokens := p.estimateRequestTokens(logCtx, cred, realModelID, body)
 	costs := modelPrice.CalculateCosts(&converter.TokenUsage{
 		PromptTokens:     promptTokens,
 		CompletionTokens: completionTokens,
@@ -482,7 +477,20 @@ func (p *Proxy) adjustReservationForRetry(
 	for i := range logCtx.reservedEntities {
 		entity := &logCtx.reservedEntities[i]
 		delta := needed - reserved[entity.key]
-		if delta <= 0 {
+		if delta < 0 {
+			// The retry route is cheaper than the one reserved for: hold back
+			// only what it needs, so a long stream does not keep budget the
+			// request will not use.
+			if err := p.budgetReserver.Reconcile(r.Context(), entity.key, delta); err != nil {
+				p.logger.WarnContext(r.Context(), "Failed to reduce the retry reservation",
+					"entity_kind", entityKind(entity.key), "error", err)
+				continue
+			}
+			entity.amount += delta
+			reserved[entity.key] = needed
+			continue
+		}
+		if delta == 0 {
 			continue
 		}
 		level, found := reservationLevel(logCtx.TokenInfo, entity.key)
