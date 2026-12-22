@@ -145,7 +145,7 @@ func redactRouterResponseBodyWith(body []byte, extra map[string]struct{}) (strin
 	return string(out), true
 }
 
-// maskRouterResponseValue walks a decoded response body, replacing the
+// maskRouterResponseValueWith walks a decoded response body, replacing the
 // model's own text with the placeholder.
 //
 // What to mask is decided by the KEY and the VALUE's shape, never by where
@@ -158,12 +158,6 @@ func redactRouterResponseBodyWith(body []byte, extra map[string]struct{}) (strin
 //
 // The one thing the walk must not destroy is the STRUCTURE: the part types,
 // the tool names, the ids, the usage. Those are what an operator reads.
-func maskRouterResponseValue(value any) any {
-	return maskRouterResponseValueWith(value, nil)
-}
-
-// maskRouterResponseValueWith is maskRouterResponseValue with extra text keys
-// treated as the model's own text as well.
 func maskRouterResponseValueWith(value any, extra map[string]struct{}) any {
 	switch typed := value.(type) {
 	case map[string]any:

@@ -498,6 +498,10 @@ type ModerationObservation struct {
 	WouldBlock           bool               `json:"would_block"`
 	ProviderOutcome      string             `json:"provider_outcome"`
 	ProviderHTTPStatus   int                `json:"provider_http_status,omitempty"`
+	// SkippedAttachments names the attachments that could not be read and so
+	// were not screened, so a consumer can tell "the text was clean" apart from
+	// "part of this request was never looked at".
+	SkippedAttachments []string `json:"moderation_skipped_attachments,omitempty"`
 }
 
 // Key returns the Kafka record key (request_id), matching the other event

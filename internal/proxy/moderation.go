@@ -85,6 +85,7 @@ func (p *Proxy) rejectModeratedRequest(w http.ResponseWriter, r *http.Request, l
 			OrganizationID: cmp.Or(logCtx.TokenInfo.DirectOrganizationID, logCtx.TokenInfo.TeamOrganizationID, logCtx.TokenInfo.OrganizationID),
 			RequestPath:    r.URL.Path, Source: result.Source, Outcome: result.Outcome, RuleID: result.RuleID,
 			Safety: result.Safety, Categories: result.Categories, DurationMS: duration.Milliseconds(), WouldBlock: result.Block,
+			SkippedAttachments: result.SkippedAttachments,
 		}
 	}
 	if logCtx.tracksModerationResponse() {
