@@ -2,6 +2,7 @@ package moderation
 
 import (
 	"encoding/json"
+	"mime"
 	"strconv"
 	"strings"
 )
@@ -20,6 +21,16 @@ func (geminiAdapter) Encode(model string, input []InputBlock, questions map[stri
 	blocks := make([]geminiInputBlock, 0, len(input))
 	var skipped []string
 	for index, block := range input {
+		if block.Type == "attachment" {
+			// ParseMediaType lowercases the type and removes parameters. Send
+			// the same canonical value that we use for classification.
+			mediaType, _, err := mime.ParseMediaType(block.MIMEType)
+			if err != nil {
+				skipped = append(skipped, "content["+strconv.Itoa(index)+"] (invalid media type)")
+				continue
+			}
+			block.MIMEType = mediaType
+		}
 		kind, supported := geminiBlockType(block)
 		if !supported {
 			// One attachment the API cannot read must not lose the verdict on

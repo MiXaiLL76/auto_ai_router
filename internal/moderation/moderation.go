@@ -144,6 +144,18 @@ func (m *Moderator) AppliesTo(path string) bool { return m != nil && m.config.Ap
 func (m *Moderator) Observes() bool             { return m != nil && m.config.Mode == config.ModerationObserve }
 func (m *Moderator) CapturesResponseText() bool { return m != nil && m.config.CaptureResponseText }
 
+// OversizedResult records the local size decision without a classifier call.
+func (m *Moderator) OversizedResult() Result {
+	r := Result{Mode: m.config.Mode, Model: m.config.Model, Source: "router", RuleID: "input_too_large",
+		QuestionsVersion: m.questionsVersion, Threshold: m.config.ConfidenceThreshold,
+		ErrorKind: "input_too_large", ErrorMessage: "Request is too large to moderate", Outcome: "error"}
+	if !m.Observes() {
+		r.Outcome = "block"
+		r.Block = true
+	}
+	return r
+}
+
 func (m *Moderator) Check(ctx context.Context, path string, body []byte) (result Result) {
 	started := time.Now()
 	result = Result{Mode: m.config.Mode, Model: m.config.Model, Source: "model", Outcome: "error", Threshold: m.config.ConfidenceThreshold, QuestionsVersion: m.questionsVersion}

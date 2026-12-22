@@ -355,22 +355,29 @@ servers for the Decisions API, the OAuth token endpoint and the provider -- no
 Google credentials are needed:
 
 ```bash
-go test ./internal/moderation/... ./internal/proxy -run Moderation
+go test ./internal/moderation/... -count=1
+go test ./internal/proxy -run 'Moderation|QwenGuard' -count=1
 ```
 
-To watch the published events land, bring up the local Kafka + ClickHouse stack
-and query it:
+These tests use mock servers. To inspect actual events locally, run
+`make kafka-up` and wait for Kafka to become healthy. The bundled ClickHouse
+schema does not ingest router responses. Read the default topic directly
+from the broker in a separate terminal (replace the topic if configured).
 
 ```bash
-make kafka-up
-make kafka-clickhouse-client
+docker compose -f docker-compose.kafka.yml exec -T kafka \
+  /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka:29092 \
+  --topic router-responses --from-beginning | \
+  jq --unbuffered -c 'select(.moderation_mode != null) | {request_id, moderation_mode, moderation_outcome, moderation_error_kind, would_block}'
 ```
 
-The stack is the one described in the
-[Kafka spend log](../litellm-integration/kafka_spend_log.md) page, which also
-lists the moderation fields an event carries. These checks use mock servers for
-Decisions and OAuth, so they do not exercise live Google credentials or the
-quality of the configured questions.
+Start the router with Kafka at `localhost:9092`, `kafka.enabled` and
+`kafka.router_responses.enabled` set to true. Send a request using a key
+from an opted-in organization. The consumer prints matching events until
+you stop it with Ctrl+C. For selected native WebSocket turns over the
+moderation limit, the router skips the classifier and records
+`input_too_large`. Observe forwards with outcome `error` and enforce
+returns HTTP 400 with outcome `block`. Neither case has a model score.
 
 ## Fail2Ban Parameters
 

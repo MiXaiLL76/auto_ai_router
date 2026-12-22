@@ -236,8 +236,10 @@ func TestDecisionsBackgroundRefreshFailureIsObservable(t *testing.T) {
 	m.tokenMu.Lock()
 	done := m.refreshDone
 	m.tokenMu.Unlock()
-	require.NotNil(t, done)
-	<-done
+	// The refresh may already have completed and cleared refreshDone.
+	if done != nil {
+		<-done
+	}
 	require.Equal(t, before+1, testutil.ToFloat64(monitoring.ModerationOAuthRefresh.WithLabelValues("error")))
 	require.Equal(t, "allow", m.Check(t.Context(), "/v1/responses", []byte(`{"input":"request"}`)).Outcome)
 	m.tokenMu.Lock()
@@ -411,4 +413,31 @@ func TestUnsupportedBlockIsRecordedAsSkipped(t *testing.T) {
 	require.Equal(t, "allow", result.Outcome)
 	require.Len(t, result.SkippedAttachments, 1)
 	require.Contains(t, result.SkippedAttachments[0], "application/zip")
+}
+
+func TestDecisionsCanonicalMediaTypes(t *testing.T) {
+	received := make(chan []geminiInputBlock, 1)
+	m, _ := testModerator(t, func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Input []geminiInputBlock `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		received <- body.Input
+		_, _ = w.Write([]byte(`{"answers":{"sexual_content":{"type":"noul","noul":0.1}}}`))
+	})
+	result := m.Check(t.Context(), "/v1/messages", []byte(`{"messages":[{"role":"user","content":[
+ {"type":"text","text":"classify"},
+ {"type":"image","source":{"type":"base64","media_type":"IMAGE/PNG","data":"SGk="}},
+ {"type":"document","source":{"type":"base64","media_type":"APPLICATION/PDF; version=1.7","data":"SGk="}}
+ ]}]}`))
+	require.Equal(t, "allow", result.Outcome)
+	require.Empty(t, result.SkippedAttachments)
+	sent := <-received
+	require.Len(t, sent, 3)
+	require.Equal(t, "image", sent[1].Type)
+	require.Equal(t, "image/png", sent[1].MIMEType)
+	require.Equal(t, "document", sent[2].Type)
+	require.Equal(t, "application/pdf", sent[2].MIMEType)
 }

@@ -60,28 +60,16 @@ func (p *Proxy) rejectModeratedRequest(w http.ResponseWriter, r *http.Request, l
 	if input.checked || !p.moderatesRequest(r, logCtx, body) {
 		return false
 	}
-	if input.oversized {
-		// Every entry of the turn goes upstream, so screening part of it would
-		// be a bypass. Enforce refuses it; observe cannot refuse anything and
-		// forwards, but says so in the log and in the observation row.
-		if !p.moderation.Observes() {
-			p.logger.WarnContext(r.Context(), "Request refused: input is too large to moderate",
-				"request_id", logCtx.RequestID, "air_event_id", logCtx.EventID,
-				"input_bytes", input.size, "limit", nativeWSModerationHistoryLimit)
-			const message = "Request is too large to moderate"
-			code := "content_policy_violation"
-			logCtx.Status = "failure"
-			logCtx.HTTPStatus = http.StatusBadRequest
-			logCtx.ErrorMsg = message
-			WriteJSONError(w, logCtx.HTTPStatus, message, errorTypeForStatus(logCtx.HTTPStatus), nil, &code)
-			return true
-		}
-		p.logger.WarnContext(r.Context(), "Input too large to moderate fully; observing only",
-			"request_id", logCtx.RequestID, "air_event_id", logCtx.EventID,
-			"input_bytes", input.size, "limit", nativeWSModerationHistoryLimit)
-	}
 	started := time.Now()
-	result := p.moderation.Check(r.Context(), r.URL.Path, body)
+	var result moderation.Result
+	if input.oversized {
+		result = p.moderation.OversizedResult()
+		p.logger.WarnContext(r.Context(), "Input exceeds moderation limit",
+			"request_id", logCtx.RequestID, "air_event_id", logCtx.EventID,
+			"input_bytes", input.size, "limit", nativeWSModerationHistoryLimit, "mode", result.Mode)
+	} else {
+		result = p.moderation.Check(r.Context(), r.URL.Path, body)
+	}
 	duration := time.Since(started)
 	if result.Outcome == "error" {
 		p.logger.WarnContext(r.Context(), "Moderation failed; forwarding request to provider",
@@ -144,7 +132,10 @@ func (p *Proxy) rejectModeratedRequest(w http.ResponseWriter, r *http.Request, l
 		"moderation_categories", result.Categories,
 		"moderation_questions_version", result.QuestionsVersion)
 
-	const message = "Request blocked by content moderation"
+	message := "Request blocked by content moderation"
+	if input.oversized {
+		message = result.ErrorMessage
+	}
 	code := "content_policy_violation"
 	logCtx.Status = "failure"
 	logCtx.HTTPStatus = http.StatusBadRequest
