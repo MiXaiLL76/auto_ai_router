@@ -846,10 +846,13 @@ func TestNormalizeMessagesForPassthrough_ThinkingOffPerModel(t *testing.T) {
 		{"sonnet 5.5 between_tools", "claude-sonnet-5-5", true, `,"thinking":{"type":"between_tools"}`, betweenTools},
 		{"sonnet 5 between_tools", "claude-sonnet-5", true, `,"thinking":{"type":"between_tools"}`, map[string]interface{}{"type": "disabled"}},
 		{"opus 5.5 between_tools", "claude-opus-5-5", true, `,"thinking":{"type":"between_tools"}`, nil},
+		{"sonnet 5.6 between_tools", "claude-sonnet-5-6", true, `,"thinking":{"type":"between_tools"}`, nil},
 		{"opus 5 between_tools at max", "claude-opus-5", true, `,"thinking":{"type":"between_tools"},"output_config":{"effort":"max"}`, nil},
 		{"gateway default-off sonnet 5.5", "claude-sonnet-5-5", false, ``, betweenTools},
 		{"gateway default-off sonnet 5.5 at max", "claude-sonnet-5-5", false, `,"output_config":{"effort":"max"}`, nil},
 		{"gateway default-off opus 5.5", "claude-opus-5-5", false, ``, nil},
+		{"gateway default-off opus 5.6", "claude-opus-5-6", false, ``, nil},
+		{"gateway default-off sonnet 5.6", "claude-sonnet-5-6", false, ``, nil},
 		{"gateway default-off fable", "claude-fable-5-1", false, ``, nil},
 		{"gateway default-off haiku 5.5 at xhigh", "claude-haiku-5-5", false, `,"output_config":{"effort":"xhigh"}`, nil},
 	}

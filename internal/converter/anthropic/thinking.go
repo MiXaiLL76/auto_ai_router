@@ -65,7 +65,7 @@ const (
 	// high or below only (Claude Sonnet 5.5).
 	thinkingOffBetweenTools
 	// thinkingAlwaysOn: thinking can't be turned off, "disabled" is a 400 at any effort
-	// (Claude Opus 5.5, Fable, Mythos, and the native adaptive models).
+	// (Claude Opus 5.5 and 5.6, Sonnet 5.6, Fable, Mythos, and the native adaptive models).
 	thinkingAlwaysOn
 )
 
@@ -166,7 +166,8 @@ func thinkingOffModeFor(model string) thinkingOffMode {
 	switch {
 	case !ok || major < 5:
 		return thinkingOffWhenOmitted
-	case family == "fable", family == "opus" && major == 5 && minor == 5:
+	case family == "fable", family == "opus" && major == 5 && (minor == 5 || minor == 6),
+		family == "sonnet" && major == 5 && minor == 6:
 		return thinkingAlwaysOn
 	case family == "sonnet" && major == 5 && minor == 5:
 		return thinkingOffBetweenTools
@@ -179,9 +180,9 @@ func thinkingOffModeFor(model string) thinkingOffMode {
 
 // thinkingOff is the explicit "no extended thinking" config for model at effort, or nil
 // when the model can't run without thinking there (the request then omits thinking and
-// the model runs adaptive): Opus 5.5, Fable and Mythos never can; Sonnet 5.5, Opus 5 and
-// Haiku 5.5 not above effort high. Sonnet 5.5 rejects "disabled" and takes
-// "between_tools" in its place.
+// the model runs adaptive): Opus 5.5 and 5.6, Sonnet 5.6, Fable and Mythos never can;
+// Sonnet 5.5, Opus 5 and Haiku 5.5 not above effort high. Sonnet 5.5 rejects "disabled"
+// and takes "between_tools" in its place.
 func thinkingOff(model, effort string) *AnthropicThinking {
 	aboveHigh := effort == "xhigh" || effort == "max"
 	switch thinkingOffModeFor(model) {
