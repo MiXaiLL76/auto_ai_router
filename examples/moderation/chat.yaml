@@ -1,0 +1,10 @@
+moderation:
+  enabled: true
+  mode: observe
+  provider: openai_compatible
+  endpoint: http://vllm:8000/v1
+  model: my-qwen-instruct
+  # api_key: os.environ/MODERATION_API_KEY
+  questions_file: /app/moderation-questions.json
+  confidence_threshold: 90
+  timeout: 10s

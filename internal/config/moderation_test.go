@@ -35,3 +35,23 @@ func TestModerationConfig(t *testing.T) {
 	require.NoError(t, disabled.validate())
 	require.False(t, disabled.AppliesTo("/v1/messages"))
 }
+
+func TestChatModerationConfig(t *testing.T) {
+	t.Setenv("EMPTY_MOD_KEY", "")
+	cfg := ModerationConfig{Enabled: true, Provider: ModerationGuard, Endpoint: "http://vllm:8000", Model: "my-model"}
+	for _, change := range []func(*ModerationConfig){
+		func(c *ModerationConfig) { c.Provider = "invalid" },
+		func(c *ModerationConfig) { c.Provider = ModerationChat },
+		func(c *ModerationConfig) { c.Endpoint = "" },
+		func(c *ModerationConfig) { c.Model = "" },
+		func(c *ModerationConfig) { c.APIKey = "os.environ/EMPTY_MOD_KEY" },
+		func(c *ModerationConfig) { c.ConfidenceThreshold = 90 },
+		func(c *ModerationConfig) { c.QuestionsFile = "questions.json" },
+	} {
+		bad := cfg
+		change(&bad)
+		require.Error(t, bad.Validate())
+	}
+	require.NoError(t, cfg.Validate())
+	require.Equal(t, "http://vllm:8000/v1/chat/completions", cfg.Endpoint)
+}

@@ -13,12 +13,18 @@ import (
 type ModerationMode string
 
 const (
+	ModerationGoogle                      = "google_decisions"
+	ModerationChat                        = "openai_compatible"
+	ModerationGuard                       = "qwen3_guard"
 	ModerationObserve      ModerationMode = "observe"
 	ModerationEnforce      ModerationMode = "enforce"
 	DefaultModerationModel                = "gemini-decision-2"
 )
 
 type ModerationConfig struct {
+	Provider            string         `yaml:"provider,omitempty"`
+	APIKey              string         `yaml:"api_key,omitempty" json:"-"`
+	BlockControversial  bool           `yaml:"block_controversial,omitempty"`
 	Enabled             bool           `yaml:"enabled"`
 	Mode                ModerationMode `yaml:"mode,omitempty"`
 	CaptureResponseText bool           `yaml:"capture_response_text,omitempty"`
@@ -30,7 +36,7 @@ type ModerationConfig struct {
 	ConfidenceThreshold float64        `yaml:"confidence_threshold,omitempty"`
 	Timeout             time.Duration  `yaml:"timeout,omitempty"`
 	Paths               []string       `yaml:"paths,omitempty"`
-	// Endpoint overrides the Decisions URL, for testing or an authenticated gateway.
+	// Endpoint is the full Decisions URL or chat completions URL.
 	Endpoint string `yaml:"endpoint,omitempty"`
 }
 
@@ -61,29 +67,71 @@ func (c *ModerationConfig) validate() error {
 	c.CredentialsFile = strings.TrimSpace(resolveEnvString(c.CredentialsFile))
 	c.QuestionsFile = strings.TrimSpace(resolveEnvString(c.QuestionsFile))
 	c.Model = strings.TrimSpace(resolveEnvString(c.Model))
-	if !googleProjectID.MatchString(c.ProjectID) {
-		return fmt.Errorf("moderation.project_id is required and must be a Google Cloud project ID")
+	c.Provider = strings.TrimSpace(resolveEnvString(c.Provider))
+	if c.Provider == "" {
+		c.Provider = ModerationGoogle
 	}
-	if c.CredentialsFile == "" {
-		return fmt.Errorf("moderation.credentials_file is required")
+	c.Endpoint = strings.TrimSpace(resolveEnvString(c.Endpoint))
+	switch c.Provider {
+	case ModerationGoogle:
+		if c.APIKey != "" {
+			return fmt.Errorf("moderation.api_key requires a chat provider")
+		}
+		if !googleProjectID.MatchString(c.ProjectID) {
+			return fmt.Errorf("moderation.project_id is required and must be a Google Cloud project ID")
+		}
+		if c.CredentialsFile == "" {
+			return fmt.Errorf("moderation.credentials_file is required")
+		}
+		if c.Location == "" {
+			c.Location = "global"
+		}
+		if !slices.Contains([]string{"global", "us", "eu"}, c.Location) {
+			return fmt.Errorf("moderation.location must be global, us or eu")
+		}
+		if c.Model == "" {
+			c.Model = DefaultModerationModel
+		}
+
+	case ModerationChat, ModerationGuard:
+		if c.Endpoint == "" || c.Model == "" {
+			return fmt.Errorf("chat moderation requires endpoint and model")
+		}
+		if c.APIKey != "" {
+			c.APIKey = strings.TrimSpace(resolveEnvString(c.APIKey))
+			if c.APIKey == "" {
+				return fmt.Errorf("moderation.api_key is configured but empty")
+			}
+		}
+		u, err := url.Parse(c.Endpoint)
+		if err == nil && (u.Path == "" || u.Path == "/" || strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/v1")) {
+			u.Path = strings.TrimRight(u.Path, "/")
+			if u.Path == "" {
+				u.Path = "/v1"
+			}
+			u.Path += "/chat/completions"
+			c.Endpoint = u.String()
+		}
+	default:
+		return fmt.Errorf("unknown moderation.provider %q", c.Provider)
 	}
-	if c.QuestionsFile == "" {
-		return fmt.Errorf("moderation.questions_file is required")
-	}
-	if c.Location == "" {
-		c.Location = "global"
-	}
-	if !slices.Contains([]string{"global", "us", "eu"}, c.Location) {
-		return fmt.Errorf("moderation.location must be global, us or eu")
-	}
-	if c.Model == "" {
-		c.Model = DefaultModerationModel
-	}
-	if c.ConfidenceThreshold == 0 {
-		c.ConfidenceThreshold = 90
-	}
-	if math.IsNaN(c.ConfidenceThreshold) || math.IsInf(c.ConfidenceThreshold, 0) || c.ConfidenceThreshold <= 0 || c.ConfidenceThreshold > 100 {
-		return fmt.Errorf("moderation.confidence_threshold must be greater than 0 and at most 100")
+	if c.Provider == ModerationGuard {
+		if c.QuestionsFile != "" || c.ConfidenceThreshold != 0 {
+			return fmt.Errorf("qwen3_guard uses labels, omit questions_file and confidence_threshold")
+		}
+	} else {
+		if c.BlockControversial {
+			return fmt.Errorf("block_controversial requires qwen3_guard")
+		}
+		if c.QuestionsFile == "" {
+			return fmt.Errorf("moderation.questions_file is required")
+		}
+		if c.ConfidenceThreshold == 0 {
+			c.ConfidenceThreshold = 90
+		}
+		if math.IsNaN(c.ConfidenceThreshold) || math.IsInf(c.ConfidenceThreshold, 0) || c.ConfidenceThreshold <= 0 || c.ConfidenceThreshold > 100 {
+			return fmt.Errorf("moderation.confidence_threshold must be greater than 0 and at most 100")
+		}
 	}
 	if c.Timeout < 0 {
 		return fmt.Errorf("moderation.timeout must be positive")
@@ -96,7 +144,6 @@ func (c *ModerationConfig) validate() error {
 			return fmt.Errorf("moderation.paths contains unsupported path %q", path)
 		}
 	}
-	c.Endpoint = strings.TrimSpace(resolveEnvString(c.Endpoint))
 	if c.Endpoint == "" {
 		host := "aiplatform.googleapis.com"
 		if c.Location != "global" {

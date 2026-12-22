@@ -67,9 +67,10 @@ server:
   response_headers:
     mode: passthrough  # Use allowlist to expose only standard response metadata
 
-# Incoming user text and image moderation through Google Cloud Decisions API.
+# For Qwen3Guard or chat models replace this section using examples/moderation/.
 moderation:
   enabled: false
+  provider: google_decisions
   mode: observe
   # project_id: your-gcp-project
   location: global

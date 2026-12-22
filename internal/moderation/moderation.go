@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 
+	"math"
 	"net/http"
 	"os"
 	"regexp"
+	"sort"
 
 	"strings"
 	"sync"
@@ -33,7 +35,15 @@ type Question struct {
 	Criteria     json.RawMessage `json:"criteria,omitempty"`
 }
 
+// decisionAdapter owns the wire format of a model family.
+type decisionAdapter interface {
+	Encode(model string, input []InputBlock, questions map[string]Question) ([]byte, []string, error)
+	Decode(data []byte, result Result, questions map[string]Question, threshold float64, fail func(string, string) Result) Result
+}
+
 type Moderator struct {
+	bearer func(context.Context) (string, error)
+
 	config           config.ModerationConfig
 	adapter          decisionAdapter
 	client           *http.Client
@@ -78,34 +88,56 @@ func New(_ context.Context, cfg config.ModerationConfig) (*Moderator, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(cfg.QuestionsFile) // #nosec G304 -- questions path is operator-supplied configuration
-	if err != nil {
-		return nil, fmt.Errorf("read moderation questions: %w", err)
-	}
-	var questions map[string]Question
-	if err := json.Unmarshal(data, &questions); err != nil {
-		return nil, fmt.Errorf("parse moderation questions: %w", err)
-	}
-	if len(questions) == 0 || len(questions) > 1000 {
-		return nil, fmt.Errorf("moderation requires 1 to 1000 questions")
-	}
-	for key, q := range questions {
-		if !questionKey.MatchString(key) || q.Type != "noul" || strings.TrimSpace(q.Instructions) == "" {
-			return nil, fmt.Errorf("moderation question %q requires a valid key, noul type and instructions", key)
-		}
-	}
-	adapter, err := newDecisionAdapter(cfg.Model)
+	questions, version, err := loadQuestions(cfg)
 	if err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256(data)
 	// The clone keeps http.DefaultTransport's ProxyFromEnvironment, so the
 	// Decisions call and the OAuth token fetch honor HTTPS_PROXY/NO_PROXY like
 	// every other outbound call. Clearing it made moderation fail open (with a
 	// transport error, forwarded unmoderated) on a deployment that can reach
 	// Google only through an egress proxy.
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	return &Moderator{config: cfg, adapter: adapter, client: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, questions: questions, questionsVersion: hex.EncodeToString(sum[:])}, nil
+	m := &Moderator{config: cfg, client: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, questions: questions, questionsVersion: version}
+	switch cfg.Provider {
+	case config.ModerationChat, config.ModerationGuard:
+		m.adapter = chatAdapter{guard: cfg.Provider == config.ModerationGuard, blockControversial: cfg.BlockControversial}
+		m.bearer = func(context.Context) (string, error) { return cfg.APIKey, nil }
+	case config.ModerationGoogle:
+		if !strings.HasPrefix(cfg.Model, "gemini-") {
+			return nil, fmt.Errorf("unsupported moderation model family %q", cfg.Model)
+		}
+		m.adapter = geminiAdapter{}
+		m.bearer = m.accessToken
+	default:
+		return nil, fmt.Errorf("unsupported moderation provider %q", cfg.Provider)
+	}
+	return m, nil
+}
+
+func loadQuestions(cfg config.ModerationConfig) (map[string]Question, string, error) {
+	if cfg.Provider == config.ModerationGuard {
+		return nil, "", nil
+	}
+	data, err := os.ReadFile(cfg.QuestionsFile) // #nosec G304 -- questions path is operator-supplied configuration
+	if err != nil {
+		return nil, "", fmt.Errorf("read moderation questions: %w", err)
+	}
+	var questions map[string]Question
+	if err := json.Unmarshal(data, &questions); err != nil {
+		return nil, "", fmt.Errorf("parse moderation questions: %w", err)
+	}
+	if len(questions) == 0 || len(questions) > 1000 {
+		return nil, "", fmt.Errorf("moderation requires 1 to 1000 questions")
+	}
+	for key, q := range questions {
+		validType := q.Type == "noul" || (cfg.Provider == config.ModerationChat && q.Type == "")
+		if !questionKey.MatchString(key) || !validType || strings.TrimSpace(q.Instructions) == "" {
+			return nil, "", fmt.Errorf("moderation question %q requires a valid key, noul type and instructions", key)
+		}
+	}
+	sum := sha256.Sum256(data)
+	return questions, hex.EncodeToString(sum[:]), nil
 }
 
 func (m *Moderator) AppliesTo(path string) bool { return m != nil && m.config.AppliesTo(path) }
@@ -156,7 +188,11 @@ func (m *Moderator) Check(ctx context.Context, path string, body []byte) (result
 	// Blocks the API cannot read are recorded like the ones the router could
 	// not resolve, so the audit row says what was left out either way.
 	result.SkippedAttachments = append(result.SkippedAttachments, unsupported...)
-	token, err := m.accessToken(ctx)
+	if len(unsupported) == len(input) {
+		result.Outcome = "no_input"
+		return result
+	}
+	token, err := m.bearer(ctx)
 	if err != nil {
 		return fail("auth", "cannot obtain Google access token")
 	}
@@ -165,7 +201,9 @@ func (m *Moderator) Check(ctx context.Context, path string, body []byte) (result
 		return fail("request", "cannot construct moderation request")
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+token)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	resp, err := m.client.Do(req) //nolint:gosec // G704: endpoint comes from trusted operator configuration
 	if err != nil {
 		return fail("transport", "moderation API request failed")
@@ -257,4 +295,34 @@ func (m *Moderator) fetchToken(ctx context.Context) (*oauth2.Token, error) {
 		return nil, err
 	}
 	return token, nil
+}
+
+func evaluate(probabilities map[string]*float64, result Result, questions map[string]Question, threshold float64, fail func(string, string) Result) Result {
+	scores := make(map[string]float64, len(questions))
+	maximum := -1.0
+	var categories []string
+	for key := range questions {
+		value := probabilities[key]
+		if value == nil || math.IsNaN(*value) || *value < 0 || *value > 1 {
+			return fail("response", "missing or invalid moderation probability")
+		}
+		score := *value * 100
+		scores[key] = score
+		if score > maximum {
+			maximum = score
+		}
+		if *value >= threshold/100 {
+			categories = append(categories, key)
+		}
+	}
+	sort.Strings(categories)
+	result.Score, result.Scores = &maximum, scores
+	result.MatchedQuestions = categories
+	result.Outcome = "allow"
+	if len(categories) > 0 {
+		result.Outcome = "block"
+		result.Block = true
+		result.Categories = strings.Join(categories, ", ")
+	}
+	return result
 }

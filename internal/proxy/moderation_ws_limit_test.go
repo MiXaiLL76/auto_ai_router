@@ -15,17 +15,19 @@ import (
 func TestModerationHistoryLimitAppliesOnlyToModeratedRequests(t *testing.T) {
 	big := strings.Repeat("a", nativeWSModerationHistoryLimit+1024)
 	for _, tc := range []struct {
-		name      string
-		enabled   bool
-		mode      config.ModerationMode
-		paths     []string
-		orgFlag   any
-		wantError bool
+		name        string
+		enabled     bool
+		mode        config.ModerationMode
+		paths       []string
+		orgFlag     any
+		attachments bool
+		wantError   bool
 	}{
 		{name: "moderation off", enabled: false, orgFlag: true},
 		{name: "observe mode", enabled: true, mode: config.ModerationObserve, orgFlag: true},
 		{name: "path not covered", enabled: true, mode: config.ModerationEnforce, paths: []string{"/v1/messages"}, orgFlag: true},
 		{name: "organization not opted in", enabled: true, mode: config.ModerationEnforce, orgFlag: nil},
+		{name: "attachments only with plain text", enabled: true, mode: config.ModerationEnforce, attachments: true},
 		{name: "enforced and covered", enabled: true, mode: config.ModerationEnforce, orgFlag: true, wantError: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -35,7 +37,7 @@ func TestModerationHistoryLimitAppliesOnlyToModeratedRequests(t *testing.T) {
 			require.NoError(t, err)
 			ws := newNativeWSFixture(t, config.ProviderTypeOpenAI, "", func(p *Proxy) {
 				p.moderation = m
-				p.LiteLLMDB.(*nativeWSTestDB).tokens["client-key"].OrganizationMetadata = map[string]any{moderationEnabledMetadataField: tc.orgFlag}
+				p.LiteLLMDB.(*nativeWSTestDB).tokens["client-key"].OrganizationMetadata = map[string]any{moderationEnabledMetadataField: tc.orgFlag, moderationAttachmentsEnabledMetadataField: tc.attachments}
 			})
 			wsWrite(t, ws.client, `{"type":"response.create","model":"astra","input":"`+big+`"}`)
 			if tc.wantError {

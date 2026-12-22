@@ -156,8 +156,9 @@ On SIGTERM the router reports not ready, keeps serving for `shutdown_delay` so t
 
 ## Request moderation
 
-Request moderation uses Google Cloud Decisions API with `gemini-decision-2`.
-It is disabled by default. The current integration checks requests belonging to
+Select one moderator per router configuration. Existing configurations default
+to `google_decisions` with `gemini-decision-2`.
+Moderation is disabled by default. The current integration checks requests belonging to
 organizations with moderation flags in their LiteLLM metadata.
 Account-service manages `air_moderation_enabled` for all traffic and
 `air_moderation_attachments_enabled` for requests containing attachments. Both
@@ -165,6 +166,71 @@ flags must be JSON booleans. When both are true, every request is checked once.
 When only the attachment flag is true, requests containing attachment parts
 are checked. Plain text mentioning a URL does not select a request. Master-key
 requests bypass moderation.
+
+Start in `observe` with `litellm_db.enabled`, `kafka.enabled` and
+`kafka.router_responses.enabled`. Compare verdicts, errors, skipped attachments
+and latency before changing to `enforce`. A timeout, HTTP error or invalid
+model response forwards the request in either mode. Use a dedicated endpoint
+that does not route moderation calls back through the same moderation policy.
+
+### Qwen3Guard-Gen and OpenAI-compatible chat models
+
+Replace the entire moderation section with one of these examples. Set `model`
+to the ID served by your deployment. Both providers use non-streaming Chat
+Completions. Supply the server root, a base ending in `/v1`, or a full
+completion URL. Omit `api_key` for unauthenticated local servers. A configured
+key is sent as a bearer token. No Google credentials are needed.
+
+Both chat providers send **only user text**. Attachments are recorded as
+skipped. A request containing only attachments gets `no_input` and continues.
+Use a multimodal provider if the policy requires inspecting attachments.
+
+#### Qwen3Guard-Gen
+
+```yaml
+moderation:
+  enabled: true
+  mode: observe
+  provider: qwen3_guard
+  endpoint: http://vllm:8000/v1
+  model: Qwen/Qwen3Guard-Gen-8B
+  # api_key: os.environ/MODERATION_API_KEY
+  block_controversial: false
+  timeout: 10s
+```
+
+This uses the [Qwen3Guard-Gen prompt classification format](https://huggingface.co/Qwen/Qwen3Guard-Gen-8B).
+The first line must be `Safety: Safe`, `Safety: Unsafe` or `Safety: Controversial`.
+Unsafe triggers a block verdict. Controversial triggers one only when
+`block_controversial` is true. The audit event stores the safety label with
+null score and threshold. Omit `questions_file` and `confidence_threshold`.
+
+#### General instruction-following models
+
+```yaml
+moderation:
+  enabled: true
+  mode: observe
+  provider: openai_compatible
+  endpoint: http://vllm:8000/v1
+  model: my-qwen-instruct
+  # api_key: os.environ/MODERATION_API_KEY
+  questions_file: /app/moderation-questions.json
+  confidence_threshold: 90
+  timeout: 10s
+```
+
+Mount [the example questions](../../examples/moderation/moderation-questions.json)
+at the configured path or reuse your Google questions. The `type` field is
+optional for chat models. The system prompt asks for a single JSON object
+such as `{"spam":0.92}` with one number in [0, 1] per question. Use an
+instruction model that supports system messages. Configure the serving layer
+to keep reasoning out of `message.content`. Markdown, extra prose, missing
+scores and incomplete generations are errors. Both chat providers expect
+one choice and `finish_reason` equal to `stop`. The chat scores are model
+estimates. Validate the threshold separately for each model.
+
+### Google Decisions
 
 The Router sends text and attachment data or URLs together. It does not fetch
 URLs or unpack files. If the model rejects a format or fails, the Router records

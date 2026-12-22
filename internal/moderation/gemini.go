@@ -2,28 +2,9 @@ package moderation
 
 import (
 	"encoding/json"
-	"fmt"
-	"math"
-	"sort"
 	"strconv"
 	"strings"
 )
-
-// decisionAdapter owns the wire format of a model family.
-type decisionAdapter interface {
-	// Encode builds the Decisions request and reports the blocks it had to
-	// leave out because the API cannot read that media type, so the caller can
-	// record them alongside the verdict.
-	Encode(model string, input []InputBlock, questions map[string]Question) ([]byte, []string, error)
-	Decode(data []byte, result Result, questions map[string]Question, threshold float64, fail func(string, string) Result) Result
-}
-
-func newDecisionAdapter(model string) (decisionAdapter, error) {
-	if strings.HasPrefix(model, "gemini-") {
-		return geminiAdapter{}, nil
-	}
-	return nil, fmt.Errorf("unsupported moderation model family %q", model)
-}
 
 type geminiAdapter struct{}
 
@@ -99,34 +80,11 @@ func (geminiAdapter) Decode(data []byte, result Result, questions map[string]Que
 	if reply.PromptFeedback.BlockReason != "" {
 		return fail("safety", "moderation API did not evaluate the input")
 	}
-	scores := make(map[string]float64, len(questions))
-	maximum := -1.0
-	var categories []string
-	for key := range questions {
-		answer, ok := reply.Answers[key]
-		if !ok || answer.Type != "noul" || answer.Noul == nil || math.IsNaN(*answer.Noul) || *answer.Noul < 0 || *answer.Noul > 1 {
-			return fail("response", "missing or invalid moderation probability")
-		}
-		score := *answer.Noul * 100
-		scores[key] = score
-		if score > maximum {
-			maximum = score
-		}
-		// Compare in the probability scale the API answers in. Multiplying by
-		// 100 and comparing to the threshold made 0.58 read as
-		// 57.99999999999999 and miss a threshold of 58.
-		if *answer.Noul >= threshold/100 {
-			categories = append(categories, key)
+	probabilities := make(map[string]*float64, len(questions))
+	for key, a := range reply.Answers {
+		if a.Type == "noul" {
+			probabilities[key] = a.Noul
 		}
 	}
-	sort.Strings(categories)
-	result.Score, result.Scores = &maximum, scores
-	result.MatchedQuestions = categories
-	result.Outcome = "allow"
-	if len(categories) > 0 {
-		result.Outcome = "block"
-		result.Block = true
-		result.Categories = strings.Join(categories, ", ")
-	}
-	return result
+	return evaluate(probabilities, result, questions, threshold, fail)
 }

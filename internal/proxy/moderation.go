@@ -53,20 +53,11 @@ func (p *Proxy) moderatesRequest(r *http.Request, logCtx *RequestLogContext, bod
 }
 
 func (p *Proxy) rejectModeratedRequest(w http.ResponseWriter, r *http.Request, logCtx *RequestLogContext, body []byte) bool {
-	// Moderation being off leaves p.moderation nil, and the hooks run on every
-	// generation and compact request: return before anything dereferences it.
-	// (AppliesTo and Observes are nil-safe too, but the rest of this function
-	// reads the moderator's config directly.)
-	if p.moderation == nil || !p.moderation.AppliesTo(r.URL.Path) || logCtx.TokenInfo == nil || logCtx.TokenInfo.IsMasterKey {
-		return false
-	}
-	enabled, _ := logCtx.TokenInfo.OrganizationMetadata[moderationEnabledMetadataField].(bool)
-	attachmentsEnabled, _ := logCtx.TokenInfo.OrganizationMetadata[moderationAttachmentsEnabledMetadataField].(bool)
-	if !enabled && !attachmentsEnabled {
-		return false
-	}
 	input, _ := r.Context().Value(moderationInputKey{}).(moderationInput)
-	if input.checked {
+	if input.body != nil {
+		body = input.body
+	}
+	if input.checked || !p.moderatesRequest(r, logCtx, body) {
 		return false
 	}
 	if input.oversized {
@@ -89,13 +80,6 @@ func (p *Proxy) rejectModeratedRequest(w http.ResponseWriter, r *http.Request, l
 			"request_id", logCtx.RequestID, "air_event_id", logCtx.EventID,
 			"input_bytes", input.size, "limit", nativeWSModerationHistoryLimit)
 	}
-	if input.body != nil {
-		body = input.body
-	}
-	if !enabled && !moderation.ContainsAttachments(r.URL.Path, body) {
-		return false
-	}
-
 	started := time.Now()
 	result := p.moderation.Check(r.Context(), r.URL.Path, body)
 	duration := time.Since(started)
@@ -122,9 +106,13 @@ func (p *Proxy) rejectModeratedRequest(w http.ResponseWriter, r *http.Request, l
 	// still needs that switch (see finishModerationResponse), so an
 	// enforce-only deployment keeps it on the log line below.
 	{
+		var threshold *float64
+		if result.Threshold > 0 {
+			threshold = &result.Threshold
+		}
 		logCtx.moderationObservation = &kafkalog.ModerationObservation{
 			Mode: string(result.Mode), ModerationModel: result.Model,
-			Score: result.Score, Scores: result.Scores, Threshold: &result.Threshold,
+			Score: result.Score, Scores: result.Scores, Threshold: threshold,
 			QuestionsVersion: result.QuestionsVersion, ErrorKind: result.ErrorKind,
 			ErrorMessage: result.ErrorMessage, ModerationHTTPStatus: result.HTTPStatus,
 			// LiteLLM resolves the organization metadata from the key first,
