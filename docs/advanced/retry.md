@@ -134,7 +134,8 @@ A request without a reasoning effort is not touched, and the deployment's server
 The map belongs to a `models` entry. With several entries for the same model (one per credential), set it on each entry. An entry without `credential` applies to every credential of that model that has no map of its own.
 
 !!! note
-The map is read from `config.yaml` only. Models loaded from a LiteLLM database do not carry one.
+The map can be set in `config.yaml` and, for models loaded from a LiteLLM database, in the model's
+`air_reasoning_effort_map` field (see [LiteLLM DB integration](../litellm-integration/litellm_db.md)).
 
 ### What is not changed
 

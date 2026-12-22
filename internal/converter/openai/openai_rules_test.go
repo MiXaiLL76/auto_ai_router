@@ -1209,6 +1209,111 @@ func TestIsMistralOpenAIEndpoint(t *testing.T) {
 	}
 }
 
+func TestIsZAIOpenAIEndpoint(t *testing.T) {
+	tests := []struct {
+		name    string
+		baseURL string
+		want    bool
+	}{
+		{"Z.AI paas endpoint", "https://api.z.ai/api/paas/v4/", true},
+		{"Z.AI paas endpoint without slash", "https://api.z.ai/api/paas/v4", true},
+		{"no scheme", "api.z.ai/api/paas/v4", true},
+		{"other Z.AI path", "https://api.z.ai/api/coding/paas/v4", true},
+		{"other provider", "https://api.openai.com/v1", false},
+		{"lookalike host", "https://api.z.ai.evil.example.com/api/paas/v4", false},
+		{"empty", "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, IsZAIOpenAIEndpoint(tt.baseURL))
+		})
+	}
+}
+
+func TestIsZAICodingEndpoint(t *testing.T) {
+	for _, tt := range []struct {
+		baseURL string
+		want    bool
+	}{
+		{"https://api.z.ai/api/coding/paas/v4", true},
+		{"https://api.z.ai/api/coding/paas/v4/", true},
+		{"api.z.ai/api/coding/paas/v4", true},
+		{"https://api.z.ai/api/paas/v4/", false},
+		{"https://api.z.ai/api/anthropic", false},
+		{"https://api.z.ai.evil.example.com/api/coding/paas/v4", false},
+		{"https://api.openai.com/v1", false},
+		{"", false},
+	} {
+		t.Run(tt.baseURL, func(t *testing.T) {
+			assert.Equal(t, tt.want, IsZAICodingEndpoint(tt.baseURL))
+		})
+	}
+}
+
+// Z.AI keeps the history's reasoning on GLM-5.4 and newer everywhere, on the
+// Coding Plan endpoint for older models too, and on the standard API only when
+// the request asks for it with thinking.clear_thinking: false.
+func TestZAIPreservesHistoryReasoning(t *testing.T) {
+	const standard = "https://api.z.ai/api/paas/v4/"
+	const coding = "https://api.z.ai/api/coding/paas/v4"
+	keep := []byte(`{"model":"m","messages":[],"thinking":{"type":"enabled","clear_thinking":false}}`)
+	clear := []byte(`{"model":"m","messages":[],"thinking":{"type":"enabled","clear_thinking":true}}`)
+	for _, tt := range []struct {
+		name    string
+		baseURL string
+		model   string
+		body    []byte
+		want    bool
+	}{
+		{"GLM-5.4 on the standard API", standard, "glm-5.4", nil, true},
+		{"GLM-5.4 variant on the standard API", standard, "z-ai/glm-5.4-air", nil, true},
+		{"newer than GLM-5.4 on the standard API", standard, "glm-6.1", nil, true},
+		{"GLM-5.3 on the standard API", standard, "glm-5.3", nil, false},
+		{"GLM-4.7 on the standard API", standard, "glm-4.7", nil, false},
+		{"model without a generation on the standard API", standard, "glm-flash", nil, false},
+		{"GLM-5.3 on the Coding Plan endpoint", coding, "glm-5.3", nil, true},
+		{"GLM-4.7 on the Coding Plan endpoint", coding, "glm-4.7", nil, true},
+		{"clear_thinking false on an older standard-API model", standard, "glm-4.7", keep, true},
+		{"clear_thinking false on the Coding Plan endpoint", coding, "glm-5.4", keep, true},
+		{"clear_thinking true on GLM-5.4", standard, "glm-5.4", clear, false},
+		{"clear_thinking true on the Coding Plan endpoint", coding, "glm-4.7", clear, false},
+		{"no thinking object on an older standard-API model", standard, "glm-5.2", []byte(`{"messages":[]}`), false},
+		{"unparsed thinking object on an older standard-API model", standard, "glm-5.2", []byte(`{"thinking":"x"}`), false},
+		// An escaped key is the same key: the fast path must not skip it.
+		{"escaped clear_thinking false on an older standard-API model", standard, "glm-4.7",
+			[]byte(`{"thinking":{"clear\u005fthinking":false}}`), true},
+		{"escaped clear_thinking true on GLM-5.4", standard, "glm-5.4",
+			[]byte(`{"thinking":{"clear\u005fthinking":true}}`), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, ZAIPreservesHistoryReasoning(tt.baseURL, tt.model, tt.body))
+		})
+	}
+}
+
+// DropReasoningContent takes reasoning_content off the assistant messages of
+// the estimate body, and leaves every other message and field as it was.
+func TestDropReasoningContent(t *testing.T) {
+	body := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"},` +
+		`{"role":"assistant","content":"391","reasoning_content":"17*23=391","thinking_blocks":[{"type":"thinking","thinking":"17*23=391"}]}],` +
+		`"max_completion_tokens":10}`)
+	got := bodyToMap(t, DropReasoningContent(body))
+	assert.Equal(t, []any{
+		map[string]any{"role": "user", "content": "hi"},
+		map[string]any{"role": "assistant", "content": "391",
+			"thinking_blocks": []any{map[string]any{"type": "thinking", "thinking": "17*23=391"}}},
+	}, got["messages"])
+	assert.Equal(t, float64(10), got["max_completion_tokens"])
+
+	// A user message's reasoning_content is not the history's reasoning.
+	userOnly := []byte(`{"messages":[{"role":"user","content":"hi","reasoning_content":"keep"}]}`)
+	assert.Equal(t, string(userOnly), string(DropReasoningContent(userOnly)))
+
+	// A body without the field is returned as the same bytes.
+	plain := []byte(`{"messages":[{"role":"assistant","content":"ok"}]}`)
+	assert.Equal(t, string(plain), string(DropReasoningContent(plain)))
+}
+
 func TestReasoningToReasoningContent(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -1278,6 +1383,64 @@ func TestReasoningToReasoningContent(t *testing.T) {
 			assert.Equal(t, map[string]any{"role": "user", "content": "17*23?"}, messages[0])
 			assert.Equal(t, tt.want, messages[1])
 			assert.Equal(t, "mistral-large-4-0", result["model"])
+		})
+	}
+}
+
+// Z.AI ignores thinking_blocks and reads the history's reasoning from
+// reasoning_content only; the blocks stay for a later Claude round trip.
+func TestReasoningToReasoningContentKeepBlocks(t *testing.T) {
+	blocks := `[{"type":"thinking","thinking":"17*23","signature":""},{"type":"redacted_thinking","data":"x"},{"type":"thinking","thinking":"=391"}]`
+	tests := []struct {
+		name      string
+		assistant string
+		want      map[string]any
+	}{
+		{
+			name:      "thinking_blocks stay and reasoning_content is added",
+			assistant: `{"role":"assistant","content":"391","thinking_blocks":` + blocks + `}`,
+			want: map[string]any{
+				"role": "assistant", "content": "391", "reasoning_content": "17*23\n\n=391",
+				"thinking_blocks": []any{
+					map[string]any{"type": "thinking", "thinking": "17*23", "signature": ""},
+					map[string]any{"type": "redacted_thinking", "data": "x"},
+					map[string]any{"type": "thinking", "thinking": "=391"},
+				},
+			},
+		},
+		{
+			name:      "reasoning stays and reasoning_content is added",
+			assistant: `{"role":"assistant","content":"391","reasoning":"17*23=391"}`,
+			want:      map[string]any{"role": "assistant", "content": "391", "reasoning": "17*23=391", "reasoning_content": "17*23=391"},
+		},
+		{
+			name:      "reasoning_content already set is kept beside the blocks",
+			assistant: `{"role":"assistant","content":"391","reasoning_content":"own","thinking_blocks":` + blocks + `}`,
+			want: map[string]any{
+				"role": "assistant", "content": "391", "reasoning_content": "own",
+				"thinking_blocks": []any{
+					map[string]any{"type": "thinking", "thinking": "17*23", "signature": ""},
+					map[string]any{"type": "redacted_thinking", "data": "x"},
+					map[string]any{"type": "thinking", "thinking": "=391"},
+				},
+			},
+		},
+		{
+			name:      "empty redacted-only blocks add no reasoning_content",
+			assistant: `{"role":"assistant","content":"391","thinking_blocks":[{"type":"redacted_thinking","data":"x"}]}`,
+			want: map[string]any{
+				"role": "assistant", "content": "391",
+				"thinking_blocks": []any{map[string]any{"type": "redacted_thinking", "data": "x"}},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := []byte(`{"model":"glm-5.4","messages":[{"role":"user","content":"17*23?"},` + tt.assistant + `]}`)
+			result := bodyToMap(t, ReasoningToReasoningContentKeepBlocks(body))
+			messages := result["messages"].([]any)
+			assert.Equal(t, map[string]any{"role": "user", "content": "17*23?"}, messages[0])
+			assert.Equal(t, tt.want, messages[1])
 		})
 	}
 }

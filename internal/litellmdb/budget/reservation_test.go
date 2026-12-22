@@ -131,3 +131,71 @@ func TestNilReserver_NoOp(t *testing.T) {
 		t.Fatalf("nil-client Reserver Reconcile should be no-op: %v", err)
 	}
 }
+
+// A rejected reservation must not refresh the counter's TTL: a client that keeps
+// retrying over budget would otherwise keep a stale counter alive forever, and a
+// counter that never expires never reseeds from the DB spend.
+func TestTryReserve_RefusalDoesNotExtendTheTTL(t *testing.T) {
+	r := reserverForTest(t, "test:budget:ttl:")
+	ctx := context.Background()
+	entity := "token:ttl"
+
+	allowed, err := r.TryReserve(ctx, entity, 100, 1, 100)
+	if err != nil || allowed {
+		t.Fatalf("expected a refusal over budget, got allowed=%v err=%v", allowed, err)
+	}
+	backend := r.backend.(*redisReserveBackend)
+
+	// Shorten the counter's life, then refuse again: the TTL must stay short.
+	shorten := func(seconds int64) {
+		t.Helper()
+		if err := backend.client.Do(ctx, backend.client.B().Expire().
+			Key(backend.key(entity)).Seconds(seconds).Build()).Error(); err != nil {
+			t.Fatalf("failed to shorten the TTL: %v", err)
+		}
+	}
+	ttl := func() time.Duration {
+		t.Helper()
+		d, err := backend.client.Do(ctx, backend.client.B().Ttl().Key(backend.key(entity)).Build()).AsInt64()
+		if err != nil {
+			t.Fatalf("failed to read the TTL: %v", err)
+		}
+		return time.Duration(d) * time.Second
+	}
+
+	shorten(3)
+	before := ttl()
+	for range 3 {
+		allowed, err = r.TryReserve(ctx, entity, 100, 1, 100)
+		if err != nil || allowed {
+			t.Fatalf("expected a refusal over budget, got allowed=%v err=%v", allowed, err)
+		}
+		if after := ttl(); after > before {
+			t.Fatalf("a rejected reservation extended the TTL: %v -> %v", before, after)
+		}
+	}
+}
+
+// 0.1 + 0.2 is 0.30000000000000004 as a double, but Redis holds exactly 0.3:
+// a reservation that fills the budget precisely must be allowed, not refused.
+func TestTryReserve_ExactFillWithDecimals(t *testing.T) {
+	r := reserverForTest(t, "test:budget:decimal:")
+	ctx := context.Background()
+	entity := "token:decimal"
+
+	allowed, err := r.TryReserve(ctx, entity, 0.1, 0.2, 0.3)
+	if err != nil {
+		t.Fatalf("TryReserve error: %v", err)
+	}
+	if !allowed {
+		t.Fatal("a reservation that exactly fills the budget must be allowed")
+	}
+
+	allowed, err = r.TryReserve(ctx, entity, 0, 0.0001, 0.3)
+	if err != nil {
+		t.Fatalf("TryReserve error: %v", err)
+	}
+	if allowed {
+		t.Fatal("a reservation above the budget must be refused")
+	}
+}

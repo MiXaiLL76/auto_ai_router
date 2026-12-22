@@ -426,6 +426,9 @@ func (p *Proxy) handleSimulatedNonStream(
 			r.URL.Path = nextReq.path
 			prepared.useCredential(cred, nextReq)
 			logCtx.RealModelID = realModelID
+			if !p.adjustReservationForRetry(w, r, logCtx, cred, modelID, realModelID, requestBody) {
+				return
+			}
 			retryReason := simulatedRetryReason(result.httpStatus, result.emptyStream)
 			httputil.AttemptsFrom(r.Context()).Next(httputil.AttemptRetry, string(retryReason))
 
