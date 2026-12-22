@@ -426,6 +426,8 @@ func TestProxyRequest_ProviderTOSRefusalIs400(t *testing.T) {
 		config.CredentialConfig{Name: "cometapi-a", Type: config.ProviderTypeCometAPI, BaseURL: refusing.URL, APIKey: "k", RPM: 1000, TPM: 1000000},
 		config.CredentialConfig{Name: "cometapi-b", Type: config.ProviderTypeCometAPI, BaseURL: healthy.URL, APIKey: "k", RPM: 1000, TPM: 1000000},
 	).WithMaxProviderRetries(3).Build()
+	events := &fakeAccountEvents{}
+	prx.events = events
 
 	req := httptest.NewRequest("POST", "/v1/messages",
 		strings.NewReader(`{"model":"claude-haiku-4.5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
@@ -439,6 +441,12 @@ func TestProxyRequest_ProviderTOSRefusalIs400(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), "content_policy_violation", rec.Body.String())
 	assert.EqualValues(t, 1, refusalHits.Load())
 	assert.EqualValues(t, 0, healthyHits.Load(), "a refusal must not spend another credential")
+	require.Len(t, events.reported, 1)
+	assert.Equal(t, "cometapi-a", events.reported[0].credential)
+	assert.Equal(t, http.StatusBadRequest, events.reported[0].statusCode,
+		"the health worker is told the 400 the client saw")
+	assert.Equal(t, http.StatusForbidden, events.reported[0].providerStatusCode,
+		"the provider's own 403 is kept beside it")
 }
 
 // TestProxyRequest_ProviderTOSRefusalIs400OnForcedStream covers the second
@@ -461,6 +469,8 @@ func TestProxyRequest_ProviderTOSRefusalIs400OnForcedStream(t *testing.T) {
 		config.CredentialConfig{Name: "primary", Type: config.ProviderTypeOpenAI, BaseURL: primary.URL, APIKey: "k", RPM: 100, TPM: 100000},
 		config.CredentialConfig{Name: "secondary", Type: config.ProviderTypeOpenAI, BaseURL: secondary.URL, APIKey: "k", Priority: 1, RPM: 100, TPM: 100000},
 	).WithMaxProviderRetries(2).WithForceStreamForTTFT(true).Build()
+	events := &fakeAccountEvents{}
+	prx.events = events
 
 	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{
 		"model":"gpt-4o",
@@ -475,4 +485,16 @@ func TestProxyRequest_ProviderTOSRefusalIs400OnForcedStream(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, rec.Code,
 		"the refusal that ended a forced stream must be a 400 too: body: %s", rec.Body.String())
 	assert.Contains(t, rec.Body.String(), "content_policy_violation", rec.Body.String())
+
+	var refused *reportedEvent
+	for i := range events.reported {
+		if events.reported[i].credential == "secondary" {
+			refused = &events.reported[i]
+		}
+	}
+	require.NotNil(t, refused, "the credential that refused must be reported to the worker")
+	assert.Equal(t, http.StatusBadRequest, refused.statusCode,
+		"the health worker is told the 400 the client saw")
+	assert.Equal(t, http.StatusForbidden, refused.providerStatusCode,
+		"the forced-stream event keeps the provider's own 403")
 }

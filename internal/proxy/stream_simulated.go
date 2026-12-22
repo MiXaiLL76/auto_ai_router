@@ -517,7 +517,11 @@ func (p *Proxy) handleSimulatedNonStream(
 				// Mirror the main loop: a failed attempt counts against the
 				// credential (ban signal + per-attempt error metric).
 				p.recordBanSignal(cred, modelID, statusCode, errBody)
-				p.reportHealth(r.Context(), sendOutcome.attempt, cred, modelID, statusCode,
+				// The provider's own status goes to the event: reportHealth
+				// maps the refusal to the 400 the health worker judges the
+				// credential by and keeps the original beside it. The mapped
+				// statusCode stays for the client and the retry decision.
+				p.reportHealth(r.Context(), sendOutcome.attempt, cred, modelID, httpResp.StatusCode,
 					httputil.RetryAfterSeconds(httpResp.Header.Get("Retry-After")), errBody)
 				p.metrics.RecordCredentialAttemptError(cred.Name)
 				if readErr != nil {
