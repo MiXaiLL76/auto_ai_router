@@ -187,9 +187,6 @@ func (p *Proxy) orchestrateRequest(
 	r = withClientServiceTiers(r, logCtx.clientServiceTiers)
 
 	logCtx.RequestEndpoint = r.URL.Path
-	if p.rejectModeratedRequest(w, r, logCtx, body) {
-		return nil, false
-	}
 	logCtx.IsSystemOne = isSystemOnePath(r.URL.Path)
 	// One scan of the body's top-level layout answers every question asked
 	// about it below (reasoning fields, Responses API shape, Responses
@@ -379,6 +376,19 @@ func (p *Proxy) orchestrateRequest(
 		}
 	}
 	p.bindPromptSession(logCtx, baseBody)
+
+	// Screen the request here, not on the client's body as it arrived: a
+	// /v1/responses continuation with previous_response_id carries only its new
+	// fragment, and the conversation it continues is prepended above. Screening
+	// the fragment alone let a client continue a session whose stored history
+	// held a flagged phrase and have it forwarded -- the native WebSocket path
+	// already screens the full history (see moderationInputHistory); this is the
+	// same rule for the REST path. The base body is final at this point (history
+	// prepended, still before the credential is picked), so a refusal here takes
+	// no rate-limit slot.
+	if p.rejectModeratedRequest(w, r, logCtx, baseBody) {
+		return nil, false
+	}
 
 	// Images sent to a model configured with supports_vision: false are handled once
 	// per request on the base body, before a credential is picked, so a rejected
