@@ -175,3 +175,27 @@ func TestTryReserve_RefusalDoesNotExtendTheTTL(t *testing.T) {
 		}
 	}
 }
+
+// 0.1 + 0.2 is 0.30000000000000004 as a double, but Redis holds exactly 0.3:
+// a reservation that fills the budget precisely must be allowed, not refused.
+func TestTryReserve_ExactFillWithDecimals(t *testing.T) {
+	r := reserverForTest(t, "test:budget:decimal:")
+	ctx := context.Background()
+	entity := "token:decimal"
+
+	allowed, err := r.TryReserve(ctx, entity, 0.1, 0.2, 0.3)
+	if err != nil {
+		t.Fatalf("TryReserve error: %v", err)
+	}
+	if !allowed {
+		t.Fatal("a reservation that exactly fills the budget must be allowed")
+	}
+
+	allowed, err = r.TryReserve(ctx, entity, 0, 0.0001, 0.3)
+	if err != nil {
+		t.Fatalf("TryReserve error: %v", err)
+	}
+	if allowed {
+		t.Fatal("a reservation above the budget must be refused")
+	}
+}

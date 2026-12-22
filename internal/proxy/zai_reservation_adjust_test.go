@@ -114,23 +114,23 @@ func TestAdjustReservationForRetryTracksTheEstimate(t *testing.T) {
 	require.True(t, prx.adjustReservationForRetry(w, request, logCtx, logCtx.Credential, "model-a", "model-a", large))
 	assert.InDelta(t, largeCost, prx.read(t, entity), 1e-9)
 
-	// A cheaper route: the extra amount is released, not held until the end.
+	// A cheaper route: the reservation stays until the request ends.
 	require.True(t, prx.adjustReservationForRetry(w, request, logCtx, logCtx.Credential, "model-a", "model-a", small))
-	assert.InDelta(t, smallCost, prx.read(t, entity), 1e-9)
+	assert.InDelta(t, largeCost, prx.read(t, entity), 1e-9)
 
 	// The final reconciliation still lands on the true cost.
 	prx.reconcileBudgetAndRateLimits(logCtx, 7)
 	assert.InDelta(t, 7.0, prx.read(t, entity), 1e-9)
 }
 
-// A release whose reply is lost after Redis ran it is retried with the same
-// operation ID, so it lands once: the counter and the tracked amount both end at
-// the cheaper estimate, and the request can still use the freed budget.
-func TestAdjustReservationForRetryAppliesALostReplyOnce(t *testing.T) {
+// A cheaper route only moves the tracked amount: the release itself is the final
+// reconciliation's, so there is no second operation whose failure has to be
+// compensated. The counter keeps the larger figure until the request ends.
+func TestAdjustReservationForRetryDefersTheRelease(t *testing.T) {
 	prx := newReservationProxy(t)
 
 	logCtx := testLogCtx(t)
-	logCtx.TokenInfo = &dbmodels.TokenInfo{Token: "lost", MaxBudget: pointerTo(100.0)}
+	logCtx.TokenInfo = &dbmodels.TokenInfo{Token: "defer", MaxBudget: pointerTo(1000.0)}
 	logCtx.Credential = &config.CredentialConfig{Name: "route", Type: config.ProviderTypeOpenAI}
 
 	w := httptest.NewRecorder()
@@ -139,20 +139,18 @@ func TestAdjustReservationForRetryAppliesALostReplyOnce(t *testing.T) {
 	small := []byte(`{"messages":[],"max_tokens":10}`)
 	require.True(t, prx.enforceBudgetAndRateLimits(w, request, logCtx, "model-a", "model-a", large))
 
-	const entity = "token:lost"
-	initial := prx.read(t, entity)
+	const entity = "token:defer"
+	largeCost := prx.read(t, entity)
 	smallCost, known := prx.estimateRequestCost(logCtx, "model-a", "model-a", "model-a", small)
 	require.True(t, known)
-
-	// Redis has already applied the same release; the reply is what got lost.
-	require.NoError(t, prx.budgetReserver.ReconcileOnce(
-		request.Context(), entity, smallCost-initial, releaseOpID(logCtx, entity, smallCost-initial)))
+	require.Greater(t, largeCost, smallCost)
 
 	require.True(t, prx.adjustReservationForRetry(w, request, logCtx, logCtx.Credential, "model-a", "model-a", small))
 
-	assert.InDelta(t, smallCost, prx.read(t, entity), 1e-9, "the retried release must not subtract twice")
 	require.Len(t, logCtx.reservedEntities, 1)
-	assert.InDelta(t, smallCost, logCtx.reservedEntities[0].amount, 1e-9)
+	assert.InDelta(t, largeCost, logCtx.reservedEntities[0].amount, 1e-9,
+		"a cheaper route keeps the reservation until the request ends")
+	assert.InDelta(t, largeCost, prx.read(t, entity), 1e-9)
 
 	prx.reconcileBudgetAndRateLimits(logCtx, 7)
 	assert.InDelta(t, 7.0, prx.read(t, entity), 1e-9)
@@ -160,47 +158,32 @@ func TestAdjustReservationForRetryAppliesALostReplyOnce(t *testing.T) {
 	// The freed budget is really available to the next request.
 	allowed, err := prx.budgetReserver.TryReserve(request.Context(), entity, 7, 40, 100)
 	require.NoError(t, err)
-	assert.True(t, allowed, "the counter must not stay above the request's cost")
+	assert.True(t, allowed)
 }
 
-// A release the client reports as never sent is not applied: the counter still
-// holds the full reservation, so the tracked amount must keep it too -- the
-// final reconciliation then has nothing extra to release.
-func TestAdjustReservationForRetryKeepsTheAmountWhenNotSent(t *testing.T) {
+// A refusal on the dearer route must release exactly what the counter holds, not
+// the (already reduced) tracked amount -- otherwise the difference stays
+// reserved for a request that never ran.
+func TestAdjustReservationRefusalReleasesTheTrackedAmount(t *testing.T) {
 	prx := newReservationProxy(t)
 
 	logCtx := testLogCtx(t)
-	logCtx.TokenInfo = &dbmodels.TokenInfo{Token: "unsent", MaxBudget: pointerTo(1000.0)}
+	logCtx.TokenInfo = &dbmodels.TokenInfo{Token: "refuse", MaxBudget: pointerTo(100.0)}
 	logCtx.Credential = &config.CredentialConfig{Name: "route", Type: config.ProviderTypeOpenAI}
 
 	w := httptest.NewRecorder()
 	request := httptest.NewRequest("POST", "/v1/chat/completions", nil)
 	large := []byte(`{"messages":[],"max_tokens":70}`)
 	small := []byte(`{"messages":[],"max_tokens":10}`)
-	require.True(t, prx.enforceBudgetAndRateLimits(w, request, logCtx, "model-a", "model-a", large))
-	require.Len(t, logCtx.reservedEntities, 1)
-	tracked := logCtx.reservedEntities[0].amount
-	require.InDelta(t, tracked, prx.read(t, "token:unsent"), 1e-9)
+	require.True(t, prx.enforceBudgetAndRateLimits(w, request, logCtx, "model-a", "model-a", small))
+	require.True(t, prx.adjustReservationForRetry(w, request, logCtx, logCtx.Credential, "model-a", "model-a", large))
 
-	// A closed client refuses every command with ErrClosing: the command never
-	// reached Redis, so nothing was applied.
-	closed, err := ratelimit.NewValkeyClient(config.RedisConfig{
-		InitAddresses: []string{os.Getenv("VALKEY_ADDR")}, ForceSingleClient: true,
-	})
-	require.NoError(t, err)
-	closed.Close()
-	live := prx.budgetReserver
-	prx.budgetReserver = budget.New(closed, prx.prefix, time.Minute)
-	require.True(t, prx.adjustReservationForRetry(w, request, logCtx, logCtx.Credential, "model-a", "model-a", small))
-	prx.budgetReserver = live
+	// Far more than the budget can cover: the request must be refused, and the
+	// reservation released back to nothing.
+	huge := []byte(`{"messages":[],"max_tokens":100000}`)
+	require.False(t, prx.adjustReservationForRetry(w, request, logCtx, logCtx.Credential, "model-a", "model-a", huge))
+	assert.Equal(t, 402, w.Code)
+	assert.Empty(t, logCtx.reservedEntities)
 
-	require.Len(t, logCtx.reservedEntities, 1)
-	assert.InDelta(t, tracked, logCtx.reservedEntities[0].amount, 1e-9,
-		"an unapplied release must keep the larger amount")
-	require.Len(t, logCtx.pendingReleases, 1, "an unconfirmed release waits for the final reconciliation")
-
-	// The counter still holds the full reservation; the final reconciliation
-	// releases the difference exactly once.
-	prx.reconcileBudgetAndRateLimits(logCtx, 7)
-	assert.InDelta(t, 7.0, prx.read(t, "token:unsent"), 1e-9)
+	assert.InDelta(t, 0.0, prx.read(t, "token:refuse"), 1e-9, "nothing must stay reserved")
 }

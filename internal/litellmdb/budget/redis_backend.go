@@ -22,6 +22,12 @@ const commandTimeout = 3 * time.Second
 // (0.99 + 10 - 10 is not 0.99), and that residue made a later reservation of
 // exactly the remaining budget read as over it.
 //
+// The comparison is decimal, matching how INCRBYFLOAT stores the counter: Lua
+// numbers are doubles, so 0.1 + 0.2 would read as more than a 0.3 budget while
+// Redis itself would hold exactly 0.3. Both sides are scaled by 1e12 and rounded
+// to integers -- far below the precision of any real budget figure, far above
+// the residue a double accumulates over one addition.
+//
 // The TTL is refreshed only for an accepted reservation. A rejected one is left
 // with the TTL it already had: refreshing it would let a client that keeps
 // retrying over budget keep a stale counter alive indefinitely, and a counter
@@ -32,12 +38,16 @@ local db_spend = tonumber(ARGV[1])
 local est_cost = tonumber(ARGV[2])
 local max_budget = tonumber(ARGV[3])
 local ttl = tonumber(ARGV[4])
+local scale = 1000000000000
+local function scaled(value)
+  return math.floor(value * scale + 0.5)
+end
 local seeded = redis.call('EXISTS', key) == 1
 if not seeded then
   redis.call('SET', key, db_spend)
 end
 local current = tonumber(redis.call('GET', key))
-if max_budget >= 0 and current + est_cost > max_budget then
+if max_budget >= 0 and scaled(current) + scaled(est_cost) > scaled(max_budget) then
   if not seeded then
     redis.call('DEL', key)
   end
@@ -48,42 +58,8 @@ redis.call('EXPIRE', key, ttl)
 return 1
 `
 
-// luaReconcileOnce applies delta at most once per (entity, operation): KEYS[2]
-// remembers the operations this entity has already accepted, so a retry of a
-// decrement whose reply was lost is a no-op instead of a second subtraction.
-// Returns 1 when applied, 0 when the operation was already there.
-//
-// The marker lives as long as a reservation counter can (10x the TTL), so an
-// operation cannot be replayed after its marker expired while the counter it
-// adjusted is still alive.
-const luaReconcileOnce = `
-local key = KEYS[1]
-local ops = KEYS[2]
-local delta = ARGV[1]
-local ttl = tonumber(ARGV[2])
-local marker_ttl = tonumber(ARGV[3])
-local op = ARGV[4]
-if redis.call('SISMEMBER', ops, op) == 1 then
-  return 0
-end
-local applied = redis.call('INCRBYFLOAT', key, delta)
-redis.call('EXPIRE', key, ttl)
-redis.call('SADD', ops, op)
-redis.call('EXPIRE', ops, marker_ttl)
-if tonumber(applied) < 0 then
-  -- A counter below zero means this decrement outlived the reservation it
-  -- belonged to: clamp it back to zero rather than credit the account.
-  redis.call('SET', key, 0)
-  redis.call('EXPIRE', key, ttl)
-end
-return 1
-`
-
 // scriptTryReserve runs luaTryReserve via EVALSHA, falling back to EVAL on NOSCRIPT.
 var scriptTryReserve = valkey.NewLuaScript(luaTryReserve)
-
-// scriptReconcileOnce runs luaReconcileOnce via EVALSHA, falling back to EVAL on NOSCRIPT.
-var scriptReconcileOnce = valkey.NewLuaScript(luaReconcileOnce)
 
 // redisReserveBackend implements reserveBackend directly against Redis/Valkey:
 // every TryReserve/Reconcile is one synchronous round trip (Lua-atomic).
@@ -125,46 +101,6 @@ func (b *redisReserveBackend) tryReserve(ctx context.Context, entity string, dbS
 }
 
 func (b *redisReserveBackend) reconcile(ctx context.Context, entity string, delta float64) error {
-	return b.reconcileOnce(ctx, entity, delta, "")
-}
-
-// reconcileOnce applies delta at most once per operationID. An empty
-// operationID keeps the plain, non-idempotent adjustment that TryReserve
-// callers' final reconciliation has always used -- it runs once per request, on
-// a context with its own deadline, and a retry there would double-count.
-//
-// The caller passes the same operationID on a retry of a failed call: that is
-// how a decrement whose reply was lost after the server applied it stays a
-// single subtraction.
-func (b *redisReserveBackend) reconcileOnce(ctx context.Context, entity string, delta float64, operationID string) error {
-	if operationID == "" {
-		return b.reconcilePlain(ctx, entity, delta)
-	}
-	cmdCtx, cancel := b.cmdCtx(ctx)
-	defer cancel()
-
-	// A marker set may live as long as the counter it guards: a per-operation
-	// member is small, and the set expires on its own once the entity is idle.
-	markerTTL := max(int64(b.ttl.Seconds())*10, markerMinTTLSeconds)
-	_, err := scriptReconcileOnce.Exec(cmdCtx, b.client,
-		[]string{b.key(entity), b.opsKey(entity)},
-		[]string{
-			strconv.FormatFloat(delta, 'f', -1, 64),
-			strconv.FormatInt(int64(b.ttl.Seconds()), 10),
-			strconv.FormatInt(markerTTL, 10),
-			operationID,
-		}).AsInt64()
-	return err
-}
-
-// markerMinTTLSeconds keeps a per-operation marker alive well past any single
-// request's retry window, even with a very short reservation TTL.
-const markerMinTTLSeconds = 600
-
-// opsKey holds the operation IDs already applied to entity's counter.
-func (b *redisReserveBackend) opsKey(entity string) string { return b.key(entity) + ":ops" }
-
-func (b *redisReserveBackend) reconcilePlain(ctx context.Context, entity string, delta float64) error {
 	cmdCtx, cancel := b.cmdCtx(ctx)
 	defer cancel()
 
