@@ -39,17 +39,28 @@ func conversationOwner(preferredCredentialName string, logCtx *RequestLogContext
 	return chosen
 }
 
-// dropForeignReasoning cleans a passthrough body for a non-owner account; AIR peers decide on their own.
+// dropForeignReasoning cleans the Responses body cred is sent: the proxy body for a proxy, the passthrough body for a provider.
 func (req *credentialPreparedRequest) dropForeignReasoning(ctx context.Context, cred *config.CredentialConfig) {
-	route := reasoningRouteFrom(ctx)
-	if route == nil || !req.passthroughResponses || cred.IsProxyLike() || (route.owner == cred.Name && !route.refused) {
-		return
+	switch {
+	case cred.IsProxyLike():
+		req.proxyBody = withoutForeignReasoning(ctx, cred, req.proxyBody)
+	case req.passthroughResponses:
+		req.body = withoutForeignReasoning(ctx, cred, req.body)
 	}
-	req.body = responses.DropReasoningHistory(req.body)
+}
+
+// withoutForeignReasoning returns the Responses body cred may receive; the conversation's account and an AIR peer get it whole.
+func withoutForeignReasoning(ctx context.Context, cred *config.CredentialConfig, body []byte) []byte {
+	route := reasoningRouteFrom(ctx)
+	if route == nil || cred.Type == config.ProviderTypeAIR || (route.owner == cred.Name && !route.refused) {
+		return body
+	}
+	return responses.DropReasoningHistory(body)
 }
 
 // retryAfterForeignReasoning makes the first refusal retry, refusing account included, without the reasoning.
-// Known issue: a refusal a stream sends after response.created is not retried unless first_token_timeout is set.
+// Known issue: a refusal a stream sends after response.created is not retried unless first_token_timeout is set,
+// and one a proxy sends inside a stream is not retried at all.
 func retryAfterForeignReasoning(r *http.Request, cred *config.CredentialConfig, statusCode int, body []byte, triedCreds map[string]bool) bool {
 	route := reasoningRouteFrom(r.Context())
 	if route == nil || route.refused || statusCode < http.StatusBadRequest || !bytes.Contains(body, invalidEncryptedContentCode) {

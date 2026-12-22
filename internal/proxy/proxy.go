@@ -3029,6 +3029,10 @@ dispatch:
 			if !cred.IsFallback {
 				shouldRetry, retryReason = p.shouldRetry(cred, proxyResp.StatusCode, proxyResp.Body)
 			}
+			if cred.Type == config.ProviderTypeProxy && retryAfterForeignReasoning(r, cred, proxyResp.StatusCode, proxyResp.Body, triedCreds) {
+				shouldRetry, retryReason = true, RetryReasonForeignReasoning
+				delete(attemptedCreds, cred.Name)
+			}
 
 			if !shouldRetry {
 				break

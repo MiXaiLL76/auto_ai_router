@@ -227,22 +227,27 @@ func TestForeignReasoningRetryAmongSameTierPeers(t *testing.T) {
 	assert.Equal(t, 1, withReasoning)
 }
 
-func TestDropForeignReasoningOnlyForDirectPassthrough(t *testing.T) {
+func TestDropForeignReasoningByAccountKind(t *testing.T) {
 	direct := &config.CredentialConfig{Name: "a", Type: config.ProviderTypeOpenAI}
-	peer := &config.CredentialConfig{Name: "b", Type: config.ProviderTypeProxy}
+	proxy := &config.CredentialConfig{Name: "a", Type: config.ProviderTypeProxy}
+	peer := &config.CredentialConfig{Name: "a", Type: config.ProviderTypeAIR}
 	cases := []struct {
-		name               string
-		owner              string // "" = not a Responses request
-		refused            bool
-		cred               *config.CredentialConfig
-		passthrough, drops bool
+		name                      string
+		owner                     string // "" = not a Responses request
+		refused                   bool
+		cred                      *config.CredentialConfig
+		passthrough               bool
+		dropsBody, dropsProxyBody bool
 	}{
-		{"conversation's account", "a", false, direct, true, false},
-		{"another account", "x", false, direct, true, true},
-		{"conversation's account after a refusal", "a", true, direct, true, true},
-		{"converted request", "x", false, direct, false, false},
-		{"AIR peer", "x", false, peer, true, false},
-		{"not a Responses request", "", false, direct, true, false},
+		{"conversation's account", "a", false, direct, true, false, false},
+		{"another account", "x", false, direct, true, true, false},
+		{"conversation's account after a refusal", "a", true, direct, true, true, false},
+		{"converted request", "x", false, direct, false, false, false},
+		{"conversation's proxy", "a", false, proxy, true, false, false},
+		{"another proxy", "x", false, proxy, false, false, true},
+		{"conversation's proxy after a refusal", "a", true, proxy, false, false, true},
+		{"AIR peer", "x", true, peer, true, false, false},
+		{"not a Responses request", "", false, direct, true, false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -257,14 +262,70 @@ func TestDropForeignReasoningOnlyForDirectPassthrough(t *testing.T) {
 				passthroughResponses: tc.passthrough,
 			}
 			req.dropForeignReasoning(r.Context(), tc.cred)
-			assert.Equal(t, foreignReasoningRequest, string(req.proxyBody))
-			if tc.drops {
-				assertNoReasoningHistory(t, string(req.body))
-				return
+			for _, got := range []struct {
+				body  []byte
+				drops bool
+			}{{req.body, tc.dropsBody}, {req.proxyBody, tc.dropsProxyBody}} {
+				if got.drops {
+					assertNoReasoningHistory(t, string(got.body))
+					continue
+				}
+				assert.Equal(t, foreignReasoningRequest, string(got.body))
 			}
-			assert.Equal(t, foreignReasoningRequest, string(req.body))
 		})
 	}
+}
+
+func TestForeignReasoningRefusedByProxyRetriesWithoutReasoning(t *testing.T) {
+	upstream := &recordingUpstream{answer: rejectReasoning}
+	server := upstream.server(t)
+	defer server.Close()
+
+	prx := NewTestProxyBuilder().WithCredentials(config.CredentialConfig{
+		Name: "upstream", Type: config.ProviderTypeProxy, BaseURL: server.URL, APIKey: "key",
+		RPM: 100, TPM: 100000,
+	}).WithMaxProviderRetries(3).Build()
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, newRequestHeadersClientRequest("/v1/responses", foreignReasoningRequest))
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	got := upstream.received()
+	require.Len(t, got, 2)
+	assert.Contains(t, got[0], "encrypted_content")
+	assertNoReasoningHistory(t, got[1])
+}
+
+func TestFallbackProxyGetsNoForeignReasoning(t *testing.T) {
+	primary := &recordingUpstream{answer: func(_ string, w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, `{"error":{"message":"boom","type":"server_error"}}`)
+	}}
+	primaryServer := primary.server(t)
+	defer primaryServer.Close()
+	fallback := &recordingUpstream{answer: answerCompleted}
+	fallbackServer := fallback.server(t)
+	defer fallbackServer.Close()
+
+	prx := NewTestProxyBuilder().WithCredentials(
+		config.CredentialConfig{
+			Name: "primary", Type: config.ProviderTypeOpenAI, BaseURL: primaryServer.URL, APIKey: "primary-key",
+			RPM: 100, TPM: 100000,
+		},
+		config.CredentialConfig{
+			Name: "fallback", Type: config.ProviderTypeProxy, BaseURL: fallbackServer.URL, APIKey: "fallback-key",
+			IsFallback: true, RPM: 100, TPM: 100000,
+		},
+	).WithMaxProviderRetries(3).Build()
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, newRequestHeadersClientRequest("/v1/responses", foreignReasoningRequest))
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.NotEmpty(t, primary.received())
+	assert.Contains(t, primary.received()[0], "encrypted_content")
+	got := fallback.received()
+	require.Len(t, got, 1)
+	assertNoReasoningHistory(t, got[0])
 }
 
 func TestForeignReasoningRefusedInStreamRetriesWithoutReasoning(t *testing.T) {
