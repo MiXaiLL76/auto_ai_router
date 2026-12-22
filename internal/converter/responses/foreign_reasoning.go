@@ -2,6 +2,7 @@ package responses
 
 import (
 	"bytes"
+	"strings"
 
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 )
@@ -65,6 +66,7 @@ func nonEmptyArray(item *jsonscan.Top, name string) bool {
 }
 
 func referencesReasoning(item *jsonscan.Top) bool {
-	raw, ok := item.Raw("id")
-	return ok && bytes.HasPrefix(raw, []byte(`"rs_`))
+	raw, _ := item.Raw("id")
+	id, _ := jsonscan.String(raw)
+	return strings.HasPrefix(id, "rs_")
 }

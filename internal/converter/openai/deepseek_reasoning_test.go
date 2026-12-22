@@ -46,3 +46,15 @@ func TestFillMissingReasoningContentLeavesBodyWithNothingToFill(t *testing.T) {
 		})
 	}
 }
+
+func TestFillMissingReasoningContentReadsEscapedRoles(t *testing.T) {
+	body := []byte(`{"messages":[` +
+		`{"role":"assistant","content":"past"},` +
+		`{"role":"\u0075ser","content":"hi"},` +
+		`{"role":"\u0061ssistant","content":"a"}]}`)
+
+	assert.JSONEq(t, `{"messages":[`+
+		`{"role":"assistant","content":"past"},`+
+		`{"role":"user","content":"hi"},`+
+		`{"role":"assistant","content":"a","reasoning_content":""}]}`, string(FillMissingReasoningContent(body)))
+}

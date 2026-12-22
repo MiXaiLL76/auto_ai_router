@@ -107,6 +107,21 @@ func (req *orchestratedRequest) releaseBodies() {
 	req.baseProxyBody = nil
 }
 
+// fillDeepSeekReasoningContent fills every chat body of the request, whichever account ends up receiving it.
+func (req *credentialPreparedRequest) fillDeepSeekReasoningContent() {
+	const chatPath = "/chat/completions"
+	fillBody := strings.HasSuffix(req.path, chatPath)
+	fillProxyBody := strings.HasSuffix(req.proxyPath, chatPath)
+	switch {
+	case fillBody && fillProxyBody:
+		req.rewriteStreamBodies(openai.FillMissingReasoningContent)
+	case fillBody:
+		req.body = openai.FillMissingReasoningContent(req.body)
+	case fillProxyBody:
+		req.proxyBody = openai.FillMissingReasoningContent(req.proxyBody)
+	}
+}
+
 func (req *credentialPreparedRequest) rewriteStreamBodies(rewrite func([]byte) []byte) {
 	if bytes.Equal(req.body, req.proxyBody) {
 		req.body = rewrite(req.body)
@@ -764,9 +779,8 @@ func (p *Proxy) buildCredentialRequest(
 	if err != nil {
 		return req, err
 	}
-	if !cred.IsProxyLike() && strings.HasSuffix(req.path, "/chat/completions") &&
-		(isDeepSeekModel(req.realModelID) || isDeepSeekModel(modelID)) {
-		req.body = openai.FillMissingReasoningContent(req.body)
+	if isDeepSeekModel(req.realModelID) || isDeepSeekModel(modelID) {
+		req.fillDeepSeekReasoningContent()
 	}
 	return p.applyForceStream(req, streaming, cred, r, forceStreamForTTFTDisabled), nil
 }

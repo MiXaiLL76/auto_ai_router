@@ -19,14 +19,14 @@ func FillMissingReasoningContent(body []byte) []byte {
 		return body
 	}
 	loopStart := 0
-	for i, role := range roles {
-		if string(role) == `"user"` {
+	for i, raw := range roles {
+		if role, _ := jsonscan.String(raw); role == "user" {
 			loopStart = i + 1
 		}
 	}
 	changed := false
 	for i := loopStart; i < len(messages); i++ {
-		if string(roles[i]) != `"assistant"` {
+		if role, _ := jsonscan.String(roles[i]); role != "assistant" {
 			continue
 		}
 		msg, ok := jsonscan.ScanTop(messages[i])

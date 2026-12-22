@@ -2,6 +2,7 @@ package responses
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -80,5 +81,15 @@ func TestDropReasoningHistoryLeavesBodyWithoutReasoning(t *testing.T) {
 		if out := DropReasoningHistory([]byte(body)); string(out) != body {
 			t.Fatalf("body changed: %s -> %s", body, out)
 		}
+	}
+}
+
+func TestDropReasoningHistoryReadsEscapedReferenceID(t *testing.T) {
+	body := `{"model":"m","input":[{"role":"user","content":"hi"},{"type":"item_reference","id":"\u0072s_1"},{"type":"item_reference","id":"msg_1"}]}`
+
+	out := string(DropReasoningHistory([]byte(body)))
+
+	if strings.Contains(out, `s_1`) || !strings.Contains(out, `"msg_1"`) {
+		t.Fatalf("escaped reasoning reference kept: %s", out)
 	}
 }

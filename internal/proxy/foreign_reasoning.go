@@ -49,6 +49,7 @@ func (req *credentialPreparedRequest) dropForeignReasoning(ctx context.Context, 
 }
 
 // retryAfterForeignReasoning makes the first refusal retry, refusing account included, without the reasoning.
+// Known issue: a refusal a stream sends after response.created is not retried unless first_token_timeout is set.
 func retryAfterForeignReasoning(r *http.Request, cred *config.CredentialConfig, statusCode int, body []byte, triedCreds map[string]bool) bool {
 	route := reasoningRouteFrom(r.Context())
 	if route == nil || route.refused || statusCode < http.StatusBadRequest || !bytes.Contains(body, invalidEncryptedContentCode) {
