@@ -142,6 +142,11 @@ func mayNeedSanitizing(body []byte, displayModel string) bool {
 		switch string(field) {
 		case "error", "stop_reason", "stop_details":
 			return true
+		case "type":
+			// A flat Responses error event has no "error" key.
+			if bytes.HasPrefix(bytes.TrimLeft(body[1:], " \t\r\n"), []byte(`"error"`)) {
+				return true
+			}
 		}
 		if isInternalJSONField(string(field)) {
 			return true
@@ -275,7 +280,15 @@ func sanitizeJSONEnvelope(value *any, displayModel string) bool {
 	if !ok {
 		return false
 	}
-	return sanitizeEnvelopeMap(obj, displayModel)
+	changed := sanitizeEnvelopeMap(obj, displayModel)
+	// Mask only an error event's public message, never assistant text.
+	if obj["type"] == "error" {
+		if _, ok := obj["message"].(string); ok {
+			obj["message"] = "Request failed"
+			changed = true
+		}
+	}
+	return changed
 }
 
 func sanitizeEnvelopeMap(obj map[string]any, displayModel string) bool {

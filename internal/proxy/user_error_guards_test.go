@@ -295,3 +295,28 @@ func TestVLLM_ReasoningEffortUntouchedWithoutMap(t *testing.T) {
 	require.Len(t, bodies, 1)
 	assert.Equal(t, "minimal", bodies[0]["reasoning_effort"])
 }
+
+func TestRetryPolicy_UsagePolicyRefusal(t *testing.T) {
+	rp := newRetryPolicy(config.RetryConfig{})
+	cred := &config.CredentialConfig{Name: "azure", Type: config.ProviderTypeOpenAI}
+
+	refusal := []byte(`{"error":{"message":"Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try again with a different prompt: https://platform.openai.com/docs/guides/reasoning#advice-on-prompting","type":"invalid_request_error","param":null,"code":"invalid_prompt"}}`)
+	retry, _ := rp.shouldRetry(cred, http.StatusBadRequest, refusal)
+	assert.False(t, retry)
+
+	for _, tc := range []struct {
+		status int
+		body   string
+		reason RetryReason
+	}{
+		{http.StatusBadRequest, `{"error":{"message":"Invalid prompt.","type":"invalid_request_error","param":null,"code":"invalid_prompt"}}`, RetryReasonServerErr},
+		{http.StatusTooManyRequests, `{"error":{"message":"Too many requests","code":"rate_limit_exceeded"}}`, RetryReasonRateLimit},
+		{http.StatusTooManyRequests, `{"error":{"message":"Your requests exceeded the limit set by our usage policy.","code":"rate_limit_exceeded"}}`, RetryReasonRateLimit},
+		{http.StatusInternalServerError, `{"error":{"message":"The server had an error processing your prompt.","code":"server_error"}}`, RetryReasonServerErr},
+		{http.StatusServiceUnavailable, `{"error":{"message":"The usage policy service is unavailable.","code":"service_unavailable"}}`, RetryReasonServerErr},
+	} {
+		retry, reason := rp.shouldRetry(cred, tc.status, []byte(tc.body))
+		assert.True(t, retry, tc.body)
+		assert.Equal(t, tc.reason, reason, tc.body)
+	}
+}

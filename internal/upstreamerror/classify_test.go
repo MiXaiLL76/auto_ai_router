@@ -30,6 +30,13 @@ func TestClassifyBadRequest(t *testing.T) {
 		notContains []string
 	}{
 		{
+			name:        "usage policy",
+			body:        `{"error":{"message":"Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try again with a different prompt: https://platform.openai.com/docs/guides/reasoning#advice-on-prompting","type":"invalid_request_error","param":null,"code":"invalid_prompt"}}`,
+			wantMessage: "The prompt was blocked by the provider's content policy",
+			wantCode:    "content_policy_violation",
+			notContains: []string{"flagged", "platform.openai.com"},
+		},
+		{
 			name:        "invalid tool choice",
 			body:        `{"error":{"message":"Provider rejected tool_choice. Debug trace abc123","type":"invalid_request_error","param":"tool_choice","code":"bad_request"}}`,
 			wantMessage: "Invalid tool_choice",
