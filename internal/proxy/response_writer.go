@@ -323,6 +323,16 @@ func statusCodeFromProviderStreamError(payload string) int {
 		return http.StatusBadGateway
 	}
 
+	// The Responses API also sends {type:"error", code:..., message:...}.
+	// Classify the original event before masking its message. Keep unrelated
+	// errors on the existing path, including credential-scoped failures.
+	if evt.Type == "error" && (len(evt.Error) == 0 || string(evt.Error) == "null") &&
+		upstreamerror.IsContentPolicyRefusal([]byte(payload)) {
+		if info, ok := upstreamerror.ExtractProviderErrorInfo([]byte(payload)); ok {
+			return upstreamerror.ClassifyProviderErrorInfo(info)
+		}
+	}
+
 	// The same single reader the other paths use, so a terminal stream event
 	// is read exactly like the body of a failed request: a nested "detail"
 	// and a machine-readable reason are read here too, and a rule that names
@@ -757,6 +767,7 @@ func (p *Proxy) writeProxyStreamingResponseWithTokens(
 			nil,
 			cost,
 			logCtx,
+			providerStreamError,
 		)
 		if err != nil && p.effectiveDrainUpstreamOnAbort(cred, modelID) {
 			// Drain upstream so the usage chunk arrives even though the client left.

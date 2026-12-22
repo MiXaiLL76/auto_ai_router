@@ -311,3 +311,14 @@ func BenchmarkSanitizeUpstreamJSONBody(b *testing.B) {
 		})
 	}
 }
+
+func TestSanitizeUpstreamJSONBodyMasksFlatErrorEvent(t *testing.T) {
+	got, changed := SanitizeUpstreamJSONBody([]byte(`{"type":"error","code":"invalid_prompt","message":"provider text","param":null,"sequence_number":1}`), "")
+	require.True(t, changed)
+	assert.JSONEq(t, `{"type":"error","code":"invalid_prompt","message":"Request failed","param":null,"sequence_number":1}`, string(got))
+
+	other := `{"type":"response.output_text.done","message":"assistant text"}`
+	got, changed = SanitizeUpstreamJSONBody([]byte(other), "")
+	assert.False(t, changed)
+	assert.Equal(t, other, string(got))
+}
