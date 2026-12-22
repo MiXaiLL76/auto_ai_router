@@ -272,6 +272,21 @@ func (p *Proxy) orchestrateRequest(
 		routingExclusions[name] = true
 	}
 	if r.URL.Path == "/v1/messages" {
+		thinkingDisabled := anthropicconv.MessagesThinkingDisabled(bodyTop)
+		msgrExcluded := p.messagesReasoningExclusions(modelID, thinkingDisabled)
+		if !p.admitMessagesReasoning(w, logCtx, modelID, thinkingDisabled, routingExclusions, msgrExcluded) {
+			return nil, false
+		}
+		for name := range msgrExcluded {
+			if routingExclusions == nil {
+				routingExclusions = make(map[string]bool)
+			}
+			if reasoningExcluded == nil {
+				reasoningExcluded = make(map[string]bool)
+			}
+			routingExclusions[name] = true
+			reasoningExcluded[name] = true
+		}
 		fields, err := anthropicconv.InspectMessagesTools(bodyTop)
 		if err != nil {
 			logCtx.Status, logCtx.HTTPStatus, logCtx.ErrorMsg = "failure", http.StatusBadRequest, err.Error()
@@ -901,8 +916,15 @@ func (p *Proxy) buildCredentialRequestInner(
 		}, nil
 	}
 	requestAPI := anthropicconv.ChatAPI
+	var messagesReasoning *config.MessagesReasoning
 	if basePath == "/v1/messages" {
 		requestAPI = anthropicconv.MessagesAPI
+		if p.modelManager != nil {
+			messagesReasoning = p.modelManager.GetMessagesReasoning(modelID, cred.Name)
+		}
+		if err := anthropicconv.ValidateMessagesReasoning(body, messagesReasoning); err != nil {
+			return credentialPreparedRequest{}, err
+		}
 	} else if isResponsesAPI {
 		requestAPI = anthropicconv.ResponsesAPI
 	}
@@ -973,13 +995,37 @@ func (p *Proxy) buildCredentialRequestInner(
 			return req, err
 		}
 		if fields.Async || (p.modelManager != nil && p.modelManager.IsPassthroughMessagesForProvider(modelID, cred.Name, effectiveType)) {
+			// Anthropic-wire-compatible provider (Anthropic itself, or CometAPI in its
+			// default Anthropic-protocol mode): the client and the upstream already
+			// speak the same wire format, so skip the Messages->Chat->Messages round
+			// trip and forward body (already carrying realModelID) as-is, aside from
+			// the thinking/anthropic_beta normalization real Anthropic API requests
+			// still need (see NormalizeMessagesForPassthrough).
+			// The response goes back to the client as the provider sent it (model
+			// renamed): proxy.go and handleMessagesAPIStreaming skip ChatToMessages
+			// when passthroughMessages is set; non-stream billing still reads the
+			// Chat form ResponseTo builds.
+			passthroughBody, err := anthropicconv.NormalizeMessagesForPassthroughWithReasoning(
+				body, realModelID, cred.Type == config.ProviderTypeAnthropic, messagesReasoning)
+			if err != nil {
+				return req, err
+			}
+			req.body = passthroughBody
 			req.convertedMessages = true
 			req.passthroughMessages = true
-			var err error
-			req.body, err = anthropicconv.NormalizeMessagesForPassthrough(body, realModelID, cred.Type == config.ProviderTypeAnthropic)
-			return req, err
+			return req, nil
 		}
-		chatBody, metadata, err := anthropicconv.MessagesToChat(body)
+		if effectiveType != config.ProviderTypeOpenAI && messagesReasoning != nil {
+			// Non-OpenAI providers go through the Chat form and are converted
+			// back to their own wire format. Only adaptive_effort applies
+			// there (Claude and native-adaptive models); budget tiers belong
+			// to the generic OpenAI-compatible Messages-to-Chat conversion.
+			messagesReasoning = &config.MessagesReasoning{AdaptiveEffort: messagesReasoning.AdaptiveEffort}
+			if messagesReasoning.AdaptiveEffort == "" {
+				messagesReasoning = nil
+			}
+		}
+		chatBody, metadata, err := anthropicconv.MessagesToChatWithReasoning(body, messagesReasoning)
 		if err != nil {
 			return req, err
 		}

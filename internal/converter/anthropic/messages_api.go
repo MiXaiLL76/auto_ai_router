@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
 	"github.com/mixaill76/auto_ai_router/internal/converter/publicrefusal"
@@ -27,7 +28,42 @@ type MessagesAdapterMetadata struct {
 	AnthropicBetas []string
 }
 
+// MessagesReasoningDisabledMessage is the refusal of thinking: disabled on a
+// route whose profile forbids it.
+const MessagesReasoningDisabledMessage = "Reasoning is mandatory for this model and cannot be disabled."
+
+// MessagesThinkingDisabled reports whether a scanned Messages request asks to
+// disable thinking.
+func MessagesThinkingDisabled(top *jsonscan.Top) bool {
+	if top == nil {
+		return false
+	}
+	raw, ok := top.Raw("thinking")
+	if !ok {
+		return false
+	}
+	var thinking map[string]any
+	return json.Unmarshal(raw, &thinking) == nil && thinking["type"] == "disabled"
+}
+
+// ValidateMessagesReasoning rejects thinking: disabled before forwarding a Messages request.
+func ValidateMessagesReasoning(body []byte, profile *config.MessagesReasoning) error {
+	if profile == nil || profile.AllowDisabled == nil || *profile.AllowDisabled {
+		return nil
+	}
+	top, ok := jsonscan.ScanTop(body)
+	if !ok || !MessagesThinkingDisabled(top) {
+		return nil
+	}
+	return converterutil.NewRequestValidationError("thinking.type", MessagesReasoningDisabledMessage)
+}
+
 func MessagesToChat(body []byte) ([]byte, MessagesAdapterMetadata, error) {
+	return MessagesToChatWithReasoning(body, nil)
+}
+
+// MessagesToChatWithReasoning uses the route's effort settings when translating thinking controls to Chat.
+func MessagesToChatWithReasoning(body []byte, profile *config.MessagesReasoning) ([]byte, MessagesAdapterMetadata, error) {
 	var request map[string]interface{}
 	if err := json.Unmarshal(body, &request); err != nil {
 		// The body isn't even valid JSON at this point (request is a generic map, so a
@@ -106,6 +142,10 @@ func MessagesToChat(body []byte) ([]byte, MessagesAdapterMetadata, error) {
 	}
 	outputConfig, _ := request["output_config"].(map[string]interface{})
 	configuredEffort, _ := outputConfig["effort"].(string)
+	thinking, hasThinking := request["thinking"].(map[string]interface{})
+	if (isClaudeModel(model) || IsNativeAdaptiveModel(model)) && configuredEffort == "" {
+		configuredEffort = adaptiveModelRouteEffort(model, thinking, profile)
+	}
 	tc, _ := mapThinkingConfig(request["thinking"], "", model)
 	if err := validateBetweenTools(tc, configuredEffort); err != nil {
 		return nil, MessagesAdapterMetadata{}, err
@@ -113,7 +153,6 @@ func MessagesToChat(body []byte) ([]byte, MessagesAdapterMetadata, error) {
 	if err := validateThinkingOffEffort(tc, configuredEffort, model); err != nil {
 		return nil, MessagesAdapterMetadata{}, err
 	}
-	thinking, hasThinking := request["thinking"].(map[string]interface{})
 	if IsNativeAdaptiveModel(model) {
 		// Thinking is always adaptive here (ValidateThinkingControls rejects the rest), so
 		// the Chat form carries just the effort: OpenAIToAnthropic turns it back into
@@ -144,10 +183,13 @@ func MessagesToChat(body []byte) ([]byte, MessagesAdapterMetadata, error) {
 			}
 		} else if thinking["type"] == "disabled" && openai.SupportsReasoningEffortNone(model) {
 			chat["reasoning_effort"] = "none"
-		} else if effort := thinkingToReasoningEffort(thinking); effort != "" {
-			if configuredEffort != "" && thinking["type"] == "adaptive" {
-				effort = configuredEffort
+		} else if configuredEffort != "" && thinking["type"] == "adaptive" {
+			chat["reasoning_effort"] = configuredEffort
+		} else if effort, configured := messagesReasoningEffort(thinking, profile); configured {
+			if effort != "" {
+				chat["reasoning_effort"] = effort
 			}
+		} else if effort := thinkingToReasoningEffort(thinking); effort != "" {
 			chat["reasoning_effort"] = effort
 		}
 	}
@@ -206,7 +248,7 @@ func NormalizeMessagesForBedrock(body []byte, model string) ([]byte, error) {
 	if len(bytes.TrimSpace(messages[1:len(messages)-1])) == 0 {
 		return nil, converterutil.NewInvalidValueError("messages")
 	}
-	return normalizeMessagesObject(obj, body, model, true)
+	return normalizeMessagesObject(obj, body, model, true, nil)
 }
 
 // NormalizeMessagesForPassthrough applies the same thinking/output_config/anthropic_beta
@@ -230,19 +272,24 @@ func NormalizeMessagesForBedrock(body []byte, model string) ([]byte, error) {
 // implementation, kept for bodies the scanner refuses (it produces their
 // validation error) and as the reference in tests.
 func NormalizeMessagesForPassthrough(body []byte, model string, isRealAnthropicBackend bool) ([]byte, error) {
-	obj, ok := jsonscan.ParseObjectWithFloat64Numbers(body)
-	if !ok {
-		return normalizeMessagesForPassthroughDecode(body, model, isRealAnthropicBackend)
-	}
-	return normalizeMessagesObject(obj, body, model, isRealAnthropicBackend)
+	return NormalizeMessagesForPassthroughWithReasoning(body, model, isRealAnthropicBackend, nil)
 }
 
-func normalizeMessagesObject(obj *jsonscan.Object, body []byte, model string, isRealAnthropicBackend bool) ([]byte, error) {
+// NormalizeMessagesForPassthroughWithReasoning applies the route's adaptive default to native Messages.
+func NormalizeMessagesForPassthroughWithReasoning(body []byte, model string, isRealAnthropicBackend bool, profile *config.MessagesReasoning) ([]byte, error) {
+	obj, ok := jsonscan.ParseObjectWithFloat64Numbers(body)
+	if !ok {
+		return normalizeMessagesForPassthroughDecode(body, model, isRealAnthropicBackend, profile)
+	}
+	return normalizeMessagesObject(obj, body, model, isRealAnthropicBackend, profile)
+}
+
+func normalizeMessagesObject(obj *jsonscan.Object, body []byte, model string, isRealAnthropicBackend bool, profile *config.MessagesReasoning) ([]byte, error) {
 	// A body with invalid UTF-8 in it goes the whole-body way: decoding into
 	// interface{} and encoding again replaces the invalid bytes, and that
 	// repaired text is what has always been sent on from here.
 	if !utf8.Valid(body) {
-		return normalizeMessagesForPassthroughDecode(body, model, isRealAnthropicBackend)
+		return normalizeMessagesForPassthroughDecode(body, model, isRealAnthropicBackend, profile)
 	}
 	request := make(map[string]interface{}, len(passthroughFields))
 	before := make(map[string][]byte, len(passthroughFields))
@@ -253,7 +300,7 @@ func normalizeMessagesObject(obj *jsonscan.Object, body []byte, model string, is
 		}
 		var value interface{}
 		if err := json.Unmarshal(raw, &value); err != nil {
-			return normalizeMessagesForPassthroughDecode(body, model, isRealAnthropicBackend)
+			return normalizeMessagesForPassthroughDecode(body, model, isRealAnthropicBackend, profile)
 		}
 		request[name] = value
 		// How the value encodes before any rule touches it: a field is
@@ -262,7 +309,7 @@ func normalizeMessagesObject(obj *jsonscan.Object, body []byte, model string, is
 			before[name] = encoded
 		}
 	}
-	if err := normalizePassthroughFields(request, model, isRealAnthropicBackend); err != nil {
+	if err := normalizePassthroughFields(request, model, isRealAnthropicBackend, profile); err != nil {
 		return nil, err
 	}
 	for _, name := range passthroughFields {
@@ -288,12 +335,12 @@ var passthroughFields = [...]string{"temperature", "top_p", "top_k", "thinking",
 
 // normalizeMessagesForPassthroughDecode applies the same rules by decoding
 // the whole body and encoding it again.
-func normalizeMessagesForPassthroughDecode(body []byte, model string, isRealAnthropicBackend bool) ([]byte, error) {
+func normalizeMessagesForPassthroughDecode(body []byte, model string, isRealAnthropicBackend bool, profile *config.MessagesReasoning) ([]byte, error) {
 	var request map[string]interface{}
 	if err := json.Unmarshal(body, &request); err != nil {
 		return nil, converterutil.RequestJSONValidationError(err)
 	}
-	if err := normalizePassthroughFields(request, model, isRealAnthropicBackend); err != nil {
+	if err := normalizePassthroughFields(request, model, isRealAnthropicBackend, profile); err != nil {
 		return nil, err
 	}
 	return json.Marshal(request)
@@ -301,7 +348,7 @@ func normalizeMessagesForPassthroughDecode(body []byte, model string, isRealAnth
 
 // normalizePassthroughFields is the rule set itself, on a decoded request or
 // on just its passthroughFields.
-func normalizePassthroughFields(request map[string]interface{}, model string, isRealAnthropicBackend bool) error {
+func normalizePassthroughFields(request map[string]interface{}, model string, isRealAnthropicBackend bool, profile *config.MessagesReasoning) error {
 
 	// Models that no longer accept sampling params (Claude Opus 4.7+ — see
 	// SamplingRemoved) reject temperature/top_p/top_k. Drop any client-supplied
@@ -316,6 +363,24 @@ func normalizePassthroughFields(request map[string]interface{}, model string, is
 	tc, oc := mapThinkingConfig(request["thinking"], "", model)
 	outputConfig, _ := request["output_config"].(map[string]interface{})
 	effort, _ := outputConfig["effort"].(string)
+	if effort == "" {
+		thinking, _ := request["thinking"].(map[string]interface{})
+		routeDefault := adaptiveModelRouteEffort(model, thinking, profile)
+		if routeEffort := mapReasoningEffortToEffort(routeDefault); routeEffort != "" {
+			if outputConfig == nil {
+				outputConfig = make(map[string]interface{})
+				request["output_config"] = outputConfig
+			}
+			outputConfig["effort"] = routeEffort
+			effort = routeEffort
+			// An effort derived from the catalog needs the same side effects as
+			// an explicit one: applyThinkingSideEffects only adds the effort
+			// beta when it sees an output config.
+			if oc == nil {
+				oc = &AnthropicOutputConfig{Effort: routeEffort}
+			}
+		}
+	}
 	if err := validateBetweenTools(tc, effort); err != nil {
 		return err
 	}
@@ -774,6 +839,47 @@ func truncateToolName(name string) string {
 func isClaudeModel(model string) bool {
 	lower := strings.ToLower(model)
 	return strings.Contains(lower, "anthropic") || strings.Contains(lower, "claude")
+}
+
+// adaptiveModelRouteEffort returns the catalog value before protocol-specific mapping.
+func adaptiveModelRouteEffort(model string, thinking map[string]interface{}, profile *config.MessagesReasoning) string {
+	if profile == nil || profile.AdaptiveEffort == config.MessagesAdaptiveProviderDefault ||
+		thinking["type"] != "adaptive" || !isAdaptiveThinkingModel(model) {
+		return ""
+	}
+	// Some clients specify the effort inside thinking instead of output_config.
+	if effort, _ := thinking["effort"].(string); effort != "" {
+		return ""
+	}
+	return profile.AdaptiveEffort
+}
+
+func messagesReasoningEffort(thinking map[string]interface{}, profile *config.MessagesReasoning) (string, bool) {
+	if profile == nil {
+		return "", false
+	}
+	switch thinking["type"] {
+	case "adaptive":
+		if profile.AdaptiveEffort == config.MessagesAdaptiveProviderDefault {
+			return "", true
+		}
+		return profile.AdaptiveEffort, profile.AdaptiveEffort != ""
+	case "enabled":
+		if len(profile.BudgetTiers) == 0 {
+			return "", false
+		}
+		budget, _ := thinking["budget_tokens"].(float64)
+		effort := profile.BudgetTiers[0].Effort
+		for _, tier := range profile.BudgetTiers[1:] {
+			if budget < float64(tier.MinTokens) {
+				break
+			}
+			effort = tier.Effort
+		}
+		return effort, true
+	default:
+		return "", false
+	}
 }
 
 func thinkingToReasoningEffort(thinking map[string]interface{}) string {

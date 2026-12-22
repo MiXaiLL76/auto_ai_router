@@ -2,7 +2,9 @@
 package modeltable
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -475,7 +477,10 @@ func buildAIRModels(
 				rpmCfg.Model = realName
 			}
 		}
-		applyAirModelParams(&rpmCfg, model.LlmParams)
+		if err := applyAirModelParams(&rpmCfg, model.LlmParams); err != nil {
+			logger.Warn("Invalid air_messages_reasoning in model catalog",
+				"model", modelName, "credential", credName, "error", err)
+		}
 		// Default request params are a vLLM-deployment feature only.
 		if credTypeByName[credName] == config.ProviderTypeVLLM {
 			rpmCfg.DefaultParams = model.LlmParams.DefaultRequestParams()
@@ -889,7 +894,7 @@ func applyAirCredentialInfo(cfg *config.CredentialConfig, info *queries.Credenti
 
 // applyAirModelParams fills the catalog's own model fields, which LiteLLM has no column for and litellm_params
 // carries (`air_*`). Absent stays at the router's default (a pointer nil check each), the same rule config.yaml has.
-func applyAirModelParams(cfg *config.ModelRPMConfig, params *queries.GenericLiteLLMParams) {
+func applyAirModelParams(cfg *config.ModelRPMConfig, params *queries.GenericLiteLLMParams) error {
 	if params.AirWeight != nil {
 		cfg.Weight = *params.AirWeight
 	}
@@ -942,6 +947,34 @@ func applyAirModelParams(cfg *config.ModelRPMConfig, params *queries.GenericLite
 			cfg.ReasoningEffortMap = &parsed
 		}
 	}
+	if len(params.AirMessagesReasoning) == 0 {
+		return nil
+	}
+	profile, err := parseMessagesReasoning(params.AirMessagesReasoning)
+	cfg.MessagesReasoning = profile
+	return err
+}
+
+func parseMessagesReasoning(raw json.RawMessage) (*config.MessagesReasoning, error) {
+	var profile *config.MessagesReasoning
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	err := decoder.Decode(&profile)
+	if err == nil {
+		err = profile.Validate()
+	}
+	if err == nil {
+		return profile, nil
+	}
+
+	// A malformed effort setting must not undo an explicit ban on disabled thinking.
+	var policy struct {
+		AllowDisabled *bool `json:"allow_disabled"`
+	}
+	if json.Unmarshal(raw, &policy) == nil && policy.AllowDisabled != nil && !*policy.AllowDisabled {
+		return &config.MessagesReasoning{AllowDisabled: policy.AllowDisabled}, err
+	}
+	return nil, err
 }
 
 // convertInlineCredToConfig creates a CredentialConfig from model inline params.
