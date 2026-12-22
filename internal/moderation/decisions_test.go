@@ -357,3 +357,58 @@ func TestClassifierDecisionsLabelEachQuestion(t *testing.T) {
 	none := clean.Check(t.Context(), "/v1/chat/completions", []byte(`{"messages":[{"role":"user","content":"hi"}]}`))
 	require.Empty(t, none.MatchedQuestions)
 }
+
+// A document the API cannot read must not cost the verdict on the rest of the
+// request: Decisions answers 400 for an unsupported media type, and that error
+// turned the whole check into "no verdict" in enforce mode.
+func TestUnsupportedDocumentDoesNotLoseTheTextVerdict(t *testing.T) {
+	m, _ := testModerator(t, func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Input []struct {
+				Type     string `json:"type"`
+				Text     string `json:"text"`
+				MIMEType string `json:"mime_type"`
+			} `json:"input"`
+		}
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		for _, block := range body.Input {
+			if block.Type == "document" && block.MIMEType != "application/pdf" {
+				http.Error(w, "unsupported document", http.StatusBadRequest)
+				return
+			}
+		}
+		require.Len(t, body.Input, 1, "only the supported text should be sent")
+		require.Equal(t, "check me", body.Input[0].Text)
+		_, _ = w.Write([]byte(`{"answers":{"sexual_content":{"type":"noul","noul":0.99}}}`))
+	})
+	result := m.Check(t.Context(), "/v1/messages", []byte(`{"messages":[{"role":"user","content":[`+
+		`{"type":"text","text":"check me"},`+
+		`{"type":"document","source":{"type":"base64","media_type":"text/plain","data":"SGk="}}]}]}`))
+	require.Equal(t, "block", result.Outcome)
+	require.True(t, result.Block)
+}
+
+// A probability that lands just under its percentage in float64 must still count
+// as reaching the threshold: 0.58 * 100 is 57.99999999999999.
+func TestThresholdComparesInTheProbabilityScale(t *testing.T) {
+	m, _ := testModerator(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"answers":{"sexual_content":{"type":"noul","noul":0.58}}}`))
+	})
+	m.config.ConfidenceThreshold = 58
+	result := m.Check(t.Context(), "/v1/responses", []byte(`{"input":"hi"}`))
+	require.True(t, result.Block, "score=%v", *result.Score)
+}
+
+// The block the API cannot read is recorded, so the audit row says which part of
+// the request was never screened.
+func TestUnsupportedBlockIsRecordedAsSkipped(t *testing.T) {
+	m, _ := testModerator(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"answers":{"sexual_content":{"type":"noul","noul":0.01}}}`))
+	})
+	result := m.Check(t.Context(), "/v1/messages", []byte(`{"messages":[{"role":"user","content":[`+
+		`{"type":"text","text":"check"},`+
+		`{"type":"document","source":{"type":"base64","media_type":"application/zip","data":"SGk="}}]}]}`))
+	require.Equal(t, "allow", result.Outcome)
+	require.Len(t, result.SkippedAttachments, 1)
+	require.Contains(t, result.SkippedAttachments[0], "application/zip")
+}

@@ -274,9 +274,11 @@ func TestAttachmentModerationErrorForwardsOriginalRequest(t *testing.T) {
 			Input []moderation.InputBlock `json:"input"`
 		}
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&payload))
-		require.Len(t, payload.Input, 2)
+		// The zip is not a media type the Decisions API reads, so it is left out
+		// of the request instead of making the whole check fail: the text is
+		// still screened.
+		require.Len(t, payload.Input, 1)
 		require.Equal(t, "private prompt", payload.Input[0].Text)
-		require.Equal(t, "https://example.invalid/a.zip", payload.Input[1].URL)
 		w.WriteHeader(http.StatusBadRequest)
 	}))
 	t.Cleanup(api.Close)

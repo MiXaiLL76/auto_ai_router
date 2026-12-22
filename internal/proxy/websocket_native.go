@@ -424,13 +424,19 @@ func (s *nativeWSSession) prepare(event map[string]json.RawMessage, historyToken
 		// The current turn is screened whole. Trimming it would drop entries
 		// that are still forwarded upstream, so a client could put a
 		// policy-violating message before a large benign one in the same turn
-		// and have only the benign one screened. A turn too large to screen is
-		// refused instead.
-		if moderationNode.bytes > nativeWSModerationHistoryLimit {
-			s.sendError("input_too_large", "Input is too large to moderate; split the request")
-			return nil, nil, false
-		}
-		if history != nil || moderationNode.bytes > 0 {
+		// and have only the benign one screened.
+		//
+		// A turn too large to screen is NOT refused here: whether that matters
+		// depends on the organization's settings and on the mode, and neither is
+		// known until the request reaches the moderation hook. The size is
+		// handed along and decided there (see rejectModeratedRequest), so a
+		// moderator configured for one organization cannot narrow anybody
+		// else's WebSocket turns.
+		oversized := moderationNode.bytes > nativeWSModerationHistoryLimit
+		if oversized {
+			ctx = context.WithValue(ctx, moderationInputKey{}, moderationInput{oversized: true, size: moderationNode.bytes})
+			moderationNode = nil
+		} else if history != nil || moderationNode.bytes > 0 {
 			moderationBody, err := json.Marshal(struct {
 				Input []json.RawMessage `json:"input"`
 			}{Input: moderationInputHistory(moderationNode)})

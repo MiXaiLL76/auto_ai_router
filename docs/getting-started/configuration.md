@@ -282,21 +282,29 @@ migration is required.
 See the [Google Cloud Decisions guide](https://docs.cloud.google.com/gemini/platform/models/capabilities/decisions/developer-guide)
 for the API contract and required project permissions.
 
-### Local end-to-end verification
+### Local verification
 
-With Docker running, the sibling infra checkout available, and the Kafka and
-ClickHouse images already pulled, run
+The moderation path is covered by package tests that run against local mock
+servers for the Decisions API, the OAuth token endpoint and the provider -- no
+Google credentials are needed:
 
 ```bash
-python3 scripts/test-moderation-e2e.py
+go test ./internal/moderation/... ./internal/proxy -run Moderation
 ```
 
-Use `--infra /path/to/infra` to select another checkout. The script starts
-temporary containers and a dedicated Docker network, applies migration 0020
-twice, and verifies router events in ClickHouse. It uses local mock HTTP
-servers for Decisions API, OAuth and the provider. It does not verify live
-Google credentials or policy quality. Temporary containers and the network
-are removed on exit.
+To watch the published events land, bring up the local Kafka + ClickHouse stack
+and query it:
+
+```bash
+make kafka-up
+make kafka-clickhouse-client
+```
+
+The stack is the one described in the
+[Kafka spend log](../litellm-integration/kafka_spend_log.md) page, which also
+lists the moderation fields an event carries. These checks use mock servers for
+Decisions and OAuth, so they do not exercise live Google credentials or the
+quality of the configured questions.
 
 ## Fail2Ban Parameters
 

@@ -5,12 +5,16 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 )
 
 // decisionAdapter owns the wire format of a model family.
 type decisionAdapter interface {
-	Encode(model string, input []InputBlock, questions map[string]Question) ([]byte, error)
+	// Encode builds the Decisions request and reports the blocks it had to
+	// leave out because the API cannot read that media type, so the caller can
+	// record them alongside the verdict.
+	Encode(model string, input []InputBlock, questions map[string]Question) ([]byte, []string, error)
 	Decode(data []byte, result Result, questions map[string]Question, threshold float64, fail func(string, string) Result) Result
 }
 
@@ -31,32 +35,52 @@ type geminiInputBlock struct {
 	URI      string `json:"uri,omitempty"`
 }
 
-func (geminiAdapter) Encode(model string, input []InputBlock, questions map[string]Question) ([]byte, error) {
+func (geminiAdapter) Encode(model string, input []InputBlock, questions map[string]Question) ([]byte, []string, error) {
 	blocks := make([]geminiInputBlock, 0, len(input))
-	for _, block := range input {
-		kind := "text"
-		if block.Type == "attachment" {
-			switch {
-			case strings.HasPrefix(block.MIMEType, "image/"):
-				kind = "image"
-			case strings.HasPrefix(block.MIMEType, "audio/"):
-				kind = "audio"
-			case strings.HasPrefix(block.MIMEType, "video/"):
-				kind = "video"
-			default:
-				kind = "document"
-			}
+	var skipped []string
+	for index, block := range input {
+		kind, supported := geminiBlockType(block)
+		if !supported {
+			// One attachment the API cannot read must not lose the verdict on
+			// everything else: Decisions answers 400 for an unsupported media
+			// type, and that error would turn the whole check -- text included
+			// -- into "no verdict" and let the request through.
+			skipped = append(skipped, "content["+strconv.Itoa(index)+"] "+block.MIMEType+" (media type not supported by the modifier)")
+			continue
 		}
 		blocks = append(blocks, geminiInputBlock{
 			Type: kind, Text: block.Text, Data: block.Data,
 			MIMEType: block.MIMEType, URI: block.URL,
 		})
 	}
-	return json.Marshal(struct {
+	encoded, err := json.Marshal(struct {
 		Model     string              `json:"model"`
 		Input     []geminiInputBlock  `json:"input"`
 		Questions map[string]Question `json:"questions"`
 	}{model, blocks, questions})
+	return encoded, skipped, err
+}
+
+// geminiBlockType maps a block onto the Decisions input type, reporting whether
+// the API accepts that media type at all. Decisions takes images, audio, video
+// and only PDF among documents; anything else (a text file, an archive, an
+// unknown MIME type) would make the whole request fail.
+func geminiBlockType(block InputBlock) (string, bool) {
+	if block.Type != "attachment" {
+		return "text", true
+	}
+	switch {
+	case strings.HasPrefix(block.MIMEType, "image/"):
+		return "image", true
+	case strings.HasPrefix(block.MIMEType, "audio/"):
+		return "audio", true
+	case strings.HasPrefix(block.MIMEType, "video/"):
+		return "video", true
+	case block.MIMEType == "application/pdf":
+		return "document", true
+	default:
+		return "", false
+	}
 }
 
 func (geminiAdapter) Decode(data []byte, result Result, questions map[string]Question, threshold float64, fail func(string, string) Result) Result {
@@ -88,7 +112,10 @@ func (geminiAdapter) Decode(data []byte, result Result, questions map[string]Que
 		if score > maximum {
 			maximum = score
 		}
-		if score >= threshold {
+		// Compare in the probability scale the API answers in. Multiplying by
+		// 100 and comparing to the threshold made 0.58 read as
+		// 57.99999999999999 and miss a threshold of 58.
+		if *answer.Noul >= threshold/100 {
 			categories = append(categories, key)
 		}
 	}

@@ -23,9 +23,34 @@ type moderationInput struct {
 	body        []byte
 	checked     bool
 	observation *kafkalog.ModerationObservation
+	// oversized marks a native WebSocket turn too large to screen whole. The
+	// limit belongs to moderation, not to the transport: the hook decides from
+	// the organization's settings and the mode whether that is a refusal.
+	oversized bool
+	size      int
 }
 
 type moderationInputKey struct{}
+
+// moderatesRequest reports whether moderation will actually screen this
+// request: the moderator is on, the path is one it covers, the caller is not a
+// master key, and the organization opted in for text or for attachments. The
+// per-request limits (see native WebSocket) belong to exactly these requests --
+// a moderator configured for one organization must not narrow anybody else's.
+func (p *Proxy) moderatesRequest(r *http.Request, logCtx *RequestLogContext, body []byte) bool {
+	if p.moderation == nil || !p.moderation.AppliesTo(r.URL.Path) || logCtx.TokenInfo == nil || logCtx.TokenInfo.IsMasterKey {
+		return false
+	}
+	enabled, _ := logCtx.TokenInfo.OrganizationMetadata[moderationEnabledMetadataField].(bool)
+	attachmentsEnabled, _ := logCtx.TokenInfo.OrganizationMetadata[moderationAttachmentsEnabledMetadataField].(bool)
+	if !enabled && !attachmentsEnabled {
+		return false
+	}
+	if !enabled && !moderation.ContainsAttachments(r.URL.Path, body) {
+		return false
+	}
+	return true
+}
 
 func (p *Proxy) rejectModeratedRequest(w http.ResponseWriter, r *http.Request, logCtx *RequestLogContext, body []byte) bool {
 	// Moderation being off leaves p.moderation nil, and the hooks run on every
@@ -43,6 +68,26 @@ func (p *Proxy) rejectModeratedRequest(w http.ResponseWriter, r *http.Request, l
 	input, _ := r.Context().Value(moderationInputKey{}).(moderationInput)
 	if input.checked {
 		return false
+	}
+	if input.oversized {
+		// Every entry of the turn goes upstream, so screening part of it would
+		// be a bypass. Enforce refuses it; observe cannot refuse anything and
+		// forwards, but says so in the log and in the observation row.
+		if !p.moderation.Observes() {
+			p.logger.WarnContext(r.Context(), "Request refused: input is too large to moderate",
+				"request_id", logCtx.RequestID, "air_event_id", logCtx.EventID,
+				"input_bytes", input.size, "limit", nativeWSModerationHistoryLimit)
+			const message = "Request is too large to moderate"
+			code := "content_policy_violation"
+			logCtx.Status = "failure"
+			logCtx.HTTPStatus = http.StatusBadRequest
+			logCtx.ErrorMsg = message
+			WriteJSONError(w, logCtx.HTTPStatus, message, errorTypeForStatus(logCtx.HTTPStatus), nil, &code)
+			return true
+		}
+		p.logger.WarnContext(r.Context(), "Input too large to moderate fully; observing only",
+			"request_id", logCtx.RequestID, "air_event_id", logCtx.EventID,
+			"input_bytes", input.size, "limit", nativeWSModerationHistoryLimit)
 	}
 	if input.body != nil {
 		body = input.body

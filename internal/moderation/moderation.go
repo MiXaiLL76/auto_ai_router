@@ -149,10 +149,13 @@ func (m *Moderator) Check(ctx context.Context, path string, body []byte) (result
 		result.Outcome = "no_input"
 		return result
 	}
-	payload, err := m.adapter.Encode(m.config.Model, input, m.questions)
+	payload, unsupported, err := m.adapter.Encode(m.config.Model, input, m.questions)
 	if err != nil {
 		return fail("input", "cannot encode moderation request")
 	}
+	// Blocks the API cannot read are recorded like the ones the router could
+	// not resolve, so the audit row says what was left out either way.
+	result.SkippedAttachments = append(result.SkippedAttachments, unsupported...)
 	token, err := m.accessToken(ctx)
 	if err != nil {
 		return fail("auth", "cannot obtain Google access token")
