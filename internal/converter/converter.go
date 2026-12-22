@@ -981,6 +981,10 @@ func tokenUsageFromShape(resp *tokenUsageResponseShape, opts TokenUsageExtractio
 		resp.Choices, resp.Output, resp.Response.Output, resp.WebSearch,
 	)
 	imageToolGenerations, imageToolEdits := imageGenerationToolImages(resp.Output, resp.Response.Output, toolUsage)
+	imageToolTokens := imageToolTokensFromToolUsage(resp.ToolUsage)
+	if !imageToolTokens.Reported {
+		imageToolTokens = imageToolTokensFromToolUsage(resp.Response.ToolUsage)
+	}
 
 	// The searches the router itself executed: it wrote the count into the
 	// body it returns, so the billing path reads it back like any other
@@ -1008,7 +1012,8 @@ func tokenUsageFromShape(resp *tokenUsageResponseShape, opts TokenUsageExtractio
 		nestedDetails = nested
 	}
 	if promptTokens == 0 && completionTokens == 0 && webSearchRequests == 0 &&
-		!toolUsageReported && !searchUsage.reported && !nestedSearchUsage.reported && imageToolGenerations == 0 && imageToolEdits == 0 {
+		!toolUsageReported && !searchUsage.reported && !nestedSearchUsage.reported && imageToolGenerations == 0 && imageToolEdits == 0 &&
+		!imageToolTokens.Reported {
 		return nil
 	}
 
@@ -1076,6 +1081,7 @@ func tokenUsageFromShape(resp *tokenUsageResponseShape, opts TokenUsageExtractio
 	usage.MCPCalls = toolUsage.MCPCalls
 	usage.ImageToolGenerations = imageToolGenerations
 	usage.ImageToolEdits = imageToolEdits
+	usage.ImageToolTokens = imageToolTokens
 	usage.ReasoningAccounting = reasoningAccounting
 	usage.ProviderCostUSD = providerCost
 	return usage.Normalize()
@@ -1322,10 +1328,20 @@ func webSearchRequestsFromToolUsage(raw json.RawMessage) reportedCount {
 			NumRequests json.RawMessage `json:"num_requests"`
 		} `json:"web_search"`
 	}
-	if json.Unmarshal(raw, &usage) != nil || len(usage.WebSearch.NumRequests) == 0 {
+	if json.Unmarshal(raw, &usage) != nil {
 		return reportedCount{}
 	}
-	number := bytes.TrimSpace(usage.WebSearch.NumRequests)
+	return reportedCountFromNumber(usage.WebSearch.NumRequests)
+}
+
+// reportedCountFromNumber reads a provider-reported count from its raw JSON
+// number. Anything but a non-negative integer (fractions, underflow, values
+// outside int) is not a count.
+func reportedCountFromNumber(raw json.RawMessage) reportedCount {
+	number := bytes.TrimSpace(raw)
+	if len(number) == 0 {
+		return reportedCount{}
+	}
 	// Retain every decimal digit and the full int64 range; rounding toward zero
 	// prevents a fractional count from rounding up to an integer.
 	value, _, err := big.ParseFloat(string(number), 10, max(64, uint(len(number))*4), big.ToZero)
@@ -1343,6 +1359,61 @@ func webSearchRequestsFromToolUsage(raw json.RawMessage) reportedCount {
 		}
 	}
 	return reportedCount{int(count), true}
+}
+
+// imageToolTokensFromToolUsage reads the built-in image_generation tool's
+// token report (OpenAI Responses tool_usage.image_gen). Without a breakdown,
+// input counts as text and output as image. A report whose totals are not
+// counts, or whose breakdown does not add up to its total, is ignored as a
+// whole rather than billed in part.
+func imageToolTokensFromToolUsage(raw json.RawMessage) ImageToolTokens {
+	var usage struct {
+		ImageGen *struct {
+			InputTokens         json.RawMessage        `json:"input_tokens"`
+			OutputTokens        json.RawMessage        `json:"output_tokens"`
+			InputTokensDetails  *imageToolTokenDetails `json:"input_tokens_details"`
+			OutputTokensDetails *imageToolTokenDetails `json:"output_tokens_details"`
+		} `json:"image_gen"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &usage) != nil || usage.ImageGen == nil {
+		return ImageToolTokens{}
+	}
+	report := usage.ImageGen
+	input, output := reportedCountFromNumber(report.InputTokens), reportedCountFromNumber(report.OutputTokens)
+	if !input.reported || !output.reported {
+		return ImageToolTokens{}
+	}
+	inputText, inputImage, ok := report.InputTokensDetails.split(input.count, input.count, 0)
+	if !ok {
+		return ImageToolTokens{}
+	}
+	outputText, outputImage, ok := report.OutputTokensDetails.split(output.count, 0, output.count)
+	if !ok {
+		return ImageToolTokens{}
+	}
+	return ImageToolTokens{
+		InputText: inputText, InputImage: inputImage,
+		OutputImage: outputImage, OutputText: outputText,
+		Reported: true,
+	}
+}
+
+type imageToolTokenDetails struct {
+	TextTokens  json.RawMessage `json:"text_tokens"`
+	ImageTokens json.RawMessage `json:"image_tokens"`
+}
+
+// split returns the text and image parts of total: the given default without
+// a breakdown, the breakdown when it adds up to total, and ok false otherwise.
+func (d *imageToolTokenDetails) split(total, defaultText, defaultImage int) (text, image int, ok bool) {
+	if d == nil {
+		return defaultText, defaultImage, true
+	}
+	textCount, imageCount := reportedCountFromNumber(d.TextTokens), reportedCountFromNumber(d.ImageTokens)
+	if !textCount.reported || !imageCount.reported || textCount.count+imageCount.count != total {
+		return 0, 0, false
+	}
+	return textCount.count, imageCount.count, true
 }
 
 func webSearchRequestsFromUsage(values ...int) int {

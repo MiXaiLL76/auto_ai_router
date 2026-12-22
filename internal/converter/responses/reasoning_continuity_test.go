@@ -14,7 +14,7 @@ import (
 // preserving the reasoning item's id/encrypted_content across the Chat
 // Completions history round trip, the model loses the chain of thought that
 // produced its function_call on the next turn -- see
-// ResponseToChat/injectThinkingBlocks and
+// ResponseToChat's thinking_blocks and
 // chatAssistantMessageToInputItems/chatThinkingBlocksToReasoningItems.
 func TestReasoningContinuity_RoundTrip(t *testing.T) {
 	// Turn 1: a reasoning model's response includes both a reasoning item

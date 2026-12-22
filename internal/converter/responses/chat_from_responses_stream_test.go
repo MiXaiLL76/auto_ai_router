@@ -500,3 +500,43 @@ func TestTransformResponsesStreamToChat_ArgumentsDeltaWithoutItemAdded(t *testin
 		assert.Equal(t, fragment, call["function"].(map[string]interface{})["arguments"])
 	}
 }
+
+// The terminal usage chunk carries the provider's hosted tool usage, and is
+// written for it alone when the upstream reported no usage.
+func TestTransformResponsesStreamToChat_ToolUsage(t *testing.T) {
+	const toolUsage = `{"image_gen":{"input_tokens":33,"output_tokens":824}}`
+	for _, tt := range []struct{ name, usage string }{
+		{"with usage", `{"input_tokens":5,"output_tokens":2,"total_tokens":7}`},
+		{"without usage", `null`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			input := strings.NewReader(
+				sseLine(`{"type":"response.created","response":{"id":"resp_1","object":"response","status":"in_progress"}}`) +
+					sseLine(`{"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","output":[],"usage":`+tt.usage+`,"tool_usage":`+toolUsage+`}}`) +
+					"data: [DONE]\n\n",
+			)
+			var out bytes.Buffer
+			require.NoError(t, TransformResponsesStreamToChat(input, "gpt-5", &out))
+
+			chunks := collectSSEChunks(t, out.Bytes())
+			last := chunks[len(chunks)-1]
+			assert.Empty(t, last["choices"])
+			encoded, err := json.Marshal(last["tool_usage"])
+			require.NoError(t, err)
+			assert.JSONEq(t, toolUsage, string(encoded))
+			_, hasUsage := last["usage"]
+			assert.Equal(t, tt.usage != "null", hasUsage)
+		})
+	}
+}
+
+func TestTransformResponsesStreamToChat_ToolUsageNumbersVerbatim(t *testing.T) {
+	const toolUsage = `{"image_gen":{"input_tokens":0,"output_tokens":1e-1000,"total_tokens":1e1000}}`
+	input := strings.NewReader(
+		sseLine(`{"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7},"tool_usage":`+toolUsage+`}}`) +
+			"data: [DONE]\n\n",
+	)
+	var out bytes.Buffer
+	require.NoError(t, TransformResponsesStreamToChat(input, "gpt-5", &out))
+	assert.Contains(t, out.String(), `"tool_usage":`+toolUsage, "the terminal event is not dropped and its counts are kept")
+}

@@ -78,6 +78,14 @@ func TestIsUnstartedClientAbort(t *testing.T) {
 			want: false,
 		},
 		{
+			name: "499 whose built-in image tool reported tokens",
+			ctx: &RequestLogContext{
+				HTTPStatus: StatusClientClosedRequest,
+				TokenUsage: &converter.TokenUsage{PromptTokens: 1000, ImageToolTokens: converter.ImageToolTokens{InputText: 33, OutputImage: 824, Reported: true}},
+			},
+			want: false,
+		},
+		{
 			name: "499 that streamed output but got no usage object",
 			ctx: &RequestLogContext{
 				HTTPStatus: StatusClientClosedRequest,

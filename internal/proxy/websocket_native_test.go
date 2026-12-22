@@ -634,3 +634,34 @@ func TestNativeWebSocketInvalidPreparedBodyReportsError(t *testing.T) {
 		})
 	}
 }
+
+// A WebSocket turn bills the built-in image_generation tool's token report of
+// its terminal event, and nothing else from that event's usage extensions:
+// per-image tool counters (xAI's) stay unbilled here, as before.
+func TestNativeWebSocketBillsImageGenerationToolTokens(t *testing.T) {
+	for _, tt := range []struct {
+		name, extensions string
+		want             float64
+	}{
+		{"image_gen tokens", `,"tool_usage":{"image_gen":{"input_tokens":33,"output_tokens":824}}`, 16 + 33*5 + 824*30},
+		{"per-image counters only", `,"output":[{"type":"image_generation_call","id":"ig_1","status":"completed"}]`, 16},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newNativeWSFixture(t, config.ProviderTypeOpenAI, "")
+			f.proxy.priceRegistry.Update(map[string]*models.ModelPrice{
+				"astra":       {InputCostPerToken: 1, OutputCostPerToken: 2, ImageGenerationToolModel: "image-model"},
+				"image-model": {InputCostPerToken: 5, OutputCostPerImageToken: 30, OutputCostPerImage: 1000},
+			})
+			wsWrite(t, f.client, `{"type":"response.create","model":"astra","input":"draw","tools":[{"type":"image_generation"}]}`)
+			upstream := f.upstream(t)
+			wsEvent(t, upstream, "response.create")
+			wsWrite(t, upstream, wsCreated("resp_1"))
+			wsEvent(t, f.client, "response.created")
+			wsWrite(t, upstream, `{"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":10,"output_tokens":3}`+tt.extensions+`}}`)
+			wsEvent(t, f.client, "response.completed")
+			entry := f.entry(t)
+			assert.Equal(t, 10, entry.PromptTokens)
+			assert.InDelta(t, tt.want, entry.Spend, 1e-9)
+		})
+	}
+}

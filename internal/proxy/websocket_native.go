@@ -647,6 +647,7 @@ func (s *nativeWSSession) finish(turn *nativeWSTurn, event []byte, outcome strin
 	// Each turn is relayed as the provider sent it, so its terminal event is
 	// what says how the answer ended.
 	turn.log.stops().ObservePayload(event)
+	turn.log.observeImageToolTokens(event)
 	s.proxy.finalizeStreamingLog(turn.log, turn.accumulator.TokenCount(), chunk, "openai", status, false)
 	keyStatus := status
 	if outcome == "client_aborted" {

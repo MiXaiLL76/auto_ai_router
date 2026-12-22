@@ -129,3 +129,42 @@ func TestResponseToChat_FailedWithError(t *testing.T) {
 	message := resp["choices"].([]interface{})[0].(map[string]interface{})["message"].(map[string]interface{})
 	assert.Equal(t, "something broke", message["content"])
 }
+
+// The provider's hosted tool usage (tool_usage) is outside usage; it is passed
+// on verbatim so the billing hop can price it, and absent when not reported.
+func TestResponseToChat_ToolUsage(t *testing.T) {
+	const toolUsage = `{"image_gen":{"input_tokens":33,"output_tokens":824},"web_search":{"num_requests":1}}`
+	body := `{"id":"resp_1","object":"response","status":"completed","model":"gpt-5",
+		"output":[{"type":"image_generation_call","id":"ig_1","status":"completed","result":"aGk="}],
+		"usage":{"input_tokens":10,"output_tokens":4,"total_tokens":14},"tool_usage":` + toolUsage + `}`
+
+	out, err := ResponseToChat([]byte(body))
+	require.NoError(t, err)
+	var resp struct {
+		ToolUsage json.RawMessage `json:"tool_usage"`
+	}
+	require.NoError(t, json.Unmarshal(out, &resp))
+	assert.JSONEq(t, toolUsage, string(resp.ToolUsage))
+
+	out, err = ResponseToChat([]byte(`{"id":"resp_2","object":"response","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1}}`))
+	require.NoError(t, err)
+	assert.NotContains(t, string(out), "tool_usage")
+}
+
+// The hosted tool usage reaches the billing hop with its numbers as the
+// provider sent them: a count the billing parser rejects (underflow, beyond
+// float64 range or its exact integers) must not become a valid one on the way,
+// and a reasoning answer, whose thinking blocks ride in the same body, is no
+// exception.
+func TestResponseToChat_ToolUsageNumbersVerbatim(t *testing.T) {
+	const toolUsage = `{"image_gen":{"input_tokens":0,"output_tokens":1e-1000,"total_tokens":1e1000,"extra":9007199254740993}}`
+	body := `{"id":"resp_1","object":"response","status":"completed","model":"gpt-5",
+		"output":[{"type":"reasoning","id":"rs_1","encrypted_content":"enc","summary":[]},
+			{"type":"image_generation_call","id":"ig_1","status":"completed","result":"aGk="}],
+		"usage":{"input_tokens":10,"output_tokens":4,"total_tokens":14},"tool_usage":` + toolUsage + `}`
+
+	out, err := ResponseToChat([]byte(body))
+	require.NoError(t, err, "an out-of-range count does not fail the conversion")
+	assert.Contains(t, string(out), `"tool_usage":`+toolUsage)
+	assert.Contains(t, string(out), `"thinking_blocks":[{"type":"responses_reasoning","id":"rs_1","encrypted_content":"enc","summary":[]}]`)
+}

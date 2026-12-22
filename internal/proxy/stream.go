@@ -612,6 +612,9 @@ var (
 	// sseWebSearchResultsNeedle catches the top-level "web_search" results
 	// array a Z.AI chat stream sends in one chunk, apart from its usage.
 	sseWebSearchResultsNeedle = []byte(`"web_search"`)
+	// sseToolUsageNeedle catches a hosted tool usage report (tool_usage, e.g.
+	// image_gen tokens) a chunk can carry without a usage object.
+	sseToolUsageNeedle = []byte(`"tool_usage"`)
 	// sseErrorNeedle and sseResponseFailedNeedle prefilter
 	// extractStreamErrorEvent's json.Unmarshal (called from
 	// proxyStreamErrorCapture.Observe/Finalize on every assembled SSE frame):
@@ -646,7 +649,8 @@ func chunkMayCarryTokenUsage(chunk []byte) bool {
 	return mayCarryUsageObject(chunk) ||
 		bytes.Contains(chunk, sseWebSearchCallNeedle) ||
 		bytes.Contains(chunk, sseAnnotationsNeedle) ||
-		bytes.Contains(chunk, sseWebSearchResultsNeedle)
+		bytes.Contains(chunk, sseWebSearchResultsNeedle) ||
+		bytes.Contains(chunk, sseToolUsageNeedle)
 }
 
 // splitSSEPayloads splits an SSE-formatted chunk into its "data:" JSON payload
@@ -2452,6 +2456,9 @@ func (p *Proxy) handlePassthroughResponsesStreaming(
 					logCtx.TokenUsage.MergeUsageExtensions(
 						converter.ExtractTokenUsageWithOptions(payload, tokenUsageOptions))
 				}
+			} else if logCtx != nil {
+				// No usage object, but the tool's own token report stands alone.
+				logCtx.observeImageToolTokens(payload)
 			}
 			completedEventPayload = payload
 			completedEventParse = event.finalChunkParse(payload, audioInputAlreadyExcludesCachedAudio)

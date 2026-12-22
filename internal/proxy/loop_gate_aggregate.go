@@ -31,7 +31,8 @@ import (
 //     whitespace (the streaming tool parser emits blanks before a call), as
 //     non-streamed vLLM returns;
 //   - usage comes from the final chunk, web_search (search citations, in a
-//     chunk of its own) and service_tier from the last chunk carrying them;
+//     chunk of its own), tool_usage (a Responses upstream's hosted tool usage)
+//     and service_tier from the last chunk carrying them;
 //   - finish_reason is left out of a choice whose stream never carried one
 //     (a stream that ended without its [DONE] too is not complete);
 //   - an error event inside the stream becomes the response: its status and
@@ -43,6 +44,7 @@ type chatStreamAggregator struct {
 	systemFingerprint json.RawMessage
 	serviceTier       string
 	webSearch         json.RawMessage
+	toolUsage         json.RawMessage
 	usage             json.RawMessage
 	loopGate          *loopGateMarker
 	choices           map[int]*aggChoice
@@ -88,6 +90,7 @@ type aggStreamChunk struct {
 	SystemFingerprint json.RawMessage `json:"system_fingerprint"`
 	ServiceTier       string          `json:"service_tier"`
 	WebSearch         json.RawMessage `json:"web_search"`
+	ToolUsage         json.RawMessage `json:"tool_usage"`
 	Usage             json.RawMessage `json:"usage"`
 	Error             json.RawMessage `json:"error"`
 	LoopGate          *loopGateMarker `json:"air_loop_gate"`
@@ -226,6 +229,9 @@ func (a *chatStreamAggregator) addChunk(chunk *aggStreamChunk, payload []byte) {
 	}
 	if !isJSONNull(chunk.WebSearch) {
 		a.webSearch = append(json.RawMessage(nil), chunk.WebSearch...)
+	}
+	if !isJSONNull(chunk.ToolUsage) {
+		a.toolUsage = append(json.RawMessage(nil), chunk.ToolUsage...)
 	}
 	if !isJSONNull(chunk.Usage) {
 		a.usage = append(json.RawMessage(nil), chunk.Usage...)
@@ -368,6 +374,7 @@ type aggCompletion struct {
 	WebSearch         json.RawMessage `json:"web_search,omitempty"`
 	Choices           []aggChoiceOut  `json:"choices"`
 	Usage             json.RawMessage `json:"usage,omitempty"`
+	ToolUsage         json.RawMessage `json:"tool_usage,omitempty"`
 	LoopGate          *loopGateMarker `json:"air_loop_gate,omitempty"`
 }
 
@@ -412,6 +419,7 @@ func (a *chatStreamAggregator) completion() ([]byte, error) {
 		ServiceTier:       a.serviceTier,
 		WebSearch:         a.webSearch,
 		Usage:             a.usage,
+		ToolUsage:         a.toolUsage,
 		LoopGate:          a.loopGate,
 	}
 	indexes := make([]int, 0, len(a.choices))

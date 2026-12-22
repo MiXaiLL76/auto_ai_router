@@ -494,3 +494,74 @@ func TestDecodeStrictPriceRow_RejectsUnreachableTiers(t *testing.T) {
 	_, err := decodeStrictPriceRow("image-model", json.RawMessage(`{"output_cost_per_image":0.117,"output_cost_per_image_tiers":[{"max_pixels":2000000,"output_cost_per_image":0.0585},{"output_cost_per_image":0.117}]}`))
 	assert.NoError(t, err)
 }
+
+// A built-in image_generation tool whose provider reports its tokens
+// (OpenAI Responses tool_usage.image_gen) is priced at the image row's token
+// rates when that row has them, per image otherwise.
+func TestImageGenerationToolCost_ReportedTokens(t *testing.T) {
+	chat := &ModelPrice{InputCostPerToken: 1e-6, OutputCostPerToken: 4e-6, ImageGenerationToolModel: "image-model"}
+	tokenRates := ModelPrice{
+		InputCostPerToken:       5e-6,
+		InputCostPerImageToken:  8e-6,
+		OutputCostPerImageToken: 30e-6,
+		OutputCostPerToken:      10e-6,
+	}
+	perImage := ModelPrice{OutputCostPerImage: 0.04}
+	report := converter.ImageToolTokens{InputText: 33, OutputImage: 824, Reported: true}
+
+	for _, tt := range []struct {
+		name   string
+		image  ModelPrice
+		usage  converter.TokenUsage
+		want   float64
+		reason string
+	}{
+		{"token rates", tokenRates, converter.TokenUsage{ImageToolTokens: report, ImageToolGenerations: 1},
+			33*5e-6 + 824*30e-6, "the report wins over the image count"},
+		{"every category", tokenRates, converter.TokenUsage{ImageToolTokens: converter.ImageToolTokens{
+			InputText: 40, InputImage: 60, OutputImage: 8, OutputText: 2, Reported: true,
+		}}, 40*5e-6 + 60*8e-6 + 8*30e-6 + 2*10e-6, ""},
+		{"long-context tier", ModelPrice{InputCostPerToken: 5e-6, InputCostPerTokenAbove32k: 50e-6, OutputCostPerImageToken: 30e-6},
+			converter.TokenUsage{ImageToolTokens: converter.ImageToolTokens{InputText: 40000, OutputImage: 824, Reported: true}},
+			40000*5e-6 + 824*30e-6, "the report is priced at the row's base rates"},
+		{"per-image row", perImage, converter.TokenUsage{ImageToolTokens: report, ImageToolGenerations: 1},
+			0.04, "a row without token rates prices the image instead"},
+		{"input image rate only", ModelPrice{InputCostPerToken: 5e-6, InputCostPerImageToken: 8e-6, OutputCostPerImage: 0.04},
+			converter.TokenUsage{ImageToolTokens: report, ImageToolGenerations: 1},
+			0.04, "image output tokens need an image output rate"},
+		{"zero report", tokenRates, converter.TokenUsage{ImageToolTokens: converter.ImageToolTokens{Reported: true}, ImageToolGenerations: 1},
+			0, "a report of zero tokens is authoritative over the image count"},
+		{"no report", perImage, converter.TokenUsage{ImageToolGenerations: 2}, 0.08, "per image as before"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			image := tt.image
+			usage := tt.usage
+			usage.PromptTokens, usage.CompletionTokens = 100, 10
+			costs := chat.CalculateCostsWithResolver(&usage, func(model string) *ModelPrice {
+				if model == "image-model" {
+					return &image
+				}
+				return nil
+			})
+			require.NotNil(t, costs)
+			assert.InDelta(t, tt.want, costs.ImageGenerationToolCost, 1e-12, tt.reason)
+			assert.InDelta(t, 100*1e-6+10*4e-6+tt.want, costs.TotalCost, 1e-12, "the tool is added to the model once")
+		})
+	}
+}
+
+func TestModelPrice_pricesImageToolTokens(t *testing.T) {
+	report := converter.ImageToolTokens{InputText: 33, OutputImage: 824, Reported: true}
+	assert.True(t, (&ModelPrice{InputCostPerToken: 1, OutputCostPerImageToken: 1}).pricesImageToolTokens(report))
+	assert.False(t, (&ModelPrice{InputCostPerToken: 1, OutputCostPerToken: 1}).pricesImageToolTokens(report),
+		"a text row has no image token rate")
+	assert.False(t, (&ModelPrice{OutputCostPerImageToken: 1}).pricesImageToolTokens(report),
+		"input text needs a rate of its own")
+	assert.False(t, (&ModelPrice{InputCostPerToken: 1}).pricesImageToolTokens(
+		converter.ImageToolTokens{InputText: 33, Reported: true}), "a text-only report still needs an image row")
+	assert.True(t, (&ModelPrice{InputCostPerToken: 1, InputCostPerImageToken: 1}).pricesImageToolTokens(
+		converter.ImageToolTokens{InputText: 33, Reported: true}))
+	assert.False(t, (&ModelPrice{InputCostPerToken: 1, OutputCostPerImageToken: 1}).pricesImageToolTokens(
+		converter.ImageToolTokens{Reported: true}), "an empty report has nothing to price")
+	assert.False(t, (*ModelPrice)(nil).pricesImageToolTokens(report))
+}

@@ -350,3 +350,14 @@ func TestTransformImageKeepsTokenUsage(t *testing.T) {
 	assert.NotContains(t, usage, "cost_details")
 	assert.NotContains(t, usage, "is_byok")
 }
+
+func TestTransformKeepsToolUsageNumbersVerbatim(t *testing.T) {
+	result := New().Transform(Context{Endpoint: "/v1/chat/completions", RequestedModel: "public-model"}, Response{
+		StatusCode: http.StatusOK,
+		Headers:    http.Header{"Content-Type": {"application/json"}},
+		Body: []byte(`{"id":"c1","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+			"tool_usage":{"image_gen":{"input_tokens":0,"output_tokens":1e-1000,"total_tokens":1e1000,"note":null}}}`),
+	})
+	require.Equal(t, http.StatusOK, result.StatusCode, string(result.Body))
+	assert.Contains(t, string(result.Body), `"tool_usage":{"image_gen":{"input_tokens":0,"output_tokens":1e-1000,"total_tokens":1e1000}}`)
+}

@@ -151,6 +151,20 @@ func TestChatStreamAggregator_ImagesWebSearchServiceTier(t *testing.T) {
 		aggregatedJSON(t, sse))
 }
 
+// A Responses upstream's hosted tool usage rides in the usage-only chunk; the
+// rebuilt answer keeps it for the hop that bills it.
+func TestChatStreamAggregator_ToolUsage(t *testing.T) {
+	sse := strings.Join([]string{
+		`data: {"id":"c1","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`,
+		`data: {"id":"c1","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4},"tool_usage":{"image_gen":{"input_tokens":33,"output_tokens":824}}}`,
+	}, "\n\n") + "\n\n"
+	assert.JSONEq(t, `{"id":"c1","object":"chat.completion","created":0,"model":"",
+		"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"logprobs":null,"finish_reason":"stop"}],
+		"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4},
+		"tool_usage":{"image_gen":{"input_tokens":33,"output_tokens":824}}}`,
+		aggregatedJSON(t, sse))
+}
+
 func TestReassembleChatCompletion_ErrorEventIsNotReassembled(t *testing.T) {
 	stream := `data: {"id":"c1","choices":[{"index":0,"delta":{"content":"partial"}}]}` + "\n\n" +
 		`data: {"error":{"message":"engine dead","code":500}}` + "\n\ndata: [DONE]\n\n"
