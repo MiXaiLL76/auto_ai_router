@@ -37,7 +37,11 @@ func TestChatModeration(t *testing.T) {
 				assert.Equal(t, "my-instruct", body.Model)
 				if assert.Len(t, body.Messages, 2) {
 					assert.Contains(t, body.Messages[0].Content, "Is this spam?")
-					assert.Equal(t, chatMessage{"user", "hello"}, body.Messages[1])
+					parts, ok := body.Messages[1].Content.([]any)
+					if assert.True(t, ok, "image attachments turn content into a parts array") && assert.Len(t, parts, 2) {
+						assert.Equal(t, map[string]any{"type": "text", "text": "hello"}, parts[0])
+						assert.Equal(t, map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,SGk="}}, parts[1])
+					}
 				}
 				_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"finish_reason": tc.finish, "message": chatMessage{"assistant", tc.answer}}}})
 			}))
@@ -50,7 +54,7 @@ func TestChatModeration(t *testing.T) {
 			require.NoError(t, err)
 			result := m.Check(t.Context(), "/v1/messages", []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"hello"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"SGk="}}]}]}`))
 			require.Equal(t, tc.outcome, result.Outcome)
-			require.Len(t, result.SkippedAttachments, 1)
+			require.Empty(t, result.SkippedAttachments, "an image attachment is now readable by chat moderation")
 			if tc.outcome == "error" {
 				require.Nil(t, result.Score)
 			}
@@ -100,7 +104,10 @@ func TestModerationChatExamples(t *testing.T) {
 			m, err := New(t.Context(), cfg.Moderation)
 			require.NoError(t, err)
 			require.NotNil(t, m)
-			result := m.Check(t.Context(), "/v1/messages", []byte(`{"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"SGk="}}]}]}`))
+			// An audio attachment stays unsupported by chat moderation (only
+			// images are), so this still exercises the no_input path without
+			// a reachable endpoint.
+			result := m.Check(t.Context(), "/v1/messages", []byte(`{"messages":[{"role":"user","content":[{"type":"audio","source":{"type":"base64","media_type":"audio/wav","data":"SGk="}}]}]}`))
 			require.Equal(t, "no_input", result.Outcome)
 			require.Len(t, result.SkippedAttachments, 1)
 		})
