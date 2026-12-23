@@ -34,6 +34,9 @@ func TestPriceProfileStore_ReplaceAndLookup(t *testing.T) {
 	if !ok || profile.Version != "v1" || profile.SHA256 != "abc" {
 		t.Fatalf("unexpected profile info: %+v, %v", profile, ok)
 	}
+	if profile.Stale {
+		t.Fatal("a profile just refreshed by Replace must not be marked Stale")
+	}
 }
 
 // A profile omitted from a later Replace call (its current sync found no
@@ -59,9 +62,25 @@ func TestPriceProfileStore_OmittedProfileKeepsPreviousValue(t *testing.T) {
 	if !ok || profileB.Version != "v1" {
 		t.Fatalf("expected profile b to keep its last good version, got %+v, %v", profileB, ok)
 	}
+	if !profileB.Stale {
+		t.Fatal("expected profile b, carried over from an earlier sync, to be marked Stale")
+	}
 	profileA, ok := s.Profile("a")
 	if !ok || profileA.Version != "v2" {
 		t.Fatalf("expected profile a to have the new version, got %+v, %v", profileA, ok)
+	}
+	if profileA.Stale {
+		t.Fatal("expected profile a, refreshed this cycle, to not be marked Stale")
+	}
+
+	// A profile can recover: once a later sync refreshes it again, Stale
+	// must clear.
+	s.Replace(map[string]PriceProfileVersion{
+		"b": {Version: "v2", Prices: map[string]*ModelPrice{"m": second}},
+	})
+	profileB, ok = s.Profile("b")
+	if !ok || profileB.Stale {
+		t.Fatalf("expected profile b to no longer be Stale after a sync refreshed it, got %+v, %v", profileB, ok)
 	}
 }
 

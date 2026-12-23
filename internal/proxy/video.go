@@ -90,7 +90,7 @@ func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *ht
 		return video.Principal{}, errNoPermittedCredential
 	}
 
-	price, err := r.videoPrice(req.Context(), w, tokenInfo, policy, visibility, model)
+	price, source, err := r.videoPrice(req.Context(), w, tokenInfo, policy, visibility, model)
 	if err != nil {
 		return video.Principal{}, err
 	}
@@ -99,6 +99,17 @@ func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *ht
 		return video.Principal{}, errors.New("video model price unavailable")
 	}
 	principal.RatePerSecond = strconv.FormatFloat(price.OutputCostPerVideoPerSecond, 'f', -1, 64)
+	// principal.PriceProfileSHA256 above was set from the organization's
+	// file-loaded profile before the price itself was resolved; when the DB
+	// source won, it must be overwritten here, or settlement metadata would
+	// keep claiming the file checksum for a charge billed from a different
+	// payload entirely (see organization_policy.go's applyPriceSourceToLogCtx,
+	// the same fix for text/vision requests).
+	principal.PriceSource = source.Source
+	if source.Source == priceSourceDB {
+		principal.PriceProfileSHA256 = source.SHA256
+		principal.PriceProfileVersion = source.Version
+	}
 	// The key hierarchy's cost margin applies as it does to text requests.
 	if margin, ok := tokenInfo.CostMargin(videoProvider, model); ok {
 		principal.MarginPercent = strconv.FormatFloat(margin.Percentage, 'f', -1, 64)
@@ -119,35 +130,35 @@ func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *ht
 // videoPrice resolves the model the key may use and its price: from the
 // organization policy when there is one, from model_prices_link otherwise.
 // The price overrides of the key's team and key apply in both cases.
-func (r *VideoPrincipalResolver) videoPrice(ctx context.Context, w http.ResponseWriter, info *dbmodels.TokenInfo, policy *routermodels.OrganizationPolicy, visibility scope.Context, model string) (*routermodels.ModelPrice, error) {
+func (r *VideoPrincipalResolver) videoPrice(ctx context.Context, w http.ResponseWriter, info *dbmodels.TokenInfo, policy *routermodels.OrganizationPolicy, visibility scope.Context, model string) (*routermodels.ModelPrice, priceSourceInfo, error) {
 	prices := r.proxy.requestBillingPrices(&RequestLogContext{TokenInfo: info})
 	if policy != nil {
 		resolution, err := r.proxy.modelManager.ResolveOrganizationModelScoped(policy, model, visibility)
 		if err != nil {
 			WriteErrorNotFound(w, "Model "+model+" not found")
-			return nil, err
+			return nil, priceSourceInfo{}, err
 		}
 		if !r.proxy.IsOrganizationModelAllowedForToken(info, policy, model) {
 			WriteErrorForbidden(w, "Model not allowed")
-			return nil, errors.New("video model not allowed")
+			return nil, priceSourceInfo{}, errors.New("video model not allowed")
 		}
 		// Same price-source decision admitOrganizationModel applies for
 		// text/vision requests, so a custom-priced organization's video jobs
 		// are covered by shadow comparison and the DB source during
 		// canary/full too, not just its chat traffic.
-		effectivePrice := r.proxy.effectiveOrganizationPrice(ctx, policy, keyHashForPricing(info), resolution.PriceModelID, resolution.ModelPrice)
-		return prices.Apply(resolution.PriceModelID, effectivePrice), nil
+		effectivePrice, source := r.proxy.effectiveOrganizationPrice(ctx, policy, keyHashForPricing(info), resolution.PriceModelID, resolution.ModelPrice)
+		return prices.Apply(resolution.PriceModelID, effectivePrice), source, nil
 	}
 	if !r.proxy.modelManager.IsClientModelIDRoutable(model) {
 		WriteErrorNotFound(w, "Model "+model+" not found")
-		return nil, errors.New("video model not found")
+		return nil, priceSourceInfo{Source: priceSourceFile}, errors.New("video model not found")
 	}
 	if !r.proxy.IsModelAllowedForToken(info, model) {
 		WriteErrorForbidden(w, "Model not allowed")
-		return nil, errors.New("video model not allowed")
+		return nil, priceSourceInfo{Source: priceSourceFile}, errors.New("video model not allowed")
 	}
 	_, price := prices.Lookup(model)
-	return price, nil
+	return price, priceSourceInfo{Source: priceSourceFile}, nil
 }
 
 // isRepeat reports a create whose Idempotency-Key already has a job. It
@@ -369,14 +380,16 @@ func (b *VideoBilling) Settle(ctx context.Context, job *video.Job, _ string) err
 		return video.ErrInvalid
 	}
 	metadata, err := json.Marshal(map[string]any{
-		"air_event_id":                      job.ID,
-		"requested_model":                   job.Request.Model,
-		"video_duration_seconds":            job.Request.DurationSeconds,
-		"output_cost_per_video_second":      job.Principal.RatePerSecond,
-		"organization_price_profile_id":     job.Principal.PriceProfileID,
-		"organization_price_profile_sha256": job.Principal.PriceProfileSHA256,
-		"margin_percent":                    job.Principal.MarginPercent,
-		"margin_fixed_amount":               job.Principal.MarginFixedAmount,
+		"air_event_id":                       job.ID,
+		"requested_model":                    job.Request.Model,
+		"video_duration_seconds":             job.Request.DurationSeconds,
+		"output_cost_per_video_second":       job.Principal.RatePerSecond,
+		"organization_price_profile_id":      job.Principal.PriceProfileID,
+		"organization_price_profile_sha256":  job.Principal.PriceProfileSHA256,
+		"organization_price_source":          job.Principal.PriceSource,
+		"organization_price_profile_version": job.Principal.PriceProfileVersion,
+		"margin_percent":                     job.Principal.MarginPercent,
+		"margin_fixed_amount":                job.Principal.MarginFixedAmount,
 	})
 	if err != nil {
 		return err
