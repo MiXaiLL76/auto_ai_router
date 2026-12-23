@@ -591,7 +591,30 @@ func TestLogPriceShadowComparison(t *testing.T) {
 		assert.Contains(t, handler.records[0].Message, "agree")
 	})
 
-	t.Run("warns when the DB has no price for this model", func(t *testing.T) {
+	// A nil map (the file price never set tool_cost_per_call) and an
+	// explicit empty map (the DB payload set it to {}) bill identically --
+	// reflect.DeepEqual would treat them as different and log a false
+	// disagreement on every request for this model.
+	t.Run("nil and empty maps are not a disagreement", func(t *testing.T) {
+		handler := &recordingHandler{}
+		filePriceNilMap := &routermodels.ModelPrice{InputCostPerToken: 1, ToolCostPerCall: nil}
+		dbPriceEmptyMap := &routermodels.ModelPrice{InputCostPerToken: 1, ToolCostPerCall: map[string]float64{}}
+		store := routermodels.NewPriceProfileStore()
+		store.Replace(map[string]routermodels.PriceProfileVersion{
+			"profile-1": {Prices: map[string]*routermodels.ModelPrice{"public/a": dbPriceEmptyMap}},
+		})
+		rollout := routermodels.NewRolloutStore()
+		rollout.Replace(routermodels.Rollout{Mode: routermodels.RolloutShadow}, routermodels.Rollout{})
+		prx := &Proxy{logger: slog.New(handler), priceProfileStore: store, rolloutStore: rollout}
+
+		prx.logPriceShadowComparison(t.Context(), policy, "public/a", filePriceNilMap)
+
+		require.Len(t, handler.records, 1)
+		assert.Equal(t, slog.LevelDebug, handler.records[0].Level, "a nil vs. empty map must not be reported as a disagreement")
+		assert.Contains(t, handler.records[0].Message, "agree")
+	})
+
+	t.Run("warns when the DB has no profile at all", func(t *testing.T) {
 		handler := &recordingHandler{}
 		store := routermodels.NewPriceProfileStore() // no profiles at all
 		rollout := routermodels.NewRolloutStore()
@@ -604,4 +627,55 @@ func TestLogPriceShadowComparison(t *testing.T) {
 		assert.Equal(t, slog.LevelWarn, handler.records[0].Level)
 		assert.Contains(t, handler.records[0].Message, "no DB price")
 	})
+
+	t.Run("warns when the profile exists but not this model", func(t *testing.T) {
+		handler := &recordingHandler{}
+		store := routermodels.NewPriceProfileStore()
+		store.Replace(map[string]routermodels.PriceProfileVersion{
+			"profile-1": {Version: "v1", Prices: map[string]*routermodels.ModelPrice{"public/other": {InputCostPerToken: 1}}},
+		})
+		rollout := routermodels.NewRolloutStore()
+		rollout.Replace(routermodels.Rollout{Mode: routermodels.RolloutShadow}, routermodels.Rollout{})
+		prx := &Proxy{logger: slog.New(handler), priceProfileStore: store, rolloutStore: rollout}
+
+		prx.logPriceShadowComparison(t.Context(), policy, "public/a", filePrice)
+
+		require.Len(t, handler.records, 1)
+		assert.Equal(t, slog.LevelWarn, handler.records[0].Level)
+		assert.Contains(t, handler.records[0].Message, "no DB price for this model")
+	})
+}
+
+// TestLogPriceShadowComparison_WarnsOnceThenAgainOnANewDBVersion: one
+// mismatched or not-yet-migrated profile must not flood the logs with a
+// warning on every request for the whole 24-48h shadow window -- the same
+// dedup discipline missingPriceReferenceWarnings already applies in
+// billing_price.go. A new DB profile version (a real change, not a repeat)
+// must still get its own fresh warning.
+func TestLogPriceShadowComparison_WarnsOnceThenAgainOnANewDBVersion(t *testing.T) {
+	policy := &routermodels.OrganizationPolicy{OrganizationID: "org-dedup", PriceProfileID: "dedup-profile"}
+	filePrice := &routermodels.ModelPrice{InputCostPerToken: 1}
+	rollout := routermodels.NewRolloutStore()
+	rollout.Replace(routermodels.Rollout{Mode: routermodels.RolloutShadow}, routermodels.Rollout{})
+
+	store := routermodels.NewPriceProfileStore()
+	store.Replace(map[string]routermodels.PriceProfileVersion{
+		"dedup-profile": {Version: "v1", Prices: map[string]*routermodels.ModelPrice{"public/a": {InputCostPerToken: 2}}},
+	})
+	handler := &recordingHandler{}
+	prx := &Proxy{logger: slog.New(handler), priceProfileStore: store, rolloutStore: rollout}
+
+	prx.logPriceShadowComparison(t.Context(), policy, "public/a", filePrice)
+	prx.logPriceShadowComparison(t.Context(), policy, "public/a", filePrice)
+	prx.logPriceShadowComparison(t.Context(), policy, "public/a", filePrice)
+	require.Len(t, handler.records, 1, "the same disagreement must warn only once across repeated requests")
+	assert.Contains(t, handler.records[0].Message, "(logged once)")
+
+	// A new DB version is a real change -- even if the disagreement persists,
+	// it must get a fresh warning, not be swallowed by the old key.
+	store.Replace(map[string]routermodels.PriceProfileVersion{
+		"dedup-profile": {Version: "v2", Prices: map[string]*routermodels.ModelPrice{"public/a": {InputCostPerToken: 3}}},
+	})
+	prx.logPriceShadowComparison(t.Context(), policy, "public/a", filePrice)
+	require.Len(t, handler.records, 2, "a new DB profile version must produce a fresh warning")
 }

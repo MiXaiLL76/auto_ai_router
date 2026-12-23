@@ -90,7 +90,7 @@ func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *ht
 		return video.Principal{}, errNoPermittedCredential
 	}
 
-	price, err := r.videoPrice(w, tokenInfo, policy, visibility, model)
+	price, err := r.videoPrice(req.Context(), w, tokenInfo, policy, visibility, model)
 	if err != nil {
 		return video.Principal{}, err
 	}
@@ -119,7 +119,7 @@ func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *ht
 // videoPrice resolves the model the key may use and its price: from the
 // organization policy when there is one, from model_prices_link otherwise.
 // The price overrides of the key's team and key apply in both cases.
-func (r *VideoPrincipalResolver) videoPrice(w http.ResponseWriter, info *dbmodels.TokenInfo, policy *routermodels.OrganizationPolicy, visibility scope.Context, model string) (*routermodels.ModelPrice, error) {
+func (r *VideoPrincipalResolver) videoPrice(ctx context.Context, w http.ResponseWriter, info *dbmodels.TokenInfo, policy *routermodels.OrganizationPolicy, visibility scope.Context, model string) (*routermodels.ModelPrice, error) {
 	prices := r.proxy.requestBillingPrices(&RequestLogContext{TokenInfo: info})
 	if policy != nil {
 		resolution, err := r.proxy.modelManager.ResolveOrganizationModelScoped(policy, model, visibility)
@@ -131,6 +131,10 @@ func (r *VideoPrincipalResolver) videoPrice(w http.ResponseWriter, info *dbmodel
 			WriteErrorForbidden(w, "Model not allowed")
 			return nil, errors.New("video model not allowed")
 		}
+		// Shadow-mode comparison: the same read-only check admitOrganizationModel
+		// runs for text/vision requests, so a custom-priced organization's video
+		// jobs are covered by the shadow window too, not just its chat traffic.
+		r.proxy.logPriceShadowComparison(ctx, policy, resolution.PriceModelID, resolution.ModelPrice)
 		return prices.Apply(resolution.PriceModelID, resolution.ModelPrice), nil
 	}
 	if !r.proxy.modelManager.IsClientModelIDRoutable(model) {

@@ -207,6 +207,24 @@ func TestBuildAirConfig_RolloutPartialDecodeDoesNotLeakIntoResult(t *testing.T) 
 	require.Len(t, result.Errors, 1)
 	assert.ErrorContains(t, result.Errors[0], "air_rollout")
 	assert.Equal(t, queries.AirRollout{}, result.Rollout, "a row that failed partway through decoding must not leave partial fields behind")
+	assert.True(t, result.RolloutInvalid, "callers must be able to tell a bad row apart from no rollout configured")
+}
+
+func TestBuildAirConfig_ValidRolloutIsNotFlaggedInvalid(t *testing.T) {
+	rows := []queries.AirConfigRow{
+		{ParamName: "air_rollout", ParamValue: json.RawMessage(`{"prices":{"mode":"shadow"},"catalog":{"mode":"off"}}`)},
+	}
+
+	result := buildAirConfig(rows)
+	require.Empty(t, result.Errors)
+	assert.False(t, result.RolloutInvalid)
+	assert.Equal(t, "shadow", result.Rollout.Prices.Mode)
+}
+
+func TestBuildAirConfig_NoRolloutRowIsNotFlaggedInvalid(t *testing.T) {
+	result := buildAirConfig(nil)
+	assert.False(t, result.RolloutInvalid, "a deployment that never configured air_rollout is not an invalid-row condition")
+	assert.Equal(t, queries.AirRollout{}, result.Rollout)
 }
 
 func TestBuildAirConfig_DanglingPriceProfilePointerIsReported(t *testing.T) {

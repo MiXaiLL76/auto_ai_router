@@ -419,3 +419,21 @@ func TestSyncAirConfig_NoUsableCatalogVersionKeepsPrevious(t *testing.T) {
 	catalog := modelCatalogStore.Current()
 	assert.Equal(t, "v1", catalog.Version, "the previous catalog version must still be in effect")
 }
+
+// TestSyncAirConfig_InvalidRolloutRowKeepsPreviousStage: a malformed
+// air_rollout row (RolloutInvalid) must not revert an already-active
+// rollout stage to off for the cycle -- that would silently interrupt a
+// running shadow/canary/full window over one bad sync.
+func TestSyncAirConfig_InvalidRolloutRowKeepsPreviousStage(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	rolloutStore := models.NewRolloutStore()
+	rolloutStore.Replace(models.Rollout{Mode: models.RolloutShadow}, models.Rollout{})
+
+	fake := &fakeAirSyncManager{
+		NoopManager: litellmdb.NewNoopManager(),
+		airRows:     modeltable.AirConfigRows{RolloutInvalid: true},
+	}
+	syncAirConfig(t.Context(), logger, fake, models.NewPriceProfileStore(), models.NewModelCatalogStore(), rolloutStore)
+
+	assert.True(t, rolloutStore.Prices().Shadow(), "the previous rollout stage must still be in effect")
+}

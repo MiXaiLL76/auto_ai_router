@@ -1264,10 +1264,19 @@ func syncAirConfig(
 		}
 	}
 
-	rolloutStore.Replace(
-		models.Rollout{Mode: models.RolloutMode(rows.Rollout.Prices.Mode), DBPercentBP: rows.Rollout.Prices.DBPercentBP},
-		models.Rollout{Mode: models.RolloutMode(rows.Rollout.Catalog.Mode), DBPercentBP: rows.Rollout.Catalog.DBPercentBP},
-	)
+	// A malformed air_rollout row must not silently revert an already-active
+	// shadow/canary/full stage to off: rows.Rollout is the zero value in
+	// that case, same as "never configured" -- only RolloutInvalid tells
+	// them apart. Skipping the replace leaves the rollout store's last
+	// valid stage in effect until a later sync decodes the row cleanly.
+	if rows.RolloutInvalid {
+		log.Warn("Air config sync: air_rollout row invalid, keeping the previous rollout stage")
+	} else {
+		rolloutStore.Replace(
+			models.Rollout{Mode: models.RolloutMode(rows.Rollout.Prices.Mode), DBPercentBP: rows.Rollout.Prices.DBPercentBP},
+			models.Rollout{Mode: models.RolloutMode(rows.Rollout.Catalog.Mode), DBPercentBP: rows.Rollout.Catalog.DBPercentBP},
+		)
+	}
 
 	log.Debug("Air config sync completed",
 		"price_profiles_applied", len(priceProfiles),

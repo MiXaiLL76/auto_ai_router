@@ -1,10 +1,13 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
-	"reflect"
+	"strings"
+	"sync"
 
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
@@ -147,14 +150,24 @@ func (p *Proxy) admitOrganizationModel(
 	return body, resolution.ModelID, resolution.RealModelID, true
 }
 
+// priceShadowComparisonWarnings holds the (profile, DB version, model,
+// outcome) tuples already warned about, so one mismatched or not-yet
+// -migrated profile logs once instead of on every request for the whole
+// 24-48h shadow window -- the same reasoning and mechanism as
+// missingPriceReferenceWarnings above. A new DB profile version or a
+// changed file-side ProfileSHA256 is a different key, so it is free to warn
+// again: the discrepancy may be a different one now.
+var priceShadowComparisonWarnings sync.Map
+
 // logPriceShadowComparison compares the file-sourced price this request was
-// just billed from against the DB-sourced price profile, and logs when they
-// disagree. It runs only while the air_rollout row's prices stage is
-// "shadow" (Rollout.Shadow), and only ever reads and logs: nothing here
-// changes resolution.ModelPrice or what the request is billed. Proving
-// shadow-mode agreement is the step the migration plan requires before
-// canary/full ever lets a request actually bill from the DB source, which
-// this package does not do yet.
+// just billed from against the DB-sourced price profile, and logs (once per
+// distinct outcome; see priceShadowComparisonWarnings) when they disagree.
+// It runs only while the air_rollout row's prices stage is "shadow"
+// (Rollout.Shadow), and only ever reads and logs: nothing here changes
+// resolution.ModelPrice or what the request is billed. Proving shadow-mode
+// agreement is the step the migration plan requires before canary/full ever
+// lets a request actually bill from the DB source, which this package does
+// not do yet.
 func (p *Proxy) logPriceShadowComparison(ctx context.Context, policy *routermodels.OrganizationPolicy, priceModelID string, filePrice *routermodels.ModelPrice) {
 	if p.priceProfileStore == nil || p.rolloutStore == nil || policy == nil || policy.PriceProfileID == "" {
 		return
@@ -162,22 +175,62 @@ func (p *Proxy) logPriceShadowComparison(ctx context.Context, policy *routermode
 	if !p.rolloutStore.Prices().Shadow() {
 		return
 	}
-	dbPrice, ok := p.priceProfileStore.Price(policy.PriceProfileID, priceModelID)
+	dbProfile, ok := p.priceProfileStore.Profile(policy.PriceProfileID)
 	fields := []any{
 		"organization_id", policy.OrganizationID,
 		"price_profile_id", policy.PriceProfileID,
 		"model_id", priceModelID,
 	}
 	if !ok {
-		p.logger.WarnContext(ctx, "Price shadow comparison: no DB price for this model", fields...)
+		p.warnPriceShadowOnce(ctx, "missing-profile", policy, "", priceModelID,
+			"Price shadow comparison: no DB price profile", fields)
 		return
 	}
-	if !reflect.DeepEqual(filePrice, dbPrice) {
-		p.logger.WarnContext(ctx, "Price shadow comparison: file and DB prices disagree",
-			append(fields, "file_price", filePrice, "db_price", dbPrice)...)
+	dbPrice, ok := dbProfile.Prices[priceModelID]
+	if !ok {
+		p.warnPriceShadowOnce(ctx, "missing-price", policy, dbProfile.Version, priceModelID,
+			"Price shadow comparison: no DB price for this model", fields)
+		return
+	}
+	if !modelPricesEqual(filePrice, dbPrice) {
+		p.warnPriceShadowOnce(ctx, "disagree", policy, dbProfile.Version, priceModelID,
+			"Price shadow comparison: file and DB prices disagree", append(fields, "file_price", filePrice, "db_price", dbPrice))
 		return
 	}
 	p.logger.DebugContext(ctx, "Price shadow comparison: file and DB prices agree", fields...)
+}
+
+// warnPriceShadowOnce logs message at Warn the first time this exact
+// (profile, file SHA, DB version, model, outcome) tuple is seen, and is a
+// silent no-op on every later request that repeats it.
+func (p *Proxy) warnPriceShadowOnce(ctx context.Context, outcome string, policy *routermodels.OrganizationPolicy, dbVersion, modelID string, message string, fields []any) {
+	key := strings.Join([]string{policy.PriceProfileID, policy.ProfileSHA256, dbVersion, modelID, outcome}, "\x00")
+	if _, warned := priceShadowComparisonWarnings.LoadOrStore(key, struct{}{}); warned {
+		return
+	}
+	p.logger.WarnContext(ctx, message+" (logged once)", fields...)
+}
+
+// modelPricesEqual compares two prices for billing purposes: it must treat
+// a nil map/slice field (the file source never set it) as equal to an
+// explicit empty one (the DB payload set it to {}/[]), since both bill
+// identically. reflect.DeepEqual would not: it distinguishes nil from
+// empty, so one tariff omitting tool_cost_per_call and the other setting it
+// to {} would otherwise log a disagreement despite neither ever charging a
+// tool. Every ModelPrice field relevant to billing has an "omitempty" JSON
+// tag that already folds nil and empty collections into the same omitted
+// output, so marshaling both sides and comparing the bytes normalizes this
+// for every such field at once, present or future, without listing them.
+func modelPricesEqual(a, b *routermodels.ModelPrice) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	aJSON, aErr := json.Marshal(a)
+	bJSON, bErr := json.Marshal(b)
+	if aErr != nil || bErr != nil {
+		return false
+	}
+	return bytes.Equal(aJSON, bJSON)
 }
 
 func (p *Proxy) IsOrganizationModelAllowedForToken(

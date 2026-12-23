@@ -50,6 +50,12 @@ type AirConfigRows struct {
 	CatalogVersion string
 	OrgPolicies    map[string]queries.AirOrgPolicy
 	Rollout        queries.AirRollout
+	// RolloutInvalid is true when an air_rollout row exists but failed to
+	// decode this cycle (malformed JSON, an unknown field). Rollout is then
+	// its zero value, which must not be mistaken for "no rollout configured,
+	// serve off": the caller should keep whatever rollout stage it already
+	// has instead of reverting it to off because of one bad sync.
+	RolloutInvalid bool
 	Errors         []error
 }
 
@@ -145,6 +151,7 @@ func applyAirConfigRow(result *AirConfigRows, profilePointers map[string]string,
 		// reported as skipped.
 		var rollout queries.AirRollout
 		if err := strictUnmarshal(row.ParamValue, &rollout); err != nil {
+			result.RolloutInvalid = true
 			return err
 		}
 		result.Rollout = rollout
