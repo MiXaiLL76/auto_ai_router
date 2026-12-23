@@ -183,10 +183,16 @@ func (m *Moderator) OversizedResult() Result {
 // configured fallback in order. The first non-error result wins; if every
 // backend fails, the last one's error is returned, same as a single
 // unconfigured backend failing today.
+//
+// A backend's own timeout never cancels ctx (each derives its own deadline
+// from it in check()), so ctx.Err() here means the caller itself gave up.
+// That is checked before every fallback attempt: once it is set, no later
+// backend can succeed either, and trying one would misattribute the
+// cancellation to it instead of to the caller.
 func (m *Moderator) Check(ctx context.Context, path string, body []byte) Result {
 	result := m.check(ctx, path, body)
 	for _, fallback := range m.fallback {
-		if result.Outcome != "error" {
+		if result.Outcome != "error" || ctx.Err() != nil {
 			break
 		}
 		monitoring.ModerationFallback.WithLabelValues(result.Model, fallback.config.Model).Inc()

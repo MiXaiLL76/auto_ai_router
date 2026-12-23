@@ -1,6 +1,7 @@
 package moderation
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -136,6 +137,23 @@ func TestFallbackReturnsLastErrorWhenEveryBackendFails(t *testing.T) {
 	require.Equal(t, "fallback-model", result.Model)
 	require.EqualValues(t, 1, primaryCalls.Load())
 	require.EqualValues(t, 1, fallbackCalls.Load())
+}
+
+func TestFallbackNotTriedAfterCallerCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	m, primaryCalls, fallbackCalls := testCascade(t, func(w http.ResponseWriter, _ *http.Request) {
+		// Simulate the caller giving up (e.g. the client disconnected) while
+		// the primary's own request is still in flight: its own timeout has
+		// not fired, but the request context above it has.
+		cancel()
+		time.Sleep(50 * time.Millisecond)
+	}, chatBlock)
+	result := m.Check(ctx, "/v1/chat/completions", []byte(`{"messages":[{"role":"user","content":"hello"}]}`))
+	require.Equal(t, "error", result.Outcome)
+	require.Equal(t, "canceled", result.ErrorKind)
+	require.Equal(t, config.DefaultModerationModel, result.Model)
+	require.EqualValues(t, 1, primaryCalls.Load())
+	require.EqualValues(t, 0, fallbackCalls.Load(), "a canceled caller context cannot be fixed by trying another backend")
 }
 
 func TestModerationConfigFallbackValidation(t *testing.T) {
