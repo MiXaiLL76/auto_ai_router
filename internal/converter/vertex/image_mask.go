@@ -2,6 +2,7 @@ package vertex
 
 import (
 	"bytes"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -9,11 +10,9 @@ import (
 	"google.golang.org/genai"
 )
 
-// applyImageReferenceType sets part.ImageMetadata.ReferenceType ("BASE_IMAGE"
-// or "MASK", added by images.go/image_edit_json.go for a model that supports
-// it) and, for a mask, converts its alpha-based transparency to Google's
-// luminance-based one (see convertOpenAIMaskToGemini). A mask must be a PNG;
-// anything else is a 400, the same way an unreadable PNG is.
+// Masked edits support the 2K pixel budget, including non-square images.
+const maxInlineMaskPixels = 2048 * 2048
+
 func applyImageReferenceType(part *genai.Part, referenceType string) error {
 	part.ImageMetadata = &genai.ImageMetadata{ReferenceType: genai.ImageReferenceType(referenceType)}
 	if referenceType != string(genai.ImageReferenceTypeMask) {
@@ -26,26 +25,29 @@ func applyImageReferenceType(part *genai.Part, referenceType string) error {
 	if part.InlineData == nil || part.InlineData.MIMEType != "image/png" {
 		return imageValidationError("mask", "Mask must be a PNG image", "invalid_mask")
 	}
-	converted, ok := convertOpenAIMaskToGemini(part.InlineData.Data)
-	if !ok {
-		return imageValidationError("mask", "Invalid PNG mask", "invalid_mask")
+	converted, err := convertOpenAIMaskToGemini(part.InlineData.Data)
+	if err != nil {
+		return err
 	}
 	part.InlineData.Data = converted
 	return nil
 }
 
-// convertOpenAIMaskToGemini converts an OpenAI-style edit mask (the alpha
-// channel marks where to edit: transparent pixels are edited, opaque ones are
-// kept) to Google's style (luminance marks it instead: white is edited, black
-// is kept) as an 8-bit grayscale PNG. Alpha at or below 50% (transparency at or
-// above 50%) becomes white; above 50% opaque becomes black. A PNG with no
-// transparency at all (nothing to convert) is returned unchanged — not every
-// grayscale mask a client sends is alpha-based to begin with. ok is false for
-// data that does not decode as PNG.
-func convertOpenAIMaskToGemini(data []byte) (converted []byte, ok bool) {
+// Convert transparent pixels to white (edit) and opaque pixels to black (keep).
+// Fully opaque masks already use luminance and are forwarded unchanged.
+func convertOpenAIMaskToGemini(data []byte) ([]byte, error) {
+	// Compressed byte limits do not bound the decoded image or its grayscale copy.
+	cfg, err := png.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, imageValidationError("mask", "Invalid PNG mask", "invalid_mask")
+	}
+	if cfg.Width > maxInlineMaskPixels/cfg.Height {
+		return nil, imageValidationError("mask", fmt.Sprintf("Mask exceeds %d pixels", maxInlineMaskPixels), "invalid_mask")
+	}
+
 	img, err := png.Decode(bytes.NewReader(data))
 	if err != nil {
-		return nil, false
+		return nil, imageValidationError("mask", "Invalid PNG mask", "invalid_mask")
 	}
 	bounds := img.Bounds()
 	gray := image.NewGray(bounds)
@@ -65,11 +67,11 @@ func convertOpenAIMaskToGemini(data []byte) (converted []byte, ok bool) {
 		}
 	}
 	if !hasAlpha {
-		return data, true
+		return data, nil
 	}
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, gray); err != nil {
-		return nil, false
+		return nil, imageValidationError("mask", "Cannot convert PNG mask", "invalid_mask")
 	}
-	return buf.Bytes(), true
+	return buf.Bytes(), nil
 }

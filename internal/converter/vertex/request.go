@@ -182,7 +182,7 @@ func OpenAIToVertexForCredential(openAIBody []byte, isImageGeneration, isImageEd
 				parts = append(parts, signedChatParts(text, msg.ProviderSpecificFields.ThoughtSignatures)...)
 			} else if msg.Content != nil {
 				if s, ok := msg.Content.(string); !ok || s != "" {
-					contentParts, err := convertContentParts(msg.Content, isImageEdit)
+					contentParts, err := convertContentParts(msg.Content, model, isImageEdit)
 					if err != nil {
 						return nil, err
 					}

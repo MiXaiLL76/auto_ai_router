@@ -14,7 +14,7 @@ import (
 )
 
 func convertContentToParts(content any) ([]*genai.Part, error) {
-	return convertContentParts(content, false)
+	return convertContentParts(content, "", false)
 }
 
 func TestConvertContentToParts_InputAudioOversizedReturns413(t *testing.T) {

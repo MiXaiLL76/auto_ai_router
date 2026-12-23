@@ -32,7 +32,7 @@ func extractTextContent(content interface{}) string {
 }
 
 // Invalid inline data and refused URLs are errors. Unknown block types are ignored.
-func convertContentParts(content interface{}, imageEdit bool) ([]*genai.Part, error) {
+func convertContentParts(content interface{}, model string, imageEdit bool) ([]*genai.Part, error) {
 	switch c := content.(type) {
 	case string:
 		return []*genai.Part{{Text: c}}, nil
@@ -78,8 +78,8 @@ func convertContentParts(content interface{}, imageEdit bool) ([]*genai.Part, er
 						return nil, err
 					}
 				}
-				if resolution, _ := imageURL["media_resolution"].(string); resolution != "" {
-					level, ok := partMediaResolutionLevels[strings.ToLower(resolution)]
+				if resolution, _ := imageURL["media_resolution"].(string); resolution != "" && supportsPartMediaResolution(model) {
+					level, ok := partMediaResolutionLevels[mediaResolutionKey(resolution)]
 					if !ok {
 						return nil, converterutil.NewInvalidValueError("image_url.media_resolution")
 					}

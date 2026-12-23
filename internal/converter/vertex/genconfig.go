@@ -33,7 +33,7 @@ func buildGenerationConfig(req *openai.OpenAIRequest, model string) *VertexGener
 	cfg := &VertexGenerationConfig{GenerationConfig: &genai.GenerationConfig{}}
 
 	applyChatGenerationParams(cfg.GenerationConfig, req, model)
-	if level, ok := mediaResolutionLevels[strings.ToLower(resolveMediaResolution(req))]; ok {
+	if level, ok := mediaResolutionLevels[mediaResolutionKey(resolveMediaResolution(req))]; ok {
 		cfg.MediaResolution = level
 	}
 	cfg.ImageConfig = resolveChatImageConfig(cfg.GenerationConfig, req, model)
@@ -60,9 +60,12 @@ func hasGenerationParams(req *openai.OpenAIRequest) bool {
 		hasTopLevelImageConfig(req)
 }
 
-// mediaResolutionLevels maps media_resolution's OpenAI-style values to
-// genai's generationConfig-level enum (no "ultra_high" here — that is only a
-// per-image level, see partMediaResolutionLevels in content.go).
+// Both the short form (high) and the Google enum (MEDIA_RESOLUTION_HIGH) are accepted.
+func mediaResolutionKey(value string) string {
+	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(value)), "media_resolution_")
+}
+
+// Ultra high is valid only on individual inputs.
 var mediaResolutionLevels = map[string]genai.MediaResolution{
 	"low":    genai.MediaResolutionLow,
 	"medium": genai.MediaResolutionMedium,

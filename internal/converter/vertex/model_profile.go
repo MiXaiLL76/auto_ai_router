@@ -185,13 +185,27 @@ var geminiModelProfiles = []geminiModelProfile{
 	},
 }
 
-// lookupGeminiModelProfile returns the profile for model, or nil. Provider prefixes
-// ("google/", "publishers/google/models/") are ignored.
-func lookupGeminiModelProfile(model string) *geminiModelProfile {
+// Strip provider paths such as google/ or publishers/google/models/.
+func geminiModelName(model string) string {
 	name := strings.ToLower(strings.TrimSpace(model))
-	if i := strings.LastIndex(name, "/"); i >= 0 {
-		name = name[i+1:]
+	return name[strings.LastIndexByte(name, '/')+1:]
+}
+
+// Per-image resolution is independent of request-level media resolution.
+func supportsPartMediaResolution(model string) bool {
+	name := geminiModelName(model)
+	version, ok := strings.CutPrefix(name, "gemini-")
+	if !ok {
+		return false
 	}
+	if i := strings.IndexAny(version, ".-@"); i >= 0 {
+		version = version[:i]
+	}
+	return version == "3" || version == "4" || lookupGeminiModelProfile(name).hasImageOptions()
+}
+
+func lookupGeminiModelProfile(model string) *geminiModelProfile {
+	name := geminiModelName(model)
 	if name == "" {
 		return nil
 	}

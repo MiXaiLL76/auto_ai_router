@@ -583,6 +583,9 @@ For [masked edits](https://docs.cloud.google.com/gemini/platform/models/capabili
 supply one PNG mask matching the first input image. AIR marks that image as `BASE_IMAGE` and the
 mask as `MASK`. Without a mask it sends neither tag. Masks cannot be combined with `task`, `4K` or `8K`.
 
+AIR checks the PNG header before decoding an inline mask. The limit is 4,194,304 pixels
+(width × height), so both `2048x2048` and `2720x1530` fit. Larger masks return HTTP 400.
+
 AIR converts inline PNG masks with transparency to grayscale. Pixels at or below 50% opacity turn
 white (edit), and the rest turn black (keep). Opaque PNGs and remote masks must already use
 white for edits and black for preserved regions.
@@ -590,9 +593,12 @@ white for edits and black for preserved regions.
 **Input resolution and output format**
 
 Chat and Images requests accept `media_resolution` (`low`, `medium`, `high`). Chat also accepts it
-in `extra_body.generation_config`. Set `media_resolution` on an individual Chat `image_url` object
-or a JSON edit image object to override the request level. These objects also accept `ultra_high`.
-The OpenAI `detail` field has no effect on resolution.
+in `extra_body.generation_config`. Both short names and Google enum names such as
+`MEDIA_RESOLUTION_HIGH` work regardless of case.
+
+Nano Banana 3, Gemini 3 and Gemini 4 accept an override on each Chat `image_url` object.
+Nano Banana 3 also accepts it on individual JSON edit images. Only these per-image settings
+accept `ultra_high`. Earlier models ignore the override. OpenAI `detail` has no effect on resolution.
 
 Each Images API item includes `media_type` (for example, `image/png`). When all images share a
 format, the response also includes `output_format` (`png`, `jpeg` or `svg`). Mixed responses such as

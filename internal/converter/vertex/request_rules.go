@@ -136,7 +136,7 @@ func validateMediaResolution(req *openai.OpenAIRequest) error {
 	if value == "" {
 		return nil
 	}
-	if _, ok := mediaResolutionLevels[strings.ToLower(value)]; !ok {
+	if _, ok := mediaResolutionLevels[mediaResolutionKey(value)]; !ok {
 		return unsupportedImageConfigError("media_resolution", value, []string{"low", "medium", "high"})
 	}
 	return nil

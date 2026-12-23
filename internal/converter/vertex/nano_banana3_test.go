@@ -356,6 +356,30 @@ func TestNanoBanana3EditReferenceImages(t *testing.T) {
 	}
 }
 
+func TestNanoBanana3MaskPixelLimit(t *testing.T) {
+	var buf bytes.Buffer
+	encode := func(width, height int) []byte {
+		buf.Reset()
+		require.NoError(t, png.Encode(&buf, image.NewGray(image.Rect(0, 0, width, height))))
+		return buf.Bytes()
+	}
+	convert := func(mask []byte) error {
+		_, err := OpenAIToVertex(nano3EditBodyWithMask(t, mask), false, true, nanoBanana3, "application/json")
+		return err
+	}
+	require.NoError(t, convert(encode(2048, 2048)))
+	require.NoError(t, convert(encode(2720, 1530)))
+
+	oversize := encode(2049, 2048)
+	// A header alone must trigger the same size check as a complete PNG.
+	for _, mask := range [][]byte{oversize, oversize[:33]} {
+		err := convert(mask)
+		testhelpers.RequireValidationError(t, err, "mask", "invalid_mask")
+		require.ErrorContains(t, err, "pixels")
+	}
+	testhelpers.RequireValidationError(t, convert([]byte("invalid PNG")), "mask", "invalid_mask")
+}
+
 func TestNanoBanana3MaskConversion(t *testing.T) {
 	t.Run("alpha mask converted to grayscale luminance", func(t *testing.T) {
 		mask := testAlphaMaskPNG(t)
@@ -447,6 +471,54 @@ func TestNanoBanana3ImageResponseMixedMediaTypeNoCommonFormat(t *testing.T) {
 }
 
 // --- A7: mediaResolution ---
+
+func TestGeminiNativeMediaResolution(t *testing.T) {
+	for _, tc := range []struct{ model, params, want string }{
+		{nanoBanana3, `"media_resolution":"MEDIA_RESOLUTION_LOW"`, "MEDIA_RESOLUTION_LOW"},
+		{"gemini-2.5-flash", `"extra_body":{"generation_config":{"mediaResolution":"MEDIA_RESOLUTION_HIGH"}}`, "MEDIA_RESOLUTION_HIGH"},
+		{"gemini-3.1-pro", `"extra_body":{"generation_config":{"media_resolution":"media_resolution_medium"}}`, "MEDIA_RESOLUTION_MEDIUM"},
+		{"gemini-4-argon", `"extra_body":{"generation_config":{"mediaResolution":"Media_Resolution_High"}}`, "MEDIA_RESOLUTION_HIGH"},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			body := fmt.Sprintf(`{"messages":[{"role":"user","content":"Describe"}],%s}`, tc.params)
+			out, err := OpenAIToVertex([]byte(body), false, false, tc.model, "application/json")
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, generationConfigOf(t, decodeVertexRequest(t, out))["mediaResolution"])
+		})
+	}
+	err := nano3ChatErr(t, `"media_resolution":"MEDIA_RESOLUTION_ULTRA_HIGH"`, false)
+	testhelpers.RequireValidationError(t, err, "media_resolution", "invalid_value")
+}
+
+func TestGeminiPerImageResolutionByModel(t *testing.T) {
+	for _, tc := range []struct {
+		model, level string
+		supported    bool
+	}{
+		{"google/gemini-2.5-flash", "high", false},
+		{"gemini-2.0-flash", "unknown", false},
+		{nanoBanana21, "high", false},
+		{"google/gemini-3.1-pro-preview", "ultra_high", true},
+		{"publishers/google/models/gemini-4-argon", "MEDIA_RESOLUTION_ULTRA_HIGH", true},
+		{nanoBanana3, "ultra_high", true},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			body := fmt.Sprintf(`{"media_resolution":"low","messages":[{"role":"user","content":[
+				{"type":"image_url","image_url":{"url":%q,"media_resolution":%q}}]}]}`, testImageDataURL(0), tc.level)
+			out, err := OpenAIToVertex([]byte(body), false, false, tc.model, "application/json")
+			require.NoError(t, err)
+			req := decodeVertexRequest(t, out)
+			assert.Equal(t, "MEDIA_RESOLUTION_LOW", generationConfigOf(t, req)["mediaResolution"])
+			part := contentParts(t, req)[0].(map[string]any)
+			require.Contains(t, part, "inlineData")
+			if tc.supported {
+				assert.Equal(t, "MEDIA_RESOLUTION_ULTRA_HIGH", mapAt(t, part, "mediaResolution")["level"])
+			} else {
+				assert.NotContains(t, part, "mediaResolution")
+			}
+		})
+	}
+}
 
 func TestNanoBanana3MediaResolution(t *testing.T) {
 	t.Run("request-level", func(t *testing.T) {
