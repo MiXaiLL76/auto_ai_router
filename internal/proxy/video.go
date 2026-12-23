@@ -131,11 +131,12 @@ func (r *VideoPrincipalResolver) videoPrice(ctx context.Context, w http.Response
 			WriteErrorForbidden(w, "Model not allowed")
 			return nil, errors.New("video model not allowed")
 		}
-		// Shadow-mode comparison: the same read-only check admitOrganizationModel
-		// runs for text/vision requests, so a custom-priced organization's video
-		// jobs are covered by the shadow window too, not just its chat traffic.
-		r.proxy.logPriceShadowComparison(ctx, policy, resolution.PriceModelID, resolution.ModelPrice)
-		return prices.Apply(resolution.PriceModelID, resolution.ModelPrice), nil
+		// Same price-source decision admitOrganizationModel applies for
+		// text/vision requests, so a custom-priced organization's video jobs
+		// are covered by shadow comparison and the DB source during
+		// canary/full too, not just its chat traffic.
+		effectivePrice := r.proxy.effectiveOrganizationPrice(ctx, policy, keyHashForPricing(info), resolution.PriceModelID, resolution.ModelPrice)
+		return prices.Apply(resolution.PriceModelID, effectivePrice), nil
 	}
 	if !r.proxy.modelManager.IsClientModelIDRoutable(model) {
 		WriteErrorNotFound(w, "Model "+model+" not found")
