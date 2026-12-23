@@ -385,10 +385,11 @@ func TestSyncAirConfig_AppliesPriceProfilesAndCatalogToStores(t *testing.T) {
 		},
 	}
 
+	modelManager := models.New(logger, 0, nil)
 	priceProfileStore := models.NewPriceProfileStore()
 	modelCatalogStore := models.NewModelCatalogStore()
 	rolloutStore := models.NewRolloutStore()
-	syncAirConfig(t.Context(), logger, fake, priceProfileStore, modelCatalogStore, rolloutStore)
+	syncAirConfig(t.Context(), logger, fake, modelManager, priceProfileStore, modelCatalogStore, rolloutStore)
 
 	got, ok := priceProfileStore.Price("default", "openai/gpt-5.2")
 	require.True(t, ok)
@@ -414,7 +415,8 @@ func TestSyncAirConfig_NoUsableCatalogVersionKeepsPrevious(t *testing.T) {
 	modelCatalogStore.Replace(models.ModelCatalog{Version: "v1", ModelAlias: map[string]string{"gpt-4": "openai/gpt-4"}})
 
 	fake := &fakeAirSyncManager{NoopManager: litellmdb.NewNoopManager()} // airRows zero value: no catalog version
-	syncAirConfig(t.Context(), logger, fake, models.NewPriceProfileStore(), modelCatalogStore, models.NewRolloutStore())
+	modelManager := models.New(logger, 0, nil)
+	syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, models.NewRolloutStore())
 
 	catalog := modelCatalogStore.Current()
 	assert.Equal(t, "v1", catalog.Version, "the previous catalog version must still be in effect")
@@ -433,7 +435,48 @@ func TestSyncAirConfig_InvalidRolloutRowKeepsPreviousStage(t *testing.T) {
 		NoopManager: litellmdb.NewNoopManager(),
 		airRows:     modeltable.AirConfigRows{RolloutInvalid: true},
 	}
-	syncAirConfig(t.Context(), logger, fake, models.NewPriceProfileStore(), models.NewModelCatalogStore(), rolloutStore)
+	modelManager := models.New(logger, 0, nil)
+	syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), models.NewModelCatalogStore(), rolloutStore)
 
 	assert.True(t, rolloutStore.Prices().Shadow(), "the previous rollout stage must still be in effect")
+}
+
+// TestSyncAirConfig_CatalogRolloutModeDrivesModelManager is the catalog
+// counterpart of the price rollout tests above: syncAirConfig must consult
+// rolloutStore.Catalog() and act on modelManager accordingly -- "full"
+// installs the DB catalog as an override, "shadow" leaves config.yaml in
+// effect, and leaving full clears any override that was installed.
+func TestSyncAirConfig_CatalogRolloutModeDrivesModelManager(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	modelManager := models.New(logger, 0, nil)
+	modelManager.SetModelAliases(map[string]string{"gpt-4": "openai/gpt-4"})
+
+	airRows := modeltable.AirConfigRows{
+		CatalogVersion: "v1",
+		ModelCatalog: map[string]queries.AirModelCatalogPayload{
+			"v1": {ModelAlias: map[string]string{"gpt-5": "openai/gpt-5"}},
+		},
+		Rollout: queries.AirRollout{Catalog: queries.AirRolloutMode{Mode: "full"}},
+	}
+	fake := &fakeAirSyncManager{NoopManager: litellmdb.NewNoopManager(), airRows: airRows}
+	modelCatalogStore := models.NewModelCatalogStore()
+	rolloutStore := models.NewRolloutStore()
+
+	syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, rolloutStore)
+
+	resolved, aliased := modelManager.ResolveAlias("gpt-5")
+	assert.True(t, aliased, "full mode must install the DB catalog as an override")
+	assert.Equal(t, "openai/gpt-5", resolved)
+	_, aliased = modelManager.ResolveAlias("gpt-4")
+	assert.False(t, aliased, "full mode replaces config.yaml's model_alias, it does not merge with it")
+
+	// Switching to shadow must clear the override and go back to config.yaml.
+	fake.airRows.Rollout.Catalog.Mode = "shadow"
+	syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, rolloutStore)
+
+	resolved, aliased = modelManager.ResolveAlias("gpt-4")
+	assert.True(t, aliased, "shadow mode must leave config.yaml's model_alias in effect")
+	assert.Equal(t, "openai/gpt-4", resolved)
+	_, aliased = modelManager.ResolveAlias("gpt-5")
+	assert.False(t, aliased, "shadow mode must never install the DB-sourced alias")
 }

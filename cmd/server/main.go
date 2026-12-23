@@ -1106,7 +1106,7 @@ func syncDBModelTable(
 		syncDBModels(ctx, log, dbManager, staticCreds, bal, modelManager, rateLimiter, priceRegistry, cfg)
 	}
 	if cfg.LiteLLMDB.SyncConfig {
-		syncAirConfig(ctx, log, dbManager, priceProfileStore, modelCatalogStore, rolloutStore)
+		syncAirConfig(ctx, log, dbManager, modelManager, priceProfileStore, modelCatalogStore, rolloutStore)
 	}
 }
 
@@ -1192,12 +1192,19 @@ func syncDBModels(
 
 // syncAirConfig reads this router's air_* rows from LiteLLM_Config and
 // applies the price profiles, the model catalog and the rollout stages to
-// priceProfileStore, modelCatalogStore and rolloutStore. Organization
-// policies are read (rows.OrgPolicies) but not yet applied anywhere:
-// hot-swapping the live OrganizationPolicyRegistry from them is a separate
-// change. The rollout stages, once applied, only ever gate a shadow-mode
-// price comparison on the request path (internal/proxy's
-// logPriceShadowComparison) -- nothing bills from the DB source yet.
+// priceProfileStore, modelCatalogStore and rolloutStore, then consults
+// rolloutStore.Catalog() to decide what modelManager does with the
+// catalog: "full" installs it as a DB override (ApplyDBModelCatalog) that
+// replaces model_alias/accepted_model_alias/client_model_ids wholesale;
+// "shadow" leaves config.yaml in effect and only logs the diff
+// (LogModelCatalogShadowDiff); anything else (including "off" or an
+// unrecognised value) clears any previously-installed override
+// (ClearDBModelCatalogOverride). Organization policies are read
+// (rows.OrgPolicies) but not yet applied anywhere: hot-swapping the live
+// OrganizationPolicyRegistry from them is a separate change. The prices
+// rollout stage, once applied, only ever gates a shadow-mode price
+// comparison and canary/full DB billing on the request path (see
+// internal/proxy's effectiveOrganizationPrice).
 //
 // Price profiles are merged into priceProfileStore one at a time (see
 // PriceProfileStore.Replace): a profile this sync found no usable current
@@ -1205,11 +1212,12 @@ func syncDBModels(
 // last resolved to. The catalog has only one current version, so the
 // analogous case -- no usable catalog version this cycle -- is handled by
 // not calling modelCatalogStore.Replace at all, leaving the previous
-// version in place.
+// version (and whatever modelManager did with it) in place.
 func syncAirConfig(
 	ctx context.Context,
 	log *slog.Logger,
 	dbManager litellmdb.Manager,
+	modelManager *models.Manager,
 	priceProfileStore *models.PriceProfileStore,
 	modelCatalogStore *models.ModelCatalogStore,
 	rolloutStore *models.RolloutStore,
@@ -1276,6 +1284,20 @@ func syncAirConfig(
 			models.Rollout{Mode: models.RolloutMode(rows.Rollout.Prices.Mode), DBPercentBP: rows.Rollout.Prices.DBPercentBP},
 			models.Rollout{Mode: models.RolloutMode(rows.Rollout.Catalog.Mode), DBPercentBP: rows.Rollout.Catalog.DBPercentBP},
 		)
+	}
+
+	// air_rollout.catalog only ever recognises off/shadow/full (section 3 of
+	// the migration plan has no catalog canary stage, unlike prices) -- an
+	// unrecognised value, same as off, clears any override so a typo in the
+	// row can never leave a stale DB catalog silently in effect.
+	switch rolloutStore.Catalog().Mode {
+	case models.RolloutFull:
+		modelManager.ApplyDBModelCatalog(modelCatalogStore.Current())
+	case models.RolloutShadow:
+		modelManager.ClearDBModelCatalogOverride()
+		modelManager.LogModelCatalogShadowDiff(modelCatalogStore.Current())
+	default:
+		modelManager.ClearDBModelCatalogOverride()
 	}
 
 	log.Debug("Air config sync completed",
