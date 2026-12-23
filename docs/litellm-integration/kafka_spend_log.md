@@ -272,7 +272,6 @@ metadata, replacing the example timestamps with an approved RFC3339 interval.
   Kafka publishing remains best effort. Use the existing raw-bodies retention
   policy or a restricted deployment with shorter retention as appropriate.
 
-
 ### Joining raw bodies to errors
 
 A reference join view for a ClickHouse deployment with the matching `air.errors`/`air.raw_bodies` tables:
