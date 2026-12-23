@@ -34,7 +34,7 @@ func reasoningOutputItem(id, thinking, encryptedContent string) responses.Output
 }
 
 // reasoningItemToThinking turns a reasoning input item back into its Anthropic block,
-// or returns nil when the item carries neither text nor encrypted_content.
+// or returns nil when the item has no signature: Anthropic refuses an unsigned thinking block.
 func reasoningItemToThinking(item map[string]interface{}) *anthropic.ContentBlock {
 	encrypted, _ := item["encrypted_content"].(string)
 	if data, ok := strings.CutPrefix(encrypted, redactedThinkingPrefix); ok {
@@ -42,11 +42,10 @@ func reasoningItemToThinking(item map[string]interface{}) *anthropic.ContentBloc
 	}
 	// The signature is verified against the thinking text it was issued for, so the
 	// text travels with it: reasoningOutputItem put the full thinking into the summary.
-	text := responses.ReasoningItemText(item)
-	if text == "" && encrypted == "" {
+	if encrypted == "" {
 		return nil
 	}
-	return &anthropic.ContentBlock{Type: "thinking", Thinking: text, Signature: encrypted}
+	return &anthropic.ContentBlock{Type: "thinking", Thinking: responses.ReasoningItemText(item), Signature: encrypted}
 }
 
 // contentPartToAnthropic converts a Responses API content part map to an Anthropic ContentBlock.
