@@ -212,6 +212,13 @@ response = client.chat.completions.create(
 )
 ```
 
+#### Parallel tool results
+
+Without call IDs Gemini tells the results of parallel calls of one function apart only by their position. Clients may
+send the results in any order: on every model the router puts them in the order of the calls by `tool_call_id`
+(`tool_use_id` on the Messages API, `call_id` on the Responses API). Send exactly one result for every call:
+otherwise the results may be ordered by function name only.
+
 ### Reasoning / Thinking
 
 Gemini 2.5 and Gemini 3+ models support configurable reasoning. The router supports four ways to configure it, applied in priority order:

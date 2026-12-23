@@ -277,8 +277,9 @@ func UsesThoughtSignatures(model string) bool {
 // convertToolCallsToGenaiParts converts OpenAI tool_calls to genai.Part with FunctionCall.
 // Restores thoughtSignature from provider_specific_fields, or from the tool call id
 // suffix, for Gemini 3 multi-turn conversations.
-// keepIDs sends each call's ID back, see UsesFunctionCallIDs.
-func convertToolCallsToGenaiParts(toolCalls []interface{}, keepIDs bool) []*genai.Part {
+// The calls keep their IDs: OpenAIToVertex orders the tool results by them and drops
+// them for a model that is not sent any, see UsesFunctionCallIDs.
+func convertToolCallsToGenaiParts(toolCalls []interface{}) []*genai.Part {
 	if len(toolCalls) == 0 {
 		return nil
 	}
@@ -321,16 +322,15 @@ func convertToolCallsToGenaiParts(toolCalls []interface{}, keepIDs bool) []*gena
 			}
 		}
 
+		// The ID Gemini gave the call (see functionCallID): Gemini 4 checks
+		// that every function response carries its call's ID.
+		callID, idSignature := converterutil.SplitToolCallIDSignature(converterutil.GetString(toolCallMap, "id"))
 		part := &genai.Part{
 			FunctionCall: &genai.FunctionCall{
+				ID:   callID,
 				Name: funcName,
 				Args: args,
 			},
-		}
-		if keepIDs {
-			// The ID Gemini gave the call (see functionCallID): Gemini 4 checks
-			// that every function response carries its call's ID.
-			part.FunctionCall.ID, _ = converterutil.SplitToolCallIDSignature(converterutil.GetString(toolCallMap, "id"))
 		}
 
 		// Restore thoughtSignature from provider_specific_fields if present.
@@ -348,12 +348,9 @@ func convertToolCallsToGenaiParts(toolCalls []interface{}, keepIDs bool) []*gena
 
 		// Clients (like the OpenAI Agents SDK or LangChain) often drop provider_specific_fields
 		// but keep the id, which carries the signature since the response side embeds it.
-		if !foundThoughtSignature {
-			id, _ := toolCallMap["id"].(string)
-			if _, sig := converterutil.SplitToolCallIDSignature(id); sig != nil {
-				part.ThoughtSignature = sig
-				foundThoughtSignature = true
-			}
+		if !foundThoughtSignature && idSignature != nil {
+			part.ThoughtSignature = idSignature
+			foundThoughtSignature = true
 		}
 
 		// Fallback: If no thoughtSignature provided, add dummy value.
@@ -426,4 +423,53 @@ func OrderFunctionResponses(responses []*genai.Part, calls *genai.Content) []*ge
 		}
 	}
 	return append(result, unmatched...)
+}
+
+// pairByCallID pairs every call in calls with exactly one of the responses by ID and
+// names each response after its call. It changes nothing and returns false when the
+// IDs do not pair them all.
+func pairByCallID(responses []*genai.Part, calls *genai.Content) bool {
+	names := make(map[string]string)
+	if calls != nil {
+		for _, part := range calls.Parts {
+			if part == nil || part.FunctionCall == nil {
+				continue
+			}
+			id := part.FunctionCall.ID
+			if _, repeated := names[id]; repeated || id == "" {
+				return false
+			}
+			names[id] = part.FunctionCall.Name
+		}
+	}
+	if len(responses) != len(names) {
+		return false
+	}
+	answered := make(map[string]bool, len(responses))
+	for _, part := range responses {
+		id := part.FunctionResponse.ID
+		if _, called := names[id]; !called || answered[id] {
+			return false
+		}
+		answered[id] = true
+	}
+	for _, part := range responses {
+		part.FunctionResponse.Name = names[part.FunctionResponse.ID]
+	}
+	return true
+}
+
+// dropCallIDs removes the IDs of the function calls and responses in parts.
+func dropCallIDs(parts []*genai.Part) {
+	for _, part := range parts {
+		if part == nil {
+			continue
+		}
+		if part.FunctionCall != nil {
+			part.FunctionCall.ID = ""
+		}
+		if part.FunctionResponse != nil {
+			part.FunctionResponse.ID = ""
+		}
+	}
 }

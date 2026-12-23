@@ -58,6 +58,10 @@ func OpenAIToVertex(openAIBody []byte, isImageGeneration bool, isImageEdit bool,
 		if n := len(vertexReq.Contents); n > 0 {
 			calls = vertexReq.Contents[n-1]
 		}
+		if !callIDs && !pairByCallID(pendingToolParts, calls) {
+			// Some call or result has no pair: match them by function name
+			dropCallIDs(pendingToolParts)
+		}
 		vertexReq.Contents = append(vertexReq.Contents, &genai.Content{
 			Role:  "user",
 			Parts: OrderFunctionResponses(pendingToolParts, calls),
@@ -105,13 +109,15 @@ func OpenAIToVertex(openAIBody []byte, isImageGeneration bool, isImageEdit bool,
 			// Vertex expects all responses for a single model tool-call turn to be grouped
 			// in one user content with multiple functionResponse parts.
 			funcName := msg.Name
+			// The call's own ID: it orders the results, and Gemini 4 matches a response
+			// to its call by ID and name, see convertToolCallsToGenaiParts.
+			responseID, _ := converterutil.SplitToolCallIDSignature(msg.ToolCallID)
 			if funcName == "" && msg.ToolCallID != "" {
 				// Look up function name from preceding assistant message's tool_calls
 				if toolCallNames == nil {
 					toolCallNames = indexToolCallNames(req.Messages)
 				}
-				baseToolCallID, _ := converterutil.SplitToolCallIDSignature(msg.ToolCallID)
-				funcName = toolCallNames[baseToolCallID]
+				funcName = toolCallNames[responseID]
 			}
 			if funcName == "" {
 				funcName = "tool_result" // last resort default if Name not set
@@ -127,12 +133,6 @@ func OpenAIToVertex(openAIBody []byte, isImageGeneration bool, isImageEdit bool,
 				}
 			} else {
 				responseData = map[string]interface{}{"output": ""}
-			}
-			// The call's own ID: Gemini 4 matches a response to its call by ID and
-			// name, see convertToolCallsToGenaiParts.
-			var responseID string
-			if callIDs {
-				responseID, _ = converterutil.SplitToolCallIDSignature(msg.ToolCallID)
 			}
 			pendingToolParts = append(pendingToolParts, &genai.Part{
 				FunctionResponse: &genai.FunctionResponse{
@@ -172,7 +172,7 @@ func OpenAIToVertex(openAIBody []byte, isImageGeneration bool, isImageEdit bool,
 				}
 			}
 			if len(msg.ToolCalls) > 0 && role == "model" {
-				parts = append(parts, convertToolCallsToGenaiParts(msg.ToolCalls, callIDs)...)
+				parts = append(parts, convertToolCallsToGenaiParts(msg.ToolCalls)...)
 			}
 			// Gemini requires at least one text Part in user-role content.
 			// Multimodal messages with only images/audio/files will fail with
@@ -193,6 +193,12 @@ func OpenAIToVertex(openAIBody []byte, isImageGeneration bool, isImageEdit bool,
 		}
 	}
 	flushPendingToolParts()
+	if !callIDs {
+		// The IDs only ordered the tool results; the model is not sent any
+		for _, content := range vertexReq.Contents {
+			dropCallIDs(content.Parts)
+		}
+	}
 
 	// If all messages were system instructions and no user/assistant messages remain,
 	// Vertex API will reject an empty Contents array. Add a minimal user turn as fallback.
