@@ -25,7 +25,8 @@ litellm_db:
 | `is_required`                      | bool     | false   | Fail startup if DB connection fails                                                                                                                |
 | `database_url`                     | string   | —       | PostgreSQL connection string (supports env variables)                                                                                              |
 | `load_db_models`                   | bool     | false   | Serve deployments from `LiteLLM_ProxyModelTable`                                                                                                   |
-| `db_model_sync_interval`           | duration | 1m      | How often DB models are reloaded                                                                                                                   |
+| `sync_config`                       | bool     | false   | Read price profiles, the model catalog, organization policies and rollout from the `air_*` rows of `LiteLLM_Config`, independently of `load_db_models` |
+| `db_model_sync_interval`           | duration | 1m      | How often DB models (and, if `sync_config` is set, `air_*` config) are reloaded                                                                    |
 | `max_conns`                        | int      | 25      | Maximum database connections                                                                                                                       |
 | `min_conns`                        | int      | 5       | Minimum database connections                                                                                                                       |
 | `health_check_interval`            | duration | 10s     | DB health check interval                                                                                                                           |

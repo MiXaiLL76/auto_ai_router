@@ -2,8 +2,6 @@ package models
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -546,33 +544,11 @@ func loadStrictOrganizationPriceProfile(profileID, link string) (map[string]*Mod
 	if err != nil {
 		return nil, profileIdentity{}, err
 	}
-	if err := rejectDuplicateJSONKeys(data); err != nil {
+	prices, sha256hex, err := DecodeStrictPriceProfile(data)
+	if err != nil {
 		return nil, profileIdentity{}, err
 	}
-
-	var raw map[string]json.RawMessage
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&raw); err != nil {
-		return nil, profileIdentity{}, fmt.Errorf("failed to parse organization tariff JSON: %w", err)
-	}
-	if err := ensureJSONEOF(decoder); err != nil {
-		return nil, profileIdentity{}, err
-	}
-
-	prices := make(map[string]*ModelPrice, len(raw))
-	for modelID, row := range raw {
-		price, err := decodeStrictPriceRow(modelID, row)
-		if err != nil {
-			return nil, profileIdentity{}, err
-		}
-		prices[modelID] = price
-	}
-	if err := validateStrictPriceReferences(prices); err != nil {
-		return nil, profileIdentity{}, err
-	}
-	sum := sha256.Sum256(data)
-	return prices, profileIdentity{id: profileID, source: link, sha256: hex.EncodeToString(sum[:])}, nil
+	return prices, profileIdentity{id: profileID, source: link, sha256: sha256hex}, nil
 }
 
 func ensureJSONEOF(decoder *json.Decoder) error {

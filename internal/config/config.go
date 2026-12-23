@@ -1975,7 +1975,12 @@ type LiteLLMDBConfig struct {
 	IsRequired bool `yaml:"is_required"` // default: false
 	// LoadLitellmDBModels serves deployments from LiteLLM_ProxyModelTable,
 	// reloaded every LitellmDBSyncInterval.
-	LoadLitellmDBModels   bool          `yaml:"load_db_models"`         // default: false
+	LoadLitellmDBModels bool `yaml:"load_db_models"` // default: false
+	// SyncConfig reads this router's air_* rows (price profiles, model
+	// catalog, organization policies, rollout) from LiteLLM_Config on the
+	// same LitellmDBSyncInterval, independently of LoadLitellmDBModels: a
+	// deployment can sync one without the other.
+	SyncConfig            bool          `yaml:"sync_config"`            // default: false
 	LitellmDBSyncInterval time.Duration `yaml:"db_model_sync_interval"` // default: 1m
 
 	// Database connection postgresql://[user[:password]@][netloc][:port][/dbname][?param1=value1&...]
@@ -2386,6 +2391,7 @@ func (l *LiteLLMDBConfig) UnmarshalYAML(value *yaml.Node) error {
 		Enabled                     string `yaml:"enabled"`
 		IsRequired                  string `yaml:"is_required"`
 		LoadLitellmDBModels         string `yaml:"load_db_models"`
+		SyncConfig                  string `yaml:"sync_config"`
 		LitellmDBSyncInterval       string `yaml:"db_model_sync_interval"`
 		DatabaseURL                 string `yaml:"database_url"`
 		MaxConns                    string `yaml:"max_conns"`
@@ -2437,6 +2443,9 @@ func (l *LiteLLMDBConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if l.LoadLitellmDBModels, err = parseField(temp.LoadLitellmDBModels, false, strconv.ParseBool, "litellm_db.load_db_models"); err != nil {
+		return err
+	}
+	if l.SyncConfig, err = parseField(temp.SyncConfig, false, strconv.ParseBool, "litellm_db.sync_config"); err != nil {
 		return err
 	}
 	if l.DisableSpendLogsWrite, err = parseField(temp.DisableSpendLogsWrite, false, strconv.ParseBool, "litellm_db.disable_spend_logs_write"); err != nil {

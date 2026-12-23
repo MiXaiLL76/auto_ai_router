@@ -470,7 +470,7 @@ func main() {
 		if err := litellmDBManager.FetchMasterKey(bgCtx, cfg.Server.MasterKey); err != nil {
 			log.Warn("Failed to fetch master key from LiteLLM DB.", "error", err)
 		}
-		if cfg.LiteLLMDB.LoadLitellmDBModels {
+		if cfg.LiteLLMDB.LoadLitellmDBModels || cfg.LiteLLMDB.SyncConfig {
 			startDBModelTableSyncLoop(bgCtx, log, litellmDBManager, staticCreds,
 				bal, modelManager, rateLimiter, priceRegistry, cfg, cfg.LiteLLMDB.LitellmDBSyncInterval, &wg)
 		}
@@ -1071,8 +1071,33 @@ func startDBModelTableSyncLoop(
 	log.Info("DB model table sync loop started", "interval", interval)
 }
 
-// syncDBModelTable performs a single sync cycle: fetches fresh DB data and applies diffs.
+// syncDBModelTable performs a single sync cycle. load_db_models and sync_config
+// are independent: either, both, or (since the loop itself only starts when at
+// least one is set) exactly one of them runs on a given tick, and a panic or
+// fetch failure in one must not prevent the other from running.
 func syncDBModelTable(
+	ctx context.Context,
+	log *slog.Logger,
+	dbManager litellmdb.Manager,
+	staticCreds []config.CredentialConfig,
+	bal *balancer.RoundRobin,
+	modelManager *models.Manager,
+	rateLimiter *ratelimit.RPMLimiter,
+	priceRegistry *models.ModelPriceRegistry,
+	cfg *config.Config,
+) {
+	if cfg.LiteLLMDB.LoadLitellmDBModels {
+		syncDBModels(ctx, log, dbManager, staticCreds, bal, modelManager, rateLimiter, priceRegistry, cfg)
+	}
+	if cfg.LiteLLMDB.SyncConfig {
+		syncAirConfig(ctx, log, dbManager)
+	}
+}
+
+// syncDBModels fetches fresh model/credential/price DB data and applies diffs.
+// This is the load_db_models sync step, unchanged since before it was split
+// out of syncDBModelTable so it could run independently of syncAirConfig.
+func syncDBModels(
 	ctx context.Context,
 	log *slog.Logger,
 	dbManager litellmdb.Manager,
@@ -1085,7 +1110,7 @@ func syncDBModelTable(
 ) {
 	defer func() {
 		if r := recover(); r != nil {
-			log.Error("Panic in sync loop", "panic", r)
+			log.Error("Panic in DB model sync", "panic", r)
 		}
 	}()
 
@@ -1146,6 +1171,42 @@ func syncDBModelTable(
 		"credentials", len(dbCreds),
 		"models", len(dbModelCfgs),
 		"prices", len(dbPrices),
+	)
+}
+
+// syncAirConfig reads this router's air_* rows from LiteLLM_Config: price
+// profiles (sha256-checked and run through the same strict decoder org
+// tariffs use), the model catalog, organization policies and the rollout
+// switch. For now it only reads and logs what it found -- applying any of
+// it to live router state (hot-swapping price profiles, the model catalog,
+// organization policies) is a separate change, since the stores that would
+// hold that state don't exist yet. This step exists so the read path, the
+// digest check and the strict decoder run continuously in production
+// before anything depends on their output.
+func syncAirConfig(ctx context.Context, log *slog.Logger, dbManager litellmdb.Manager) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Error("Panic in air config sync", "panic", r)
+		}
+	}()
+
+	fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	rows, err := dbManager.FetchAirConfig(fetchCtx)
+	if err != nil {
+		log.Warn("Air config sync: fetch failed", "error", err)
+		return
+	}
+	for _, rowErr := range rows.Errors {
+		log.Warn("Air config sync: ignoring a row", "error", rowErr)
+	}
+
+	log.Debug("Air config sync completed",
+		"price_profiles", len(rows.PriceProfiles),
+		"model_catalog_versions", len(rows.ModelCatalog),
+		"catalog_version", rows.CatalogVersion,
+		"org_policies", len(rows.OrgPolicies),
 	)
 }
 

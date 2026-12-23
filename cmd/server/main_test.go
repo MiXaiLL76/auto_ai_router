@@ -10,6 +10,9 @@ import (
 	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
+	modeltable "github.com/mixaill76/auto_ai_router/internal/litellmdb/model_table"
+	"github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/mixaill76/auto_ai_router/internal/modelupdate"
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
 	"github.com/mixaill76/auto_ai_router/internal/ratelimit"
@@ -279,5 +282,67 @@ func TestDrainHTTP_CancelsRequestsPastTimeout(t *testing.T) {
 	case <-returned:
 	default:
 		t.Fatal("drainHTTP returned before the cancelled request did")
+	}
+}
+
+// fakeAirSyncManager records which of FetchModelsForAIR / FetchAirConfig a
+// sync tick actually called, so the test below can check that
+// load_db_models and sync_config gate independent work.
+type fakeAirSyncManager struct {
+	*litellmdb.NoopManager
+	fetchedModels bool
+	fetchedAir    bool
+}
+
+func (m *fakeAirSyncManager) FetchModelsForAIR(_ context.Context, _ string) ([]config.CredentialConfig, []config.ModelRPMConfig, map[string]*models.ModelPrice, map[string]string, error) {
+	m.fetchedModels = true
+	return nil, nil, nil, nil, nil
+}
+
+func (m *fakeAirSyncManager) FetchAirConfig(_ context.Context) (modeltable.AirConfigRows, error) {
+	m.fetchedAir = true
+	return modeltable.AirConfigRows{}, nil
+}
+
+// TestSyncDBModelTable_LoadModelsAndSyncConfigAreIndependent is the PR A
+// acceptance check from the prices-to-db migration plan: load_db_models and
+// sync_config each gate their own fetch on a sync tick, and setting one
+// does not pull in the other.
+func TestSyncDBModelTable_LoadModelsAndSyncConfigAreIndependent(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+
+	tests := []struct {
+		name           string
+		loadDBModels   bool
+		syncConfig     bool
+		wantModelsCall bool
+		wantAirCall    bool
+	}{
+		{"both off", false, false, false, false},
+		{"load_db_models only", true, false, true, false},
+		{"sync_config only", false, true, false, true},
+		{"both on", true, true, true, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			balCfg := &config.Config{Server: config.ServerConfig{DefaultModelsRPM: -1}}
+			_, limiter, bal, _ := initializeBalancer(balCfg, logger, nil, nil)
+			modelManager := initializeModelManager(logger, balCfg, limiter, bal)
+			priceRegistry := models.NewModelPriceRegistry()
+
+			fake := &fakeAirSyncManager{NoopManager: litellmdb.NewNoopManager()}
+			cfg := &config.Config{
+				LiteLLMDB: config.LiteLLMDBConfig{
+					LoadLitellmDBModels: tt.loadDBModels,
+					SyncConfig:          tt.syncConfig,
+				},
+			}
+
+			syncDBModelTable(t.Context(), logger, fake, nil, bal, modelManager, limiter, priceRegistry, cfg)
+
+			assert.Equal(t, tt.wantModelsCall, fake.fetchedModels, "FetchModelsForAIR")
+			assert.Equal(t, tt.wantAirCall, fake.fetchedAir, "FetchAirConfig")
+		})
 	}
 }
