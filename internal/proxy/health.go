@@ -196,6 +196,7 @@ func (p *Proxy) HealthCheckScoped(visibility scope.Context) (bool, *httputil.Pro
 		TotalCredentials:     totalCreds,
 		Credentials:          credentialsInfo,
 		Models:               modelsInfo,
+		AirConfig:            p.airConfigHealth(),
 	}
 
 	if !healthy {
@@ -203,6 +204,49 @@ func (p *Proxy) HealthCheckScoped(visibility scope.Context) (bool, *httputil.Pro
 	}
 
 	return healthy, status
+}
+
+// airConfigHealth reports the air_price_profile / air_model_catalog /
+// air_rollout state this router currently has loaded, for an operator
+// promoting a migration stage to confirm against without reading logs or
+// the database directly. Returns nil (omitted from the response) until
+// litellm_db.sync_config wires at least one of these stores -- see
+// AirConfigHealth's doc comment on why this must never change the response
+// shape for a caller not using the feature.
+func (p *Proxy) airConfigHealth() *httputil.AirConfigHealth {
+	if p.priceProfileStore == nil && p.modelCatalogStore == nil && p.rolloutStore == nil {
+		return nil
+	}
+	health := &httputil.AirConfigHealth{}
+
+	if p.priceProfileStore != nil {
+		snapshot := p.priceProfileStore.Snapshot()
+		health.PriceProfiles = make(map[string]httputil.AirPriceProfileHealth, len(snapshot))
+		for profileID, version := range snapshot {
+			health.PriceProfiles[profileID] = httputil.AirPriceProfileHealth{
+				Version: version.Version,
+				SHA256:  version.SHA256,
+				Stale:   version.Stale,
+			}
+		}
+	}
+
+	if p.modelCatalogStore != nil {
+		if catalog := p.modelCatalogStore.Current(); catalog.Version != "" {
+			health.Catalog = &httputil.AirCatalogHealth{Version: catalog.Version, SHA256: catalog.SHA256}
+		}
+	}
+
+	if p.rolloutStore != nil {
+		prices := p.rolloutStore.Prices()
+		catalog := p.rolloutStore.Catalog()
+		health.Rollout = httputil.AirRolloutHealth{
+			Prices:  httputil.AirRolloutStageHealth{Mode: string(prices.Mode), DBPercentBP: prices.DBPercentBP},
+			Catalog: httputil.AirRolloutStageHealth{Mode: string(catalog.Mode), DBPercentBP: catalog.DBPercentBP},
+		}
+	}
+
+	return health
 }
 
 // applyBansToModels overlays ban details onto the per-model health stats. The

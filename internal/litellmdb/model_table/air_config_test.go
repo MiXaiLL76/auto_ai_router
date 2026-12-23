@@ -120,6 +120,7 @@ func TestBuildAirConfig_ModelCatalog(t *testing.T) {
 	catalog := result.ModelCatalog["v1"]
 	assert.Equal(t, "openai/gpt-4", catalog.ModelAlias["gpt-4"])
 	assert.Equal(t, []string{"gpt-4"}, catalog.ClientModelIDs)
+	assert.Equal(t, sha256Hex(payload), catalog.SHA256, "the verified digest of the payload must be kept, not just checked and discarded")
 }
 
 func TestBuildAirConfig_OrgPolicyAndRollout(t *testing.T) {

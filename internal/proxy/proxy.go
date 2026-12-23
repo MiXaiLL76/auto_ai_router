@@ -808,12 +808,17 @@ type Config struct {
 	BanDecisionsExternal bool
 	PriceRegistry        *models.ModelPriceRegistry // Model pricing information (optional)
 	OrganizationPolicies *models.OrganizationPolicyRegistry
-	// PriceProfileStore and RolloutStore are optional: nil until an
-	// operator turns on litellm_db.sync_config. When set, a custom-priced
-	// organization's billed price is shadow-compared against the DB-sourced
-	// price profile while the air_rollout row's prices stage is "shadow";
-	// serving from the DB source is not implemented yet.
+	// PriceProfileStore, ModelCatalogStore and RolloutStore are optional:
+	// nil until an operator turns on litellm_db.sync_config. A custom-priced
+	// organization's billed price is shadow-compared against (while
+	// air_rollout.prices is "shadow") or served from (canary/full) the
+	// DB-sourced price profile -- see effectiveOrganizationPrice in
+	// organization_policy.go. ModelCatalogStore itself is consulted by
+	// internal/models.Manager, not read here directly; it and
+	// PriceProfileStore are only kept on Proxy so HealthCheckScoped can
+	// report their current version/SHA-256 on /health.
 	PriceProfileStore         *models.PriceProfileStore
+	ModelCatalogStore         *models.ModelCatalogStore
 	RolloutStore              *models.RolloutStore
 	MaxProviderRetries        int                        // Max same-type credential retries (default: 2)
 	ImageDownload             config.ImageDownloadConfig // Limits on the images the router fetches for a client
@@ -962,10 +967,11 @@ type Proxy struct {
 	// organizationPolicies is hot-swappable (SetOrganizationPolicies): a
 	// plain field here would need a restart to pick up a changed policy.
 	organizationPolicies atomic.Pointer[models.OrganizationPolicyRegistry]
-	// priceProfileStore and rolloutStore are themselves already safe for
-	// concurrent hot-swap internally; the Proxy's own reference to them
-	// never changes after construction.
+	// priceProfileStore, modelCatalogStore and rolloutStore are themselves
+	// already safe for concurrent hot-swap internally; the Proxy's own
+	// reference to them never changes after construction.
 	priceProfileStore         *models.PriceProfileStore
+	modelCatalogStore         *models.ModelCatalogStore
 	rolloutStore              *models.RolloutStore
 	maxProviderRetries        int // Max same-type credential retries on provider errors
 	downloadImage             anthropicconv.ImageDownloader
@@ -1128,6 +1134,7 @@ func New(cfg *Config) *Proxy {
 		banDecisionsExternal:             cfg.BanDecisionsExternal,
 		priceRegistry:                    cfg.PriceRegistry,
 		priceProfileStore:                cfg.PriceProfileStore,
+		modelCatalogStore:                cfg.ModelCatalogStore,
 		rolloutStore:                     cfg.RolloutStore,
 		maxProviderRetries:               cfg.MaxProviderRetries,
 		imageDownload:                    cfg.ImageDownload,

@@ -6,7 +6,12 @@ import "sync/atomic"
 // database: the public-facing aliasing and surface the account-service
 // catalog defines, independently of config.yaml's static sections.
 type ModelCatalog struct {
-	Version            string
+	Version string
+	// SHA256 is the digest of the exact air_model_catalog:<version> payload
+	// bytes this catalog was decoded from, surfaced on /health (see
+	// internal/proxy/health.go) so an operator can confirm the version
+	// actually installed matches what account-service most recently wrote.
+	SHA256             string
 	ModelAlias         map[string]string
 	AcceptedModelAlias map[string]string
 	ClientModelIDs     []string

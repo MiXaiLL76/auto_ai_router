@@ -14,6 +14,57 @@ type ProxyHealthResponse struct {
 	TotalCredentials     int                              `json:"total_credentials"`
 	Credentials          map[string]CredentialHealthStats `json:"credentials"`
 	Models               map[string]ModelHealthStats      `json:"models"`
+	// AirConfig reports the air_price_profile / air_model_catalog /
+	// air_rollout state this router currently has loaded from
+	// LiteLLM_Config. Omitted entirely when litellm_db.sync_config is off
+	// (nil, so the existing response shape is unchanged for every caller
+	// not using this feature).
+	AirConfig *AirConfigHealth `json:"air_config,omitempty"`
+}
+
+// AirConfigHealth is the /health snapshot of this router's air_* state: an
+// operator promoting a migration stage (shadow -> canary -> full) can
+// confirm what version/digest is actually installed, and which rollout
+// mode is active, without reading logs or the database directly.
+type AirConfigHealth struct {
+	// PriceProfiles is keyed by price_profile_id (air_org_policy.price_profile_id
+	// / config.yaml's price_profile_id), not by organization -- several
+	// organizations routinely share one profile.
+	PriceProfiles map[string]AirPriceProfileHealth `json:"price_profiles,omitempty"`
+	// Catalog is nil until a usable air_model_catalog version has loaded at
+	// least once (see models.ModelCatalogStore's zero value).
+	Catalog *AirCatalogHealth `json:"catalog,omitempty"`
+	Rollout AirRolloutHealth  `json:"rollout"`
+}
+
+// AirPriceProfileHealth is one price profile's currently loaded version.
+type AirPriceProfileHealth struct {
+	Version string `json:"version"`
+	SHA256  string `json:"sha256"`
+	// Stale is true when the most recent air config sync could not refresh
+	// this profile (see models.PriceProfileVersion) -- it is still served
+	// for shadow comparison/diagnostics, but canary/full billing falls back
+	// to the file-sourced price instead of this version.
+	Stale bool `json:"stale,omitempty"`
+}
+
+// AirCatalogHealth is the currently loaded air_model_catalog version.
+type AirCatalogHealth struct {
+	Version string `json:"version"`
+	SHA256  string `json:"sha256,omitempty"`
+}
+
+// AirRolloutStageHealth is one air_rollout component's (prices or catalog)
+// current stage.
+type AirRolloutStageHealth struct {
+	Mode        string `json:"mode"`
+	DBPercentBP int    `json:"db_percent_bp,omitempty"`
+}
+
+// AirRolloutHealth is the air_rollout row's two independent stages.
+type AirRolloutHealth struct {
+	Prices  AirRolloutStageHealth `json:"prices"`
+	Catalog AirRolloutStageHealth `json:"catalog"`
 }
 
 // CredentialHealthStats represents health stats for a single credential

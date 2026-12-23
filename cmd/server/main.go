@@ -197,12 +197,13 @@ func main() {
 	// UpdateDBModels so that the sync loop can correctly add/remove DB-sourced entries.
 
 	priceRegistry := models.NewModelPriceRegistry()
-	// air_price_profile / air_model_catalog, read independently of the above
-	// (see litellm_db.sync_config): populated by syncAirConfig, not yet
-	// consulted anywhere on the request path.
+	// air_price_profile / air_model_catalog / air_org_policy, read
+	// independently of the above (see litellm_db.sync_config): populated and
+	// consulted by syncAirConfig every sync cycle, gated by air_rollout.
 	priceProfileStore := models.NewPriceProfileStore()
 	modelCatalogStore := models.NewModelCatalogStore()
 	rolloutStore := models.NewRolloutStore()
+	orgPolicyStore := models.NewOrganizationPolicyStore()
 
 	// The tool price document: the price of the tools the ROUTER runs on
 	// the model's behalf (the provider's own Search/Fetch APIs), apart from
@@ -402,6 +403,7 @@ func main() {
 		PriceRegistry:                priceRegistry,
 		OrganizationPolicies:         organizationPolicies,
 		PriceProfileStore:            priceProfileStore,
+		ModelCatalogStore:            modelCatalogStore,
 		RolloutStore:                 rolloutStore,
 		MaxProviderRetries:           cfg.Server.MaxProviderRetries,
 		Retry:                        cfg.Retry,
@@ -481,6 +483,7 @@ func main() {
 		if cfg.LiteLLMDB.LoadLitellmDBModels || cfg.LiteLLMDB.SyncConfig {
 			startDBModelTableSyncLoop(bgCtx, log, litellmDBManager, staticCreds,
 				bal, modelManager, rateLimiter, priceRegistry, priceProfileStore, modelCatalogStore, rolloutStore,
+				orgPolicyStore, organizationPolicies, prx.SetOrganizationPolicies,
 				cfg, cfg.LiteLLMDB.LitellmDBSyncInterval, &wg)
 		}
 	}
@@ -1058,6 +1061,9 @@ func startDBModelTableSyncLoop(
 	priceProfileStore *models.PriceProfileStore,
 	modelCatalogStore *models.ModelCatalogStore,
 	rolloutStore *models.RolloutStore,
+	orgPolicyStore *models.OrganizationPolicyStore,
+	staticOrgPolicies *models.OrganizationPolicyRegistry,
+	setOrganizationPolicies func(*models.OrganizationPolicyRegistry),
 	cfg *config.Config,
 	interval time.Duration,
 	wg *sync.WaitGroup,
@@ -1076,7 +1082,8 @@ func startDBModelTableSyncLoop(
 				return
 			case <-ticker.C:
 				syncDBModelTable(bgCtx, log, dbManager, staticCreds, bal, modelManager, rateLimiter,
-					priceRegistry, priceProfileStore, modelCatalogStore, rolloutStore, cfg)
+					priceRegistry, priceProfileStore, modelCatalogStore, rolloutStore,
+					orgPolicyStore, staticOrgPolicies, setOrganizationPolicies, cfg)
 			}
 		}
 	}()
@@ -1100,13 +1107,17 @@ func syncDBModelTable(
 	priceProfileStore *models.PriceProfileStore,
 	modelCatalogStore *models.ModelCatalogStore,
 	rolloutStore *models.RolloutStore,
+	orgPolicyStore *models.OrganizationPolicyStore,
+	staticOrgPolicies *models.OrganizationPolicyRegistry,
+	setOrganizationPolicies func(*models.OrganizationPolicyRegistry),
 	cfg *config.Config,
 ) {
 	if cfg.LiteLLMDB.LoadLitellmDBModels {
 		syncDBModels(ctx, log, dbManager, staticCreds, bal, modelManager, rateLimiter, priceRegistry, cfg)
 	}
 	if cfg.LiteLLMDB.SyncConfig {
-		syncAirConfig(ctx, log, dbManager, modelManager, priceProfileStore, modelCatalogStore, rolloutStore)
+		syncAirConfig(ctx, log, dbManager, modelManager, priceProfileStore, modelCatalogStore, rolloutStore,
+			orgPolicyStore, staticOrgPolicies, setOrganizationPolicies)
 	}
 }
 
@@ -1212,7 +1223,15 @@ func syncDBModels(
 // last resolved to. The catalog has only one current version, so the
 // analogous case -- no usable catalog version this cycle -- is handled by
 // not calling modelCatalogStore.Replace at all, leaving the previous
-// version (and whatever modelManager did with it) in place.
+// version (and whatever modelManager did with it) in place. Organization
+// policies follow the same per-organization stickiness via
+// OrganizationPolicyStore.Replace, then setOrganizationPolicies (the live
+// Proxy's SetOrganizationPolicies) installs the merge of staticOrgPolicies
+// (config.yaml, always wins) with the DB-sourced ones (see
+// models.MergeOrganizationPolicies) -- unconditionally, with no rollout
+// gate: an air_org_policy row is understood to define a brand-new
+// organization client.ts never had, not to shadow-compare against one it
+// already defines.
 func syncAirConfig(
 	ctx context.Context,
 	log *slog.Logger,
@@ -1221,6 +1240,9 @@ func syncAirConfig(
 	priceProfileStore *models.PriceProfileStore,
 	modelCatalogStore *models.ModelCatalogStore,
 	rolloutStore *models.RolloutStore,
+	orgPolicyStore *models.OrganizationPolicyStore,
+	staticOrgPolicies *models.OrganizationPolicyRegistry,
+	setOrganizationPolicies func(*models.OrganizationPolicyRegistry),
 ) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -1264,6 +1286,7 @@ func syncAirConfig(
 		if payload, ok := rows.ModelCatalog[rows.CatalogVersion]; ok {
 			modelCatalogStore.Replace(models.ModelCatalog{
 				Version:            rows.CatalogVersion,
+				SHA256:             payload.SHA256,
 				ModelAlias:         payload.ModelAlias,
 				AcceptedModelAlias: payload.AcceptedModelAlias,
 				ClientModelIDs:     payload.ClientModelIDs,
@@ -1313,12 +1336,17 @@ func syncAirConfig(
 		modelManager.ClearDBModelCatalogOverride()
 	}
 
+	dbOrgPolicies := models.BuildDBOrganizationPolicies(rows.OrgPolicies, modelManager, priceProfileStore, log)
+	orgPolicyStore.Replace(dbOrgPolicies)
+	setOrganizationPolicies(models.MergeOrganizationPolicies(staticOrgPolicies, orgPolicyStore))
+
 	log.Debug("Air config sync completed",
 		"price_profiles_applied", len(priceProfiles),
 		"price_profiles_seen", len(rows.PriceProfiles),
 		"catalog_applied", catalogApplied,
 		"catalog_version", rows.CatalogVersion,
-		"org_policies", len(rows.OrgPolicies),
+		"org_policies_seen", len(rows.OrgPolicies),
+		"org_policies_applied", len(dbOrgPolicies),
 		"prices_rollout_mode", rows.Rollout.Prices.Mode,
 		"catalog_rollout_mode", rows.Rollout.Catalog.Mode,
 		"errors", len(rows.Errors),
