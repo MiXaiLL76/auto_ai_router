@@ -1636,6 +1636,9 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 	body = sanitized.Body
 	logCtx.bodyScan = sanitized.scan
 	logCtx.clientServiceTiers = sanitized.ServiceTiers
+	if p.rawBodyAllowScopedCapture {
+		p.captureScopedBody(logCtx, body)
+	}
 	if p.rawBodyStoreRawBody {
 		// Opt-in only (kafka.raw_bodies.store_raw_body, default false) --
 		// this is the client's own request body, e.g. the prompt, a

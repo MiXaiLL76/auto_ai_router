@@ -273,6 +273,14 @@ func (l *Logger[T]) Shutdown(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() {
 		l.wg.Wait()
+		// The final worker flush may have failed after DLQ recovery exited.
+		l.dlqMu.Lock()
+		for _, batch := range l.dlq {
+			for _, event := range batch.batch {
+				releaseScoped(event)
+			}
+		}
+		l.dlqMu.Unlock()
 		close(done)
 	}()
 
@@ -411,6 +419,7 @@ func (l *Logger[T]) produceBatch(batch []T) ([]T, error) {
 		value, err := json.Marshal(event)
 		if err != nil {
 			atomic.AddUint64(&l.errors, 1)
+			releaseScoped(event)
 			l.logger.Error("[Kafka] Failed to marshal event, skipping",
 				"request_id", string(event.Key()), "error", err)
 			continue
@@ -443,6 +452,9 @@ func (l *Logger[T]) produceBatch(batch []T) ([]T, error) {
 func failedEvents[T Keyed](results kgo.ProduceResults, records []*kgo.Record, sent []T) ([]T, error) {
 	firstErr := results.FirstErr()
 	if firstErr == nil {
+		for _, event := range sent {
+			releaseScoped(event)
+		}
 		return nil, nil
 	}
 	rejected := make(map[*kgo.Record]struct{}, len(results))
@@ -455,6 +467,8 @@ func failedEvents[T Keyed](results kgo.ProduceResults, records []*kgo.Record, se
 	for i, record := range records {
 		if _, ok := rejected[record]; ok {
 			failed = append(failed, sent[i])
+		} else {
+			releaseScoped(sent[i])
 		}
 	}
 	return failed, firstErr
@@ -479,6 +493,9 @@ func (l *Logger[T]) appendToDLQLocked(dlb *deadLetterBatch[T]) {
 			"dlq_size", len(l.dlq),
 		)
 		l.notifyFallback(dropped.batch, "dlq_overflow")
+		for _, event := range dropped.batch {
+			releaseScoped(event)
+		}
 	}
 	l.dlq = append(l.dlq, dlb)
 }

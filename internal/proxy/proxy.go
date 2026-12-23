@@ -507,7 +507,9 @@ type RequestLogContext struct {
 	StreamErrorPayload string      // The untruncated terminal stream-error event; see above
 	ClientResponseBody string      // What the client actually received for this failure, AFTER masking (identical to ErrorBodyRaw when nothing was masked, e.g. mid-stream errors detected after the response already committed -- see markProxyProviderStreamError's clientSaw param). Feeds kafkalog.RawBodyEvent.ClientResponseBody.
 	ErrorOrigin        ErrorOrigin // Which code path produced this failure (see ErrorOrigin's doc comment) -- a fixed, filterable tag distinct from ErrorMsg's free text. Empty when the cause is already self-evident from HTTPStatus/ErrorBodyRaw alone. Feeds kafkalog SpendEvent.ErrorOrigin/RawBodyEvent.ErrorOrigin and LiteLLM_SpendLogs.metadata.error_information.error_origin.
-	RequestBodyRaw     string      // Untruncated client request body, captured only when kafka.raw_bodies.store_raw_body is enabled (see readRequestBodyAndSelectModel). Feeds kafkalog.RawBodyEvent.RequestBody. Empty whenever the toggle is off, so it never holds prompt content by default.
+	scopedRawUntil     time.Time
+	scopedRawRequest   string
+	RequestBodyRaw     string // Ordinary capped client request body, captured only when kafka.raw_bodies.store_raw_body is enabled (see readRequestBodyAndSelectModel). Feeds kafkalog.RawBodyEvent.RequestBody. Empty whenever the toggle is off, so it never holds prompt content by default.
 	// RouterResponseBody is the body the router sent back to the client,
 	// captured only when kafka.router_responses is enabled (see
 	// captureRouterResponseBody). It is the response AFTER the router's own
@@ -783,6 +785,7 @@ type Config struct {
 	LiteLLMDB                    litellmdb.Manager              // LiteLLM database integration (optional)
 	KafkaLog                     kafkalog.Manager               // Kafka spend-log publishing (optional, analytics write-path)
 	RawBodyLog                   kafkalog.RawBodyManager        // Kafka raw-body publishing (optional, separate topic, failure-only)
+	RawBodyAllowScopedCapture    bool                           // Permit bounded full capture via identity metadata
 	RawBodyStoreRawBody          bool                           // Mirrors KafkaRawBodiesConfig.StoreRawBody
 	RawBodyStoreOnlyErrors       bool                           // Mirrors KafkaRawBodiesConfig.StoreOnlyErrors
 	RawBodyRedactSensitiveFields bool                           // Mirrors KafkaRawBodiesConfig.RedactSensitiveFields
@@ -932,6 +935,7 @@ type Proxy struct {
 	routerResponseLog            kafkalog.RouterResponseManager // Kafka router-response publishing (optional, separate topic, every request)
 	routerResponsesEnabled       bool                           // Whether the router-response write-path is on (the manager says so too; this is the cheap check on the hot path)
 	routerResponsesRedact        bool                           // Mirrors KafkaRouterResponsesConfig.RedactSensitiveFields
+	rawBodyAllowScopedCapture    bool                           // Permit bounded full capture via identity metadata
 	rawBodyStoreRawBody          bool                           // Mirrors KafkaRawBodiesConfig.StoreRawBody
 	rawBodyStoreOnlyErrors       bool                           // Mirrors KafkaRawBodiesConfig.StoreOnlyErrors
 	rawBodyRedactSensitiveFields bool                           // Mirrors KafkaRawBodiesConfig.RedactSensitiveFields
@@ -1088,6 +1092,7 @@ func New(cfg *Config) *Proxy {
 		LiteLLMDB:                        cfg.LiteLLMDB,
 		kafkaLog:                         cfg.KafkaLog,
 		rawBodyLog:                       cfg.RawBodyLog,
+		rawBodyAllowScopedCapture:        cfg.RawBodyAllowScopedCapture,
 		rawBodyStoreRawBody:              cfg.RawBodyStoreRawBody,
 		rawBodyStoreOnlyErrors:           cfg.RawBodyStoreOnlyErrors,
 		rawBodyRedactSensitiveFields:     cfg.RawBodyRedactSensitiveFields,

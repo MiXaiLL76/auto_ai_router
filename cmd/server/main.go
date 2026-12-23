@@ -384,6 +384,7 @@ func main() {
 		LiteLLMDB:                    litellmDBManager,
 		KafkaLog:                     kafkaLogManager,
 		RawBodyLog:                   rawBodyLogManager,
+		RawBodyAllowScopedCapture:    cfg.Kafka.RawBodies.AllowScopedCapture,
 		RawBodyStoreRawBody:          cfg.Kafka.RawBodies.StoreRawBody,
 		RawBodyStoreOnlyErrors:       cfg.Kafka.RawBodies.StoreOnlyErrors,
 		RawBodyRedactSensitiveFields: cfg.Kafka.RawBodies.RedactSensitiveFields,

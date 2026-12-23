@@ -2123,6 +2123,9 @@ type KafkaRawBodiesConfig struct {
 	// Enabled.
 	StoreRawBody bool `yaml:"store_raw_body"` // default: false
 
+	// AllowScopedCapture permits temporary full request logging from trusted identity metadata.
+	AllowScopedCapture bool `yaml:"allow_scoped_capture,omitempty"`
+
 	// StoreOnlyErrors restricts publishing to failed requests (status ==
 	// "failure"), matching the feature's original scope. Set to false to
 	// publish an event for every request regardless of outcome -- useful
@@ -2515,6 +2518,7 @@ func (l *LiteLLMDBConfig) UnmarshalYAML(value *yaml.Node) error {
 type tempKafkaRawBodiesConfig struct {
 	Enabled               string `yaml:"enabled"`
 	Topic                 string `yaml:"topic"`
+	AllowScopedCapture    string `yaml:"allow_scoped_capture"`
 	StoreRawBody          string `yaml:"store_raw_body"`
 	StoreOnlyErrors       string `yaml:"store_only_errors"`
 	RedactSensitiveFields string `yaml:"redact_sensitive_fields"`
@@ -2611,6 +2615,9 @@ func (k *KafkaConfig) UnmarshalYAML(value *yaml.Node) error {
 	k.RawBodies.Topic = resolveEnvString(temp.RawBodies.Topic)
 	if k.RawBodies.Topic == "" {
 		k.RawBodies.Topic = "raw-bodies"
+	}
+	if k.RawBodies.AllowScopedCapture, err = parseField(temp.RawBodies.AllowScopedCapture, false, strconv.ParseBool, "kafka.raw_bodies.allow_scoped_capture"); err != nil {
+		return err
 	}
 	if k.RawBodies.StoreRawBody, err = parseField(temp.RawBodies.StoreRawBody, false, strconv.ParseBool, "kafka.raw_bodies.store_raw_body"); err != nil {
 		return err

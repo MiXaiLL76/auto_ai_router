@@ -85,7 +85,7 @@ func (p *Proxy) handleCompactResponse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx := context.WithValue(r.Context(), moderationInputKey{}, moderationInput{
+	ctx := context.WithValue(p.withScopedInput(r.Context(), body), moderationInputKey{}, moderationInput{
 		checked: true, observation: logCtx.moderationObservation, eventID: logCtx.EventID,
 	})
 	internalReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://internal/v1/chat/completions", bytes.NewReader(chatBody))

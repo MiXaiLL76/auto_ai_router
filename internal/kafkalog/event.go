@@ -351,6 +351,9 @@ func (e *SpendEvent) Key() []byte {
 // millisecond (see air.logs' ORDER BY, which includes server_router_id for
 // the same reason).
 type RawBodyEvent struct {
+	// ScopedBytes charges full capture against the manager's in-flight budget.
+	ScopedBytes    int `json:"-"`
+	owner          *DefaultRawBodyManager
 	RequestID      string    `json:"request_id"`
 	ServerRouterID string    `json:"server_router_id"`
 	StartTime      time.Time `json:"start_time"`
@@ -385,7 +388,7 @@ type RawBodyEvent struct {
 	// credential does not ride along with it.
 	ResponseBody string `json:"response_body,omitempty"`
 	// RequestBody is the client's own request body (e.g. the prompt),
-	// capped at the same limit as ResponseBody. Only ever populated when
+	// capped like ResponseBody except during scoped capture. Populated when
 	// KafkaRawBodiesConfig.StoreRawBody is explicitly enabled -- off by
 	// default, since this is a materially bigger privacy commitment than
 	// shipping a provider's own error text and must be an explicit,
