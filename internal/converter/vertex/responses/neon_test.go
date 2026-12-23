@@ -15,10 +15,16 @@ import (
 
 const neon = "gemini-4-neon"
 
-func TestNeonParallelCallsRoundTrip(t *testing.T) {
-	require.True(t, vertex.SupportsLongDecode(neon))
+func TestParallelCallsRoundTrip(t *testing.T) {
+	for _, model := range []string{neon, helium} {
+		t.Run(model, func(t *testing.T) { testParallelCallsRoundTrip(t, model) })
+	}
+}
 
-	const raw = `{"modelVersion":"gemini-4-neon","candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[
+func testParallelCallsRoundTrip(t *testing.T, model string) {
+	require.True(t, vertex.SupportsLongDecode(model))
+
+	raw := `{"modelVersion":"` + model + `","candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[
 		{"text":"Checking","thoughtSignature":"dGV4dA=="},
 		{"functionCall":{"id":"lookup-a","name":"lookup","args":{"query":"a"}},"thoughtSignature":"c2ln"},
 		{"functionCall":{"id":"lookup-b","name":"lookup","args":{"query":"b"}},"thoughtSignature":"c3RhbGU="}
@@ -51,7 +57,7 @@ func TestNeonParallelCallsRoundTrip(t *testing.T) {
 		// them, the call signature comes back in the tool call ID.
 		for _, keepFields := range []bool{true, false} {
 			t.Run(fmt.Sprintf("chat/stream=%t/keepFields=%t", streaming, keepFields), func(t *testing.T) {
-				message := neonChatMessage(t, raw, stream, streaming)
+				message := chatMessage(t, model, raw, stream, streaming)
 				require.Len(t, message.ToolCalls, 2)
 				textSignature := []byte("text")
 				if !keepFields {
@@ -67,7 +73,7 @@ func TestNeonParallelCallsRoundTrip(t *testing.T) {
 						"role": "tool", "tool_call_id": message.ToolCalls[i].ID, "content": "ok",
 					})
 				}
-				wire, err := geminiWire(t, "chat", neon, map[string]any{"messages": history})
+				wire, err := geminiWire(t, "chat", model, map[string]any{"messages": history})
 				require.NoError(t, err)
 				checkWire(t, wire, textSignature)
 			})
@@ -76,10 +82,10 @@ func TestNeonParallelCallsRoundTrip(t *testing.T) {
 			var response *responses.Response
 			if streaming {
 				var out bytes.Buffer
-				require.NoError(t, TransformVertexStreamToResponses(strings.NewReader(stream), &out, neon, "", nil, func(r *responses.Response) { response = r }))
+				require.NoError(t, TransformVertexStreamToResponses(strings.NewReader(stream), &out, model, "", nil, func(r *responses.Response) { response = r }))
 			} else {
 				var err error
-				response, err = VertexToResponsesResponse([]byte(raw), neon, "", 0)
+				response, err = VertexToResponsesResponse([]byte(raw), model, "", 0)
 				require.NoError(t, err)
 			}
 			require.NotNil(t, response)
@@ -97,17 +103,17 @@ func TestNeonParallelCallsRoundTrip(t *testing.T) {
 					"type": "function_call_output", "call_id": callIDs[i], "output": "ok",
 				})
 			}
-			wire, err := geminiWire(t, "responses", neon, map[string]any{"input": history})
+			wire, err := geminiWire(t, "responses", model, map[string]any{"input": history})
 			require.NoError(t, err)
 			checkWire(t, wire, []byte("text"))
 		})
 	}
 }
 
-func neonChatMessage(t *testing.T, raw, stream string, streaming bool) openai.OpenAIResponseMessage {
+func chatMessage(t *testing.T, model, raw, stream string, streaming bool) openai.OpenAIResponseMessage {
 	t.Helper()
 	if !streaming {
-		wire, err := vertex.VertexToOpenAI([]byte(raw), neon)
+		wire, err := vertex.VertexToOpenAI([]byte(raw), model)
 		require.NoError(t, err)
 		var response openai.OpenAIResponse
 		require.NoError(t, json.Unmarshal(wire, &response))
@@ -116,7 +122,7 @@ func neonChatMessage(t *testing.T, raw, stream string, streaming bool) openai.Op
 	}
 
 	var out bytes.Buffer
-	require.NoError(t, vertex.TransformVertexStreamToOpenAI(strings.NewReader(stream), neon, &out))
+	require.NoError(t, vertex.TransformVertexStreamToOpenAI(strings.NewReader(stream), model, &out))
 	message := openai.OpenAIResponseMessage{Role: "assistant"}
 	for _, line := range strings.Split(out.String(), "\n") {
 		data, ok := strings.CutPrefix(line, "data: ")
