@@ -354,16 +354,15 @@ func DownloadAndEncodeImage(imgURL, param string, budget *converterutil.ImageFet
 		limit = config.DefaultImageMaxBytes
 	}
 
+	limit = budget.ReadLimit(limit)
 	// The size the server announced is checked before the body is read, so
 	// an oversized image is refused without pulling it in.
-	if announced := resp.ContentLength; announced > 0 && !budget.CheckImageSize(announced) {
+	if announced := resp.ContentLength; announced > limit {
 		slog.Warn("Image exceeds the configured limit",
 			"url", imgURL, "size_bytes", announced, "limit_bytes", limit)
 		return nil, converterutil.NewImageError(converterutil.ImageErrorTooLarge, param)
 	}
 
-	// The size the server announced is checked before the body is read: an
-	// oversized image is then refused without pulling it in at all.
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		slog.Warn("Failed to read image body", "url", imgURL, "error", err)
@@ -380,33 +379,8 @@ func DownloadAndEncodeImage(imgURL, param string, budget *converterutil.ImageFet
 		return nil, converterutil.NewImageError(converterutil.ImageErrorInvalidData, param)
 	}
 
-	mediaType := resp.Header.Get("Content-Type")
-	if idx := strings.Index(mediaType, ";"); idx != -1 {
-		mediaType = strings.TrimSpace(mediaType[:idx])
-	}
-	mediaType = strings.ToLower(mediaType)
-
-	// A content type the provider accepts is authoritative — the bytes may
-	// still be junk, but the server claims to be sending an image.
-	if allowedImageMediaTypes[mediaType] {
-		return &ContentBlock{
-			Type: "image",
-			Source: &MediaSource{
-				Type:      "base64",
-				MediaType: mediaType,
-				Data:      base64.StdEncoding.EncodeToString(data),
-			},
-		}, nil
-	}
-
-	// The content type is missing or not an image type. Sniff the actual
-	// format from the bytes: plenty of hosts serve images as
-	// application/octet-stream or with no type at all.
-	//
-	// The bytes decide. The URL extension does not: an expired-link or
-	// login page served at a presigned URL like photo.jpg?token=... is HTML
-	// whose URL mentions .jpg, and accepting it would forward the page to
-	// the provider as if it were a picture.
+	// An expired link can return HTML even with an image Content-Type.
+	// Identify the format from the bytes before encoding it.
 	detected, known := detectImageFormat(data)
 	switch {
 	case known && allowedImageMediaTypes[detected]:
@@ -428,11 +402,11 @@ func DownloadAndEncodeImage(imgURL, param string, budget *converterutil.ImageFet
 		ext := imageMediaTypeFromExtension(imgURL)
 		if ext != "" && !allowedImageMediaTypes[ext] {
 			slog.Warn("Unsupported image media type",
-				"url", imgURL, "content_type", mediaType, "extension_media_type", ext)
+				"url", imgURL, "content_type", resp.Header.Get("Content-Type"), "extension_media_type", ext)
 			return nil, converterutil.NewImageError(converterutil.ImageErrorUnsupportedMediaType, param)
 		}
 		slog.Warn("Image URL did not return a recognizable image",
-			"url", imgURL, "content_type", mediaType)
+			"url", imgURL, "content_type", resp.Header.Get("Content-Type"))
 		return nil, converterutil.NewImageError(converterutil.ImageErrorInvalidData, param)
 	}
 

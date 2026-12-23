@@ -940,7 +940,8 @@ type Proxy struct {
 	banDecisionsExternal         bool                           // external ban source wired (see recordBanSignal)
 	priceRegistry                *models.ModelPriceRegistry     // Model pricing information (optional)
 	organizationPolicies         *models.OrganizationPolicyRegistry
-	maxProviderRetries           int                        // Max same-type credential retries on provider errors
+	maxProviderRetries           int // Max same-type credential retries on provider errors
+	downloadImage                func(string, string, *converterutil.ImageFetchBudget) (*anthropicconv.ContentBlock, error)
 	imageDownload                config.ImageDownloadConfig // Limits on the images the router fetches for a client
 	retryPolicy                  *retryPolicy               // compiled Config.Retry
 	maxFallbackAttempts          int                        // Max fallback proxy hops per request chain
@@ -1100,6 +1101,7 @@ func New(cfg *Config) *Proxy {
 		priceRegistry:                    cfg.PriceRegistry,
 		organizationPolicies:             cfg.OrganizationPolicies,
 		maxProviderRetries:               cfg.MaxProviderRetries,
+		downloadImage:                    anthropicconv.DownloadAndEncodeImage,
 		imageDownload:                    cfg.ImageDownload,
 		maxFallbackAttempts:              cfg.MaxFallbackAttempts,
 		anthropicDefaultMaxTokens:        cfg.AnthropicDefaultMaxTokens,
@@ -2125,7 +2127,8 @@ type credentialSendOutcome struct {
 // credential for, with retryReason and transportErr set exactly the way
 // proxyRequest's inline code set them (including its one asymmetry: a Vertex
 // token failure sets retryReason but leaves transportErr nil, same as
-// today). p.balancer.RecordResponse and p.metrics.RecordCredentialAttemptError
+// today). A local image download failure skips provider health reporting.
+// For upstream failures, p.balancer.RecordResponse and p.metrics.RecordCredentialAttemptError
 // are already called internally for every retryable case -- the caller must
 // not call them again for the same attempt. attemptedCreds is mutated here
 // exactly where the original inline code mutated it (marking cred attempted
@@ -2287,6 +2290,17 @@ func (p *Proxy) sendToCredential(
 			return credentialSendOutcome{}, true, false, false, "", nil
 		}
 		targetURL = conv.BuildURL(cred)
+	}
+	// Only rewrite the final wire body. A retry rebuilds from the original URLs.
+	if cred.Type == config.ProviderTypeOpenAI && cred.InlineImageURLs {
+		inlined, err := p.inlineImageURLs(requestBody, r.URL.Path, prepared.imageBudget)
+		if err != nil {
+			// Local preparation failed before contacting the provider. Leave its health unchanged.
+			attemptedCreds[cred.Name] = true
+			p.logger.WarnContext(r.Context(), "Could not inline image URLs for credential", "credential", cred.Name, "model", modelID, "request_id", logCtx.RequestID, "error", err)
+			return credentialSendOutcome{}, false, false, true, RetryReasonImageDownload, err
+		}
+		requestBody = inlined
 	}
 	if targetURL == "" {
 		baseURL := strings.TrimSuffix(cred.BaseURL, "/")

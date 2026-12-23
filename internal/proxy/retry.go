@@ -23,12 +23,13 @@ import (
 type RetryReason string
 
 const (
-	RetryReasonRateLimit  RetryReason = "rate_limit"
-	RetryReasonServerErr  RetryReason = "server_error"
-	RetryReasonAuthErr    RetryReason = "auth_error"
-	RetryReasonNetErr     RetryReason = "network_error"
-	RetryReasonPaymentErr RetryReason = "payment_error"
-	RetryReasonEmpty      RetryReason = "empty_stream"
+	RetryReasonRateLimit     RetryReason = "rate_limit"
+	RetryReasonServerErr     RetryReason = "server_error"
+	RetryReasonAuthErr       RetryReason = "auth_error"
+	RetryReasonNetErr        RetryReason = "network_error"
+	RetryReasonPaymentErr    RetryReason = "payment_error"
+	RetryReasonEmpty         RetryReason = "empty_stream"
+	RetryReasonImageDownload RetryReason = "image_download"
 )
 
 // TriedCredentialsKey is the context key for tracking attempted credentials

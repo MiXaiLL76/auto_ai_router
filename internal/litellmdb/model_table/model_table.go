@@ -844,6 +844,9 @@ func applyAirCredentialInfo(cfg *config.CredentialConfig, info *queries.Credenti
 	if info.AirGoogleProto != nil {
 		cfg.GoogleProtocol = *info.AirGoogleProto
 	}
+	if info.AirInlineImageURLs != nil {
+		cfg.InlineImageURLs = *info.AirInlineImageURLs
+	}
 	if info.AirOpenAIProto != nil {
 		cfg.OpenAIProtocol = *info.AirOpenAIProto
 	}

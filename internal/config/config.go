@@ -1421,6 +1421,8 @@ type CredentialConfig struct {
 	AuthType string       `yaml:"auth_type,omitempty"`
 	// RoutingID is the provider-neutral reference used in LiteLLM metadata.
 	RoutingID string `yaml:"routing_id,omitempty" json:"-"`
+	// InlineImageURLs embeds remote images for OpenAI endpoints that require data URLs.
+	InlineImageURLs bool `yaml:"inline_image_urls,omitempty"`
 	// OpenAIProtocol switches a cometapi credential from CometAPI's
 	// Anthropic-compatible wire protocol (/v1/messages) to its
 	// OpenAI-compatible one (/v1/chat/completions). Only valid when
@@ -1688,6 +1690,7 @@ func (c *CredentialConfig) UnmarshalYAML(value *yaml.Node) error {
 		Type                  string           `yaml:"type"`
 		APIKey                string           `yaml:"api_key"`
 		BaseURL               string           `yaml:"base_url"`
+		InlineImageURLs       string           `yaml:"inline_image_urls,omitempty"`
 		ProxyURL              string           `yaml:"proxy_url,omitempty"`
 		AuthType              string           `yaml:"auth_type,omitempty"`
 		OpenAIProtocol        string           `yaml:"openai_proto,omitempty"`
@@ -1801,6 +1804,9 @@ func (c *CredentialConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if c.SystemOne, err = parseField(temp.SystemOne, false, strconv.ParseBool, "system_one for credential '"+c.Name+"'"); err != nil {
+		return err
+	}
+	if c.InlineImageURLs, err = parseField(temp.InlineImageURLs, false, strconv.ParseBool, "inline_image_urls for credential '"+c.Name+"'"); err != nil {
 		return err
 	}
 	if c.OpenAIProtocol, err = parseField(temp.OpenAIProtocol, false, strconv.ParseBool, "openai_proto for credential '"+c.Name+"'"); err != nil {

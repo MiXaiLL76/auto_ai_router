@@ -86,24 +86,21 @@ func (b *ImageFetchBudget) Reserve() bool {
 	return true
 }
 
-// CheckImageSize reports whether an image of the given size fits the
-// budget: the single-image limit and the request's total limit.
-//
-// It is asked before the download, with the size the server announced (the
-// Content-Length), so an oversized image is refused without pulling it in.
-func (b *ImageFetchBudget) CheckImageSize(size int64) bool {
-	if b == nil || size <= 0 {
-		return true
+// ReadLimit caps the next read at the smaller of the per-image limit
+// and the remaining request budget, even without a Content-Length.
+func (b *ImageFetchBudget) ReadLimit(limit int64) int64 {
+	if b == nil {
+		return limit
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.maxImageBytes > 0 && size > b.maxImageBytes {
-		return false
+	if b.maxImageBytes > 0 {
+		limit = min(limit, b.maxImageBytes)
 	}
-	if b.maxTotalBytes > 0 && b.downloadedBytes+size > b.maxTotalBytes {
-		return false
+	if b.maxTotalBytes > 0 {
+		limit = min(limit, max(0, b.maxTotalBytes-b.downloadedBytes))
 	}
-	return true
+	return limit
 }
 
 // AccountDownload records the size of a fetched image against the

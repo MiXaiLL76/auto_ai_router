@@ -236,7 +236,8 @@ func TestDownloadAndEncodeImageRejectsHTMLAtImageURL(t *testing.T) {
 
 	html := []byte("<html><body>Your link has expired</body></html>")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// No Content-Type, so the router has to decide from the bytes.
+		// A misleading Content-Type must not override the HTML body.
+		w.Header().Set("Content-Type", "image/jpeg")
 		_, _ = w.Write(html)
 	}))
 	defer server.Close()
@@ -417,5 +418,22 @@ func TestDownloadAndEncodeImageRefusesOversizedByContentLength(t *testing.T) {
 
 	var imageErr *converterutil.ImageError
 	require.True(t, errors.As(err, &imageErr))
+	assert.Equal(t, converterutil.ImageErrorTooLarge, imageErr.Reason)
+}
+
+func TestDownloadAndEncodeImageChunkedTotalLimit(t *testing.T) {
+	withPermissiveImageFetch(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.(http.Flusher).Flush()
+		_, _ = w.Write([]byte{0xff, 0xd8, 0xff, 0xd9})
+	}))
+	defer server.Close()
+	budget := converterutil.NewImageFetchBudget(converterutil.ImageFetchLimits{MaxTotalBytes: 7})
+	_, err := DownloadAndEncodeImage(server.URL, imageDownloadParam, budget)
+	require.NoError(t, err)
+	_, err = DownloadAndEncodeImage(server.URL, imageDownloadParam, budget)
+	var imageErr *converterutil.ImageError
+	require.ErrorAs(t, err, &imageErr)
 	assert.Equal(t, converterutil.ImageErrorTooLarge, imageErr.Reason)
 }
