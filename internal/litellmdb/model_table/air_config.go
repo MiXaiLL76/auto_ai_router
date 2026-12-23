@@ -1,6 +1,7 @@
 package modeltable
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -83,18 +84,10 @@ func (a *ProxyModelTable) FetchAirConfig(ctx context.Context) (AirConfigRows, er
 		return AirConfigRows{}, err
 	}
 
-	result := buildAirConfig(raw)
-	for _, rowErr := range result.Errors {
-		a.logger.Warn("Air config: ignoring a row", "error", rowErr)
-	}
-	a.logger.Debug("Air config fetched",
-		"price_profiles", len(result.PriceProfiles),
-		"model_catalog_versions", len(result.ModelCatalog),
-		"catalog_version", result.CatalogVersion,
-		"org_policies", len(result.OrgPolicies),
-		"errors", len(result.Errors),
-	)
-	return result, nil
+	// Logging is the caller's job (syncAirConfig): it is the one production
+	// caller, and logging here too would print every row error and summary
+	// twice per sync tick.
+	return buildAirConfig(raw), nil
 }
 
 // buildAirConfig turns raw LiteLLM_Config air_* rows into AirConfigRows. It
@@ -107,34 +100,62 @@ func buildAirConfig(rows []queries.AirConfigRow) AirConfigRows {
 		ModelCatalog:  make(map[string]queries.AirModelCatalogPayload),
 		OrgPolicies:   make(map[string]queries.AirOrgPolicy),
 	}
-	profileVersionPointers := make(map[string]string)
+	profilePointers := make(map[string]string) // profile_id -> current_version, from the pointer row
+	var catalogPointer string
 
 	for _, row := range rows {
-		if err := applyAirConfigRow(&result, profileVersionPointers, row); err != nil {
+		if err := applyAirConfigRow(&result, profilePointers, &catalogPointer, row); err != nil {
 			result.Errors = append(result.Errors, fmt.Errorf("%s: %w", row.ParamName, err))
 		}
 	}
 
-	for profileID, version := range profileVersionPointers {
-		profile := result.PriceProfiles[profileID]
-		profile.CurrentVersion = version
+	// A pointer naming a version that never decoded (a typo, a version that
+	// failed validation, one that was never written) must not be presented
+	// as current: whatever applies this later would otherwise act on a
+	// version that silently doesn't exist.
+	for profileID, version := range profilePointers {
+		profile, ok := result.PriceProfiles[profileID]
+		if !ok {
+			profile = AirPriceProfile{Versions: make(map[string]AirPriceVersion)}
+		}
+		if _, ok := profile.Versions[version]; !ok {
+			result.Errors = append(result.Errors, fmt.Errorf("air_price_profile:%s: current_version %q has no usable version row", profileID, version))
+		} else {
+			profile.CurrentVersion = version
+		}
 		result.PriceProfiles[profileID] = profile
+	}
+	if catalogPointer != "" {
+		if _, ok := result.ModelCatalog[catalogPointer]; !ok {
+			result.Errors = append(result.Errors, fmt.Errorf("air_model_catalog: current_version %q has no usable version row", catalogPointer))
+		} else {
+			result.CatalogVersion = catalogPointer
+		}
 	}
 
 	return result
 }
 
-func applyAirConfigRow(result *AirConfigRows, profilePointers map[string]string, row queries.AirConfigRow) error {
+func applyAirConfigRow(result *AirConfigRows, profilePointers map[string]string, catalogPointer *string, row queries.AirConfigRow) error {
 	switch {
 	case row.ParamName == airRolloutKey:
-		return json.Unmarshal(row.ParamValue, &result.Rollout)
+		// Decoded into a local value first: encoding/json fills fields as it
+		// goes, so unmarshaling straight into result.Rollout could leave it
+		// holding part of a row that failed partway through and was
+		// reported as skipped.
+		var rollout queries.AirRollout
+		if err := json.Unmarshal(row.ParamValue, &rollout); err != nil {
+			return err
+		}
+		result.Rollout = rollout
+		return nil
 
 	case row.ParamName == airModelCatalogKey:
 		var pointer queries.AirPointer
 		if err := json.Unmarshal(row.ParamValue, &pointer); err != nil {
 			return err
 		}
-		result.CatalogVersion = pointer.CurrentVersion
+		*catalogPointer = pointer.CurrentVersion
 		return nil
 
 	case strings.HasPrefix(row.ParamName, airModelCatalogKey+":"):
@@ -203,9 +224,10 @@ func decodeAirPriceVersion(raw json.RawMessage) (AirPriceVersion, error) {
 }
 
 // decodeAirVersionedCatalog verifies a model-catalog version's SHA-256 and
-// decodes its payload. Unlike price rows, the catalog shape is not yet load
-// bearing anywhere in the router, so this stays a plain decode rather than
-// a strict one; tightening it is for whatever applies it to live state.
+// decodes its payload. Unknown fields are rejected, the same as a price
+// row: a catalog field this router doesn't know about (a typo, or one
+// account-service added before the router learned to read it) must be
+// reported, not silently dropped from the decoded result.
 func decodeAirVersionedCatalog(raw json.RawMessage) (queries.AirModelCatalogPayload, error) {
 	var versioned queries.AirVersionedPayload
 	if err := json.Unmarshal(raw, &versioned); err != nil {
@@ -216,7 +238,9 @@ func decodeAirVersionedCatalog(raw json.RawMessage) (queries.AirModelCatalogPayl
 		return queries.AirModelCatalogPayload{}, fmt.Errorf("sha256 mismatch: stored %q, computed %q", versioned.SHA256, got)
 	}
 	var payload queries.AirModelCatalogPayload
-	if err := json.Unmarshal([]byte(versioned.Payload), &payload); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader([]byte(versioned.Payload)))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&payload); err != nil {
 		return queries.AirModelCatalogPayload{}, fmt.Errorf("invalid catalog payload: %w", err)
 	}
 	return payload, nil

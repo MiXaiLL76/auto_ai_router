@@ -37,7 +37,7 @@ type AirOrgPolicy struct {
 	ModelAllowlist            []string          `json:"model_allowlist"`
 	ModelMappings             map[string]string `json:"model_mappings"`
 	ResponseCostMode          string            `json:"response_cost_mode"`
-	ReturnResponseCostInBody  bool              `json:"return_response_cost_in_body"`
+	ReturnResponseCostInBody  bool              `json:"response_cost_in_body"`
 	DisableAutoCacheControl   bool              `json:"disable_auto_cache_control"`
 	DisableForceStreamForTTFT bool              `json:"disable_force_stream_for_ttft"`
 }

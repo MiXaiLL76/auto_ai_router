@@ -1207,6 +1207,7 @@ func syncAirConfig(ctx context.Context, log *slog.Logger, dbManager litellmdb.Ma
 		"model_catalog_versions", len(rows.ModelCatalog),
 		"catalog_version", rows.CatalogVersion,
 		"org_policies", len(rows.OrgPolicies),
+		"errors", len(rows.Errors),
 	)
 }
 

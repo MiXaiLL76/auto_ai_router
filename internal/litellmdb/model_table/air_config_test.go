@@ -134,3 +134,85 @@ func TestBuildAirConfig_UnrecognizedRowIsReportedNotFatal(t *testing.T) {
 	assert.ErrorContains(t, result.Errors[0], "air_something_unknown")
 	assert.Equal(t, "off", result.Rollout.Prices.Mode)
 }
+
+func TestBuildAirConfig_OrgPolicyResponseCostInBody(t *testing.T) {
+	// The JSON key must match the established organization-policy field
+	// (response_cost_in_body), not a key unique to this new row shape.
+	rows := []queries.AirConfigRow{
+		{ParamName: "air_org_policy:org-1", ParamValue: json.RawMessage(`{"response_cost_in_body":true}`)},
+	}
+
+	result := buildAirConfig(rows)
+	require.Empty(t, result.Errors)
+	require.Contains(t, result.OrgPolicies, "org-1")
+	assert.True(t, result.OrgPolicies["org-1"].ReturnResponseCostInBody)
+}
+
+func TestBuildAirConfig_ModelCatalogRejectsUnknownField(t *testing.T) {
+	payload := `{"model_alias":{"gpt-4":"openai/gpt-4"},"unexpected_field":true}`
+	rows := []queries.AirConfigRow{
+		{ParamName: "air_model_catalog:v1", ParamValue: versionedRow(payload)},
+	}
+
+	result := buildAirConfig(rows)
+	assert.Empty(t, result.ModelCatalog)
+	require.Len(t, result.Errors, 1)
+	assert.ErrorContains(t, result.Errors[0], "unexpected_field")
+}
+
+func TestBuildAirConfig_RolloutPartialDecodeDoesNotLeakIntoResult(t *testing.T) {
+	// "prices" would decode fine on its own; "catalog.mode" is the wrong
+	// type, so the whole row fails. encoding/json still sets fields as it
+	// parses, so decoding straight into a shared struct would leave
+	// Prices.Mode = "shadow" behind despite the row being reported as
+	// skipped.
+	rows := []queries.AirConfigRow{
+		{ParamName: "air_rollout", ParamValue: json.RawMessage(`{"prices":{"mode":"shadow"},"catalog":{"mode":123}}`)},
+	}
+
+	result := buildAirConfig(rows)
+	require.Len(t, result.Errors, 1)
+	assert.ErrorContains(t, result.Errors[0], "air_rollout")
+	assert.Equal(t, queries.AirRollout{}, result.Rollout, "a row that failed partway through decoding must not leave partial fields behind")
+}
+
+func TestBuildAirConfig_DanglingPriceProfilePointerIsReported(t *testing.T) {
+	rows := []queries.AirConfigRow{
+		{ParamName: "air_price_profile:default", ParamValue: json.RawMessage(`{"current_version":"v404"}`)},
+	}
+
+	result := buildAirConfig(rows)
+	require.Len(t, result.Errors, 1)
+	assert.ErrorContains(t, result.Errors[0], "v404")
+	profile, ok := result.PriceProfiles["default"]
+	require.True(t, ok, "a pointer-only profile is still recorded, just with no current version")
+	assert.Empty(t, profile.CurrentVersion)
+	assert.NotNil(t, profile.Versions)
+	assert.Empty(t, profile.Versions)
+}
+
+func TestBuildAirConfig_DanglingModelCatalogPointerIsReported(t *testing.T) {
+	rows := []queries.AirConfigRow{
+		{ParamName: "air_model_catalog", ParamValue: json.RawMessage(`{"current_version":"v404"}`)},
+	}
+
+	result := buildAirConfig(rows)
+	require.Len(t, result.Errors, 1)
+	assert.ErrorContains(t, result.Errors[0], "v404")
+	assert.Empty(t, result.CatalogVersion)
+}
+
+func TestBuildAirConfig_PriceProfilePointerToRejectedVersionIsNotCurrent(t *testing.T) {
+	payload := `{"openai/gpt-5.2":{"input_cost_per_token":0.00000125}}`
+	bad, _ := json.Marshal(queries.AirVersionedPayload{SHA256: "deadbeef", Payload: payload})
+	rows := []queries.AirConfigRow{
+		{ParamName: "air_price_profile:default:v1", ParamValue: bad},
+		{ParamName: "air_price_profile:default", ParamValue: json.RawMessage(`{"current_version":"v1"}`)},
+	}
+
+	result := buildAirConfig(rows)
+	// Two errors: the rejected version row, and the pointer that now names
+	// a version nothing decoded successfully.
+	require.Len(t, result.Errors, 2)
+	assert.Empty(t, result.PriceProfiles["default"].CurrentVersion)
+}

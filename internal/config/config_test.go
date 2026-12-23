@@ -1810,6 +1810,46 @@ func TestConfig_Validate_DatabaseURL(t *testing.T) {
 	}
 }
 
+// TestConfig_Validate_SyncConfigRequiresEnabled: the air_* sync loop only
+// starts when litellm_db.enabled (cmd/server/main.go gates it inside
+// litellmDBManager.IsEnabled()), so sync_config without enabled would parse
+// fine and silently never run.
+func TestConfig_Validate_SyncConfigRequiresEnabled(t *testing.T) {
+	baseCfg := func() *Config {
+		return &Config{
+			Server: ServerConfig{
+				Port:           8080,
+				MaxBodySizeMB:  10,
+				MasterKey:      "test-key",
+				RequestTimeout: 30 * time.Second,
+			},
+			Credentials: []CredentialConfig{
+				{Name: "test", Type: "openai", APIKey: "key", BaseURL: "http://test.com", RPM: 10},
+			},
+			Fail2Ban: Fail2BanConfig{MaxAttempts: 3},
+		}
+	}
+
+	t.Run("sync_config without enabled fails validation", func(t *testing.T) {
+		cfg := baseCfg()
+		cfg.LiteLLMDB = LiteLLMDBConfig{SyncConfig: true}
+		err := cfg.Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "litellm_db.sync_config requires litellm_db.enabled=true")
+	})
+
+	t.Run("sync_config with enabled passes validation", func(t *testing.T) {
+		cfg := baseCfg()
+		cfg.LiteLLMDB = LiteLLMDBConfig{
+			Enabled:     true,
+			SyncConfig:  true,
+			DatabaseURL: "postgres://user:pass@localhost:5432/litellm",
+			LogWorkers:  4,
+		}
+		require.NoError(t, cfg.Validate())
+	})
+}
+
 func TestConfig_Validate_MaxProviderRetries(t *testing.T) {
 	tests := []struct {
 		name               string
