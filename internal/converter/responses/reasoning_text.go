@@ -84,11 +84,26 @@ type reasoningPart struct {
 }
 
 func hasReasoningText(item []byte) bool {
-	var texts reasoningTexts
-	_ = json.Unmarshal(item, &texts)
-	for _, part := range texts.Content {
-		if part.Type == "reasoning_text" && part.Text != "" {
-			return true
+	top, ok := jsonscan.ScanTop(item)
+	if !ok {
+		return false
+	}
+	content, ok := top.Raw("content")
+	if !ok || content[0] != '[' {
+		return false
+	}
+	parts, types, ok := jsonscan.ScanArrayMembers(content, "type")
+	if !ok {
+		return false
+	}
+	for i, part := range parts {
+		if partType, _ := codexItemType(types[i]); partType != "reasoning_text" {
+			continue
+		}
+		if partTop, ok := jsonscan.ScanTop(part); ok {
+			if text, _ := partTop.Raw("text"); len(text) > 2 && text[0] == '"' {
+				return true
+			}
 		}
 	}
 	return false

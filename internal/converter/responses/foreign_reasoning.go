@@ -31,6 +31,10 @@ func DropReasoningHistory(body []byte) []byte {
 		if !typeOK {
 			return body
 		}
+		if !accountBoundID[itemType] && itemType != "item_reference" && itemType != "" {
+			kept = append(kept, item)
+			continue
+		}
 		itemTop, scanned := jsonscan.ScanTop(item)
 		switch {
 		case !scanned:
