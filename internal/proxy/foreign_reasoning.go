@@ -4,18 +4,20 @@ import (
 	"bytes"
 	"context"
 	"net/http"
+	"slices"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
 )
 
-var invalidEncryptedContentCode = []byte(`"invalid_encrypted_content"`)
-
-// DeepSeek: "The `reasoning_text` in the thinking mode must be passed back to the API."
-var (
-	reasoningTextField    = []byte("reasoning_text")
-	reasoningTextRequired = []byte("must be passed back")
-)
+// foreignHistoryRefusals are the ways a provider refuses history another account produced.
+var foreignHistoryRefusals = [][]byte{
+	[]byte(`"invalid_encrypted_content"`),
+	[]byte("`reasoning_text` in the thinking mode must be passed back"),
+	[]byte("created under a different Azure OpenAI resource"),
+	[]byte("Expected an ID that begins with"),
+	[]byte("without its required 'reasoning' item"),
+}
 
 // reasoningRoute: only owner gets the conversation's encrypted reasoning, and nobody once it is refused.
 type reasoningRoute struct {
@@ -77,8 +79,7 @@ func retryAfterForeignReasoning(r *http.Request, cred *config.CredentialConfig, 
 	if route == nil || route.refused || statusCode < http.StatusBadRequest {
 		return false
 	}
-	if !bytes.Contains(body, invalidEncryptedContentCode) &&
-		!(bytes.Contains(body, reasoningTextField) && bytes.Contains(body, reasoningTextRequired)) {
+	if !slices.ContainsFunc(foreignHistoryRefusals, func(refusal []byte) bool { return bytes.Contains(body, refusal) }) {
 		return false
 	}
 	route.refused = true

@@ -7,10 +7,10 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 )
 
-// DropReasoningHistory removes from a Responses input the reasoning only the
-// account that made it can read (encrypted, id-only, rs_ references) and the
-// ids that pair messages and tool calls with it; plain-text reasoning stays,
-// without the id and encrypted_content that bind it to that account.
+// DropReasoningHistory removes from a Responses input what binds it to the
+// account that produced it: reasoning only that account can read (encrypted,
+// id-only, rs_ references) and the ids of reasoning, messages and tool calls.
+// Plain-text reasoning stays, without its id and encrypted_content.
 func DropReasoningHistory(body []byte) []byte {
 	top, ok := jsonscan.ScanTop(body)
 	if !ok {
@@ -25,7 +25,7 @@ func DropReasoningHistory(body []byte) []byte {
 		return body
 	}
 	kept := make([][]byte, 0, len(items))
-	dropped := false
+	changed := false
 	for i, item := range items {
 		itemType, typeOK := codexItemType(types[i])
 		if !typeOK {
@@ -37,24 +37,25 @@ func DropReasoningHistory(body []byte) []byte {
 			kept = append(kept, item)
 		case itemType == "reasoning" && hasEncryptedContent(itemTop) && nonEmptyArray(itemTop, "content"):
 			kept = append(kept, itemTop.Rewrite(jsonscan.Edit{Name: "id"}, jsonscan.Edit{Name: "encrypted_content"}))
-			dropped = true
+			changed = true
 		case itemType == "reasoning" && !portableReasoning(itemTop),
 			(itemType == "item_reference" || itemType == "") && referencesReasoning(itemTop):
-			dropped = true
-		case pairedWithReasoning[itemType] && itemTop.Has("id"):
+			changed = true
+		case accountBoundID[itemType] && itemTop.Has("id"):
 			kept = append(kept, itemTop.Rewrite(jsonscan.Edit{Name: "id"}))
+			changed = true
 		default:
 			kept = append(kept, item)
 		}
 	}
-	if !dropped {
+	if !changed {
 		return body
 	}
 	return jsonscan.SpliceArray(body, offset, len(inputRaw), kept)
 }
 
-// pairedWithReasoning lists the item types a provider ties by id to the reasoning before them.
-var pairedWithReasoning = map[string]bool{"message": true, "function_call": true, "custom_tool_call": true}
+// accountBoundID lists the item types whose id only the account that issued it accepts.
+var accountBoundID = map[string]bool{"reasoning": true, "message": true, "function_call": true, "custom_tool_call": true}
 
 // portableReasoning reports reasoning with its own text and no encrypted_content.
 func portableReasoning(item *jsonscan.Top) bool {

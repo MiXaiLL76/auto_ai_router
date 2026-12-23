@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -198,7 +199,52 @@ func TestPlainReasoningKeptOnAnotherCredential(t *testing.T) {
 	got := secondary.received()
 	require.Len(t, got, 1)
 	assert.Contains(t, got[0], `"think"`)
-	assert.Contains(t, got[0], "fc_1")
+	assert.NotContains(t, got[0], "fc_1")
+	assert.NotContains(t, got[0], "rs_1")
+}
+
+func TestForeignItemIDRefusalRetriesWithoutIDs(t *testing.T) {
+	const request = `{"model":"gpt-4","stream":true,"input":[` +
+		`{"role":"user","content":"hi"},` +
+		`{"type":"message","id":"item_1","role":"assistant","content":"m"},` +
+		`{"type":"function_call","id":"fc_1","call_id":"call_1","name":"f","arguments":"{}"},` +
+		`{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`
+	for name, message := range map[string]string{
+		"id of another provider":     `Invalid 'input[1].id': 'item_1'. Expected an ID that begins with 'msg'.`,
+		"item of another resource":   `The requested item was created under a different Azure OpenAI resource. Use the same resource that created the item to access it.`,
+		"call without its reasoning": `Item 'fc_1' of type 'function_call' was provided without its required 'reasoning' item: 'rs_1'.`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			refusal, _ := json.Marshal(map[string]any{"error": map[string]any{"message": message, "type": "invalid_request_error"}})
+			primary := &recordingUpstream{answer: func(body string, w http.ResponseWriter) {
+				if strings.Contains(body, "fc_1") {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write(refusal)
+					return
+				}
+				answerCompleted(body, w)
+			}}
+			primaryServer := primary.server(t)
+			defer primaryServer.Close()
+			secondary := &recordingUpstream{answer: answerCompleted}
+			secondaryServer := secondary.server(t)
+			defer secondaryServer.Close()
+
+			prx := tieredProxy(primaryServer.URL, secondaryServer.URL)
+			w := httptest.NewRecorder()
+			prx.ProxyRequest(w, newRequestHeadersClientRequest("/v1/responses", request))
+
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			got := primary.received()
+			require.Len(t, got, 2)
+			assert.Contains(t, got[0], "item_1")
+			assert.NotContains(t, got[1], "item_1")
+			assert.NotContains(t, got[1], "fc_1")
+			assert.Contains(t, got[1], `"call_id":"call_1"`)
+			assert.Empty(t, secondary.received())
+		})
+	}
 }
 
 func TestForeignReasoningRetryAmongSameTierPeers(t *testing.T) {

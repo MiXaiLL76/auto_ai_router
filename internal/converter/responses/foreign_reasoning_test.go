@@ -39,7 +39,7 @@ func TestDropReasoningHistoryRemovesEncryptedReasoningAndIDs(t *testing.T) {
 	}
 	for _, item := range input {
 		if item["type"] == "reasoning" {
-			if item["id"] != "rs_3" || item["encrypted_content"] != nil {
+			if item["id"] != nil || item["summary"] == nil || item["encrypted_content"] != nil {
 				t.Fatalf("unexpected reasoning kept: %v", item)
 			}
 			continue
@@ -72,8 +72,8 @@ func TestDropReasoningHistoryRemovesEncryptedReasoningAndIDs(t *testing.T) {
 
 func TestDropReasoningHistoryLeavesBodyWithoutReasoning(t *testing.T) {
 	for _, body := range []string{
-		`{"model":"m","input":[{"role":"user","content":"hi"},{"type":"function_call","id":"fc_1","call_id":"c","name":"f","arguments":"{}"}]}`,
-		`{"model":"m","input":[{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"t"}],"encrypted_content":null},{"type":"function_call","id":"fc_1","call_id":"c","name":"f","arguments":"{}"}]}`,
+		`{"model":"m","input":[{"role":"user","content":"hi"},{"type":"function_call","call_id":"c","name":"f","arguments":"{}"}]}`,
+		`{"model":"m","input":[{"type":"reasoning","summary":[{"type":"summary_text","text":"t"}],"encrypted_content":null},{"type":"function_call","call_id":"c","name":"f","arguments":"{}"}]}`,
 		`{"model":"m","input":"hi"}`,
 		`{"model":"m"}`,
 		`not json`,
@@ -81,6 +81,19 @@ func TestDropReasoningHistoryLeavesBodyWithoutReasoning(t *testing.T) {
 		if out := DropReasoningHistory([]byte(body)); string(out) != body {
 			t.Fatalf("body changed: %s -> %s", body, out)
 		}
+	}
+}
+
+func TestDropReasoningHistoryRemovesIDsWithoutReasoning(t *testing.T) {
+	body := `{"model":"m","input":[{"role":"user","content":"hi"},` +
+		`{"type":"message","id":"item_1","role":"assistant","content":"m"},` +
+		`{"type":"function_call","id":"fc_1","call_id":"c","name":"f","arguments":"{}"}]}`
+	want := `{"model":"m","input":[{"role":"user","content":"hi"},` +
+		`{"type":"message","role":"assistant","content":"m"},` +
+		`{"type":"function_call","call_id":"c","name":"f","arguments":"{}"}]}`
+
+	if out := string(DropReasoningHistory([]byte(body))); out != want {
+		t.Fatalf("got  %s\nwant %s", out, want)
 	}
 }
 
