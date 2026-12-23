@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/kafkalog"
 	"github.com/mixaill76/auto_ai_router/internal/moderation"
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
@@ -67,8 +68,35 @@ func (p *Proxy) modelMatchesModerationProviders(modelID string) bool {
 	if p.moderation == nil || !p.moderation.RestrictsProviders() {
 		return true
 	}
-	if p.modelManager == nil || p.balancer == nil {
+	if p.balancer == nil {
 		return false
+	}
+	// With no model catalog (no models: section, no DB-loaded models) every
+	// model name routes generically through whatever credential the balancer
+	// picks -- GetCredentialsForModel has nothing to key on and would always
+	// say "no pool", silently defeating the restriction for this whole
+	// deployment mode (isConfiguredModel treats the same condition as "every
+	// model is configured", not as "no model is"). The closest available
+	// signal here is whether an allowed provider is configured at all.
+	if p.modelManager == nil || !p.modelManager.IsEnabled() {
+		return len(p.balancer.CredentialNamesMatching(func(cred *config.CredentialConfig) bool {
+			return p.moderation.MatchesProvider(cred.Type)
+		})) > 0
+	}
+	// Resolve the same alias layers readRequestBodyAndSelectModel resolves
+	// before any credential-pool lookup (isConfiguredModel included): a
+	// caller that passes the client's raw, unresolved model field (the
+	// compact handler does, since the alias is only resolved later by the
+	// internal request it forwards to) must not be misread as unroutable
+	// just because the alias itself was never a modelToCredentials key.
+	// Re-resolving an already-resolved modelID (the main request path passes
+	// one) is a safe no-op: a canonical name is not itself registered as an
+	// alias.
+	if canonical, isPublicAlias, err := p.modelManager.ResolvePublicModelAlias(modelID); err == nil && isPublicAlias {
+		modelID = canonical
+	}
+	if resolved, isAlias := p.modelManager.ResolveAlias(modelID); isAlias {
+		modelID = resolved
 	}
 	for _, name := range p.modelManager.GetCredentialsForModel(modelID) {
 		cred := p.balancer.CredentialByName(name)

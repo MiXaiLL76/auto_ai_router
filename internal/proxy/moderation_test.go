@@ -533,3 +533,110 @@ func TestModelMatchesModerationProviders(t *testing.T) {
 		})
 	}
 }
+
+// TestModelMatchesModerationProvidersResolvesPublicAlias: a caller that
+// passes the client's raw, unresolved model name -- the compact handler
+// does, since it only resolves aliases later via the internal request it
+// forwards to -- must not be misread as out of scope just because the alias
+// itself was never a modelToCredentials key. Qodo review finding on #539.
+func TestModelMatchesModerationProvidersResolvesPublicAlias(t *testing.T) {
+	builder := NewTestProxyBuilder().WithCredentials(
+		config.CredentialConfig{Name: "anthropic-cred", Type: config.ProviderTypeAnthropic, BaseURL: "http://upstream.invalid", APIKey: "k", RPM: 100, TPM: 10000},
+	)
+	manager := models.New(builder.config.Logger, 100, []config.ModelRPMConfig{
+		{Name: "claude-model", Credential: "anthropic-cred"},
+	})
+	manager.LoadModelsFromConfig(builder.config.Credentials)
+	manager.SetCredentials(builder.config.Credentials)
+	manager.SetPublicModelAliases(map[string]string{"public-claude": "claude-model"})
+	prx := builder.WithModelManager(manager).Build()
+
+	mod, err := newModerationTestClient(t, config.ModerationConfig{
+		Enabled: true, Endpoint: "http://unused.invalid", Model: "gemini-decision-2", Providers: []string{"anthropic"},
+	})
+	require.NoError(t, err)
+	prx.moderation = mod
+	require.True(t, prx.modelMatchesModerationProviders("public-claude"),
+		"a public alias of an in-scope model must resolve to it, not be treated as unroutable")
+}
+
+// TestHandleCompactResponseModerationProviderScopingWithAlias is the
+// end-to-end form of TestModelMatchesModerationProvidersResolvesPublicAlias:
+// the compact handler passes the client's raw "model" field (a public alias)
+// straight to the moderation gate, before the internal request it forwards
+// to ever resolves it. The classifier must still be reached for an in-scope
+// model named by alias. Qodo review finding on #539.
+func TestHandleCompactResponseModerationProviderScopingWithAlias(t *testing.T) {
+	var guardCalls, upstreamCalls atomic.Int32
+	guard := newModerationTestGuard(t, func(context.Context, string) (string, int) {
+		guardCalls.Add(1)
+		return moderationTestSafe, http.StatusOK
+	})
+	defer guard.Close()
+	upstream := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"test","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+	}))
+	defer upstream.Close()
+
+	mod, err := newModerationTestClient(t, config.ModerationConfig{
+		Enabled: true, Endpoint: guard.URL, Model: "gemini-decision-2", Timeout: time.Second, Providers: []string{"anthropic"},
+	})
+	require.NoError(t, err)
+	builder := NewTestProxyBuilder().WithCredentials(
+		config.CredentialConfig{Name: "anthropic-cred", Type: config.ProviderTypeAnthropic, BaseURL: upstream.URL, APIKey: "k", RPM: 100, TPM: 10000},
+	)
+	manager := models.New(builder.config.Logger, 100, []config.ModelRPMConfig{
+		{Name: "claude-model", Credential: "anthropic-cred"},
+	})
+	manager.LoadModelsFromConfig(builder.config.Credentials)
+	manager.SetCredentials(builder.config.Credentials)
+	manager.SetPublicModelAliases(map[string]string{"public-claude": "claude-model"})
+	prx := builder.WithModelManager(manager).Build()
+	prx.moderation = mod
+	withModerationTestClient(prx, true)
+
+	body := `{"model":"public-claude","input":[{"role":"user","content":"обычный запрос"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses/compact", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer client-key")
+	req.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	prx.HandleCompactResponse(response, req)
+
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	require.EqualValues(t, 1, guardCalls.Load(), "a public alias of an in-scope model must still reach the classifier")
+	require.EqualValues(t, 1, upstreamCalls.Load())
+}
+
+// TestModelMatchesModerationProvidersWithoutModelCatalog: a deployment with
+// no models: section (no DB-loaded models either) has no per-model pool to
+// consult -- GetCredentialsForModel always returns none, same as
+// isConfiguredModel treats that condition as "every model is configured"
+// rather than "no model is". The restriction must fall back to whether an
+// allowed provider is configured at all, not silently stop moderating
+// every request. Qodo review finding on #539.
+func TestModelMatchesModerationProvidersWithoutModelCatalog(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		providers []string
+		want      bool
+	}{
+		{"an allowed provider is configured", []string{"anthropic"}, true},
+		{"no configured credential is allowed", []string{"openai"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prx := NewTestProxyBuilder().WithCredentials(
+				config.CredentialConfig{Name: "anthropic-cred", Type: config.ProviderTypeAnthropic, BaseURL: "http://upstream.invalid", APIKey: "k", RPM: 100, TPM: 10000},
+			).Build()
+			require.False(t, prx.modelManager.IsEnabled(), "precondition: no models: section means no catalog")
+
+			mod, err := newModerationTestClient(t, config.ModerationConfig{
+				Enabled: true, Endpoint: "http://unused.invalid", Model: "gemini-decision-2", Providers: tc.providers,
+			})
+			require.NoError(t, err)
+			prx.moderation = mod
+			require.Equal(t, tc.want, prx.modelMatchesModerationProviders("whatever-model-the-client-names"))
+		})
+	}
+}
