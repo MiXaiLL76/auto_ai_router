@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
+	modeltable "github.com/mixaill76/auto_ai_router/internal/litellmdb/model_table"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -42,6 +43,9 @@ func (m *MockDBManager) Shutdown(ctx context.Context) error                     
 func (m *MockDBManager) FetchMasterKey(ctx context.Context, default_key string) error { return nil }
 func (m *MockDBManager) FetchModelsForAIR(ctx context.Context, signingKey string) ([]config.CredentialConfig, []config.ModelRPMConfig, map[string]*imodels.ModelPrice, map[string]string, error) {
 	return []config.CredentialConfig{}, []config.ModelRPMConfig{}, make(map[string]*imodels.ModelPrice), nil, nil
+}
+func (m *MockDBManager) FetchAirConfig(ctx context.Context) (modeltable.AirConfigRows, error) {
+	return modeltable.AirConfigRows{}, nil
 }
 
 // Compile-time check

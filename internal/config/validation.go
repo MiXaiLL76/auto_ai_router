@@ -684,6 +684,12 @@ func (c *OTELConfig) validate() error {
 }
 
 func (c *LiteLLMDBConfig) validate() error {
+	// The air_* sync loop only starts inside the "DB module enabled" branch
+	// of main.go: without litellm_db.enabled, sync_config would parse fine
+	// and do nothing, silently.
+	if c.SyncConfig && !c.Enabled {
+		return fmt.Errorf("litellm_db.sync_config requires litellm_db.enabled=true")
+	}
 	if !c.Enabled {
 		return nil
 	}

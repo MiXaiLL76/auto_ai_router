@@ -42,6 +42,12 @@ type Manager interface {
 	// from LiteLLM DB for AIR
 	FetchModelsForAIR(ctx context.Context, signingKey string) ([]config.CredentialConfig, []config.ModelRPMConfig, map[string]*imodels.ModelPrice, map[string]string, error)
 
+	// FetchAirConfig reads this router's air_* rows (price profiles, model
+	// catalog, organization policies, rollout) from LiteLLM_Config.
+	// Independent of FetchModelsForAIR: a deployment can sync one without
+	// the other.
+	FetchAirConfig(ctx context.Context) (modeltable.AirConfigRows, error)
+
 	// Status
 	IsEnabled() bool
 	IsHealthy() bool
@@ -85,6 +91,10 @@ func (n *NoopManager) FetchMasterKey(_ context.Context, _ string) error {
 
 func (n *NoopManager) FetchModelsForAIR(_ context.Context, _ string) ([]config.CredentialConfig, []config.ModelRPMConfig, map[string]*imodels.ModelPrice, map[string]string, error) {
 	return nil, nil, nil, nil, nil
+}
+
+func (n *NoopManager) FetchAirConfig(_ context.Context) (modeltable.AirConfigRows, error) {
+	return modeltable.AirConfigRows{}, nil
 }
 
 func (n *NoopManager) ValidateToken(_ context.Context, _ string) (*models.TokenInfo, error) {
@@ -252,6 +262,11 @@ func (m *DefaultManager) FetchMasterKey(ctx context.Context, defaultKey string) 
 // FetchModelsForAIR loads credentials, model RPM configs, prices and model group aliases from LiteLLM DB
 func (m *DefaultManager) FetchModelsForAIR(ctx context.Context, signingKey string) ([]config.CredentialConfig, []config.ModelRPMConfig, map[string]*imodels.ModelPrice, map[string]string, error) {
 	return m.modelTable.FetchModelsForAIR(ctx, signingKey)
+}
+
+// FetchAirConfig loads this router's air_* rows from LiteLLM_Config.
+func (m *DefaultManager) FetchAirConfig(ctx context.Context) (modeltable.AirConfigRows, error) {
+	return m.modelTable.FetchAirConfig(ctx)
 }
 
 // ValidateToken validates a token
