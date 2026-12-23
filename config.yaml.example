@@ -168,6 +168,7 @@ otel:
 credentials:
   # Direct provider credentials
   - name: "openai_main"
+    # inline_image_urls: true  # OpenAI on Bedrock: fetch HTTP(S) images under image_download limits for this attempt only.
     # routing_id: route-01  # Optional neutral ID for LiteLLM allowed_cred metadata.
     type: "openai"
     api_key: "sk-proj-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"

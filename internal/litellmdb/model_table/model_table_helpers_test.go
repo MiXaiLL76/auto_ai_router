@@ -314,6 +314,7 @@ func TestConvertCredentialTableToConfigCarriesAirFields(t *testing.T) {
 	authType := "Bearer"
 	routingID := "route-7"
 	priority, fallbackPriority, weight, rpm, tpm, probe := 3, 999, 50, 200, 900000, 1024
+	inlineImages := true
 	isFallback, systemOne, deepseek, moonshot, google, openaiProto, drainOnAbort := true, true, true, true, true, false, true
 	header, first, commit, reserve, drain, ban := queries.DurationField("15s"), queries.DurationField("5s"),
 		queries.DurationField("30s"), queries.DurationField("2s"), queries.DurationField("450s"), queries.DurationField("1m")
@@ -334,6 +335,7 @@ func TestConvertCredentialTableToConfigCarriesAirFields(t *testing.T) {
 		AirDeepseekTools:     &deepseek,
 		AirMoonshotTools:     &moonshot,
 		AirGoogleProto:       &google,
+		AirInlineImageURLs:   &inlineImages,
 		AirOpenAIProto:       &openaiProto,
 		AirDrainOnAbort:      &drainOnAbort,
 		AirProxyURL:          &proxy,
@@ -361,6 +363,7 @@ func TestConvertCredentialTableToConfigCarriesAirFields(t *testing.T) {
 	assert.True(t, cfg.DeepSeekTools)
 	assert.True(t, cfg.MoonshotTools)
 	assert.True(t, cfg.GoogleProtocol)
+	assert.True(t, cfg.InlineImageURLs)
 	assert.False(t, cfg.OpenAIProtocol)
 	assert.Equal(t, proxy, cfg.ProxyURL, "egress")
 	assert.Equal(t, "air/1", cfg.RequestHeaders["User-Agent"])
