@@ -283,16 +283,13 @@ type JobUpdate struct {
 }
 
 type ProviderResult struct {
-	ID        string
-	Status    Status
-	ResultURL string
-	// Cost is what the provider charges for the task in USD, or its estimate
-	// while it runs; empty when unknown or not charged.
-	Cost string
-	// FailureCode is the provider's own code of a failed task.
-	FailureCode  string
-	ErrorCode    string
-	ErrorMessage string
+	ID                string
+	Status            Status
+	ResultURL         string
+	ProviderCost      string
+	ProviderErrorCode string
+	ErrorCode         string
+	ErrorMessage      string
 }
 
 type Provider interface {

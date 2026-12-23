@@ -76,7 +76,7 @@ Startup fails when video is enabled without PostgreSQL, object storage, Runway c
 Video generation holds the quoted amount against every applicable budget when the job is created.
 The hold is taken in PostgreSQL under per-budget locks, so parallel jobs cannot together exceed a budget.
 A request whose hold does not fit is rejected with `insufficient_quota`.
-The hold lasts until the job ends: a completed job, or one Runway charged for, turns it into spend; any other failed or cancelled job frees it.
+The hold lasts until the job ends: a completed job turns it into spend, a failed or cancelled job frees it unless the provider charged for it (see Billing).
 Chat requests do not see video holds yet, so chat and video together can still pass a budget.
 Creating a video job counts as one request against the applicable RPM limits; TPM limits do not apply to video.
 Personal user limits do not apply to team keys, matching normal AIR admission; with `litellm_db.personal_organization_id` set, they apply to every key its owner pays for and to no key of another organization ([LiteLLM DB](litellm-integration/litellm_db.md#personal-organization)).
@@ -122,6 +122,9 @@ Later price changes do not alter an active job.
 The worker writes SpendLogs only after the provider result has been copied to owned storage.
 Failed and cancelled jobs have no spend, except those Runway charged for.
 Runway keeps the credits of a task whose input its moderation refused (failure code `SAFETY.INPUT.*`) or that was cancelled while running; it refunds any other failure.
+Runway answers 404 for a task cancelled while running, so the worker reads the task's charge before cancelling it.
+A task still in Runway's queue is refunded on cancel and not charged.
+A task Runway starts between that read and the cancel keeps its credits but is not charged to the client.
 Such a job is charged its quote like a completed one, in a SpendLog row with status `failure`, the Runway charge in USD in `metadata.provider_reported_cost` and the Runway failure code, or `cancelled`, in `metadata.unfinished_reason`.
 
 ## Security

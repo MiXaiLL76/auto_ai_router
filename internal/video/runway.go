@@ -131,7 +131,7 @@ func (c *RunwayClient) Poll(ctx context.Context, id string) (ProviderResult, err
 		return ProviderResult{}, err
 	}
 	state := strings.ToUpper(findText(out, "status", "state"))
-	r := ProviderResult{ID: id, Cost: runwayCost(out)}
+	r := ProviderResult{ID: id, ProviderCost: runwayCost(out)}
 	switch state {
 	case "PENDING", "THROTTLED":
 		r.Status = StatusQueued
@@ -147,10 +147,10 @@ func (c *RunwayClient) Poll(ctx context.Context, id string) (ProviderResult, err
 		r.Status = StatusFailed
 		r.ErrorCode = "provider_failed"
 		r.ErrorMessage = findText(out, "failure", "message")
-		r.FailureCode = findText(out, "failureCode")
+		r.ProviderErrorCode = findText(out, "failureCode")
 		// Runway refunds every failure but SAFETY.INPUT.*, a refusal of the input.
-		if !strings.HasPrefix(r.FailureCode, "SAFETY.INPUT.") {
-			r.Cost = ""
+		if !strings.HasPrefix(r.ProviderErrorCode, "SAFETY.INPUT.") {
+			r.ProviderCost = ""
 		}
 	case "CANCELED", "CANCELLED":
 		r.Status = StatusCancelled

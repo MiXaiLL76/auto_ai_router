@@ -613,6 +613,8 @@ func TestRunwayChargeOfUnfinishedJobIsSettled(t *testing.T) {
 		"internal failure":        {task: `{"status":"FAILED","failure":"An unexpected error occurred","failureCode":"INTERNAL.BAD_OUTPUT.CODE01","cost":{"credits":24}}`, status: StatusFailed},
 		"cancelled while running": {task: `{"status":"RUNNING","estimatedCost":{"credits":60}}`, cancel: true, status: StatusCancelled, charged: "0.60 cancelled"},
 		"cancelled while queued":  {task: `{"status":"PENDING","estimatedCost":{"credits":60}}`, cancel: true, status: StatusCancelled},
+		"cancelled when finished": {task: `{"status":"SUCCEEDED","output":["https://example.com/v.mp4"],"cost":{"credits":60}}`, cancel: true, status: StatusCancelled, charged: "0.60 cancelled"},
+		"already cancelled":       {task: `{"status":"CANCELLED","estimatedCost":{"credits":60}}`, cancel: true, status: StatusCancelled},
 	} {
 		t.Run(name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

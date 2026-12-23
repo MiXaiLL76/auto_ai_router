@@ -194,16 +194,13 @@ func (w *Worker) poll(ctx context.Context, j *Job) error {
 	case StatusCompleted:
 		_, err = w.cfg.Store.Transition(ctx, j, StateStoring, JobUpdate{ResultURL: &r.ResultURL})
 	case StatusFailed:
-		if err = w.settleUnfinished(ctx, j, r.Cost, r.FailureCode); err != nil {
+		if err = w.settleUnfinished(ctx, j, r.ProviderCost, r.ProviderErrorCode); err != nil {
 			return w.retryOrFail(ctx, j, err)
 		}
 		code := first(r.ErrorCode, "provider_failed")
 		message := first(r.ErrorMessage, "video generation failed")
 		_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code, ErrorMessage: &message})
 	case StatusCancelled:
-		if err = w.settleUnfinished(ctx, j, r.Cost, "cancelled"); err != nil {
-			return w.retryOrFail(ctx, j, err)
-		}
 		code := "cancelled"
 		_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code})
 	default:
@@ -227,20 +224,24 @@ func (w *Worker) settle(ctx context.Context, j *Job) error {
 	return err
 }
 func (w *Worker) cancel(ctx context.Context, j *Job) error {
-	// The provider forgets a cancelled task, so its charge is settled first. A
-	// task still in the provider's queue is refunded on cancel. A failed read
-	// only leaves the charge unknown: the cancel must not wait on it.
-	if r, err := w.cfg.Provider.Poll(ctx, j.ProviderJobID); err == nil && r.Status != StatusQueued {
-		reason := first(r.FailureCode, "cancelled")
-		if err = w.settleUnfinished(ctx, j, r.Cost, reason); err != nil {
+	// A provider may forget a cancelled task, so its charge is read and settled
+	// before the cancel; a queued task is assumed refunded. A failed read only
+	// leaves the charge unknown: the cancel must not wait on it.
+	// shortcut: a task read as queued may start before the cancel lands; the
+	// provider then keeps its charge and the client is not charged. Goes away
+	// once a started generation cannot be cancelled.
+	r, err := w.cfg.Provider.Poll(ctx, j.ProviderJobID)
+	if err == nil && (r.Status == StatusInProgress || r.Status == StatusCompleted || r.Status == StatusFailed) {
+		reason := first(r.ProviderErrorCode, "cancelled")
+		if err = w.settleUnfinished(ctx, j, r.ProviderCost, reason); err != nil {
 			return w.retryOrFail(ctx, j, err)
 		}
 	}
-	if err := w.cfg.Provider.Cancel(ctx, j.ProviderJobID); err != nil {
+	if err = w.cfg.Provider.Cancel(ctx, j.ProviderJobID); err != nil {
 		return w.retryOrFail(ctx, j, err)
 	}
 	code := "cancelled"
-	_, err := w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code})
+	_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code})
 	return err
 }
 
