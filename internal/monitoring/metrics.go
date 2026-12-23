@@ -66,6 +66,13 @@ var (
 		},
 		[]string{"source"},
 	)
+	ModerationFallback = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "auto_ai_router_moderation_fallback_total",
+			Help: "Moderation fallbacks from one classifier to the next after the first failed",
+		},
+		[]string{"from", "to"},
+	)
 	RequestsTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "auto_ai_router_requests_total",

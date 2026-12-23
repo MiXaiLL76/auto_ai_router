@@ -38,6 +38,29 @@ type ModerationConfig struct {
 	Paths               []string       `yaml:"paths,omitempty"`
 	// Endpoint is the full Decisions URL or chat completions URL.
 	Endpoint string `yaml:"endpoint,omitempty"`
+	// Fallback backends are tried in order, each only once every backend
+	// before it (the fields above, then each prior entry) has returned a
+	// classifier failure, not a real verdict: a healthy backend's allow,
+	// block or no_input is final, whichever position answered it.
+	Fallback []ModerationBackendConfig `yaml:"fallback,omitempty"`
+}
+
+// ModerationBackendConfig is one classifier in the fallback chain: the same
+// provider/model/credential fields as ModerationConfig's own, minus the
+// concerns that apply to the whole chain rather than to one backend (Enabled,
+// Mode, Paths, CaptureResponseText).
+type ModerationBackendConfig struct {
+	Provider            string        `yaml:"provider,omitempty"`
+	APIKey              string        `yaml:"api_key,omitempty" json:"-"`
+	BlockControversial  bool          `yaml:"block_controversial,omitempty"`
+	ProjectID           string        `yaml:"project_id,omitempty"`
+	Location            string        `yaml:"location,omitempty"`
+	Model               string        `yaml:"model,omitempty"`
+	CredentialsFile     string        `yaml:"credentials_file,omitempty"`
+	QuestionsFile       string        `yaml:"questions_file,omitempty"`
+	ConfidenceThreshold float64       `yaml:"confidence_threshold,omitempty"`
+	Timeout             time.Duration `yaml:"timeout,omitempty"`
+	Endpoint            string        `yaml:"endpoint,omitempty"`
 }
 
 var moderationPaths = []string{"/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"}
@@ -63,6 +86,55 @@ func (c *ModerationConfig) validate() error {
 	if !c.Enabled {
 		return nil
 	}
+	// The primary backend validates with exactly the rules a fallback entry
+	// does: same defaults (provider, model, endpoint, timeout, threshold),
+	// same required fields per provider.
+	backend := c.backend()
+	if err := backend.validate(); err != nil {
+		return err
+	}
+	c.setBackend(backend)
+	for i := range c.Fallback {
+		if err := c.Fallback[i].validate(); err != nil {
+			return fmt.Errorf("moderation.fallback[%d]: %w", i, err)
+		}
+	}
+	for _, path := range c.Paths {
+		if !slices.Contains(moderationPaths, path) {
+			return fmt.Errorf("moderation.paths contains unsupported path %q", path)
+		}
+	}
+	return nil
+}
+
+func (c *ModerationConfig) backend() ModerationBackendConfig {
+	return ModerationBackendConfig{
+		Provider: c.Provider, APIKey: c.APIKey, BlockControversial: c.BlockControversial,
+		ProjectID: c.ProjectID, Location: c.Location, Model: c.Model,
+		CredentialsFile: c.CredentialsFile, QuestionsFile: c.QuestionsFile,
+		ConfidenceThreshold: c.ConfidenceThreshold, Timeout: c.Timeout, Endpoint: c.Endpoint,
+	}
+}
+
+func (c *ModerationConfig) setBackend(b ModerationBackendConfig) {
+	c.Provider, c.APIKey, c.BlockControversial = b.Provider, b.APIKey, b.BlockControversial
+	c.ProjectID, c.Location, c.Model = b.ProjectID, b.Location, b.Model
+	c.CredentialsFile, c.QuestionsFile = b.CredentialsFile, b.QuestionsFile
+	c.ConfidenceThreshold, c.Timeout, c.Endpoint = b.ConfidenceThreshold, b.Timeout, b.Endpoint
+}
+
+// WithBackend returns a copy of c for one backend of the fallback chain: b's
+// fields in place of c's own, c's chain-wide fields (Mode, Paths,
+// CaptureResponseText, Enabled) unchanged, and no Fallback of its own --
+// building the chain is New's job, not any one backend's.
+func (c ModerationConfig) WithBackend(b ModerationBackendConfig) ModerationConfig {
+	out := c
+	out.setBackend(b)
+	out.Fallback = nil
+	return out
+}
+
+func (c *ModerationBackendConfig) validate() error {
 	c.ProjectID = strings.TrimSpace(resolveEnvString(c.ProjectID))
 	c.CredentialsFile = strings.TrimSpace(resolveEnvString(c.CredentialsFile))
 	c.QuestionsFile = strings.TrimSpace(resolveEnvString(c.QuestionsFile))
@@ -138,11 +210,6 @@ func (c *ModerationConfig) validate() error {
 	}
 	if c.Timeout == 0 {
 		c.Timeout = 3 * time.Second
-	}
-	for _, path := range c.Paths {
-		if !slices.Contains(moderationPaths, path) {
-			return fmt.Errorf("moderation.paths contains unsupported path %q", path)
-		}
 	}
 	if c.Endpoint == "" {
 		host := "aiplatform.googleapis.com"
