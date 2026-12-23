@@ -30,6 +30,8 @@ func TestFillReasoningText(t *testing.T) {
 			user + "," + placeholder + "," + call("a") + "," + call("b") + "," + output("a") + "," + output("b")},
 		"each step of the loop": {user + "," + call("a") + "," + output("a") + "," + call("b"),
 			user + "," + placeholder + "," + call("a") + "," + output("a") + "," + placeholder + "," + call("b")},
+		"before the message of the turn": {user + "," + call("a") + "," + output("a") + `,{"type":"message","role":"assistant","content":"m"},` + call("b"),
+			user + "," + placeholder + "," + call("a") + "," + output("a") + "," + placeholder + `,{"type":"message","role":"assistant","content":"m"},` + call("b")},
 		"summary becomes the text": {user + `,{"type":"reasoning","summary":[{"type":"summary_text","text":"plan"}]},` + call("a"),
 			user + `,{"type":"reasoning","summary":[{"type":"summary_text","text":"plan"}],"content":[{"type":"reasoning_text","text":"plan"}]},` + call("a")},
 		"empty text is replaced": {user + `,{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":""}]},` + call("a"),

@@ -43,8 +43,11 @@ func FillReasoningText(body []byte) []byte {
 	}
 	out := make([][]byte, 0, len(items)+1)
 	out = append(out, items[:loopStart]...)
-	changed, covered, pending := false, false, -1
+	changed, covered, pending, turnStart := false, false, -1, -1
 	for i := loopStart; i < len(items); i++ {
+		if turnStart < 0 {
+			turnStart = len(out)
+		}
 		switch kinds[i] {
 		case "reasoning":
 			covered = hasReasoningText(items[i])
@@ -54,14 +57,16 @@ func FillReasoningText(body []byte) []byte {
 				if pending >= 0 {
 					out[pending] = withReasoningText(out[pending])
 				} else {
-					out = append(out, placeholderReasoning)
+					out = append(out, nil)
+					copy(out[turnStart+1:], out[turnStart:])
+					out[turnStart] = placeholderReasoning
 				}
 				changed, covered = true, true
 			}
 			pending = -1
 		case "message", "":
 		default:
-			covered, pending = false, -1
+			covered, pending, turnStart = false, -1, -1
 		}
 		out = append(out, items[i])
 	}
