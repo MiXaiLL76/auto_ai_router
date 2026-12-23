@@ -288,7 +288,9 @@ type ProviderResult struct {
 	ResultURL string
 	// Cost is what the provider charges for the task in USD, or its estimate
 	// while it runs; empty when unknown or not charged.
-	Cost         string
+	Cost string
+	// FailureCode is the provider's own code of a failed task.
+	FailureCode  string
 	ErrorCode    string
 	ErrorMessage string
 }
@@ -307,8 +309,9 @@ type Billing interface {
 	Settle(context.Context, *Job, string) error
 	Release(context.Context, *Job, string) error
 	// SettleUnfinished charges the client for a job the provider charged for,
-	// cost USD, but that ends without a result.
-	SettleUnfinished(ctx context.Context, job *Job, cost string) error
+	// cost USD, but that ends without a result for reason: the provider's
+	// failure code, or "cancelled".
+	SettleUnfinished(ctx context.Context, job *Job, cost, reason string) error
 }
 
 // NoopBilling is an explicit choice for deployments that account outside AIR.
@@ -317,9 +320,9 @@ type NoopBilling struct{}
 func (NoopBilling) Reserve(_ context.Context, j *Job, _ string) (Reservation, error) {
 	return Reservation{Amount: j.QuotedAmount, Currency: j.Currency}, nil
 }
-func (NoopBilling) Settle(context.Context, *Job, string) error           { return nil }
-func (NoopBilling) Release(context.Context, *Job, string) error          { return nil }
-func (NoopBilling) SettleUnfinished(context.Context, *Job, string) error { return nil }
+func (NoopBilling) Settle(context.Context, *Job, string) error                   { return nil }
+func (NoopBilling) Release(context.Context, *Job, string) error                  { return nil }
+func (NoopBilling) SettleUnfinished(context.Context, *Job, string, string) error { return nil }
 
 type Object struct {
 	Body        io.ReadCloser

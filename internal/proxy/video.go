@@ -366,13 +366,14 @@ func (b *VideoBilling) Release(context.Context, *video.Job, string) error {
 
 // SettleUnfinished charges the client the quoted amount for a job the provider
 // charged for but that ends without a result (refused by moderation, cancelled
-// while running). The provider's charge is in provider_reported_cost.
-func (b *VideoBilling) SettleUnfinished(ctx context.Context, job *video.Job, providerCost string) error {
+// while running). The provider's charge is in provider_reported_cost, and why
+// the job ended in unfinished_reason.
+func (b *VideoBilling) SettleUnfinished(ctx context.Context, job *video.Job, providerCost, reason string) error {
 	cost, err := strconv.ParseFloat(providerCost, 64)
 	if err != nil || cost < 0 {
 		return video.ErrInvalid
 	}
-	return b.commitSpend(ctx, job, "failure", map[string]any{"provider_reported_cost": cost})
+	return b.commitSpend(ctx, job, "failure", map[string]any{"provider_reported_cost": cost, "unfinished_reason": reason})
 }
 
 func (b *VideoBilling) commitSpend(ctx context.Context, job *video.Job, status string, extra map[string]any) error {

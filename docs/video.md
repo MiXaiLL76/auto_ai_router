@@ -121,8 +121,8 @@ Later price changes do not alter an active job.
 
 The worker writes SpendLogs only after the provider result has been copied to owned storage.
 Failed and cancelled jobs have no spend, except those Runway charged for.
-Runway keeps the credits of a task refused by moderation or cancelled while running.
-Such a job is charged its quote like a completed one, in a SpendLog row with status `failure` and the Runway charge in USD in `metadata.provider_reported_cost`.
+Runway keeps the credits of a task whose input its moderation refused (failure code `SAFETY.INPUT.*`) or that was cancelled while running; it refunds any other failure.
+Such a job is charged its quote like a completed one, in a SpendLog row with status `failure`, the Runway charge in USD in `metadata.provider_reported_cost` and the Runway failure code, or `cancelled`, in `metadata.unfinished_reason`.
 
 ## Security
 

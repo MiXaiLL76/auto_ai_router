@@ -220,7 +220,7 @@ func TestVideoBillingChargesUnfinishedJobTheProviderCharged(t *testing.T) {
 		Request:      video.CreateRequest{Model: "runway/gen4.5", DurationSeconds: 2},
 		Principal:    video.Principal{OrganizationID: "org-1", APIKeyHash: "key-hash", Payer: "organization"},
 	}
-	require.NoError(t, billing.SettleUnfinished(t.Context(), job, "0.24"))
+	require.NoError(t, billing.SettleUnfinished(t.Context(), job, "0.24", "SAFETY.INPUT.PUBLIC_FIGURE"))
 	require.Len(t, committer.entries, 1)
 	entry := committer.entries[0]
 	require.Equal(t, job.ID, entry.RequestID)
@@ -230,6 +230,7 @@ func TestVideoBillingChargesUnfinishedJobTheProviderCharged(t *testing.T) {
 	var metadata map[string]any
 	require.NoError(t, json.Unmarshal([]byte(entry.Metadata), &metadata))
 	require.Equal(t, 0.24, metadata["provider_reported_cost"])
+	require.Equal(t, "SAFETY.INPUT.PUBLIC_FIGURE", metadata["unfinished_reason"])
 }
 
 // A user or team key without an organization owns its jobs and is priced

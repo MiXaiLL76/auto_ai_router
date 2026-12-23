@@ -147,6 +147,11 @@ func (c *RunwayClient) Poll(ctx context.Context, id string) (ProviderResult, err
 		r.Status = StatusFailed
 		r.ErrorCode = "provider_failed"
 		r.ErrorMessage = findText(out, "failure", "message")
+		r.FailureCode = findText(out, "failureCode")
+		// Runway refunds every failure but SAFETY.INPUT.*, a refusal of the input.
+		if !strings.HasPrefix(r.FailureCode, "SAFETY.INPUT.") {
+			r.Cost = ""
+		}
 	case "CANCELED", "CANCELLED":
 		r.Status = StatusCancelled
 	default:

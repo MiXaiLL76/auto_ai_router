@@ -56,9 +56,9 @@ func (b *testBilling) Settle(_ context.Context, _ *Job, _ string) error {
 	b.mu.Unlock()
 	return nil
 }
-func (b *testBilling) SettleUnfinished(_ context.Context, _ *Job, cost string) error {
+func (b *testBilling) SettleUnfinished(_ context.Context, _ *Job, cost, reason string) error {
 	b.mu.Lock()
-	b.charged = cost
+	b.charged = cost + " " + reason
 	b.mu.Unlock()
 	return nil
 }
@@ -599,8 +599,9 @@ func TestQuoteAppliesCostMargin(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalid)
 }
 
-// Runway keeps the credits of a task refused by moderation or cancelled while
-// running, so the client is charged for such a job.
+// Runway keeps the credits of a task whose input moderation refused or that
+// was cancelled while running, so the client is charged for such a job; any
+// other failure is refunded and not charged.
 func TestRunwayChargeOfUnfinishedJobIsSettled(t *testing.T) {
 	for name, tc := range map[string]struct {
 		task    string
@@ -608,8 +609,9 @@ func TestRunwayChargeOfUnfinishedJobIsSettled(t *testing.T) {
 		status  Status
 		charged string
 	}{
-		"moderation":              {task: `{"status":"FAILED","failure":"Text prompt did not pass moderation","failureCode":"SAFETY.INPUT.PUBLIC_FIGURE","cost":{"credits":24}}`, status: StatusFailed, charged: "0.24"},
-		"cancelled while running": {task: `{"status":"RUNNING","estimatedCost":{"credits":60}}`, cancel: true, status: StatusCancelled, charged: "0.60"},
+		"moderation":              {task: `{"status":"FAILED","failure":"Text prompt did not pass moderation","failureCode":"SAFETY.INPUT.PUBLIC_FIGURE","cost":{"credits":24}}`, status: StatusFailed, charged: "0.24 SAFETY.INPUT.PUBLIC_FIGURE"},
+		"internal failure":        {task: `{"status":"FAILED","failure":"An unexpected error occurred","failureCode":"INTERNAL.BAD_OUTPUT.CODE01","cost":{"credits":24}}`, status: StatusFailed},
+		"cancelled while running": {task: `{"status":"RUNNING","estimatedCost":{"credits":60}}`, cancel: true, status: StatusCancelled, charged: "0.60 cancelled"},
 		"cancelled while queued":  {task: `{"status":"PENDING","estimatedCost":{"credits":60}}`, cancel: true, status: StatusCancelled},
 	} {
 		t.Run(name, func(t *testing.T) {
