@@ -197,6 +197,11 @@ func main() {
 	// UpdateDBModels so that the sync loop can correctly add/remove DB-sourced entries.
 
 	priceRegistry := models.NewModelPriceRegistry()
+	// air_price_profile / air_model_catalog, read independently of the above
+	// (see litellm_db.sync_config): populated by syncAirConfig, not yet
+	// consulted anywhere on the request path.
+	priceProfileStore := models.NewPriceProfileStore()
+	modelCatalogStore := models.NewModelCatalogStore()
 
 	// The tool price document: the price of the tools the ROUTER runs on
 	// the model's behalf (the provider's own Search/Fetch APIs), apart from
@@ -472,7 +477,8 @@ func main() {
 		}
 		if cfg.LiteLLMDB.LoadLitellmDBModels || cfg.LiteLLMDB.SyncConfig {
 			startDBModelTableSyncLoop(bgCtx, log, litellmDBManager, staticCreds,
-				bal, modelManager, rateLimiter, priceRegistry, cfg, cfg.LiteLLMDB.LitellmDBSyncInterval, &wg)
+				bal, modelManager, rateLimiter, priceRegistry, priceProfileStore, modelCatalogStore,
+				cfg, cfg.LiteLLMDB.LitellmDBSyncInterval, &wg)
 		}
 	}
 
@@ -1046,6 +1052,8 @@ func startDBModelTableSyncLoop(
 	modelManager *models.Manager,
 	rateLimiter *ratelimit.RPMLimiter,
 	priceRegistry *models.ModelPriceRegistry,
+	priceProfileStore *models.PriceProfileStore,
+	modelCatalogStore *models.ModelCatalogStore,
 	cfg *config.Config,
 	interval time.Duration,
 	wg *sync.WaitGroup,
@@ -1063,7 +1071,8 @@ func startDBModelTableSyncLoop(
 				log.Debug("DB model table sync loop stopped")
 				return
 			case <-ticker.C:
-				syncDBModelTable(bgCtx, log, dbManager, staticCreds, bal, modelManager, rateLimiter, priceRegistry, cfg)
+				syncDBModelTable(bgCtx, log, dbManager, staticCreds, bal, modelManager, rateLimiter,
+					priceRegistry, priceProfileStore, modelCatalogStore, cfg)
 			}
 		}
 	}()
@@ -1084,13 +1093,15 @@ func syncDBModelTable(
 	modelManager *models.Manager,
 	rateLimiter *ratelimit.RPMLimiter,
 	priceRegistry *models.ModelPriceRegistry,
+	priceProfileStore *models.PriceProfileStore,
+	modelCatalogStore *models.ModelCatalogStore,
 	cfg *config.Config,
 ) {
 	if cfg.LiteLLMDB.LoadLitellmDBModels {
 		syncDBModels(ctx, log, dbManager, staticCreds, bal, modelManager, rateLimiter, priceRegistry, cfg)
 	}
 	if cfg.LiteLLMDB.SyncConfig {
-		syncAirConfig(ctx, log, dbManager)
+		syncAirConfig(ctx, log, dbManager, priceProfileStore, modelCatalogStore)
 	}
 }
 
@@ -1174,16 +1185,27 @@ func syncDBModels(
 	)
 }
 
-// syncAirConfig reads this router's air_* rows from LiteLLM_Config: price
-// profiles (sha256-checked and run through the same strict decoder org
-// tariffs use), the model catalog, organization policies and the rollout
-// switch. For now it only reads and logs what it found -- applying any of
-// it to live router state (hot-swapping price profiles, the model catalog,
-// organization policies) is a separate change, since the stores that would
-// hold that state don't exist yet. This step exists so the read path, the
-// digest check and the strict decoder run continuously in production
-// before anything depends on their output.
-func syncAirConfig(ctx context.Context, log *slog.Logger, dbManager litellmdb.Manager) {
+// syncAirConfig reads this router's air_* rows from LiteLLM_Config and
+// applies the price profiles and the model catalog to priceProfileStore and
+// modelCatalogStore. Organization policies and the rollout switch are read
+// (rows.OrgPolicies, rows.Rollout) but not yet applied anywhere: hot-swapping
+// the live OrganizationPolicyRegistry, and anything on the request path
+// actually consulting these stores, are separate changes.
+//
+// Price profiles are merged into priceProfileStore one at a time (see
+// PriceProfileStore.Replace): a profile this sync found no usable current
+// version for simply isn't in the map passed here, so it keeps whatever it
+// last resolved to. The catalog has only one current version, so the
+// analogous case -- no usable catalog version this cycle -- is handled by
+// not calling modelCatalogStore.Replace at all, leaving the previous
+// version in place.
+func syncAirConfig(
+	ctx context.Context,
+	log *slog.Logger,
+	dbManager litellmdb.Manager,
+	priceProfileStore *models.PriceProfileStore,
+	modelCatalogStore *models.ModelCatalogStore,
+) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Error("Panic in air config sync", "panic", r)
@@ -1202,9 +1224,42 @@ func syncAirConfig(ctx context.Context, log *slog.Logger, dbManager litellmdb.Ma
 		log.Warn("Air config sync: ignoring a row", "error", rowErr)
 	}
 
+	priceProfiles := make(map[string]models.PriceProfileVersion, len(rows.PriceProfiles))
+	for profileID, profile := range rows.PriceProfiles {
+		if profile.CurrentVersion == "" {
+			continue
+		}
+		version, ok := profile.Versions[profile.CurrentVersion]
+		if !ok {
+			// buildAirConfig only sets CurrentVersion when that version
+			// decoded successfully; this is defensive, not expected.
+			continue
+		}
+		priceProfiles[profileID] = models.PriceProfileVersion{
+			Version: profile.CurrentVersion,
+			SHA256:  version.SHA256,
+			Prices:  version.Prices,
+		}
+	}
+	priceProfileStore.Replace(priceProfiles)
+
+	catalogApplied := false
+	if rows.CatalogVersion != "" {
+		if payload, ok := rows.ModelCatalog[rows.CatalogVersion]; ok {
+			modelCatalogStore.Replace(models.ModelCatalog{
+				Version:            rows.CatalogVersion,
+				ModelAlias:         payload.ModelAlias,
+				AcceptedModelAlias: payload.AcceptedModelAlias,
+				ClientModelIDs:     payload.ClientModelIDs,
+			})
+			catalogApplied = true
+		}
+	}
+
 	log.Debug("Air config sync completed",
-		"price_profiles", len(rows.PriceProfiles),
-		"model_catalog_versions", len(rows.ModelCatalog),
+		"price_profiles_applied", len(priceProfiles),
+		"price_profiles_seen", len(rows.PriceProfiles),
+		"catalog_applied", catalogApplied,
 		"catalog_version", rows.CatalogVersion,
 		"org_policies", len(rows.OrgPolicies),
 		"errors", len(rows.Errors),

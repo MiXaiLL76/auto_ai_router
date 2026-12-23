@@ -12,6 +12,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
 	modeltable "github.com/mixaill76/auto_ai_router/internal/litellmdb/model_table"
+	"github.com/mixaill76/auto_ai_router/internal/litellmdb/queries"
 	"github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/mixaill76/auto_ai_router/internal/modelupdate"
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
@@ -292,6 +293,7 @@ type fakeAirSyncManager struct {
 	*litellmdb.NoopManager
 	fetchedModels bool
 	fetchedAir    bool
+	airRows       modeltable.AirConfigRows
 }
 
 func (m *fakeAirSyncManager) FetchModelsForAIR(_ context.Context, _ string) ([]config.CredentialConfig, []config.ModelRPMConfig, map[string]*models.ModelPrice, map[string]string, error) {
@@ -301,7 +303,7 @@ func (m *fakeAirSyncManager) FetchModelsForAIR(_ context.Context, _ string) ([]c
 
 func (m *fakeAirSyncManager) FetchAirConfig(_ context.Context) (modeltable.AirConfigRows, error) {
 	m.fetchedAir = true
-	return modeltable.AirConfigRows{}, nil
+	return m.airRows, nil
 }
 
 // TestSyncDBModelTable_LoadModelsAndSyncConfigAreIndependent is the PR A
@@ -330,6 +332,8 @@ func TestSyncDBModelTable_LoadModelsAndSyncConfigAreIndependent(t *testing.T) {
 			_, limiter, bal, _ := initializeBalancer(balCfg, logger, nil, nil)
 			modelManager := initializeModelManager(logger, balCfg, limiter, bal)
 			priceRegistry := models.NewModelPriceRegistry()
+			priceProfileStore := models.NewPriceProfileStore()
+			modelCatalogStore := models.NewModelCatalogStore()
 
 			fake := &fakeAirSyncManager{NoopManager: litellmdb.NewNoopManager()}
 			cfg := &config.Config{
@@ -339,10 +343,70 @@ func TestSyncDBModelTable_LoadModelsAndSyncConfigAreIndependent(t *testing.T) {
 				},
 			}
 
-			syncDBModelTable(t.Context(), logger, fake, nil, bal, modelManager, limiter, priceRegistry, cfg)
+			syncDBModelTable(t.Context(), logger, fake, nil, bal, modelManager, limiter,
+				priceRegistry, priceProfileStore, modelCatalogStore, cfg)
 
 			assert.Equal(t, tt.wantModelsCall, fake.fetchedModels, "FetchModelsForAIR")
 			assert.Equal(t, tt.wantAirCall, fake.fetchedAir, "FetchAirConfig")
 		})
 	}
+}
+
+// TestSyncAirConfig_AppliesPriceProfilesAndCatalogToStores is PR B's
+// acceptance check: syncAirConfig must not just read and log air_* rows (PR
+// A's scope) -- it must apply the ones that resolved cleanly to
+// priceProfileStore and modelCatalogStore.
+func TestSyncAirConfig_AppliesPriceProfilesAndCatalogToStores(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	price := &models.ModelPrice{InputCostPerToken: 0.00000125}
+	fake := &fakeAirSyncManager{
+		NoopManager: litellmdb.NewNoopManager(),
+		airRows: modeltable.AirConfigRows{
+			PriceProfiles: map[string]modeltable.AirPriceProfile{
+				"default": {
+					CurrentVersion: "v1",
+					Versions: map[string]modeltable.AirPriceVersion{
+						"v1": {SHA256: "abc", Prices: map[string]*models.ModelPrice{"openai/gpt-5.2": price}},
+					},
+				},
+				// No usable current version: must not appear in the store,
+				// and must not stop "default" from being applied.
+				"broken": {Versions: map[string]modeltable.AirPriceVersion{}},
+			},
+			CatalogVersion: "v1",
+			ModelCatalog: map[string]queries.AirModelCatalogPayload{
+				"v1": {ModelAlias: map[string]string{"gpt-4": "openai/gpt-4"}, ClientModelIDs: []string{"gpt-4"}},
+			},
+		},
+	}
+
+	priceProfileStore := models.NewPriceProfileStore()
+	modelCatalogStore := models.NewModelCatalogStore()
+	syncAirConfig(t.Context(), logger, fake, priceProfileStore, modelCatalogStore)
+
+	got, ok := priceProfileStore.Price("default", "openai/gpt-5.2")
+	require.True(t, ok)
+	assert.Same(t, price, got)
+	_, ok = priceProfileStore.Profile("broken")
+	assert.False(t, ok, "a profile with no usable current version must not be applied")
+
+	catalog := modelCatalogStore.Current()
+	assert.Equal(t, "v1", catalog.Version)
+	assert.Equal(t, "openai/gpt-4", catalog.ModelAlias["gpt-4"])
+}
+
+// TestSyncAirConfig_NoUsableCatalogVersionKeepsPrevious: a sync cycle that
+// finds no usable catalog version (CatalogVersion unset, or it names a
+// version this cycle couldn't decode) must leave modelCatalogStore exactly
+// as it was, not reset it to empty.
+func TestSyncAirConfig_NoUsableCatalogVersionKeepsPrevious(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	modelCatalogStore := models.NewModelCatalogStore()
+	modelCatalogStore.Replace(models.ModelCatalog{Version: "v1", ModelAlias: map[string]string{"gpt-4": "openai/gpt-4"}})
+
+	fake := &fakeAirSyncManager{NoopManager: litellmdb.NewNoopManager()} // airRows zero value: no catalog version
+	syncAirConfig(t.Context(), logger, fake, models.NewPriceProfileStore(), modelCatalogStore)
+
+	catalog := modelCatalogStore.Current()
+	assert.Equal(t, "v1", catalog.Version, "the previous catalog version must still be in effect")
 }
