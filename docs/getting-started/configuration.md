@@ -173,6 +173,28 @@ and latency before changing to `enforce`. A timeout, HTTP error or invalid
 model response forwards the request in either mode. Use a dedicated endpoint
 that does not route moderation calls back through the same moderation policy.
 
+### Restricting moderation to specific providers
+
+```yaml
+moderation:
+  enabled: true
+  mode: observe
+  providers: [anthropic, google]
+  ...
+```
+
+`providers` narrows moderation to requests whose target model routes through
+at least one credential of a listed type. Omit it to screen every model, same
+as today. Each entry is a credential `type` (`anthropic`, `openai`,
+`vertex-ai`, `gemini`, ...) or the alias `google`, which matches both of
+Google's provider types (`vertex-ai` and `gemini`) at once. A model pooling
+several credentials is in scope if any one of them matches; a model served
+only through an aggregator credential (`cometapi`, `proman`, `air`, `proxy`)
+never matches, since the router cannot tell what that aggregator actually
+calls. `bedrock` is its own entry -- it is not implicitly covered by
+`anthropic` even for a Claude model, since the router cannot assume every
+Bedrock deployment serves Claude.
+
 ### Fallback classifiers
 
 `fallback` is an ordered list of additional classifiers, each accepting the

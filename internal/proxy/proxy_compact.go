@@ -70,7 +70,7 @@ func (p *Proxy) handleCompactResponse(w http.ResponseWriter, r *http.Request) {
 		Token: rawToken, TokenInfo: tokenInfo, RequestID: requestid.FromContext(r.Context()), EventID: requestid.New(),
 		StartTime: time.Now(), Request: r, ModelID: model, Status: "unknown",
 	}
-	if p.rejectModeratedRequest(w, r, logCtx, body) {
+	if p.rejectModeratedRequest(w, r, logCtx, body, model) {
 		return
 	}
 

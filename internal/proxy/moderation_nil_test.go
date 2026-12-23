@@ -21,7 +21,7 @@ func TestRejectModeratedRequestWithModerationDisabled(t *testing.T) {
 			logCtx := testLogCtx(t)
 			logCtx.TokenInfo = nil
 			require.NotPanics(t, func() {
-				blocked := prx.rejectModeratedRequest(httptest.NewRecorder(), request, logCtx, []byte(`{"messages":[]}`))
+				blocked := prx.rejectModeratedRequest(httptest.NewRecorder(), request, logCtx, []byte(`{"messages":[]}`), "m")
 				require.False(t, blocked)
 			})
 		})

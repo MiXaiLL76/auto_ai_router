@@ -412,7 +412,7 @@ func (p *Proxy) orchestrateRequest(
 	// same rule for the REST path. The base body is final at this point (history
 	// prepended, still before the credential is picked), so a refusal here takes
 	// no rate-limit slot.
-	if p.rejectModeratedRequest(w, r, logCtx, baseBody) {
+	if p.rejectModeratedRequest(w, r, logCtx, baseBody, modelID) {
 		return nil, false
 	}
 

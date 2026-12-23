@@ -34,10 +34,11 @@ type moderationInputKey struct{}
 
 // moderatesRequest reports whether moderation will actually screen this
 // request: the moderator is on, the path is one it covers, the caller is not a
-// master key, and the organization opted in for text or for attachments. The
+// master key, the organization opted in for text or for attachments, and the
+// target model routes through a provider moderation.providers allows. The
 // per-request limits (see native WebSocket) belong to exactly these requests --
 // a moderator configured for one organization must not narrow anybody else's.
-func (p *Proxy) moderatesRequest(r *http.Request, logCtx *RequestLogContext, body []byte) bool {
+func (p *Proxy) moderatesRequest(r *http.Request, logCtx *RequestLogContext, body []byte, modelID string) bool {
 	if p.moderation == nil || !p.moderation.AppliesTo(r.URL.Path) || logCtx.TokenInfo == nil || logCtx.TokenInfo.IsMasterKey {
 		return false
 	}
@@ -49,15 +50,44 @@ func (p *Proxy) moderatesRequest(r *http.Request, logCtx *RequestLogContext, bod
 	if !enabled && !moderation.ContainsAttachments(r.URL.Path, body) {
 		return false
 	}
+	if !p.modelMatchesModerationProviders(modelID) {
+		return false
+	}
 	return true
 }
 
-func (p *Proxy) rejectModeratedRequest(w http.ResponseWriter, r *http.Request, logCtx *RequestLogContext, body []byte) bool {
+// modelMatchesModerationProviders reports whether modelID is in scope under
+// moderation.providers: true when that list is empty (no restriction), or
+// when at least one credential modelID can route to has an allowed provider
+// type. A model pooling an allowed credential alongside others stays in
+// scope -- this restricts which models get screened at all, not which
+// credential a particular request happens to use, so it does not depend on
+// the caller's own routing scope.
+func (p *Proxy) modelMatchesModerationProviders(modelID string) bool {
+	if p.moderation == nil || !p.moderation.RestrictsProviders() {
+		return true
+	}
+	if p.modelManager == nil || p.balancer == nil {
+		return false
+	}
+	for _, name := range p.modelManager.GetCredentialsForModel(modelID) {
+		cred := p.balancer.CredentialByName(name)
+		if cred == nil {
+			continue
+		}
+		if p.moderation.MatchesProvider(cred.Type) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Proxy) rejectModeratedRequest(w http.ResponseWriter, r *http.Request, logCtx *RequestLogContext, body []byte, modelID string) bool {
 	input, _ := r.Context().Value(moderationInputKey{}).(moderationInput)
 	if input.body != nil {
 		body = input.body
 	}
-	if input.checked || !p.moderatesRequest(r, logCtx, body) {
+	if input.checked || !p.moderatesRequest(r, logCtx, body, modelID) {
 		return false
 	}
 	started := time.Now()
