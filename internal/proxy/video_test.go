@@ -99,6 +99,9 @@ func TestVideoPrincipalResolverUsesOrganizationPolicyPrice(t *testing.T) {
 
 		expected := principal
 		expected.RatePerSecond = ""
+		// An existing-job lookup (model == "") returns before videoPrice is
+		// ever called, so it never sets PriceSource either.
+		expected.PriceSource = ""
 		for _, method := range []string{http.MethodGet, http.MethodDelete} {
 			request := httptest.NewRequest(method, "/v1/videos/vid-existing", nil)
 			request.Header.Set("Authorization", "Bearer video-key")

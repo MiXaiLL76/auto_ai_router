@@ -616,6 +616,14 @@ type RequestLogContext struct {
 	BillingProfileID      string
 	BillingProfileSHA256  string
 	BillingOrganizationID string
+	// BillingPriceSource and BillingProfileVersion identify which price
+	// actually billed this request: "file" (the default; BillingProfileVersion
+	// stays empty) or "db" once canary/full selects the DB-sourced price
+	// profile, in which case BillingProfileSHA256 above is overwritten with
+	// that version's digest -- it must always match whichever rate was
+	// actually charged, not always claim the file source.
+	BillingPriceSource    string
+	BillingProfileVersion string
 
 	// visionInject holds image descriptions of this request to prepend to the answer
 	// (vision fallback, describe mode); nil when there is nothing to write.

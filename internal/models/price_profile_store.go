@@ -9,6 +9,15 @@ type PriceProfileVersion struct {
 	Version string
 	SHA256  string
 	Prices  map[string]*ModelPrice
+	// Stale is true when this snapshot was not refreshed by the most recent
+	// Replace call -- the last sync found nothing usable for this profile
+	// (a dangling current_version pointer, a rejected payload), so this is
+	// a carried-over value, not confirmation that it is still correct now.
+	// A caller about to bill a real request from this profile (as opposed
+	// to a shadow-mode comparison, which stays useful either way) should
+	// treat Stale as "not currently available" and fall back instead of
+	// serving an indefinitely-old rate.
+	Stale bool
 }
 
 // PriceProfileStore holds every price profile this router has read from the
@@ -34,20 +43,25 @@ func NewPriceProfileStore() *PriceProfileStore {
 }
 
 // Replace merges profiles into the store's snapshot: a profile named here
-// overwrites its previous value, but a profile the caller omits (this sync
-// found no usable current version for it -- a bad row, a dangling pointer,
-// a transient read failure) keeps whatever it last successfully resolved
-// to, rather than disappearing. This is the "an invalid version is skipped;
+// overwrites its previous value (Stale cleared, since this cycle refreshed
+// it), but a profile the caller omits (this sync found no usable current
+// version for it -- a bad row, a dangling pointer, a transient read
+// failure) keeps whatever it last successfully resolved to, marked Stale,
+// rather than disappearing. This is the "an invalid version is skipped;
 // the last valid snapshot stays in memory" guarantee applied per profile,
 // not just per version: one profile's bad sync must not blank out every
-// profile just because they were read in the same cycle.
+// profile just because they were read in the same cycle -- while still
+// telling a caller that is about to bill from it that it did not actually
+// come from the latest sync.
 func (s *PriceProfileStore) Replace(profiles map[string]PriceProfileVersion) {
 	previous := *s.snapshot.Load()
 	next := make(map[string]PriceProfileVersion, len(previous)+len(profiles))
 	for id, version := range previous {
+		version.Stale = true
 		next[id] = version
 	}
 	for id, version := range profiles {
+		version.Stale = false
 		next[id] = version
 	}
 	s.snapshot.Store(&next)

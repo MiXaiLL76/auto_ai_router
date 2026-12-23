@@ -46,18 +46,29 @@ var missingPriceReferenceWarnings sync.Map
 
 // billingPriceResolver looks up price rows that the billed row refers to by
 // name (ModelPrice.ImageGenerationToolModel) in the same price source the
-// request is billed from: the organization tariff when one applies, the
-// default price list otherwise, so one request never mixes two tariffs.
+// request is billed from, so one request never mixes two tariffs: the
+// organization's DB-sourced price profile when effectiveOrganizationPrice
+// selected it for this request (logCtx.BillingPriceSource == priceSourceDB),
+// the organization's file-loaded tariff when one applies otherwise, the
+// default price list for everyone else. Looking the reference up in the
+// file tariff while the base price came from the DB profile would silently
+// undercharge or mischarge a referenced row that only exists, or exists at
+// a different rate, on the other side.
 func (p *Proxy) billingPriceResolver(logCtx *RequestLogContext) models.PriceResolver {
 	return func(modelID string) *models.ModelPrice {
 		var price *models.ModelPrice
 		snapshot := p.requestBillingPrices(logCtx)
 		priceSource := "default"
-		if logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing() {
+		switch {
+		case logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing() && logCtx.BillingPriceSource == priceSourceDB && p.priceProfileStore != nil:
+			price, _ = p.priceProfileStore.Price(logCtx.OrganizationPolicy.PriceProfileID, modelID)
+			price = snapshot.Apply(modelID, price)
+			priceSource = logCtx.OrganizationPolicy.PriceProfileID + "@" + logCtx.BillingProfileVersion
+		case logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing():
 			price, _ = logCtx.OrganizationPolicy.Price(modelID)
 			price = snapshot.Apply(modelID, price)
 			priceSource = logCtx.OrganizationPolicy.CacheKey()
-		} else if p.priceRegistry != nil {
+		case p.priceRegistry != nil:
 			_, price = snapshot.Lookup(modelID)
 		}
 		if price != nil || p.logger == nil {

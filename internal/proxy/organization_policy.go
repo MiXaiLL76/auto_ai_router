@@ -141,40 +141,136 @@ func (p *Proxy) admitOrganizationModel(
 	}
 	logCtx.RealModelID = resolution.RealModelID
 	logCtx.PriceModelID = resolution.PriceModelID
-	logCtx.ModelPrice = p.requestBillingPrices(logCtx).Apply(resolution.PriceModelID, resolution.ModelPrice)
+	effectivePrice, source := p.effectiveOrganizationPrice(r.Context(), policy, keyHashForPricing(logCtx.TokenInfo), resolution.PriceModelID, resolution.ModelPrice)
+	logCtx.ModelPrice = p.requestBillingPrices(logCtx).Apply(resolution.PriceModelID, effectivePrice)
 	logCtx.billingPriceResolved = true
 	logCtx.billingPriceModelID = resolution.PriceModelID
 	logCtx.billingPrice = logCtx.ModelPrice
-	p.logPriceShadowComparison(r.Context(), policy, resolution.PriceModelID, resolution.ModelPrice)
+	applyPriceSourceToLogCtx(logCtx, source)
 
 	return body, resolution.ModelID, resolution.RealModelID, true
 }
 
-// priceShadowComparisonWarnings holds the (profile, DB version, model,
-// outcome) tuples already warned about, so one mismatched or not-yet
-// -migrated profile logs once instead of on every request for the whole
-// 24-48h shadow window -- the same reasoning and mechanism as
-// missingPriceReferenceWarnings above. A new DB profile version or a
+// applyPriceSourceToLogCtx records which price actually billed the request.
+// BillingProfileID/BillingProfileSHA256 are set in selectOrganizationPolicy
+// from the organization's file-loaded profile, before the price itself is
+// resolved; when source is "db" they must be overwritten here, or spend
+// metadata would keep claiming the file checksum for a charge that came
+// from a different payload entirely.
+func applyPriceSourceToLogCtx(logCtx *RequestLogContext, source priceSourceInfo) {
+	logCtx.BillingPriceSource = source.Source
+	if source.Source != priceSourceDB {
+		return
+	}
+	logCtx.BillingProfileSHA256 = source.SHA256
+	logCtx.BillingProfileVersion = source.Version
+}
+
+// keyHashForPricing names the request for canary's stable per-key bucketing
+// (Rollout.UseDB): the verification token's own hash, so one key's traffic
+// never flaps between the file and DB price sources as the rollout
+// percentage or other keys change. Empty for a nil TokenInfo -- UseDB still
+// buckets it deterministically, just not usefully; that case has no
+// organization policy to begin with.
+func keyHashForPricing(info *dbmodels.TokenInfo) string {
+	if info == nil {
+		return ""
+	}
+	return info.Token
+}
+
+// priceShadowComparisonWarnings and priceSourceFallbackWarnings hold the
+// (profile, DB version, model, outcome) tuples already warned about, so one
+// mismatched or not-yet-migrated profile logs once instead of on every
+// request for the whole rollout window -- the same reasoning and mechanism
+// as missingPriceReferenceWarnings above. A new DB profile version or a
 // changed file-side ProfileSHA256 is a different key, so it is free to warn
-// again: the discrepancy may be a different one now.
-var priceShadowComparisonWarnings sync.Map
+// again: the discrepancy may be a different one now. They are two separate
+// maps (not one shared by both outcomes) only so a profile that disagreed
+// in shadow and later, in canary, still has nothing in the DB gets its own
+// fresh warning for the new situation.
+var (
+	priceShadowComparisonWarnings sync.Map
+	priceSourceFallbackWarnings   sync.Map
+)
+
+const (
+	priceSourceFile = "file"
+	priceSourceDB   = "db"
+)
+
+// priceSourceInfo identifies which price actually billed a request: the
+// file-sourced organization tariff (the default), or a specific version of
+// the DB-sourced price profile once canary/full selects it. Callers record
+// this on audit trails (spend metadata, video settlement) instead of
+// always claiming the file source, so the recorded checksum always matches
+// whatever rate was actually charged.
+type priceSourceInfo struct {
+	Source  string // priceSourceFile or priceSourceDB
+	Version string // the DB price-profile version; empty for the file source
+	SHA256  string // digest of whichever side was actually billed
+}
+
+// effectiveOrganizationPrice decides which price actually bills this
+// request. While the air_rollout row's prices stage is "shadow"
+// (Rollout.Shadow), it never changes what's billed: filePrice is returned
+// unchanged, and logPriceShadowComparison only compares the DB-sourced
+// price against it and logs a disagreement. Outside shadow,
+// Rollout.UseDB(keyHash) decides per request -- a stable bucket for canary,
+// always for full -- whether to bill from the DB-sourced price profile
+// instead of the file-sourced one. A model the DB profile has no price for,
+// or whose profile is Stale (the most recent sync could not refresh it --
+// see PriceProfileStore.Replace), falls back to the file-sourced price
+// (logged once; see priceSourceFallbackWarnings) rather than leaving the
+// request unbilled or billing an indefinitely-old DB rate that no longer
+// reflects the latest completed sync.
+func (p *Proxy) effectiveOrganizationPrice(ctx context.Context, policy *routermodels.OrganizationPolicy, keyHash, priceModelID string, filePrice *routermodels.ModelPrice) (*routermodels.ModelPrice, priceSourceInfo) {
+	fileSource := priceSourceInfo{Source: priceSourceFile}
+	if policy != nil {
+		fileSource.SHA256 = policy.ProfileSHA256
+	}
+	if p.priceProfileStore == nil || p.rolloutStore == nil || policy == nil || policy.PriceProfileID == "" {
+		return filePrice, fileSource
+	}
+	rollout := p.rolloutStore.Prices()
+	if rollout.Shadow() {
+		p.logPriceShadowComparison(ctx, policy, priceModelID, filePrice)
+		return filePrice, fileSource
+	}
+	if !rollout.UseDB(keyHash) {
+		return filePrice, fileSource
+	}
+	fields := []any{
+		"organization_id", policy.OrganizationID,
+		"price_profile_id", policy.PriceProfileID,
+		"model_id", priceModelID,
+	}
+	dbProfile, ok := p.priceProfileStore.Profile(policy.PriceProfileID)
+	if !ok {
+		p.warnPriceEventOnce(ctx, &priceSourceFallbackWarnings, "missing-profile", policy, "", priceModelID,
+			"Price source: no DB price profile, billing from file", fields)
+		return filePrice, fileSource
+	}
+	if dbProfile.Stale {
+		p.warnPriceEventOnce(ctx, &priceSourceFallbackWarnings, "stale-profile", policy, dbProfile.Version, priceModelID,
+			"Price source: DB price profile is stale (not refreshed by the latest sync), billing from file", fields)
+		return filePrice, fileSource
+	}
+	dbPrice, ok := dbProfile.Prices[priceModelID]
+	if !ok {
+		p.warnPriceEventOnce(ctx, &priceSourceFallbackWarnings, "missing-price", policy, dbProfile.Version, priceModelID,
+			"Price source: no DB price for this model, billing from file", fields)
+		return filePrice, fileSource
+	}
+	return dbPrice, priceSourceInfo{Source: priceSourceDB, Version: dbProfile.Version, SHA256: dbProfile.SHA256}
+}
 
 // logPriceShadowComparison compares the file-sourced price this request was
 // just billed from against the DB-sourced price profile, and logs (once per
 // distinct outcome; see priceShadowComparisonWarnings) when they disagree.
-// It runs only while the air_rollout row's prices stage is "shadow"
-// (Rollout.Shadow), and only ever reads and logs: nothing here changes
-// resolution.ModelPrice or what the request is billed. Proving shadow-mode
-// agreement is the step the migration plan requires before canary/full ever
-// lets a request actually bill from the DB source, which this package does
-// not do yet.
+// Called only from effectiveOrganizationPrice's shadow branch, so it never
+// changes what the request is billed.
 func (p *Proxy) logPriceShadowComparison(ctx context.Context, policy *routermodels.OrganizationPolicy, priceModelID string, filePrice *routermodels.ModelPrice) {
-	if p.priceProfileStore == nil || p.rolloutStore == nil || policy == nil || policy.PriceProfileID == "" {
-		return
-	}
-	if !p.rolloutStore.Prices().Shadow() {
-		return
-	}
 	dbProfile, ok := p.priceProfileStore.Profile(policy.PriceProfileID)
 	fields := []any{
 		"organization_id", policy.OrganizationID,
@@ -182,30 +278,30 @@ func (p *Proxy) logPriceShadowComparison(ctx context.Context, policy *routermode
 		"model_id", priceModelID,
 	}
 	if !ok {
-		p.warnPriceShadowOnce(ctx, "missing-profile", policy, "", priceModelID,
+		p.warnPriceEventOnce(ctx, &priceShadowComparisonWarnings, "missing-profile", policy, "", priceModelID,
 			"Price shadow comparison: no DB price profile", fields)
 		return
 	}
 	dbPrice, ok := dbProfile.Prices[priceModelID]
 	if !ok {
-		p.warnPriceShadowOnce(ctx, "missing-price", policy, dbProfile.Version, priceModelID,
+		p.warnPriceEventOnce(ctx, &priceShadowComparisonWarnings, "missing-price", policy, dbProfile.Version, priceModelID,
 			"Price shadow comparison: no DB price for this model", fields)
 		return
 	}
 	if !modelPricesEqual(filePrice, dbPrice) {
-		p.warnPriceShadowOnce(ctx, "disagree", policy, dbProfile.Version, priceModelID,
+		p.warnPriceEventOnce(ctx, &priceShadowComparisonWarnings, "disagree", policy, dbProfile.Version, priceModelID,
 			"Price shadow comparison: file and DB prices disagree", append(fields, "file_price", filePrice, "db_price", dbPrice))
 		return
 	}
 	p.logger.DebugContext(ctx, "Price shadow comparison: file and DB prices agree", fields...)
 }
 
-// warnPriceShadowOnce logs message at Warn the first time this exact
-// (profile, file SHA, DB version, model, outcome) tuple is seen, and is a
-// silent no-op on every later request that repeats it.
-func (p *Proxy) warnPriceShadowOnce(ctx context.Context, outcome string, policy *routermodels.OrganizationPolicy, dbVersion, modelID string, message string, fields []any) {
+// warnPriceEventOnce logs message at Warn the first time this exact
+// (profile, file SHA, DB version, model, outcome) tuple is seen in store,
+// and is a silent no-op on every later request that repeats it.
+func (p *Proxy) warnPriceEventOnce(ctx context.Context, store *sync.Map, outcome string, policy *routermodels.OrganizationPolicy, dbVersion, modelID string, message string, fields []any) {
 	key := strings.Join([]string{policy.PriceProfileID, policy.ProfileSHA256, dbVersion, modelID, outcome}, "\x00")
-	if _, warned := priceShadowComparisonWarnings.LoadOrStore(key, struct{}{}); warned {
+	if _, warned := store.LoadOrStore(key, struct{}{}); warned {
 		return
 	}
 	p.logger.WarnContext(ctx, message+" (logged once)", fields...)
