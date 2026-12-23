@@ -18,7 +18,10 @@ func captureWindow(start, end time.Time) map[string]any {
 
 func TestScopedRawBodyWindow(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
-	window := func(info *litellmdb.TokenInfo, at time.Time) time.Time { end, _ := rawBodyWindow(info, at); return end }
+	window := func(info *litellmdb.TokenInfo, at time.Time) time.Time {
+		end, _, _ := rawBodyWindow(info, at)
+		return end
+	}
 	org := captureWindow(now, now.Add(time.Hour))
 	team := captureWindow(now, now.Add(time.Minute))
 	key := captureWindow(now, now.Add(time.Second))
@@ -84,6 +87,29 @@ func TestScopedRawBodyPublication(t *testing.T) {
 	oversized.scopedRawRequest = strings.Repeat("\n", maxScopedEventBytes/2+1)
 	require.NoError(t, p.logSpendToLiteLLMDB(oversized))
 	require.Empty(t, sink.events)
+	errorsWindow := captureWindow(now.Add(-time.Minute), now.Add(time.Hour))
+	settings := errorsWindow["air_raw_bodies"].(map[string]any)
+	settings["store_only_errors"] = true
+	scoped := &litellmdb.TokenInfo{TeamMetadata: errorsWindow, OrganizationMetadata: window}
+	success := request(scoped, false)
+	require.NoError(t, p.logSpendToLiteLLMDB(success))
+	require.Empty(t, sink.events)
+	p.rawBodyStoreOnlyErrors = false
+	require.NoError(t, p.logSpendToLiteLLMDB(request(scoped, false)))
+	require.Len(t, sink.events, 1)
+	require.NotContains(t, sink.events[0].RequestBody, "sensitive-tail")
+	sink.events = nil
+	p.rawBodyStoreOnlyErrors = true
+	failure := request(scoped, false)
+	failure.Status = "failure"
+	failure.HTTPStatus = 400
+	failure.ErrorMsg = "bad request"
+	require.NoError(t, p.logSpendToLiteLLMDB(failure))
+	require.Len(t, sink.events, 1)
+	require.Contains(t, sink.events[0].RequestBody, prompt)
+	sink.events = nil
+	settings["store_only_errors"] = "true"
+	require.Empty(t, request(scoped, false).scopedRawRequest)
 	ordinary := request(&litellmdb.TokenInfo{}, false)
 	require.NoError(t, p.logSpendToLiteLLMDB(ordinary))
 	require.Empty(t, sink.events)
@@ -93,7 +119,7 @@ func TestScopedRawBodyPublication(t *testing.T) {
 	require.Empty(t, sink.events)
 	for _, ctx := range []*RequestLogContext{ordinary, expired, request(info, false)} {
 		event := p.buildRawBodyEvent(ctx, testOutcome(ctx, "failure"), time.Now())
-		require.Equal(t, ctx.scopedBodyActive(time.Now()), strings.Contains(event.RequestBody, prompt))
+		require.Equal(t, ctx.scopedBodyActive(time.Now(), testOutcome(ctx, "failure")), strings.Contains(event.RequestBody, prompt))
 	}
 }
 
@@ -136,10 +162,10 @@ func TestScopedTurnNeverUsesRestoredHistory(t *testing.T) {
 
 func TestScopedDiagnostics(t *testing.T) {
 	info := &litellmdb.TokenInfo{TeamMetadata: map[string]any{"air_raw_bodies": "secret"}}
-	_, reason := rawBodyWindow(info, time.Now())
+	_, _, reason := rawBodyWindow(info, time.Now())
 	require.Equal(t, "team: expected object", reason)
 	info.Metadata = map[string]any{"air_raw_bodies": map[string]any{"enabled": false}}
-	_, reason = rawBodyWindow(info, time.Now())
+	_, _, reason = rawBodyWindow(info, time.Now())
 	require.Empty(t, reason)
 }
 

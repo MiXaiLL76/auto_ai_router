@@ -37,9 +37,9 @@ func (p *Proxy) withScopedInput(ctx context.Context, body []byte) context.Contex
 
 // Only authenticated metadata may opt in. Report the level and reason only,
 // never metadata values. An explicit opt-out blocks inheritance silently.
-func rawBodyWindow(info *litellmdb.TokenInfo, now time.Time) (time.Time, string) {
+func rawBodyWindow(info *litellmdb.TokenInfo, now time.Time) (time.Time, bool, string) {
 	if info == nil {
-		return time.Time{}, ""
+		return time.Time{}, false, ""
 	}
 	for i, level := range []map[string]any{info.Metadata, info.TeamMetadata, info.OrganizationMetadata} {
 		value, found := level["air_raw_bodies"]
@@ -49,29 +49,38 @@ func rawBodyWindow(info *litellmdb.TokenInfo, now time.Time) (time.Time, string)
 		label := [...]string{"key", "team", "organization"}[i]
 		settings, ok := value.(map[string]any)
 		if !ok {
-			return time.Time{}, label + ": expected object"
+			return time.Time{}, false, label + ": expected object"
 		}
 		if settings["enabled"] == false {
-			return time.Time{}, ""
+			return time.Time{}, false, ""
 		}
-		if settings["enabled"] != true || len(settings) != 3 {
-			return time.Time{}, label + ": expected enabled, starts_at and expires_at"
+		onlyErrors := false
+		expected := 3
+		if raw, exists := settings["store_only_errors"]; exists {
+			expected++
+			onlyErrors, ok = raw.(bool)
+			if !ok {
+				return time.Time{}, false, label + ": store_only_errors must be boolean"
+			}
+		}
+		if settings["enabled"] != true || len(settings) != expected {
+			return time.Time{}, false, label + ": expected enabled, starts_at and expires_at"
 		}
 		startText, _ := settings["starts_at"].(string)
 		endText, _ := settings["expires_at"].(string)
 		start, err := time.Parse(time.RFC3339, startText)
 		end, endErr := time.Parse(time.RFC3339, endText)
 		if err != nil || endErr != nil {
-			return time.Time{}, label + ": invalid RFC3339 timestamps"
+			return time.Time{}, false, label + ": invalid RFC3339 timestamps"
 		}
 		if !end.After(start) || end.Sub(start) > 24*time.Hour {
-			return time.Time{}, label + ": interval must be positive and at most 24 hours"
+			return time.Time{}, false, label + ": interval must be positive and at most 24 hours"
 		}
 		if !now.Before(start) && now.Before(end) {
-			return end, ""
+			return end, onlyErrors, ""
 		}
 	}
-	return time.Time{}, ""
+	return time.Time{}, false, ""
 }
 
 // Keep the ordinary, redacted snapshot independent so a stream that outlives
@@ -87,7 +96,7 @@ func (p *Proxy) captureScopedBody(ctx *RequestLogContext, body []byte) {
 	if original {
 		received = input.received
 	}
-	until, reason := rawBodyWindow(ctx.TokenInfo, received)
+	until, onlyErrors, reason := rawBodyWindow(ctx.TokenInfo, received)
 	if reason != "" {
 		p.logger.WarnContext(ctx.Context(), "Invalid air_raw_bodies setting", "reason", reason, "request_id", ctx.RequestID)
 		return
@@ -108,9 +117,10 @@ func (p *Proxy) captureScopedBody(ctx *RequestLogContext, body []byte) {
 		return
 	}
 	ctx.scopedRawUntil = until
+	ctx.scopedRawOnlyErrors = onlyErrors
 	ctx.scopedRawRequest = string(body)
 }
 
-func (ctx *RequestLogContext) scopedBodyActive(now time.Time) bool {
-	return !ctx.IsProxyRequest && now.Before(ctx.scopedRawUntil)
+func (ctx *RequestLogContext) scopedBodyActive(now time.Time, outcome spendOutcome) bool {
+	return !ctx.IsProxyRequest && now.Before(ctx.scopedRawUntil) && (!ctx.scopedRawOnlyErrors || outcome.isFailure())
 }
