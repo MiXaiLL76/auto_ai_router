@@ -370,3 +370,39 @@ func TestLogger_FlushDLQ_RecoversWholeBatch(t *testing.T) {
 	assert.Equal(t, uint64(1), stats.DLQRecovered)
 	assert.Zero(t, stats.DLQSize)
 }
+
+func TestScopedBudgetAcrossPartialFailureAndDLQ(t *testing.T) {
+	l := newTestRawBodyLogger(3)
+	m := &DefaultRawBodyManager{logger: l}
+	first := &RawBodyEvent{ScopedBytes: maxScopedBytes - 10, RequestBody: "first"}
+	second := &RawBodyEvent{ScopedBytes: 10, RequestBody: "second"}
+	require.NoError(t, m.LogRawBody(first))
+	require.NoError(t, m.LogRawBody(second))
+	require.ErrorIs(t, m.LogRawBody(&RawBodyEvent{ScopedBytes: 1}), ErrScopedBudget)
+	require.NoError(t, m.LogRawBody(&RawBodyEvent{}))
+	l.backoffDurations = []time.Duration{0}
+	l.produce = func(_ context.Context, rs ...*kgo.Record) kgo.ProduceResults {
+		return kgo.ProduceResults{{Record: rs[1], Err: assert.AnError}, {Record: rs[0]}}
+	}
+	l.flushBatch([]*RawBodyEvent{<-l.queue, <-l.queue})
+	require.EqualValues(t, 10, m.scopedBytes.Load())
+	require.Empty(t, first.RequestBody)
+	require.Equal(t, "second", second.RequestBody)
+	l.produce = (&fakeProducer{t: t}).produce
+	l.flushDLQ()
+	require.Zero(t, m.scopedBytes.Load())
+	require.Empty(t, second.RequestBody)
+}
+
+func TestScopedBudgetReleasedOnEvictionAndMarshalFailure(t *testing.T) {
+	l := newTestRawBodyLogger(1)
+	m := &DefaultRawBodyManager{logger: l}
+	for i := 0; i <= dlqMaxSize; i++ {
+		require.NoError(t, m.LogRawBody(&RawBodyEvent{ScopedBytes: 1}))
+		l.addToDLQ([]*RawBodyEvent{<-l.queue}, assert.AnError, 1)
+	}
+	require.EqualValues(t, dlqMaxSize, m.scopedBytes.Load())
+	require.NoError(t, m.LogRawBody(&RawBodyEvent{ScopedBytes: 100, StartTime: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}))
+	l.flushBatch([]*RawBodyEvent{<-l.queue})
+	require.EqualValues(t, dlqMaxSize, m.scopedBytes.Load())
+}

@@ -351,6 +351,9 @@ func (e *SpendEvent) Key() []byte {
 // millisecond (see air.logs' ORDER BY, which includes server_router_id for
 // the same reason).
 type RawBodyEvent struct {
+	// ScopedBytes charges full capture against the manager's in-flight budget.
+	ScopedBytes    int `json:"-"`
+	owner          *DefaultRawBodyManager
 	RequestID      string    `json:"request_id"`
 	ServerRouterID string    `json:"server_router_id"`
 	StartTime      time.Time `json:"start_time"`

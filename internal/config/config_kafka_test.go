@@ -388,3 +388,12 @@ topic: air.spend_logs
 	a.NoError(err)
 	a.Equal([]string{"kafka1:9092", "kafka2:9092", "kafka3:9092"}, kafkaCfg.Brokers)
 }
+
+func TestScopedCaptureRequiresBodyPublisher(t *testing.T) {
+	k := KafkaConfig{Enabled: true, RawBodies: KafkaRawBodiesConfig{AllowScopedCapture: true, Topic: "raw-bodies"}}
+	assert.ErrorContains(t, k.validateAuxiliaryTopics(), "allow_scoped_capture")
+	k.RawBodies.Enabled = true
+	assert.ErrorContains(t, k.validateAuxiliaryTopics(), "store_raw_body")
+	k.RawBodies.StoreRawBody = true
+	assert.NoError(t, k.validateAuxiliaryTopics())
+}

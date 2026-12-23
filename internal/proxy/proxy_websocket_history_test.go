@@ -11,9 +11,21 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/kafkalog"
+	pricingmodels "github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type scopedTurnSink struct {
+	stubKafkaRawBodyManager
+	turns chan string
+}
+
+func (s *scopedTurnSink) LogRawBody(event *kafkalog.RawBodyEvent) error {
+	s.turns <- event.RequestBody
+	return nil
+}
 
 func TestWebSocketResponsesPreservesInputHistory(t *testing.T) {
 	for _, tc := range []struct {
@@ -59,9 +71,21 @@ func TestWebSocketResponsesPreservesInputHistory(t *testing.T) {
 			}))
 			defer upstream.Close()
 			prx := NewTestProxyBuilder().WithSingleCredential("upstream", config.ProviderTypeOpenAI, upstream.URL, "upstream-key").Build()
+			withModerationTestClient(prx, false)
+			now := time.Now()
+			prx.LiteLLMDB.(scopeTestDB).info.Metadata = captureWindow(now.Add(-time.Minute), now.Add(time.Hour))
+			prx.modelManager.SetExternalModelIDs([]string{"gpt-6-astra"})
+			setTestModelPrice(prx, "gpt-6-astra", &pricingmodels.ModelPrice{})
+			sink := &scopedTurnSink{turns: make(chan string, 3)}
+			sink.enabled = true
+			prx.rawBodyLog = sink
+			prx.kafkaLog = &stubKafkaManager{enabled: true}
+			prx.rawBodyStoreRawBody = true
+			prx.rawBodyAllowScopedCapture = true
+			prx.rawBodyRedactSensitiveFields = true
 			server := httptest.NewServer(http.HandlerFunc(prx.HandleWebSocketResponses))
 			defer server.Close()
-			conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", http.Header{"Authorization": {"Bearer master-key"}})
+			conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", http.Header{"Authorization": {"Bearer client-key"}})
 			require.NoError(t, err)
 			defer func() { assert.NoError(t, conn.Close()) }()
 
@@ -70,8 +94,15 @@ func TestWebSocketResponsesPreservesInputHistory(t *testing.T) {
 				if i > 0 {
 					previous = fmt.Sprintf(`,"previous_response_id":"resp_%d"`, i)
 				}
-				wsWrite(t, conn, fmt.Sprintf(`{"type":"response.create","model":"gpt-6-astra","store":false,"input":%s%s}`, input, previous))
+				submitted := fmt.Sprintf(`{"type":"response.create","model":"gpt-6-astra","store":false,"input":%s%s}`, input, previous)
+				wsWrite(t, conn, submitted)
 				wsEvent(t, conn, "response.completed")
+				select {
+				case captured := <-sink.turns:
+					require.JSONEq(t, submitted, captured)
+				case <-time.After(5 * time.Second):
+					t.Fatal("missing raw-body event")
+				}
 				select {
 				case body := <-outbound:
 					assert.NotContains(t, body, "previous_response_id")

@@ -739,6 +739,9 @@ func (c *KafkaConfig) validate() error {
 }
 
 func (c *KafkaConfig) validateAuxiliaryTopics() error {
+	if c.RawBodies.AllowScopedCapture && (!c.RawBodies.Enabled || !c.RawBodies.StoreRawBody) {
+		return fmt.Errorf("kafka.raw_bodies.allow_scoped_capture requires kafka.raw_bodies.enabled=true and store_raw_body=true")
+	}
 	if c.RawBodies.Enabled {
 		if !c.Enabled {
 			return fmt.Errorf("kafka.raw_bodies.enabled requires kafka.enabled=true")
