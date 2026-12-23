@@ -224,7 +224,7 @@ func decodeAirPriceVersion(raw json.RawMessage) (AirPriceVersion, error) {
 	if err := json.Unmarshal(raw, &versioned); err != nil {
 		return AirPriceVersion{}, fmt.Errorf("invalid version row: %w", err)
 	}
-	prices, sha256hex, err := manager.DecodeStrictPriceProfile([]byte(versioned.Payload))
+	prices, sha256hex, err := manager.DecodeStrictPriceProfile([]byte(versioned.Payload), "price profile")
 	if err != nil {
 		return AirPriceVersion{}, err
 	}

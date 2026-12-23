@@ -544,51 +544,51 @@ func loadStrictOrganizationPriceProfile(profileID, link string) (map[string]*Mod
 	if err != nil {
 		return nil, profileIdentity{}, err
 	}
-	prices, sha256hex, err := DecodeStrictPriceProfile(data)
+	prices, sha256hex, err := DecodeStrictPriceProfile(data, "organization tariff")
 	if err != nil {
 		return nil, profileIdentity{}, err
 	}
 	return prices, profileIdentity{id: profileID, source: link, sha256: sha256hex}, nil
 }
 
-func ensureJSONEOF(decoder *json.Decoder) error {
+func ensureJSONEOF(label string, decoder *json.Decoder) error {
 	if decoder == nil {
 		return nil
 	}
 	if err := decoder.Decode(&struct{}{}); err != io.EOF {
-		return fmt.Errorf("organization tariff JSON contains trailing data")
+		return fmt.Errorf("%s JSON contains trailing data", label)
 	}
 	return nil
 }
 
-func decodeStrictPriceRow(modelID string, row json.RawMessage) (*ModelPrice, error) {
+func decodeStrictPriceRow(label, modelID string, row json.RawMessage) (*ModelPrice, error) {
 	if bytes.Equal(bytes.TrimSpace(row), []byte("null")) {
-		return nil, fmt.Errorf("organization tariff %q: null price row", modelID)
+		return nil, fmt.Errorf("%s %q: null price row", label, modelID)
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(row, &fields); err != nil {
-		return nil, fmt.Errorf("organization tariff %q: price row must be an object: %w", modelID, err)
+		return nil, fmt.Errorf("%s %q: price row must be an object: %w", label, modelID, err)
 	}
 	if len(fields) == 0 {
-		return nil, fmt.Errorf("organization tariff %q: empty price row", modelID)
+		return nil, fmt.Errorf("%s %q: empty price row", label, modelID)
 	}
 	known := modelPriceJSONFields()
 	for field := range fields {
 		if _, ok := known[field]; !ok {
-			return nil, fmt.Errorf("organization tariff %q: unknown price field %q", modelID, field)
+			return nil, fmt.Errorf("%s %q: unknown price field %q", label, modelID, field)
 		}
 	}
 	var price ModelPrice
 	decoder := json.NewDecoder(bytes.NewReader(row))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&price); err != nil {
-		return nil, fmt.Errorf("organization tariff %q: %w", modelID, err)
+		return nil, fmt.Errorf("%s %q: %w", label, modelID, err)
 	}
 	if err := validateStrictImagePricing(fields, &price); err != nil {
-		return nil, fmt.Errorf("organization tariff %q: %w", modelID, err)
+		return nil, fmt.Errorf("%s %q: %w", label, modelID, err)
 	}
 	if err := validateStrictToolAndModePricing(&price); err != nil {
-		return nil, fmt.Errorf("organization tariff %q: %w", modelID, err)
+		return nil, fmt.Errorf("%s %q: %w", label, modelID, err)
 	}
 	hasPriceField := false
 	for field := range fields {
@@ -598,7 +598,7 @@ func decodeStrictPriceRow(modelID string, row json.RawMessage) (*ModelPrice, err
 		}
 	}
 	if !hasPriceField {
-		return nil, fmt.Errorf("organization tariff %q: no recognized price field", modelID)
+		return nil, fmt.Errorf("%s %q: no recognized price field", label, modelID)
 	}
 	return &price, nil
 }
@@ -655,21 +655,21 @@ func validateStrictToolAndModePricing(price *ModelPrice) error {
 	return nil
 }
 
-// validateStrictPriceReferences rejects a row naming a price row the tariff
-// does not have: an organization tariff is looked up by exact model ID, so a
+// validateStrictPriceReferences rejects a row naming a price row the profile
+// does not have: a price profile is looked up by exact model ID, so a
 // misspelled or differently cased image_generation_tool_model would leave
 // every image of that tool unbilled.
-func validateStrictPriceReferences(prices map[string]*ModelPrice) error {
+func validateStrictPriceReferences(label string, prices map[string]*ModelPrice) error {
 	for modelID, price := range prices {
 		reference := strings.TrimSpace(price.ImageGenerationToolModel)
 		if reference == "" {
 			continue
 		}
 		if reference == modelID {
-			return fmt.Errorf("organization tariff %q: image_generation_tool_model must name another price row", modelID)
+			return fmt.Errorf("%s %q: image_generation_tool_model must name another price row", label, modelID)
 		}
 		if _, ok := prices[reference]; !ok {
-			return fmt.Errorf("organization tariff %q: image_generation_tool_model %q has no price row in this tariff (model IDs match exactly)", modelID, reference)
+			return fmt.Errorf("%s %q: image_generation_tool_model %q has no price row in this profile (model IDs match exactly)", label, modelID, reference)
 		}
 	}
 	return nil

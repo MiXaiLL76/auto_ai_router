@@ -75,6 +75,23 @@ func TestBuildAirConfig_InvalidPayloadRejectedByStrictDecoder(t *testing.T) {
 	assert.ErrorContains(t, result.Errors[0], "duplicate JSON key")
 }
 
+// TestBuildAirConfig_PriceErrorNamesADatabaseRowNotATariffFile: the strict
+// price decoder is shared with org-tariff files (models.DecodeStrictPriceProfile),
+// so its errors must say "price profile" for an air_price_profile row, not
+// "organization tariff" -- an operator reading AirConfigRows.Errors while
+// diagnosing a sync failure must not be pointed at the wrong kind of source.
+func TestBuildAirConfig_PriceErrorNamesADatabaseRowNotATariffFile(t *testing.T) {
+	payload := `{"openai/gpt-5.2":{"bogus_field":1}}`
+	rows := []queries.AirConfigRow{
+		{ParamName: "air_price_profile:default:v1", ParamValue: versionedRow(payload)},
+	}
+
+	result := buildAirConfig(rows)
+	require.Len(t, result.Errors, 1)
+	assert.ErrorContains(t, result.Errors[0], `price profile "openai/gpt-5.2": unknown price field "bogus_field"`)
+	assert.NotContains(t, result.Errors[0].Error(), "organization tariff")
+}
+
 func TestBuildAirConfig_BrokenRowJSONIsSkippedNotFatal(t *testing.T) {
 	goodPayload := `{"openai/gpt-5.2":{"input_cost_per_token":0.00000125}}`
 	rows := []queries.AirConfigRow{
