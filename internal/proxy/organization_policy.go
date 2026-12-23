@@ -1,15 +1,21 @@
 package proxy
 
 import (
+	"context"
 	"fmt"
 	"net/http"
+	"reflect"
 
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
 )
 
 func (p *Proxy) effectiveOrganizationPolicy(info *dbmodels.TokenInfo) (*routermodels.OrganizationPolicy, string, bool) {
-	if p == nil || p.organizationPolicies == nil || p.organizationPolicies.Empty() || info == nil || info.IsMasterKey {
+	if p == nil || info == nil || info.IsMasterKey {
+		return nil, "", false
+	}
+	registry := p.organizationPolicies.Load()
+	if registry == nil || registry.Empty() {
 		return nil, "", false
 	}
 
@@ -20,7 +26,7 @@ func (p *Proxy) effectiveOrganizationPolicy(info *dbmodels.TokenInfo) (*routermo
 	// TeamOrganizationDangling checks below.
 	directOrg := info.DirectOrganizationID
 	if directOrg != "" {
-		policy, ok := p.organizationPolicies.Policy(directOrg)
+		policy, ok := registry.Policy(directOrg)
 		if !ok {
 			return nil, "", false
 		}
@@ -34,7 +40,7 @@ func (p *Proxy) effectiveOrganizationPolicy(info *dbmodels.TokenInfo) (*routermo
 	if teamOrg == "" {
 		return nil, "", false
 	}
-	policy, ok := p.organizationPolicies.Policy(teamOrg)
+	policy, ok := registry.Policy(teamOrg)
 	if !ok {
 		return nil, "", false
 	}
@@ -136,8 +142,42 @@ func (p *Proxy) admitOrganizationModel(
 	logCtx.billingPriceResolved = true
 	logCtx.billingPriceModelID = resolution.PriceModelID
 	logCtx.billingPrice = logCtx.ModelPrice
+	p.logPriceShadowComparison(r.Context(), policy, resolution.PriceModelID, resolution.ModelPrice)
 
 	return body, resolution.ModelID, resolution.RealModelID, true
+}
+
+// logPriceShadowComparison compares the file-sourced price this request was
+// just billed from against the DB-sourced price profile, and logs when they
+// disagree. It runs only while the air_rollout row's prices stage is
+// "shadow" (Rollout.Shadow), and only ever reads and logs: nothing here
+// changes resolution.ModelPrice or what the request is billed. Proving
+// shadow-mode agreement is the step the migration plan requires before
+// canary/full ever lets a request actually bill from the DB source, which
+// this package does not do yet.
+func (p *Proxy) logPriceShadowComparison(ctx context.Context, policy *routermodels.OrganizationPolicy, priceModelID string, filePrice *routermodels.ModelPrice) {
+	if p.priceProfileStore == nil || p.rolloutStore == nil || policy == nil || policy.PriceProfileID == "" {
+		return
+	}
+	if !p.rolloutStore.Prices().Shadow() {
+		return
+	}
+	dbPrice, ok := p.priceProfileStore.Price(policy.PriceProfileID, priceModelID)
+	fields := []any{
+		"organization_id", policy.OrganizationID,
+		"price_profile_id", policy.PriceProfileID,
+		"model_id", priceModelID,
+	}
+	if !ok {
+		p.logger.WarnContext(ctx, "Price shadow comparison: no DB price for this model", fields...)
+		return
+	}
+	if !reflect.DeepEqual(filePrice, dbPrice) {
+		p.logger.WarnContext(ctx, "Price shadow comparison: file and DB prices disagree",
+			append(fields, "file_price", filePrice, "db_price", dbPrice)...)
+		return
+	}
+	p.logger.DebugContext(ctx, "Price shadow comparison: file and DB prices agree", fields...)
 }
 
 func (p *Proxy) IsOrganizationModelAllowedForToken(
