@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
 )
 
@@ -18,15 +19,20 @@ var foreignHistoryRefusals = [][]byte{
 	[]byte(".id': "),
 	[]byte("without its required 'reasoning' item"),
 	[]byte("Item with id 'rs_"),
+	[]byte("thought signature."),
 }
 
-// reasoningRoute: only owner gets the conversation's encrypted reasoning, and nobody once it is refused.
+// reasoningRoute: only owner gets what the conversation's account bound to itself, and nobody once it is refused.
 // responses: the client sent a Responses body; cleanable: an account was sent a body the cleanup applies to.
 type reasoningRoute struct {
 	owner     string
 	responses bool
 	cleanable bool
 	refused   bool
+}
+
+func (route *reasoningRoute) owns(cred *config.CredentialConfig) bool {
+	return route.owner == cred.Name && !route.refused
 }
 
 type reasoningRouteKey struct{}
@@ -51,14 +57,16 @@ func conversationOwner(preferredCredentialName string, logCtx *RequestLogContext
 	return chosen
 }
 
-// dropForeignReasoning cleans the Responses body cred is sent: the client's for a proxy,
-// the passthrough or converted one for a provider.
-func (req *credentialPreparedRequest) dropForeignReasoning(ctx context.Context, cred *config.CredentialConfig, deepSeek bool) {
+// cleanForeignHistory leaves in the body cred is sent only the history cred can read: Responses reasoning in the
+// client's body for a proxy and in the passthrough or converted one for a provider, Gemini signatures elsewhere.
+func (req *credentialPreparedRequest) cleanForeignHistory(ctx context.Context, cred *config.CredentialConfig, deepSeek bool) {
 	switch {
 	case cred.IsProxyLike():
 		req.proxyBody = clientBodyWithoutForeignReasoning(ctx, cred, req.proxyBody, deepSeek)
 	case req.passthroughResponses || req.convertedToResponses:
 		req.body = withoutForeignReasoning(ctx, cred, req.body, deepSeek)
+	default:
+		req.body = withoutForeignSignatures(ctx, cred, req.body)
 	}
 }
 
@@ -78,12 +86,28 @@ func withoutForeignReasoning(ctx context.Context, cred *config.CredentialConfig,
 		return body
 	}
 	route.cleanable = true
-	if cred.Type == config.ProviderTypeAIR || (route.owner == cred.Name && !route.refused) {
+	if cred.Type == config.ProviderTypeAIR || route.owns(cred) {
 		return body
 	}
 	body = responses.DropReasoningHistory(body)
 	if deepSeek {
 		body = responses.FillReasoningText(body)
+	}
+	return body
+}
+
+// withoutForeignSignatures strips Gemini's signed tool call ids for a Gemini account that did not issue them.
+func withoutForeignSignatures(ctx context.Context, cred *config.CredentialConfig, body []byte) []byte {
+	switch cred.EffectiveProviderType() {
+	case config.ProviderTypeVertexAI, config.ProviderTypeGemini:
+		route := reasoningRouteFrom(ctx)
+		if route == nil {
+			return body
+		}
+		route.cleanable = true
+		if !route.owns(cred) {
+			return converterutil.StripThoughtSignaturesFromToolIDs(body)
+		}
 	}
 	return body
 }
