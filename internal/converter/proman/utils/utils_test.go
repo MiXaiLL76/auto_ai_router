@@ -275,8 +275,7 @@ func TestSanitizeUpstreamJSONBodyFastPathCompatibility(t *testing.T) {
 		{"escaped private key", `{"\u0070rovider":"private","n":9007199254740993}`, `{"n":9007199254740993}`},
 		{"escaped model", `{"model":"AWS\/private"}`, `{"model":"public"}`},
 		{"provider error", `{"error":{"message":"private"}}`, `{"error":{"message":"Request failed"}}`},
-		{"flat Responses error", `{"type":"error","code":"invalid_value","message":"private"}`, `{"code":"invalid_value","message":"Request failed","type":"error"}`},
-		{"ordinary message", `{"type":"message","message":"keep"}`, ""},
+		{"structured error message", `{"type":"error","code":"invalid_value","message":{"detail":"private"}}`, `{"code":"invalid_value","message":"Request failed","type":"error"}`},
 		{"refusal without details", `{"stop_reason":"refusal"}`, `{"stop_details":{"category":null,"explanation":"The model declined this request; no public reason was provided.","type":"refusal"},"stop_reason":"refusal"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -312,4 +311,15 @@ func BenchmarkSanitizeUpstreamJSONBody(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestSanitizeUpstreamJSONBodyMasksFlatErrorEvent(t *testing.T) {
+	got, changed := SanitizeUpstreamJSONBody([]byte(`{"type":"error","code":"invalid_prompt","message":"provider text","param":null,"sequence_number":1}`), "")
+	require.True(t, changed)
+	assert.JSONEq(t, `{"type":"error","code":"invalid_prompt","message":"Request failed","param":null,"sequence_number":1}`, string(got))
+
+	other := `{"type":"response.output_text.done","message":"assistant text"}`
+	got, changed = SanitizeUpstreamJSONBody([]byte(other), "")
+	assert.False(t, changed)
+	assert.Equal(t, other, string(got))
 }

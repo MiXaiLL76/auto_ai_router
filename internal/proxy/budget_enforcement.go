@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter"
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 )
@@ -247,18 +248,7 @@ func (p *Proxy) estimateRequestCost(logCtx *RequestLogContext, publicModelID, mo
 	if modelPrice == nil {
 		return 0, false
 	}
-	// With local tokenization disabled, reserve for completion tokens only.
-	var promptTokens, completionTokens int
-	if p.tiktokenEnabled {
-		raw, decoded := decodeRequestBody(promptBodyForEstimate(logCtx.Credential, body))
-		if decoded {
-			promptTokens = estimatePromptTokensBySample(raw, realModelID)
-		}
-		promptTokens = addNativeWSHistoryTokens(logCtx.Context(), promptTokens)
-		completionTokens = p.estimateCompletionTokensFromRaw(raw)
-	} else {
-		completionTokens = p.estimateCompletionTokens(body)
-	}
+	promptTokens, completionTokens := p.estimateRequestTokens(logCtx, logCtx.Credential, realModelID, body)
 	usage := &converter.TokenUsage{
 		PromptTokens:     promptTokens,
 		CompletionTokens: completionTokens,
@@ -269,6 +259,26 @@ func (p *Proxy) estimateRequestCost(logCtx *RequestLogContext, publicModelID, mo
 	}
 	logCtx.applyCostMargin(costs)
 	return costs.TotalCost, true
+}
+
+// estimateRequestTokens counts the prompt and completion tokens the request to
+// cred is reserved for. The prompt count depends on the destination (see
+// promptBodyForEstimate), so a retry on another route can need a different
+// reservation for the same client body. A body that is not JSON -- a multipart
+// image edit, for one -- has no prompt count to read, but still reserves the
+// default completion estimate, as it always did.
+func (p *Proxy) estimateRequestTokens(logCtx *RequestLogContext, cred *config.CredentialConfig, realModelID string, body []byte) (promptTokens, completionTokens int) {
+	// With local tokenization disabled, reserve for completion tokens only.
+	if !p.tiktokenEnabled {
+		return 0, p.estimateCompletionTokens(body)
+	}
+	raw, decoded := decodeRequestBody(promptBodyForEstimate(cred, realModelID, body))
+	if decoded {
+		promptTokens = estimatePromptTokensBySample(raw, realModelID)
+	}
+	promptTokens = addNativeWSHistoryTokens(logCtx.Context(), promptTokens)
+	completionTokens = p.estimateCompletionTokensFromRaw(raw)
+	return promptTokens, completionTokens
 }
 
 func (p *Proxy) spendTrackingEnabled() bool {
@@ -413,6 +423,114 @@ func (p *Proxy) enforceBudgetAndRateLimits(
 		}
 	}
 	return true
+}
+
+// adjustReservationForRetry re-reserves the difference when a retry moves the
+// request to a route whose estimated cost differs (the reserved amount was
+// estimated for the first route: Z.AI, for one, counts the history reasoning
+// the reserve was made without). A positive delta is reserved atomically; a
+// negative one only moves the tracked amount, and is released by the final
+// reconciliation. RPM is not touched: the retry candidate already took its own
+// rate-limit slot at selection time.
+//
+// Returns false, having written the 402 and dropped the reservation of this
+// request, when the remaining budget cannot cover the more expensive route --
+// the request is not sent there.
+func (p *Proxy) adjustReservationForRetry(
+	w http.ResponseWriter,
+	r *http.Request,
+	logCtx *RequestLogContext,
+	cred *config.CredentialConfig,
+	modelID, realModelID string,
+	body []byte,
+) bool {
+	if logCtx == nil || logCtx.TokenInfo == nil || logCtx.Scope.Admin {
+		return true
+	}
+	if !p.budgetReservationEnabled || p.budgetReserver == nil || len(logCtx.reservedEntities) == 0 {
+		return true
+	}
+	publicModelID := logCtx.PublicModelID
+	if publicModelID == "" {
+		publicModelID = modelID
+	}
+	// Price and token count as the retry route sees them; the resolution is
+	// already cached on logCtx by nextCrossTypeRetryCredential.
+	_, modelPrice := p.resolveBillingPrice(logCtx, publicModelID, modelID, realModelID)
+	if modelPrice == nil {
+		return true
+	}
+	promptTokens, completionTokens := p.estimateRequestTokens(logCtx, cred, realModelID, body)
+	costs := modelPrice.CalculateCosts(&converter.TokenUsage{
+		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
+	})
+	if costs == nil {
+		return true
+	}
+	logCtx.applyCostMargin(costs)
+	needed := costs.TotalCost
+
+	reserved := make(map[string]float64, len(logCtx.reservedEntities))
+	for _, entity := range logCtx.reservedEntities {
+		reserved[entity.key] += entity.amount
+	}
+	for i := range logCtx.reservedEntities {
+		entity := &logCtx.reservedEntities[i]
+		delta := needed - reserved[entity.key]
+		if delta < 0 {
+			// The retry route is cheaper than the one reserved for. The release
+			// waits for the final reconciliation, which subtracts down to the
+			// true cost anyway: an early decrement is a second operation that
+			// can fail after the server applied it, and no local flag can tell
+			// that apart from one that never left -- guessing either way makes
+			// the final subtraction wrong. Holding the larger amount until then
+			// is the conservative side: it blocks budget only while this request
+			// is still running.
+			continue
+		}
+		if delta == 0 {
+			continue
+		}
+		level, found := reservationLevel(logCtx.TokenInfo, entity.key)
+		if !found {
+			continue
+		}
+		allowed, err := p.budgetReserver.TryReserve(
+			r.Context(), entity.key, level.dbSpend, delta, *level.maxBudget,
+		)
+		if err != nil {
+			p.logger.WarnContext(r.Context(), "Budget top-up unavailable; retry allowed",
+				"entity_kind", entityKind(entity.key), "error", err)
+			continue
+		}
+		if !allowed {
+			p.logger.WarnContext(r.Context(), "Retry route refused: budget cannot cover the higher estimate",
+				"credential", cred.Name, "model", modelID,
+				"reserved", entity.amount, "needed", needed,
+				"entity_kind", entityKind(entity.key), "request_id", logCtx.RequestID)
+			p.releaseBudgetReservations(r.Context(), logCtx)
+			logCtx.Status = "failure"
+			logCtx.HTTPStatus = http.StatusPaymentRequired
+			logCtx.ErrorMsg = "budget exceeded (" + entity.key + ")"
+			WriteErrorPaymentRequired(w, budgetExceededMessage(level.level, level.window))
+			return false
+		}
+		entity.amount += delta
+		reserved[entity.key] = needed
+	}
+	return true
+}
+
+// reservationLevel finds the budget level behind a reserved entity key, for the
+// limits a top-up has to respect.
+func reservationLevel(info *dbmodels.TokenInfo, entity string) (budgetLevel, bool) {
+	for _, level := range budgetLevels(info) {
+		if level.entity == entity && level.maxBudget != nil {
+			return level, true
+		}
+	}
+	return budgetLevel{}, false
 }
 
 func (p *Proxy) releaseBudgetReservations(ctx context.Context, logCtx *RequestLogContext) {

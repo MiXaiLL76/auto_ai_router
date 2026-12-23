@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/mixaill76/auto_ai_router/internal/config"
 )
 
 // injectCacheControl and NormalizeMessagesForPassthrough no longer decode the
@@ -52,32 +54,34 @@ var passthroughModels = []struct {
 // the whole-body implementation writes into the decoded map, which is nil for
 // the document `null`, and that body is handed to it unchanged. (Such a
 // request never gets this far: it has no model and is refused at ingress.)
-func normalizeOutcome(fn func([]byte, string, bool) ([]byte, error), body []byte, model string, real bool) (out []byte, err error, panicked bool) {
+func normalizeOutcome(fn func([]byte, string, bool, *config.MessagesReasoning) ([]byte, error), body []byte, model string, real bool, profile *config.MessagesReasoning) (out []byte, err error, panicked bool) {
 	defer func() {
 		if recover() != nil {
 			panicked = true
 		}
 	}()
-	out, err = fn(bytes.Clone(body), model, real)
+	out, err = fn(bytes.Clone(body), model, real, profile)
 	return out, err, false
 }
 
 func assertNormalizePassthroughMatchesDecode(t testing.TB, body []byte) {
 	t.Helper()
-	for _, m := range passthroughModels {
-		got, gotErr, gotPanic := normalizeOutcome(NormalizeMessagesForPassthrough, body, m.model, m.real)
-		want, wantErr, wantPanic := normalizeOutcome(normalizeMessagesForPassthroughDecode, body, m.model, m.real)
-		if gotPanic != wantPanic {
-			t.Fatalf("NormalizeMessagesForPassthrough(%q, real=%v): panicked=%v, decode path panicked=%v\n for %.400q", m.model, m.real, gotPanic, wantPanic, body)
-		}
-		if gotPanic {
-			continue
-		}
-		if (gotErr == nil) != (wantErr == nil) || (gotErr != nil && gotErr.Error() != wantErr.Error()) {
-			t.Fatalf("NormalizeMessagesForPassthrough(%q, real=%v): error %v, decode path %v\n for %.400q", m.model, m.real, gotErr, wantErr, body)
-		}
-		if gotErr == nil && !sameDecodedJSON(got, want) {
-			t.Fatalf("NormalizeMessagesForPassthrough(%q, real=%v)\n got %.600q\nwant %.600q\n for %.400q", m.model, m.real, got, want, body)
+	for _, profile := range []*config.MessagesReasoning{nil, {AdaptiveEffort: "high"}} {
+		for _, m := range passthroughModels {
+			got, gotErr, gotPanic := normalizeOutcome(NormalizeMessagesForPassthroughWithReasoning, body, m.model, m.real, profile)
+			want, wantErr, wantPanic := normalizeOutcome(normalizeMessagesForPassthroughDecode, body, m.model, m.real, profile)
+			if gotPanic != wantPanic {
+				t.Fatalf("NormalizeMessagesForPassthrough(%q, real=%v): panicked=%v, decode path panicked=%v\n for %.400q", m.model, m.real, gotPanic, wantPanic, body)
+			}
+			if gotPanic {
+				continue
+			}
+			if (gotErr == nil) != (wantErr == nil) || (gotErr != nil && gotErr.Error() != wantErr.Error()) {
+				t.Fatalf("NormalizeMessagesForPassthrough(%q, real=%v): error %v, decode path %v\n for %.400q", m.model, m.real, gotErr, wantErr, body)
+			}
+			if gotErr == nil && !sameDecodedJSON(got, want) {
+				t.Fatalf("NormalizeMessagesForPassthrough(%q, real=%v)\n got %.600q\nwant %.600q\n for %.400q", m.model, m.real, got, want, body)
+			}
 		}
 	}
 }

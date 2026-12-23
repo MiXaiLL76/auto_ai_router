@@ -324,6 +324,40 @@ func TestProviderConverter_RequestFrom_MovesReasoningToReasoningContentForMistra
 	}
 }
 
+// Z.AI ignores thinking_blocks and reads the history's reasoning from
+// reasoning_content; the blocks stay for a later Claude round trip.
+func TestProviderConverter_RequestFrom_KeepsReasoningBlocksForZAI(t *testing.T) {
+	block := map[string]any{"type": "thinking", "thinking": "17*23=391", "signature": "c2ln"}
+	body := []byte(`{"model":"glm-5.4","messages":[{"role":"user","content":"17*23?"},` +
+		`{"role":"assistant","content":"391","thinking_blocks":[{"type":"thinking","thinking":"17*23=391","signature":"c2ln"}]}]}`)
+
+	for _, tc := range []struct {
+		providerType config.ProviderType
+		baseURL      string
+		want         map[string]any
+	}{
+		{config.ProviderTypeOpenAI, "https://api.z.ai/api/paas/v4/",
+			map[string]any{
+				"role": "assistant", "content": "391", "reasoning_content": "17*23=391",
+				"thinking_blocks": []any{block},
+			}},
+		{config.ProviderTypeOpenAI, "https://api.cometapi.com/v1",
+			map[string]any{"role": "assistant", "content": "391", "thinking_blocks": []any{block}}},
+		{config.ProviderTypeProxy, "https://api.z.ai/api/paas/v4/",
+			map[string]any{"role": "assistant", "content": "391", "thinking_blocks": []any{block}}},
+	} {
+		c := New(tc.providerType, RequestMode{ModelID: "glm-5.4", BaseURL: tc.baseURL})
+		got, err := c.RequestFrom(body)
+		if err != nil {
+			t.Fatalf("RequestFrom error: %v", err)
+		}
+		assistant := mustUnmarshal[map[string]any](t, got)["messages"].([]any)[1]
+		if !reflect.DeepEqual(assistant, tc.want) {
+			t.Fatalf("%s %s: assistant message %v, want %v", tc.providerType, tc.baseURL, assistant, tc.want)
+		}
+	}
+}
+
 // TestProviderConverter_RequestFrom_PreservesOpenRouterOnlyFieldsForGenuineOpenRouter
 // covers the OpenRouter exception to shouldStripOpenRouterOnlyFields: the one
 // destination actually confirmed to support plugins (paid web search) and

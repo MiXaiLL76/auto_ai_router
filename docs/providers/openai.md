@@ -76,6 +76,47 @@ its thinking on `/v1/messages`. The endpoint has no Responses API
 for each Mistral model, since a `type: openai` credential forwards Responses requests natively by
 default, and leave `responses_only` off.
 
+## Z.AI (Zhipu GLM)
+
+Z.AI's OpenAI-compatible endpoint (`https://api.z.ai/api/paas/v4/`) ignores `thinking_blocks` on an
+assistant message and reads earlier reasoning only from `reasoning_content`.
+
+```yaml
+credentials:
+  - name: "zai"
+    type: "openai"
+    api_key: "os.environ/ZAI_API_KEY"
+    base_url: "https://api.z.ai/api/paas/v4/"
+
+models:
+  - name: "glm-5.4"
+    model: "glm-5.4"
+    credential: "zai"
+    passthrough_responses: false
+```
+
+For a credential on this host the router adds `reasoning_content` (the text of the message's
+`thinking_blocks` joined in order) to each assistant message that carries thinking blocks, and
+leaves the blocks in place so an Anthropic client can still replay them on `/v1/messages`.
+
+Whether Z.AI itself keeps that history reasoning ("preserved thinking") decides what the
+prompt-token estimate counts, so a request is not rejected for input the provider drops. Z.AI
+keeps it on GLM-5.4 and newer on every endpoint; older models keep it only on the Coding Plan
+endpoint (`https://api.z.ai/api/coding/paas/v4`), and on the standard API only when the request
+sends `"thinking": {"clear_thinking": false}`. A `clear_thinking` the client states wins over those
+defaults: `false` keeps the history on any route, `true` asks Z.AI to clear it even on a model that
+keeps it. A Chat Completions client's `thinking` object is forwarded as written, so to preserve
+history on an older model over the standard API, have the client set `clear_thinking: false`; the
+reasoning is then counted as input too. A `/v1/messages` client cannot ask for it: its `thinking`
+controls become `reasoning_effort` for these models, so there preservation follows the model's own
+default. On a route that does not preserve it, the request still carries `reasoning_content` (Z.AI
+ignores it) and the estimate leaves it out.
+
+Z.AI accepts only `low`, `high` and `max` as `reasoning_effort` and answers `400` to the other
+levels; a `reasoning_effort_map` on the model rewrites them (see
+[Retries and request cleanup](../advanced/retry.md#reasoning-effort-mapping)). The endpoint has no
+Responses API: set `passthrough_responses: false` for each Z.AI model.
+
 ## Per-Model Configuration
 
 Use the `models` section to control per-model behavior:

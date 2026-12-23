@@ -49,6 +49,23 @@ func TestUpdateDBModelsCarriesPerModelOverrides(t *testing.T) {
 	assert.True(t, drain)
 }
 
+func TestMessagesReasoningReloadIsScopedToTheRoute(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	manager := New(logger, 50, nil)
+	creds := []config.CredentialConfig{{Name: "first"}, {Name: "second"}}
+	profile := &config.MessagesReasoning{AdaptiveEffort: config.MessagesAdaptiveProviderDefault}
+	first := config.ModelRPMConfig{Name: "m", Credential: "first", MessagesReasoning: profile}
+	second := config.ModelRPMConfig{Name: "m", Credential: "second"}
+	manager.UpdateDBModels([]config.ModelRPMConfig{first, second}, creds, creds)
+
+	assert.Equal(t, profile, manager.GetMessagesReasoning("m", "first"))
+	assert.Nil(t, manager.GetMessagesReasoning("m", "second"))
+
+	first.MessagesReasoning = nil
+	manager.UpdateDBModels([]config.ModelRPMConfig{first, second}, creds, creds)
+	assert.Nil(t, manager.GetMessagesReasoning("m", "first"))
+}
+
 // The rebuild starts from the config.yaml snapshot rather than adding on top, so a DB row that is
 // removed goes back to what the file says -- and never leaves its own value behind.
 func TestUpdateDBModelsRestoresStaticOverridesWhenTheRowGoes(t *testing.T) {

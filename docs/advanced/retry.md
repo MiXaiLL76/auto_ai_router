@@ -78,7 +78,7 @@ retry:
 
 ### Built-in markers
 
-`non_retryable_markers` (any status): `content policy`, `content_policy`, `content filter`, `content_filter`, `content moderation`, `inappropriate content`, `safety violation`, `safety_violation`, `prompt_blocked`, `prompt blocked`, `blocked by content`, `content management policy`, `policy violation`, `data_inspection_failed`.
+`non_retryable_markers` (any status): `content policy`, `content_policy`, `content filter`, `content_filter`, `content moderation`, `inappropriate content`, `safety violation`, `safety_violation`, `prompt_blocked`, `prompt blocked`, `blocked by content`, `content management policy`, `policy violation`, `data_inspection_failed`, `violation of provider terms of service`, `flagged as potentially violating our usage policy`.
 
 `bad_request_markers` (400 only): `penalty is not enabled`, `thinking level is unsupported`, `thinking level minimal is not supported`, `unsupported mime type`, `required oneof field`, `but the supported range is from`.
 
@@ -134,7 +134,8 @@ A request without a reasoning effort is not touched, and the deployment's server
 The map belongs to a `models` entry. With several entries for the same model (one per credential), set it on each entry. An entry without `credential` applies to every credential of that model that has no map of its own.
 
 !!! note
-The map is read from `config.yaml` only. Models loaded from a LiteLLM database do not carry one.
+The map can be set in `config.yaml` and, for models loaded from a LiteLLM database, in the model's
+`air_reasoning_effort_map` field (see [LiteLLM DB integration](../litellm-integration/litellm_db.md)).
 
 ### What is not changed
 

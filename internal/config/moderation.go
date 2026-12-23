@@ -1,0 +1,159 @@
+package config
+
+import (
+	"fmt"
+	"math"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+)
+
+type ModerationMode string
+
+const (
+	ModerationGoogle                      = "google_decisions"
+	ModerationChat                        = "openai_compatible"
+	ModerationGuard                       = "qwen3_guard"
+	ModerationObserve      ModerationMode = "observe"
+	ModerationEnforce      ModerationMode = "enforce"
+	DefaultModerationModel                = "gemini-decision-2"
+)
+
+type ModerationConfig struct {
+	Provider            string         `yaml:"provider,omitempty"`
+	APIKey              string         `yaml:"api_key,omitempty" json:"-"`
+	BlockControversial  bool           `yaml:"block_controversial,omitempty"`
+	Enabled             bool           `yaml:"enabled"`
+	Mode                ModerationMode `yaml:"mode,omitempty"`
+	CaptureResponseText bool           `yaml:"capture_response_text,omitempty"`
+	ProjectID           string         `yaml:"project_id,omitempty"`
+	Location            string         `yaml:"location,omitempty"`
+	Model               string         `yaml:"model,omitempty"`
+	CredentialsFile     string         `yaml:"credentials_file,omitempty"`
+	QuestionsFile       string         `yaml:"questions_file,omitempty"`
+	ConfidenceThreshold float64        `yaml:"confidence_threshold,omitempty"`
+	Timeout             time.Duration  `yaml:"timeout,omitempty"`
+	Paths               []string       `yaml:"paths,omitempty"`
+	// Endpoint is the full Decisions URL or chat completions URL.
+	Endpoint string `yaml:"endpoint,omitempty"`
+}
+
+var moderationPaths = []string{"/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"}
+var googleProjectID = regexp.MustCompile(`^[a-z][a-z0-9-]*[a-z0-9]$`)
+
+func (c ModerationConfig) AppliesTo(path string) bool {
+	if path == "/v1/responses/compact" {
+		path = "/v1/responses"
+	}
+	return c.Enabled && slices.Contains(moderationPaths, path) && (len(c.Paths) == 0 || slices.Contains(c.Paths, path))
+}
+
+// Validate applies the same defaults for config loading and direct client construction.
+func (c *ModerationConfig) Validate() error { return c.validate() }
+
+func (c *ModerationConfig) validate() error {
+	if c.Mode == "" {
+		c.Mode = ModerationObserve
+	}
+	if c.Mode != ModerationObserve && c.Mode != ModerationEnforce {
+		return fmt.Errorf("moderation.mode must be observe or enforce")
+	}
+	if !c.Enabled {
+		return nil
+	}
+	c.ProjectID = strings.TrimSpace(resolveEnvString(c.ProjectID))
+	c.CredentialsFile = strings.TrimSpace(resolveEnvString(c.CredentialsFile))
+	c.QuestionsFile = strings.TrimSpace(resolveEnvString(c.QuestionsFile))
+	c.Model = strings.TrimSpace(resolveEnvString(c.Model))
+	c.Provider = strings.TrimSpace(resolveEnvString(c.Provider))
+	if c.Provider == "" {
+		c.Provider = ModerationGoogle
+	}
+	c.Endpoint = strings.TrimSpace(resolveEnvString(c.Endpoint))
+	switch c.Provider {
+	case ModerationGoogle:
+		if c.APIKey != "" {
+			return fmt.Errorf("moderation.api_key requires a chat provider")
+		}
+		if !googleProjectID.MatchString(c.ProjectID) {
+			return fmt.Errorf("moderation.project_id is required and must be a Google Cloud project ID")
+		}
+		if c.CredentialsFile == "" {
+			return fmt.Errorf("moderation.credentials_file is required")
+		}
+		if c.Location == "" {
+			c.Location = "global"
+		}
+		if !slices.Contains([]string{"global", "us", "eu"}, c.Location) {
+			return fmt.Errorf("moderation.location must be global, us or eu")
+		}
+		if c.Model == "" {
+			c.Model = DefaultModerationModel
+		}
+
+	case ModerationChat, ModerationGuard:
+		if c.Endpoint == "" || c.Model == "" {
+			return fmt.Errorf("chat moderation requires endpoint and model")
+		}
+		if c.APIKey != "" {
+			c.APIKey = strings.TrimSpace(resolveEnvString(c.APIKey))
+			if c.APIKey == "" {
+				return fmt.Errorf("moderation.api_key is configured but empty")
+			}
+		}
+		u, err := url.Parse(c.Endpoint)
+		if err == nil && (u.Path == "" || u.Path == "/" || strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/v1")) {
+			u.Path = strings.TrimRight(u.Path, "/")
+			if u.Path == "" {
+				u.Path = "/v1"
+			}
+			u.Path += "/chat/completions"
+			c.Endpoint = u.String()
+		}
+	default:
+		return fmt.Errorf("unknown moderation.provider %q", c.Provider)
+	}
+	if c.Provider == ModerationGuard {
+		if c.QuestionsFile != "" || c.ConfidenceThreshold != 0 {
+			return fmt.Errorf("qwen3_guard uses labels, omit questions_file and confidence_threshold")
+		}
+	} else {
+		if c.BlockControversial {
+			return fmt.Errorf("block_controversial requires qwen3_guard")
+		}
+		if c.QuestionsFile == "" {
+			return fmt.Errorf("moderation.questions_file is required")
+		}
+		if c.ConfidenceThreshold == 0 {
+			c.ConfidenceThreshold = 90
+		}
+		if math.IsNaN(c.ConfidenceThreshold) || math.IsInf(c.ConfidenceThreshold, 0) || c.ConfidenceThreshold <= 0 || c.ConfidenceThreshold > 100 {
+			return fmt.Errorf("moderation.confidence_threshold must be greater than 0 and at most 100")
+		}
+	}
+	if c.Timeout < 0 {
+		return fmt.Errorf("moderation.timeout must be positive")
+	}
+	if c.Timeout == 0 {
+		c.Timeout = 3 * time.Second
+	}
+	for _, path := range c.Paths {
+		if !slices.Contains(moderationPaths, path) {
+			return fmt.Errorf("moderation.paths contains unsupported path %q", path)
+		}
+	}
+	if c.Endpoint == "" {
+		host := "aiplatform.googleapis.com"
+		if c.Location != "global" {
+			host = "aiplatform." + c.Location + ".rep.googleapis.com"
+		}
+		c.Endpoint = "https://" + host + "/v1beta1/projects/" + c.ProjectID + "/locations/" + c.Location + "/decisions"
+	}
+	u, err := url.Parse(c.Endpoint)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+		return fmt.Errorf("moderation.endpoint must be an absolute HTTP or HTTPS URL without user info or fragment")
+	}
+	return nil
+}

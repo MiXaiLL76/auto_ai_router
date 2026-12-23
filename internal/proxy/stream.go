@@ -24,6 +24,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/proxy/modelutils"
 	"github.com/mixaill76/auto_ai_router/internal/sse"
 	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
+	"github.com/mixaill76/auto_ai_router/internal/upstreamerror"
 )
 
 // streamChunkWriteTimeout is the per-chunk write deadline for streaming responses.
@@ -1037,7 +1038,7 @@ func (p *Proxy) handleTransformedStreaming(
 		}
 	}()
 
-	if err := p.streamToClient(respCtx(resp), w, clientReader, credName, metricModelID(modelID, logCtx), endpointFromLogContext(logCtx), resp.StatusCode, nil, func() { _ = pr.Close() }, nil, logCtx); err != nil {
+	if err := p.streamToClient(respCtx(resp), w, clientReader, credName, metricModelID(modelID, logCtx), endpointFromLogContext(logCtx), resp.StatusCode, nil, func() { _ = pr.Close() }, nil, logCtx, rawProviderStreamError); err != nil {
 		p.logStreamHandlerError(respCtx(resp), "streamToClient error in handleTransformedStreaming", err,
 			"credential", credName, "provider", providerName, "model", modelID)
 		wg.Wait()
@@ -1211,7 +1212,7 @@ func (p *Proxy) handleStreamingWithTokens(w http.ResponseWriter, resp *http.Resp
 		modelID,
 	)
 	cost := p.newSSECostRewriter(logCtx, w.Header(), func([]byte) *converter.TokenUsage { return logCtx.streamUsageSoFar() }, func() { usageLines.Finalize(onLine) })
-	if err := p.streamToClient(respCtx(resp), w, clientReader, credName, metricModelID(modelID, logCtx), endpointFromLogContext(logCtx), resp.StatusCode, onChunk, nil, cost, logCtx); err != nil {
+	if err := p.streamToClient(respCtx(resp), w, clientReader, credName, metricModelID(modelID, logCtx), endpointFromLogContext(logCtx), resp.StatusCode, onChunk, nil, cost, logCtx, providerStreamError); err != nil {
 		p.logStreamHandlerError(respCtx(resp), "streamToClient error in handleStreamingWithTokens", err,
 			"credential", credName, "model", modelID, "chunks_received", chunkCount)
 		if p.effectiveDrainUpstreamOnAbort(logCtx.Credential, modelID) {
@@ -1873,6 +1874,7 @@ func (p *Proxy) streamToClient(
 	onWriteErr func(),
 	cost *sseCostRewriter,
 	logCtx *RequestLogContext,
+	providerErrors ...*proxyStreamErrorCapture,
 ) error {
 	_, ok := w.(http.Flusher)
 	if !ok {
@@ -1981,6 +1983,15 @@ func (p *Proxy) streamToClient(
 	writeEarlyStreamError := func(payload string) error {
 		if cost != nil && onChunk != nil {
 			onChunk(initialCommit.Release())
+		}
+		// The sanitizer has already replaced the provider's text with "Request
+		// failed". A refusal named only in that text would become a 502, so
+		// classify the provider's own event.
+		for _, capture := range providerErrors {
+			if raw := capture.Finalize(); upstreamerror.IsContentPolicyRefusal([]byte(raw)) {
+				payload = raw
+				break
+			}
 		}
 		statusCode := statusCodeFromProviderStreamError(payload)
 		clientBody := maskedUpstreamErrorBody(statusCode, logContextRequestID(logCtx), []byte(payload))
@@ -2337,19 +2348,28 @@ func (p *Proxy) handlePassthroughResponsesStreaming(
 		if readErr != nil {
 			body = nil
 		}
-		masked := maskedUpstreamErrorBody(resp.StatusCode, logContextRequestID(logCtx), body)
+		// A content-policy refusal is the request's fault, so the client is
+		// answered 400 whatever status the provider used -- the same mapping
+		// the non-streaming and native-streaming paths apply.
+		statusCode := resp.StatusCode
+		if readErr == nil {
+			if mapped, ok := statusCodeFromProviderBodyError(statusCode, body); ok {
+				statusCode = mapped
+			}
+		}
+		masked := maskedUpstreamErrorBody(statusCode, logContextRequestID(logCtx), body)
 		p.logger.WarnContext(respCtx(resp), "Passthrough Responses API request completed with error status",
-			"credential", credName, "model", modelID, "status_code", resp.StatusCode)
+			"credential", credName, "model", modelID, "status_code", statusCode)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(masked)))
 		dropRepresentationIntegrityHeaders(w.Header())
-		p.rememberImagePolicyRefusal(logCtx, resp.StatusCode, body)
-		w.WriteHeader(resp.StatusCode)
+		p.rememberImagePolicyRefusal(logCtx, statusCode, body)
+		w.WriteHeader(statusCode)
 		_, writeErr := w.Write(masked)
 		if logCtx != nil {
 			logCtx.Status = "failure"
-			logCtx.HTTPStatus = resp.StatusCode
-			logCtx.ErrorMsg = classifiedErrorMessage(resp.StatusCode, body)
+			logCtx.HTTPStatus = statusCode
+			logCtx.ErrorMsg = classifiedErrorMessage(statusCode, body)
 			logCtx.ErrorBodyRaw = extractErrorBodyRaw(body)
 			logCtx.ClientResponseBody = extractErrorBodyRaw(masked)
 		}
@@ -2477,7 +2497,7 @@ func (p *Proxy) handlePassthroughResponsesStreaming(
 		modelID,
 	)
 	cost := p.newSSECostRewriter(logCtx, w.Header(), func([]byte) *converter.TokenUsage { return logCtx.streamUsageSoFar() }, nil)
-	if err := p.streamToClient(respCtx(resp), w, clientReader, credName, metricModelID(modelID, logCtx), endpointFromLogContext(logCtx), resp.StatusCode, onChunk, nil, cost, logCtx); err != nil {
+	if err := p.streamToClient(respCtx(resp), w, clientReader, credName, metricModelID(modelID, logCtx), endpointFromLogContext(logCtx), resp.StatusCode, onChunk, nil, cost, logCtx, providerStreamError); err != nil {
 		p.logStreamHandlerError(respCtx(resp), "streamToClient error in handlePassthroughResponsesStreaming", err,
 			"credential", credName, "model", modelID, "chunks_received", chunkCount)
 		if p.effectiveDrainUpstreamOnAbort(logCtx.Credential, modelID) {

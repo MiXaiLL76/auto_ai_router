@@ -8,6 +8,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/testhelpers"
 	"github.com/stretchr/testify/assert"
@@ -787,6 +788,38 @@ func TestNormalizeMessagesForPassthrough_ExplicitEffortKept(t *testing.T) {
 	got, err := normalizePassthrough(t, "claude-opus-4-8", true, `,"thinking":{"type":"adaptive"}`)
 	require.NoError(t, err)
 	assert.NotContains(t, got, "output_config", "no effort injected over the model default")
+}
+
+// An effort derived from the route catalog gets the same side effects as an explicit one:
+// the native Anthropic passthrough must carry the effort beta header, and the model's
+// required temperature. The client's own effort still wins over the route default.
+func TestNormalizeMessagesForPassthrough_RouteEffortAddsBeta(t *testing.T) {
+	profile := &config.MessagesReasoning{AdaptiveEffort: "high"}
+	body := `{"model":"m","max_tokens":100,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"adaptive"}}`
+	out, err := NormalizeMessagesForPassthroughWithReasoning([]byte(body), "claude-sonnet-4-6", true, profile)
+	require.NoError(t, err)
+	var got map[string]interface{}
+	require.NoError(t, json.Unmarshal(out, &got))
+	assert.Equal(t, map[string]interface{}{"effort": "high"}, got["output_config"])
+	assert.Equal(t, []interface{}{"effort-2025-11-24"}, got["anthropic_beta"])
+	assert.Equal(t, 1.0, got["temperature"])
+
+	// The client's effort wins over the route default.
+	clientBody := `{"model":"m","max_tokens":100,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"adaptive"},"output_config":{"effort":"low"}}`
+	out, err = NormalizeMessagesForPassthroughWithReasoning([]byte(clientBody), "claude-sonnet-4-6", true, profile)
+	require.NoError(t, err)
+	got = nil
+	require.NoError(t, json.Unmarshal(out, &got))
+	assert.Equal(t, map[string]interface{}{"effort": "low"}, got["output_config"])
+
+	// provider_default injects no effort, so no effort beta either.
+	out, err = NormalizeMessagesForPassthroughWithReasoning([]byte(body), "claude-sonnet-4-6", true,
+		&config.MessagesReasoning{AdaptiveEffort: config.MessagesAdaptiveProviderDefault})
+	require.NoError(t, err)
+	got = nil
+	require.NoError(t, json.Unmarshal(out, &got))
+	assert.NotContains(t, got, "output_config")
+	assert.NotContains(t, got, "anthropic_beta")
 }
 
 func TestNormalizeMessagesForPassthrough_BlockBindingKeptWithBeta(t *testing.T) {

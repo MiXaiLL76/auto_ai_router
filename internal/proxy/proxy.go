@@ -41,6 +41,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/logger"
 	"github.com/mixaill76/auto_ai_router/internal/loopgate"
 	"github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/moderation"
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
 	"github.com/mixaill76/auto_ai_router/internal/moonshottools"
 	"github.com/mixaill76/auto_ai_router/internal/proxy/modelutils"
@@ -376,6 +377,17 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 			prepared.forceStreamForTTFTDisabled,
 		)
 		if prepErr != nil {
+			if isMessagesReasoningDisabledError(prepErr) {
+				// This route forbids disabled thinking while another route of
+				// the model may allow it: skip the candidate.
+				p.logger.DebugContext(r.Context(), "Retry credential skipped: thinking cannot be disabled on this route",
+					"credential", candidate.Name,
+					"provider", string(candidate.Type),
+					"model", modelID,
+					"attempt", attempt,
+					"error", prepErr)
+				continue
+			}
 			if isClientRequestFault(prepErr) {
 				// The request itself is at fault: no other credential can
 				// accept it either, so the client gets the classified error
@@ -556,23 +568,25 @@ type RequestLogContext struct {
 	// point, and same retry-survival rule, as CacheControlOutcome below) --
 	// it answers "what did this attempt actually send upstream". Zero value
 	// for a request that never tried an Anthropic-wire credential.
-	CacheMarkersOut       anthropicconv.CacheMarkerCounts
-	CacheControlOutcome   string
-	StickyHeldCredential  string               // Credential the session stays bound to although it could not take this request (busy or excluded for it)
-	stickyExclude         map[string]bool      // Credentials excluded for this request (denylist, reasoning, tried); used to find the model's best tier
-	stickyRequestExcluded map[string]bool      // Subset excluded only because of this request's shape (reasoning-only credentials)
-	clientServiceTiers    []string             // service_tier values the client sent, stripped from the body at ingress; checked per credential (see withClientServiceTiers)
-	TargetURL             string               // Target URL (for APIBase extraction)
-	TokenInfo             *litellmdb.TokenInfo // User/team/org info
-	IsImageGeneration     bool                 // True if this is an image generation request
-	ImageCount            int                  // Number of images requested ('n' param, at least 1)
-	WebSearchRequested    bool                 // True when the request enabled the built-in web search tool
-	WebSearchContextSize  string               // low|medium|high from web_search_options/tool config
-	HideWebSearchResults  bool                 // Z.AI web_search tool without search_result: results are still fetched to bill the search, then stripped from the client response
-	ReasoningRequested    bool
-	ReasoningSource       string
-	ThinkingMode          string
-	RequestEndpoint       string
+	CacheMarkersOut           anthropicconv.CacheMarkerCounts
+	CacheControlOutcome       string
+	StickyHeldCredential      string               // Credential the session stays bound to although it could not take this request (busy or excluded for it)
+	stickyExclude             map[string]bool      // Credentials excluded for this request (denylist, reasoning, tried); used to find the model's best tier
+	stickyRequestExcluded     map[string]bool      // Subset excluded only because of this request's shape (reasoning-only credentials)
+	clientServiceTiers        []string             // service_tier values the client sent, stripped from the body at ingress; checked per credential (see withClientServiceTiers)
+	TargetURL                 string               // Target URL (for APIBase extraction)
+	TokenInfo                 *litellmdb.TokenInfo // User/team/org info
+	IsImageGeneration         bool                 // True if this is an image generation request
+	ImageCount                int                  // Number of images requested ('n' param, at least 1)
+	WebSearchRequested        bool                 // True when the request enabled the built-in web search tool
+	WebSearchContextSize      string               // low|medium|high from web_search_options/tool config
+	HideWebSearchResults      bool                 // Z.AI web_search tool without search_result: results are still fetched to bill the search, then stripped from the client response
+	ReasoningRequested        bool
+	ReasoningSource           string
+	ThinkingMode              string
+	RequestEndpoint           string
+	moderationObservation     *kafkalog.ModerationObservation
+	moderationUpstreamRefusal bool
 	// Logged is a ROUTING flag its callers consult: several paths check
 	// "!logCtx.Logged" to decide whether to attempt a log, and several set it
 	// around their call (some before, some after). It is not a guarantee --
@@ -742,6 +756,7 @@ type HealthChecker interface {
 
 // Config holds all configuration needed to create a Proxy
 type Config struct {
+	Moderation                   *moderation.Moderator
 	Balancer                     *balancer.RoundRobin
 	Logger                       *slog.Logger
 	MaxBodySizeMB                int
@@ -853,8 +868,9 @@ func accountEventReporterFrom(publisher *accountevents.Publisher) accountEventRe
 }
 
 type Proxy struct {
-	balancer *balancer.RoundRobin
-	client   *http.Client
+	moderation *moderation.Moderator
+	balancer   *balancer.RoundRobin
+	client     *http.Client
 	// streamingClients holds one *http.Client per distinct positive
 	// ResponseHeaderTimeout actually in effect (the server-level default
 	// and/or individual credentials'/models' own overrides -- see
@@ -1059,6 +1075,7 @@ func New(cfg *Config) *Proxy {
 	p := &Proxy{
 		routerID:                         routerID,
 		balancer:                         cfg.Balancer,
+		moderation:                       cfg.Moderation,
 		logger:                           cfg.Logger,
 		maxBodySizeMB:                    cfg.MaxBodySizeMB,
 		maxResponseBodySize:              maxResponseBodySize,
@@ -1929,7 +1946,9 @@ func (p *Proxy) forwardToProxy(
 }
 
 func (p *Proxy) ProxyRequest(w http.ResponseWriter, r *http.Request) {
-	p.WithResponseCompatibility(w, r, p.proxyRequest)
+	p.withModerationResponseCapture(w, r, func(w http.ResponseWriter, r *http.Request) {
+		p.WithResponseCompatibility(w, r, p.proxyRequest)
+	})
 }
 
 func (p *Proxy) WithResponseCompatibility(
@@ -2010,6 +2029,17 @@ func (p *Proxy) nextRetryCredential(
 			prepared.autoCacheControlDisabled,
 			prepared.forceStreamForTTFTDisabled,
 		)
+		if prepErr != nil && isMessagesReasoningDisabledError(prepErr) {
+			triedCreds[candidate.Name] = true
+			exclude[candidate.Name] = true
+			p.logger.DebugContext(r.Context(), "Retry credential skipped: thinking cannot be disabled on this route",
+				"credential", candidate.Name,
+				"provider", string(candidate.Type),
+				"model", modelID,
+				"attempt", attempt,
+				"error", prepErr)
+			continue
+		}
 		if prepErr != nil && isClientRequestFault(prepErr) {
 			// The request itself is at fault: no other credential can accept
 			// it either, so the client gets the classified error instead of
@@ -2735,6 +2765,15 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		IsProxyRequest: false,
 		stopSink:       stopinfo.New(),
 	}
+	if input, ok := r.Context().Value(moderationInputKey{}).(moderationInput); ok {
+		if input.eventID != "" {
+			logCtx.EventID = input.eventID
+		}
+		logCtx.moderationObservation = input.observation
+		if logCtx.tracksModerationResponse() {
+			moderationResponseCaptureFrom(r.Context()).track(logCtx)
+		}
+	}
 	// Arms w, if it is the LiteLLM response-compatibility writer, to re-add
 	// the router's own cost after that writer's transform has already run --
 	// see wireCostInjectionForCompatWriter. Safe to call unconditionally and
@@ -2964,6 +3003,9 @@ dispatch:
 					break
 				}
 				useRetryCredential(nextCred, nextReq)
+				if !p.adjustReservationForRetry(w, r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body) {
+					return
+				}
 				httputil.AttemptsFrom(r.Context()).Next(httputil.AttemptRetry, string(retryReason))
 				p.logger.WarnContext(r.Context(), "Retrying with next credential",
 					"credential", cred.Name, "model", modelID,
@@ -3605,6 +3647,9 @@ dispatch:
 			responseBody = nil
 
 			useRetryCredential(nextCred, nextReq)
+			if !p.adjustReservationForRetry(w, r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body) {
+				return
+			}
 			httputil.AttemptsFrom(r.Context()).Next(httputil.AttemptRetry, string(retryReason))
 
 			p.logger.InfoContext(r.Context(), "Retrying with next credential",
@@ -3935,7 +3980,17 @@ dispatch:
 			responseBody = continuation.complete(responseBody)
 		}
 
+		// The provider's own status stays in the attempt record when the
+		// client is answered with a mapped status of another kind: a content
+		// refusal behind a 403 is still the provider's 403, and the event
+		// carries it beside the 400 the client saw. A 429 the provider hid in
+		// a 2xx body is the rate limit itself, so that record keeps the
+		// mapped 429.
+		eventProviderStatus := 0
 		if mappedStatus, ok := statusCodeFromProviderBodyError(resp.StatusCode, responseBody); ok {
+			if resp.StatusCode == http.StatusForbidden && mappedStatus == http.StatusBadRequest {
+				eventProviderStatus = resp.StatusCode
+			}
 			resp.StatusCode = mappedStatus
 		}
 
@@ -3965,7 +4020,7 @@ dispatch:
 			providerRequestRejectedCred = cred
 		}
 
-		p.recordProviderResponse(r.Context(), attemptNumber, cred, modelID, realModelID, resp.StatusCode, resp.Header, responseBody)
+		p.recordProviderResponse(r.Context(), attemptNumber, cred, modelID, realModelID, resp.StatusCode, resp.Header, responseBody, eventProviderStatus)
 		if loopGateForced == nil && !streaming && resp.StatusCode == http.StatusOK {
 			p.observeLoopGateBody(r.Context(), logCtx, modelID, responseBody)
 		}
@@ -5433,6 +5488,16 @@ func (p *Proxy) recordBanSignal(cred *config.CredentialConfig, modelID string, s
 // in the body of a 200 is a 429 the router read out of the body, and the
 // attempt's status stays the 200 the provider answered).
 func (p *Proxy) reportHealth(ctx context.Context, attempt int, cred *config.CredentialConfig, model string, statusCode int, retryAfterSeconds int, body []byte, reason ...string) {
+	p.reportHealthStatus(ctx, attempt, cred, model, statusCode, 0, retryAfterSeconds, body, reason...)
+}
+
+// reportHealthStatus is reportHealth with the provider's own status stated
+// separately, for a caller that already answered the client with a mapped
+// status: providerStatusCode 0 means "the same as statusCode". The worker
+// judges the credential by statusCode (a content refusal maps to a 400
+// inside), while the event keeps providerStatusCode, so an operator reading
+// the topic can still see what the provider actually answered.
+func (p *Proxy) reportHealthStatus(ctx context.Context, attempt int, cred *config.CredentialConfig, model string, statusCode, providerStatusCode int, retryAfterSeconds int, body []byte, reason ...string) {
 	provider, credential := "", ""
 	if cred != nil {
 		provider, credential = string(cred.Type), cred.Name
@@ -5482,6 +5547,9 @@ func (p *Proxy) reportHealth(ctx context.Context, attempt int, cred *config.Cred
 		provider = "unknown"
 	}
 	providerStatus := statusCode
+	if providerStatusCode != 0 {
+		providerStatus = providerStatusCode
+	}
 	if mapped, ok := statusForHealthWorker(statusCode, body); ok {
 		statusCode = mapped
 	}

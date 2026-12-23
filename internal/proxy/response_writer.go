@@ -141,6 +141,12 @@ func statusCodeFromProviderBodyError(statusCode int, body []byte) (int, bool) {
 		if mappedStatus == http.StatusTooManyRequests && statusCode != http.StatusTooManyRequests {
 			return mappedStatus, true
 		}
+		// A content-policy refusal is the request's fault: the client gets
+		// 400, as for any other refusal. A 403 about the key or the account
+		// keeps its status.
+		if statusCode == http.StatusForbidden && upstreamerror.IsContentPolicyRefusal(body) {
+			return http.StatusBadRequest, true
+		}
 	}
 
 	return 0, false
@@ -317,12 +323,16 @@ func statusCodeFromProviderStreamError(payload string) int {
 		return http.StatusBadGateway
 	}
 
-	// A Responses error can carry code and message on the event itself.
-	// Null or empty placeholders contain no signals. A real nested error wins.
+	// Responses events can carry the error on the event itself. Empty
+	// placeholders do not override it, but a real nested error takes precedence.
 	top, hasTop := upstreamerror.ExtractProviderErrorInfo(evt.Error)
 	response, hasResponse := upstreamerror.ExtractProviderErrorInfo(evt.Response.Error)
 	if evt.Type == "error" && !hasTop && !hasResponse {
-		if flat, ok := upstreamerror.ExtractProviderErrorInfo([]byte(payload)); ok {
+		raw := []byte(payload)
+		if flat, ok := upstreamerror.ExtractProviderErrorInfo(raw); ok {
+			if upstreamerror.IsContentPolicyRefusal(raw) {
+				return upstreamerror.ClassifyProviderErrorInfo(flat)
+			}
 			if rule, matched := upstreamerror.ClassifyProviderMessage(flat); matched {
 				return rule.Status
 			}
@@ -759,6 +769,7 @@ func (p *Proxy) writeProxyStreamingResponseWithTokens(
 			nil,
 			cost,
 			logCtx,
+			providerStreamError,
 		)
 		if err != nil && p.effectiveDrainUpstreamOnAbort(cred, modelID) {
 			// Drain upstream so the usage chunk arrives even though the client left.

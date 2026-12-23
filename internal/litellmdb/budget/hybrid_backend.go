@@ -314,6 +314,14 @@ func (h *HybridBackend) tryReserve(_ context.Context, entity string, dbSpend, es
 }
 
 func (h *HybridBackend) reconcile(_ context.Context, entity string, delta float64) error {
+	return h.reconcileOnce(context.Background(), entity, delta, "")
+}
+
+// reconcileOnce behaves as reconcile: deltas are applied to this instance's
+// local view and replayed to Redis by sequence number, which already makes a
+// resent write a no-op, so operationID changes nothing here. The method exists
+// to satisfy reserveBackend, whose other implementation needs it.
+func (h *HybridBackend) reconcileOnce(_ context.Context, entity string, delta float64, _ string) error {
 	if delta == 0 {
 		return nil
 	}

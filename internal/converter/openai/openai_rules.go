@@ -923,6 +923,103 @@ func IsMistralOpenAIEndpoint(baseURL string) bool {
 	return ok && host == "api.mistral.ai" && (path == "/openai" || path == "/openai/v1")
 }
 
+// IsZAIOpenAIEndpoint reports whether baseURL points at Z.AI's (Zhipu GLM)
+// OpenAI-compatible endpoint, https://api.z.ai/api/paas/v4. Z.AI reads the
+// reasoning of the previous assistant turns from reasoning_content only: a
+// thinking_blocks field is ignored and the reasoning is not counted in the
+// input (see ReasoningToReasoningContentKeepBlocks).
+func IsZAIOpenAIEndpoint(baseURL string) bool {
+	host, _, ok := parseBaseURL(baseURL)
+	return ok && host == "api.z.ai"
+}
+
+// IsZAICodingEndpoint reports whether baseURL points at Z.AI's Coding Plan
+// endpoint, https://api.z.ai/api/coding/paas/v4. It serves the same models as
+// the standard API endpoint but keeps the history's reasoning by default on
+// older models too (see ZAIPreservesHistoryReasoning).
+func IsZAICodingEndpoint(baseURL string) bool {
+	host, path, ok := parseBaseURL(baseURL)
+	return ok && host == "api.z.ai" && strings.HasPrefix(strings.TrimSuffix(path, "/")+"/", "/api/coding/")
+}
+
+var zaiGLMVersionPattern = regexp.MustCompile(`^glm-(\d+)(?:\.(\d+))?`)
+
+// ZAIPreservesHistoryReasoning reports whether the request the router is about
+// to send to a Z.AI endpoint at baseURL keeps the reasoning_content of the
+// earlier assistant turns in the model's context. Z.AI enables that
+// ("preserved thinking") by default from GLM-5.4 on, on every endpoint;
+// earlier models enable it only on the Coding Plan endpoint, and on the
+// standard API it is off unless the request asks for it with
+// thinking.clear_thinking: false. A model above GLM-5.4 in the same numbering
+// (GLM-6.x, GLM-10.x) is newer, so it is read as preserving too.
+//
+// The prompt estimate uses this to decide whether the reasoning it moved into
+// reasoning_content is billed input: Z.AI drops it for a request that does not
+// preserve it, and reserving for it would reject a request that fits the
+// budget. The request itself always carries the reasoning (see
+// ReasoningToReasoningContentKeepBlocks) -- only the count is narrowed here.
+//
+// A body that states thinking.clear_thinking decides for itself: false keeps
+// the history whatever the model and endpoint, true asks Z.AI to clear it even
+// where it would keep it by default. Without that field, an unparsed or absent
+// thinking object and a model the pattern does not match both leave the
+// defaults above.
+func ZAIPreservesHistoryReasoning(baseURL, model string, body []byte) bool {
+	if clearThinking, present := zaiClearThinking(body); present {
+		return !clearThinking
+	}
+	if major, minor, ok := zaiGLMVersion(model); ok && (major > 5 || major == 5 && minor >= 4) {
+		return true
+	}
+	return IsZAICodingEndpoint(baseURL)
+}
+
+// zaiClearThinking reads thinking.clear_thinking out of the body. present is
+// false when the body has no boolean clear_thinking (no thinking object, no
+// such field, or a non-boolean value).
+func zaiClearThinking(body []byte) (value, present bool) {
+	if !bytes.Contains(body, clearThinkingKey) && !jsonscan.HasEscapedASCII(body) {
+		return false, false
+	}
+	top, ok := jsonscan.ScanTop(body)
+	if !ok {
+		return false, false
+	}
+	raw, found := top.Raw("thinking")
+	if !found {
+		return false, false
+	}
+	var thinking struct {
+		ClearThinking *bool `json:"clear_thinking"`
+	}
+	if json.Unmarshal(raw, &thinking) != nil || thinking.ClearThinking == nil {
+		return false, false
+	}
+	return *thinking.ClearThinking, true
+}
+
+// zaiGLMVersion reads the generation number out of a Z.AI model id: "glm-5.4",
+// "GLM-5", a vendor prefix ("z-ai/glm-5.4") and a suffix ("glm-5.4-air") all
+// read alike. A model without a generation returns ok=false.
+func zaiGLMVersion(model string) (major, minor int, ok bool) {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	if slash := strings.LastIndexByte(lower, '/'); slash >= 0 {
+		lower = lower[slash+1:]
+	}
+	match := zaiGLMVersionPattern.FindStringSubmatch(lower)
+	if match == nil {
+		return 0, 0, false
+	}
+	major, err := strconv.Atoi(match[1])
+	if err != nil {
+		return 0, 0, false
+	}
+	if match[2] != "" {
+		minor, _ = strconv.Atoi(match[2])
+	}
+	return major, minor, true
+}
+
 // parseBaseURL returns the lowercased host and the path of a credential's
 // base_url; one written without a scheme is read as https.
 func parseBaseURL(baseURL string) (host, path string, ok bool) {
@@ -955,6 +1052,69 @@ func parseBaseURL(baseURL string) (host, path string, ok bool) {
 // message that names one of the two fields (or has an escape that could spell
 // it) is decoded, and only a changed message is re-encoded.
 func ReasoningToReasoningContent(body []byte) []byte {
+	return rewriteReasoningContent(body, true)
+}
+
+// ReasoningToReasoningContentKeepBlocks adds reasoning_content to every
+// assistant message that carries thinking_blocks (or reasoning) and keeps
+// those fields as they are. Z.AI ignores thinking_blocks (a Messages client's
+// history reasoning is not counted in the input without reasoning_content),
+// while a later round trip to Claude still needs the blocks whole. A message
+// that already has reasoning_content keeps it, and nothing is dropped.
+func ReasoningToReasoningContentKeepBlocks(body []byte) []byte {
+	return rewriteReasoningContent(body, false)
+}
+
+// DropReasoningContent removes reasoning_content from every assistant message.
+// It is how the prompt estimate stops counting history reasoning a Z.AI
+// request does not preserve (see ZAIPreservesHistoryReasoning); the request
+// itself keeps the field.
+func DropReasoningContent(body []byte) []byte {
+	if !bytes.Contains(body, reasoningContentKey) && !jsonscan.HasEscapedASCII(body) {
+		return body
+	}
+	obj, ok := jsonscan.ParseObject(body)
+	if !ok {
+		return body
+	}
+	messages, ok := jsonscan.ScanArray(obj.Fields["messages"])
+	if !ok {
+		return body // absent or not an array
+	}
+	changed := false
+	kept := messages[:0]
+	for _, raw := range messages {
+		if len(raw) == 0 || raw[0] != '{' ||
+			(!bytes.Contains(raw, reasoningContentKey) && !jsonscan.HasEscapedASCII(raw)) {
+			kept = append(kept, raw)
+			continue
+		}
+		var message map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &message); err != nil {
+			return body
+		}
+		var role string
+		_ = json.Unmarshal(message["role"], &role)
+		if _, present := message["reasoning_content"]; role != "assistant" || !present {
+			kept = append(kept, raw)
+			continue
+		}
+		delete(message, "reasoning_content")
+		changed = true
+		encoded, err := json.Marshal(message)
+		if err != nil {
+			return body
+		}
+		kept = append(kept, encoded)
+	}
+	if !changed {
+		return body
+	}
+	obj.Fields["messages"] = jsonscan.JoinArray(kept)
+	return obj.Encode()
+}
+
+func rewriteReasoningContent(body []byte, dropBlocks bool) []byte {
 	if !mayCarryReasoningFields(body) {
 		return body
 	}
@@ -977,12 +1137,12 @@ func ReasoningToReasoningContent(body []byte) []byte {
 		if err := json.Unmarshal(raw, &message); err != nil {
 			return body
 		}
-		if !moveReasoningToReasoningContent(message) {
+		if !moveReasoningToReasoningContent(message, dropBlocks) {
 			kept = append(kept, raw)
 			continue
 		}
 		changed = true
-		if isEmptyAssistantMessage(message) {
+		if dropBlocks && isEmptyAssistantMessage(message) {
 			continue
 		}
 		encoded, err := json.Marshal(message)
@@ -995,15 +1155,17 @@ func ReasoningToReasoningContent(body []byte) []byte {
 		return body
 	}
 	if !utf8.Valid(body) {
-		return reasoningToReasoningContentDecode(body) // see updateJSONFieldDecode
+		return reasoningToReasoningContentDecode(body, dropBlocks) // see updateJSONFieldDecode
 	}
 	obj.Fields["messages"] = jsonscan.JoinArray(kept)
 	return obj.Encode()
 }
 
 var (
-	thinkingBlocksKey = []byte(`"thinking_blocks"`)
-	reasoningKey      = []byte(`"reasoning"`)
+	thinkingBlocksKey   = []byte(`"thinking_blocks"`)
+	reasoningKey        = []byte(`"reasoning"`)
+	reasoningContentKey = []byte(`"reasoning_content"`)
+	clearThinkingKey    = []byte(`"clear_thinking"`)
 )
 
 func mayCarryReasoningFields(data []byte) bool {
@@ -1013,7 +1175,7 @@ func mayCarryReasoningFields(data []byte) bool {
 // reasoningToReasoningContentDecode applies the same move to body decoded
 // and encoded again, which replaces invalid UTF-8 in every string; numbers
 // keep their literals, as in StripServerToolCalls.
-func reasoningToReasoningContentDecode(body []byte) []byte {
+func reasoningToReasoningContentDecode(body []byte, dropBlocks bool) []byte {
 	var data any
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.UseNumber()
@@ -1024,13 +1186,14 @@ func reasoningToReasoningContentDecode(body []byte) []byte {
 	if err != nil {
 		return body
 	}
-	return ReasoningToReasoningContent(repaired)
+	return rewriteReasoningContent(repaired, dropBlocks)
 }
 
 // moveReasoningToReasoningContent applies the move to one message and reports
 // whether it changed it: an assistant message with thinking_blocks or
-// reasoning.
-func moveReasoningToReasoningContent(message map[string]json.RawMessage) bool {
+// reasoning. dropBlocks drops those fields once their text is in
+// reasoning_content; otherwise they stay.
+func moveReasoningToReasoningContent(message map[string]json.RawMessage, dropBlocks bool) bool {
 	var role string
 	_ = json.Unmarshal(message["role"], &role)
 	_, hasBlocks := message["thinking_blocks"]
@@ -1040,6 +1203,7 @@ func moveReasoningToReasoningContent(message map[string]json.RawMessage) bool {
 	}
 	var current string
 	_ = json.Unmarshal(message["reasoning_content"], &current)
+	changed := false
 	if current == "" {
 		if text := thinkingBlocksText(message["thinking_blocks"]); text != "" {
 			current = text
@@ -1048,7 +1212,11 @@ func moveReasoningToReasoningContent(message map[string]json.RawMessage) bool {
 		}
 		if current != "" {
 			message["reasoning_content"], _ = json.Marshal(current)
+			changed = true
 		}
+	}
+	if !dropBlocks {
+		return changed
 	}
 	delete(message, "thinking_blocks")
 	delete(message, "reasoning")

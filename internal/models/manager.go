@@ -504,6 +504,7 @@ type Manager struct {
 	// can carry a different value per credential.
 	staticModelServiceTiers           credScoped[string]
 	staticModelReasoningEffortMaps    credScoped[*config.ReasoningEffortMap]
+	staticModelMessagesReasoning      credScoped[*config.MessagesReasoning]
 	staticModelResponseHeaderTimeouts credScoped[time.Duration]
 	staticModelAttemptTimeoutBans     credScoped[time.Duration]
 	staticModelFirstTokenTimeouts     credScoped[time.Duration]
@@ -533,7 +534,8 @@ type Manager struct {
 	modelRealNamesPerCred             map[string]map[string]string           // credential -> alias -> real model name (for credential-specific entries)
 	modelDefaultParams                map[string]map[string]map[string]any   // credential -> alias -> request-body defaults (DB-sourced vLLM deployments only)
 	modelServiceTiers                 credScoped[string]                     // alias -> credential -> service_tier from config.yaml
-	modelReasoningEffortMaps          credScoped[*config.ReasoningEffortMap] // alias -> credential ("" = every credential) -> reasoning_effort_map from config.yaml
+	modelReasoningEffortMaps          credScoped[*config.ReasoningEffortMap] // alias -> credential ("" = every credential) -> reasoning_effort_map
+	modelMessagesReasoning            credScoped[*config.MessagesReasoning]  // alias -> credential -> air_messages_reasoning from the catalog
 	modelLoopGates                    credScoped[*config.LoopGateOverride]   // alias -> credential ("" = every credential) -> loop_gate from config.yaml
 	modelResponseHeaderTimeouts       credScoped[time.Duration]              // alias -> credential ("" = every credential) -> response_header_timeout from config.yaml
 	modelAttemptTimeoutBans           credScoped[time.Duration]              // alias -> credential ("" = every credential) -> attempt_timeout_ban from config.yaml
@@ -562,6 +564,7 @@ type Manager struct {
 type modelOverrides struct {
 	serviceTiers           credScoped[string]
 	reasoningEffortMaps    credScoped[*config.ReasoningEffortMap]
+	messagesReasoning      credScoped[*config.MessagesReasoning]
 	loopGates              credScoped[*config.LoopGateOverride]
 	responseHeaderTimeouts credScoped[time.Duration]
 	attemptTimeoutBans     credScoped[time.Duration]
@@ -584,6 +587,9 @@ func applyModelOverrides(o modelOverrides, model config.ModelRPMConfig) {
 	}
 	if model.ReasoningEffortMap != nil {
 		o.reasoningEffortMaps.set(model.Name, model.Credential, model.ReasoningEffortMap)
+	}
+	if model.MessagesReasoning != nil {
+		o.messagesReasoning.set(model.Name, model.Credential, model.MessagesReasoning)
 	}
 	if model.LoopGate != nil {
 		o.loopGates.set(model.Name, model.Credential, model.LoopGate)
@@ -667,7 +673,8 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 		modelRealNamesPerCred:             make(map[string]map[string]string),
 		modelDefaultParams:                make(map[string]map[string]map[string]any),
 		modelServiceTiers:                 make(credScoped[string]),
-		modelReasoningEffortMaps:          make(credScoped[*config.ReasoningEffortMap]),
+		modelReasoningEffortMaps:          make(credScoped[*config.ReasoningEffortMap]), // alias -> credential ("" = every credential) -> reasoning_effort_map
+		modelMessagesReasoning:            make(credScoped[*config.MessagesReasoning]),  // alias -> credential -> air_messages_reasoning from the catalog
 		modelLoopGates:                    make(credScoped[*config.LoopGateOverride]),
 		modelResponseHeaderTimeouts:       make(credScoped[time.Duration]),
 		modelAttemptTimeoutBans:           make(credScoped[time.Duration]),
@@ -685,6 +692,7 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 		staticModelResponsesOnly:          make(map[string]bool),
 		staticModelServiceTiers:           make(credScoped[string]),
 		staticModelReasoningEffortMaps:    make(credScoped[*config.ReasoningEffortMap]),
+		staticModelMessagesReasoning:      make(credScoped[*config.MessagesReasoning]),
 		staticModelResponseHeaderTimeouts: make(credScoped[time.Duration]),
 		staticModelAttemptTimeoutBans:     make(credScoped[time.Duration]),
 		staticModelFirstTokenTimeouts:     make(credScoped[time.Duration]),
@@ -715,6 +723,7 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 	overridesStatic := modelOverrides{
 		serviceTiers:           m.modelServiceTiers,
 		reasoningEffortMaps:    m.modelReasoningEffortMaps,
+		messagesReasoning:      m.modelMessagesReasoning,
 		loopGates:              m.modelLoopGates,
 		responseHeaderTimeouts: m.modelResponseHeaderTimeouts,
 		attemptTimeoutBans:     m.modelAttemptTimeoutBans,
@@ -807,6 +816,7 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 	// The per-model overrides, snapshotted so a DB sync rebuilds them as static + DB (UpdateDBModels).
 	m.staticModelServiceTiers = copyOverrides(m.modelServiceTiers)
 	m.staticModelReasoningEffortMaps = copyOverrides(m.modelReasoningEffortMaps)
+	m.staticModelMessagesReasoning = copyOverrides(m.modelMessagesReasoning)
 	m.staticModelResponseHeaderTimeouts = copyOverrides(m.modelResponseHeaderTimeouts)
 	m.staticModelAttemptTimeoutBans = copyOverrides(m.modelAttemptTimeoutBans)
 	m.staticModelFirstTokenTimeouts = copyOverrides(m.modelFirstTokenTimeouts)
@@ -907,6 +917,13 @@ func (m *Manager) GetReasoningEffortMap(alias, credential string) *config.Reason
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.modelReasoningEffortMaps.get(alias, credential)
+}
+
+// GetMessagesReasoning returns the thinking overrides for the selected route.
+func (m *Manager) GetMessagesReasoning(alias, credential string) *config.MessagesReasoning {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.modelMessagesReasoning.get(alias, credential)
 }
 
 // GetLoopGateOverride returns the loop_gate block configured for a model alias
@@ -1917,6 +1934,7 @@ func (m *Manager) UpdateDBModels(dbModels []config.ModelRPMConfig, staticCreds [
 	newOverrides := modelOverrides{
 		serviceTiers:           copyOverrides(m.staticModelServiceTiers),
 		reasoningEffortMaps:    copyOverrides(m.staticModelReasoningEffortMaps),
+		messagesReasoning:      copyOverrides(m.staticModelMessagesReasoning),
 		loopGates:              copyOverrides(m.staticModelLoopGates), // no DB-sourced loop gate; static only
 		responseHeaderTimeouts: copyOverrides(m.staticModelResponseHeaderTimeouts),
 		attemptTimeoutBans:     copyOverrides(m.staticModelAttemptTimeoutBans),
@@ -1947,6 +1965,7 @@ func (m *Manager) UpdateDBModels(dbModels []config.ModelRPMConfig, staticCreds [
 	m.modelResponsesOnlyPerCred = newResponsesOnlyPerCred
 	m.modelServiceTiers = newOverrides.serviceTiers
 	m.modelReasoningEffortMaps = newOverrides.reasoningEffortMaps
+	m.modelMessagesReasoning = newOverrides.messagesReasoning
 	m.modelResponseHeaderTimeouts = newOverrides.responseHeaderTimeouts
 	m.modelAttemptTimeoutBans = newOverrides.attemptTimeoutBans
 	m.modelFirstTokenTimeouts = newOverrides.firstTokenTimeouts

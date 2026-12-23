@@ -1,0 +1,9 @@
+moderation:
+  enabled: true
+  mode: observe
+  provider: qwen3_guard
+  endpoint: http://vllm:8000/v1
+  model: Qwen/Qwen3Guard-Gen-8B
+  # api_key: os.environ/MODERATION_API_KEY
+  block_controversial: false
+  timeout: 10s

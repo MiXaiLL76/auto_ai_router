@@ -326,6 +326,9 @@ type ModelRPMConfig struct {
 	// reasoning.effort) into a value this model accepts. nil = sent as is.
 	ReasoningEffortMap *ReasoningEffortMap `yaml:"reasoning_effort_map,omitempty"`
 
+	// MessagesReasoning is supplied by the account catalog for this route.
+	MessagesReasoning *MessagesReasoning `yaml:"-"`
+
 	// ResponsesOnly marks a model whose upstream only accepts OpenAI's native
 	// /v1/responses endpoint and rejects /v1/chat/completions outright (some
 	// OpenAI reasoning-tier deployments are Responses-API-exclusive). When
@@ -496,6 +499,7 @@ type Config struct {
 	VisionFallback VisionFallbackConfig `yaml:"vision_fallback,omitempty"`
 	ImageDownload  ImageDownloadConfig  `yaml:"image_download,omitempty"`
 	LoopGate       LoopGateConfig       `yaml:"loop_gate,omitempty"`
+	Moderation     ModerationConfig     `yaml:"moderation,omitempty"`
 	// ProviderMessages lists the provider messages the router may relay to a
 	// client: the provider's own words, and the router's answer to them.
 	// Without it the router relays the ones it ships with.
@@ -538,6 +542,7 @@ func (c *Config) UnmarshalYAML(value *yaml.Node) error {
 		VisionFallback       VisionFallbackConfig       `yaml:"vision_fallback,omitempty"`
 		ImageDownload        ImageDownloadConfig        `yaml:"image_download,omitempty"`
 		LoopGate             LoopGateConfig             `yaml:"loop_gate,omitempty"`
+		Moderation           ModerationConfig           `yaml:"moderation,omitempty"`
 		ProviderMessages     ProviderMessagesConfig     `yaml:"provider_messages,omitempty"`
 		ModelTemplates       map[string]interface{}     `yaml:"x-model-templates,omitempty"`
 	}
@@ -569,6 +574,7 @@ func (c *Config) UnmarshalYAML(value *yaml.Node) error {
 	c.VisionFallback = raw.VisionFallback
 	c.ImageDownload = raw.ImageDownload
 	c.LoopGate = raw.LoopGate
+	c.Moderation = raw.Moderation
 	c.ProviderMessages = raw.ProviderMessages
 	c.ModelTemplates = raw.ModelTemplates
 

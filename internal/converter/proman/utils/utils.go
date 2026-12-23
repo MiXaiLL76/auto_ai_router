@@ -143,6 +143,7 @@ func mayNeedSanitizing(body []byte, displayModel string) bool {
 		case "error", "stop_reason", "stop_details":
 			return true
 		case "type":
+			// A flat Responses error event has no "error" key.
 			if bytes.HasPrefix(bytes.TrimLeft(body[1:], " \t\r\n"), []byte(`"error"`)) {
 				return true
 			}
@@ -280,11 +281,10 @@ func sanitizeJSONEnvelope(value *any, displayModel string) bool {
 		return false
 	}
 	changed := sanitizeEnvelopeMap(obj, displayModel)
-	// A flat Responses error carries the provider's message on the event
-	// itself. Once streaming has started the proxy cannot replace the body.
-	if _, hasMessage := obj["message"]; hasMessage && obj["type"] == "error" {
+	// Providers can put structured details in an error event's message.
+	if obj["type"] == "error" && obj["message"] != nil {
 		obj["message"] = "Request failed"
-		return true
+		changed = true
 	}
 	return changed
 }
