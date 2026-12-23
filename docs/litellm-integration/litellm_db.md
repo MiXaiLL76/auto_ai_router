@@ -19,34 +19,34 @@ litellm_db:
 
 ## Parameters
 
-| Parameter                          | Type     | Default | Description                                                                                                                                        |
-| ---------------------------------- | -------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `enabled`                          | bool     | false   | Enable LiteLLM DB integration                                                                                                                      |
-| `is_required`                      | bool     | false   | Fail startup if DB connection fails                                                                                                                |
-| `database_url`                     | string   | —       | PostgreSQL connection string (supports env variables)                                                                                              |
-| `load_db_models`                   | bool     | false   | Serve deployments from `LiteLLM_ProxyModelTable`                                                                                                   |
-| `sync_config`                       | bool     | false   | Read price profiles, the model catalog, organization policies and rollout from the `air_*` rows of `LiteLLM_Config`, independently of `load_db_models` |
-| `db_model_sync_interval`           | duration | 1m      | How often DB models (and, if `sync_config` is set, `air_*` config) are reloaded                                                                    |
-| `max_conns`                        | int      | 25      | Maximum database connections                                                                                                                       |
-| `min_conns`                        | int      | 5       | Minimum database connections                                                                                                                       |
-| `health_check_interval`            | duration | 10s     | DB health check interval                                                                                                                           |
-| `connect_timeout`                  | duration | 5s      | Connection timeout                                                                                                                                 |
-| `auth_cache_ttl`                   | duration | 5s      | Auth cache TTL                                                                                                                                     |
-| `auth_cache_size`                  | int      | 10000   | Auth cache size                                                                                                                                    |
-| `log_queue_size`                   | int      | 5000    | Spend log queue size                                                                                                                               |
-| `log_batch_size`                   | int      | 100     | Spend log batch size                                                                                                                               |
-| `log_flush_interval`               | duration | 5s      | Spend log flush interval                                                                                                                           |
-| `log_queue_full_timeout`           | duration | 5s      | Wait for room in a full spend queue before the row is dropped (`0`: drop at once)                                                                  |
-| `log_workers`                      | int      | 4       | Parallel spend log writer workers                                                                                                                  |
-| `spend_updates_single_round_trip`  | bool     | false   | Send a batch's counter, budget window and daily updates in one round trip (a pgx batch)                                                            |
-| `disable_spend_logs_write`         | bool     | false   | Skip spend writes to Postgres ([Kafka](kafka_spend_log.md) as the only sink)                                                                       |
-| `include_team_spend_in_user_spend` | bool     | true    | Include team-bound events in user spend (`LiteLLM_UserTable` and `LiteLLM_DailyUserSpend`); the user row takes a key its owner pays for regardless |
-| `personal_organization_id`         | string   | —       | The organization whose keys their owner's own budget pays for; any other organization pays for its keys ([below](#personal-organization))          |
-| `daily_spend_timezone`             | string   | UTC     | Timezone the daily spend tables are grouped by                                                                                                     |
-| `enforce_key_budget_windows`       | bool     | false   | Enforce key `budget_limits` and write window spend rows                                                                                            |
-| `budget_timezone`                  | string   | UTC     | Calendar of the key budget windows (`budget_limits`)                                                                                               |
-| `budget_reset_time`                | string   | 00:00   | Time of day the day, week and month key budget windows reset at                                                                                    |
-| `enable_cost_margin`               | bool     | false   | Apply `metadata.cost_margin_config` markup ([pricing](pricing.md#cost-margin))                                                                     |
+| Parameter                          | Type     | Default | Description                                                                                                                                            |
+| ---------------------------------- | -------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `enabled`                          | bool     | false   | Enable LiteLLM DB integration                                                                                                                          |
+| `is_required`                      | bool     | false   | Fail startup if DB connection fails                                                                                                                    |
+| `database_url`                     | string   | —       | PostgreSQL connection string (supports env variables)                                                                                                  |
+| `load_db_models`                   | bool     | false   | Serve deployments from `LiteLLM_ProxyModelTable`                                                                                                       |
+| `sync_config`                      | bool     | false   | Read price profiles, the model catalog, organization policies and rollout from the `air_*` rows of `LiteLLM_Config`, independently of `load_db_models` |
+| `db_model_sync_interval`           | duration | 1m      | How often DB models (and, if `sync_config` is set, `air_*` config) are reloaded                                                                        |
+| `max_conns`                        | int      | 25      | Maximum database connections                                                                                                                           |
+| `min_conns`                        | int      | 5       | Minimum database connections                                                                                                                           |
+| `health_check_interval`            | duration | 10s     | DB health check interval                                                                                                                               |
+| `connect_timeout`                  | duration | 5s      | Connection timeout                                                                                                                                     |
+| `auth_cache_ttl`                   | duration | 5s      | Auth cache TTL                                                                                                                                         |
+| `auth_cache_size`                  | int      | 10000   | Auth cache size                                                                                                                                        |
+| `log_queue_size`                   | int      | 5000    | Spend log queue size                                                                                                                                   |
+| `log_batch_size`                   | int      | 100     | Spend log batch size                                                                                                                                   |
+| `log_flush_interval`               | duration | 5s      | Spend log flush interval                                                                                                                               |
+| `log_queue_full_timeout`           | duration | 5s      | Wait for room in a full spend queue before the row is dropped (`0`: drop at once)                                                                      |
+| `log_workers`                      | int      | 4       | Parallel spend log writer workers                                                                                                                      |
+| `spend_updates_single_round_trip`  | bool     | false   | Send a batch's counter, budget window and daily updates in one round trip (a pgx batch)                                                                |
+| `disable_spend_logs_write`         | bool     | false   | Skip spend writes to Postgres ([Kafka](kafka_spend_log.md) as the only sink)                                                                           |
+| `include_team_spend_in_user_spend` | bool     | true    | Include team-bound events in user spend (`LiteLLM_UserTable` and `LiteLLM_DailyUserSpend`); the user row takes a key its owner pays for regardless     |
+| `personal_organization_id`         | string   | —       | The organization whose keys their owner's own budget pays for; any other organization pays for its keys ([below](#personal-organization))              |
+| `daily_spend_timezone`             | string   | UTC     | Timezone the daily spend tables are grouped by                                                                                                         |
+| `enforce_key_budget_windows`       | bool     | false   | Enforce key `budget_limits` and write window spend rows                                                                                                |
+| `budget_timezone`                  | string   | UTC     | Calendar of the key budget windows (`budget_limits`)                                                                                                   |
+| `budget_reset_time`                | string   | 00:00   | Time of day the day, week and month key budget windows reset at                                                                                        |
+| `enable_cost_margin`               | bool     | false   | Apply `metadata.cost_margin_config` markup ([pricing](pricing.md#cost-margin))                                                                         |
 
 ### Budget window timezone
 
