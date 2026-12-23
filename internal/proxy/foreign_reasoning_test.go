@@ -212,6 +212,7 @@ func TestForeignItemIDRefusalRetriesWithoutIDs(t *testing.T) {
 	for name, message := range map[string]string{
 		"id of another provider":     `Invalid 'input[1].id': 'item_1'. Expected an ID that begins with 'msg'.`,
 		"item of another resource":   `The requested item was created under a different Azure OpenAI resource. Use the same resource that created the item to access it.`,
+		"reasoning stored elsewhere": `Item with id 'rs_1' not found.`,
 		"call without its reasoning": `Item 'fc_1' of type 'function_call' was provided without its required 'reasoning' item: 'rs_1'.`,
 	} {
 		t.Run(name, func(t *testing.T) {

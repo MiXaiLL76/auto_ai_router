@@ -17,6 +17,7 @@ var foreignHistoryRefusals = [][]byte{
 	[]byte("created under a different Azure OpenAI resource"),
 	[]byte("Expected an ID that begins with"),
 	[]byte("without its required 'reasoning' item"),
+	[]byte("Item with id 'rs_"),
 }
 
 // reasoningRoute: only owner gets the conversation's encrypted reasoning, and nobody once it is refused.
