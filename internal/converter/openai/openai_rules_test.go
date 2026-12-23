@@ -1620,6 +1620,34 @@ func TestSupportsReasoningEffortNone(t *testing.T) {
 	}
 }
 
+func TestRejectsReasoningEffort(t *testing.T) {
+	for model, want := range map[string]bool{
+		"gpt-4o":                                   true,
+		"gpt-4o-mini-2024-07-18":                   true,
+		"openai/gpt-4.1":                           true,
+		"gpt-4.1-mini":                             true,
+		"gpt-4.1-no-reasoning":                     true,
+		"ministral-3b-2512":                        true,
+		"mistralai/Ministral-8B-2512":              true,
+		"reasoning-gateway/ministral-8b-2512":      true,
+		"codestral-2508":                           true,
+		"voxtral-small-2507":                       true,
+		"mistral-large-2512":                       true,
+		"mistralai/Ministral-3-14B-Reasoning-2512": false,
+		"mistral-large-4-0":                        false,
+		"mistral-small-2603":                       false,
+		"mistral-5-nano":                           false,
+		"gpt-4":                                    false,
+		"gpt-5.4-mini":                             false,
+		"gpt-oss-120b":                             false,
+		"o3":                                       false,
+		"deepseek-v4-flash":                        false,
+		"claude-haiku-4-5":                         false,
+	} {
+		assert.Equal(t, want, RejectsReasoningEffort(model), model)
+	}
+}
+
 func TestReplaceBodyParam_NestedReasoningEffortAndBigInt(t *testing.T) {
 	// nested reasoning.effort "high" keeps reasoning on, so sampling params go
 	out := ReplaceBodyParam("gpt-5.1", []byte(`{"reasoning":{"effort":"high"},"temperature":0.5}`))

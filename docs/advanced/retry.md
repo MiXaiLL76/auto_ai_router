@@ -137,6 +137,18 @@ The map belongs to a `models` entry. With several entries for the same model (on
 The map can be set in `config.yaml` and, for models loaded from a LiteLLM database, in the model's
 `air_reasoning_effort_map` field (see [LiteLLM DB integration](../litellm-integration/litellm_db.md)).
 
+### Models that do not reason
+
+Claude Code and other Anthropic clients send `thinking` and `output_config.effort` on `/v1/messages`
+to every model. When the router converts such a request to Chat Completions for an OpenAI-compatible
+provider, it turns them into `reasoning_effort`, except for `gpt-4o`, `gpt-4.1`, `ministral` (not its
+`reasoning` variants), `codestral`, `voxtral` and `mistral-large-2512` models: they do not reason,
+and their provider answers `400` to the field. The model is recognized by the name sent to the
+provider, such as an Azure deployment name; a fine-tuned `ft:` name is not recognized. A
+`reasoning_effort_map` or `air_messages_reasoning` on the model turns the exception off, and it does
+not apply to a `type: vllm` credential, which takes the field. An effort the client itself sends on
+`/v1/chat/completions` or `/v1/responses` is not affected.
+
 ### What is not changed
 
 `max_tokens` and the prompt length are sent as the client set them. A request over the context window gets the upstream `400` back. With the default vLLM policy, that `400` is not retried.
