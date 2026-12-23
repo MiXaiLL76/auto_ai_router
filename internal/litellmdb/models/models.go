@@ -378,9 +378,11 @@ type TokenInfo struct {
 	// UserMetadata, TeamMetadata and OrganizationMetadata are the key's
 	// owner's, team's and organization's own metadata columns, fetched in the
 	// same query as Metadata (QueryValidateTokenWithHierarchy) but kept
-	// separate: a feature flag (e.g. air_scopes) set at user/team/org level
-	// should apply to every key of that user/team/org, not be confused with
-	// the key's own. UserMetadata is nil when the key has no owner row.
+	// separate from the key's own. Each feature reads them explicitly where
+	// it wants inheritance: e.g. scoped raw-body capture reads
+	// air_raw_bodies from all four in key, user, team, organization order,
+	// while air_scopes still reads only key, team and organization.
+	// UserMetadata is nil when the key has no owner row.
 	UserMetadata         map[string]interface{}
 	TeamMetadata         map[string]interface{}
 	OrganizationMetadata map[string]interface{}
