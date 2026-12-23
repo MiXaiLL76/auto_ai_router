@@ -31,11 +31,20 @@ type AirPointer struct {
 	CurrentVersion string `json:"current_version"`
 }
 
-// AirOrgPolicy is the shape of an air_org_policy:<org_id> row.
+// AirOrgPolicy is the shape of an air_org_policy:<org_id> row: every field
+// of config.OrganizationPolicyConfig that infra's client.ts organization_policies
+// entries actually set today, except ModelPricesLink (superseded by
+// PriceProfileID plus the price itself living in air_price_profile).
 type AirOrgPolicy struct {
-	PriceProfileID            string            `json:"price_profile_id"`
-	ModelAllowlist            []string          `json:"model_allowlist"`
+	PriceProfileID string   `json:"price_profile_id"`
+	ModelAllowlist []string `json:"model_allowlist"`
+	// AllowlistSet mirrors config.OrganizationPolicyConfig.AllowlistSet: whether
+	// model_allowlist was set at all, independently of whether the list itself
+	// is empty. Without it, an explicit "deny every model" (model_allowlist: [])
+	// would be indistinguishable from "no restriction" (the key absent).
+	AllowlistSet              bool              `json:"allowlist_set"`
 	ModelMappings             map[string]string `json:"model_mappings"`
+	CredentialDenylist        []string          `json:"credential_denylist"`
 	ResponseCostMode          string            `json:"response_cost_mode"`
 	ReturnResponseCostInBody  bool              `json:"response_cost_in_body"`
 	DisableAutoCacheControl   bool              `json:"disable_auto_cache_control"`
@@ -56,10 +65,12 @@ type AirRollout struct {
 }
 
 // AirModelCatalogPayload is the decoded content of an air_model_catalog:<v>
-// row's payload string.
+// row's payload string: model_alias, accepted_model_alias and
+// client_model_ids, the catalog-wide fields infra's client.ts sets today.
+// Per-organization model_mappings is not duplicated here: it already lives
+// in the owning organization's air_org_policy row.
 type AirModelCatalogPayload struct {
-	ModelAlias         map[string]string            `json:"model_alias"`
-	AcceptedModelAlias map[string]string            `json:"accepted_model_alias"`
-	ClientModelIDs     []string                     `json:"client_model_ids"`
-	OrgMappings        map[string]map[string]string `json:"org_mappings"`
+	ModelAlias         map[string]string `json:"model_alias"`
+	AcceptedModelAlias map[string]string `json:"accepted_model_alias"`
+	ClientModelIDs     []string          `json:"client_model_ids"`
 }

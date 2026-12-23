@@ -90,7 +90,7 @@ func TestBuildAirConfig_BrokenRowJSONIsSkippedNotFatal(t *testing.T) {
 }
 
 func TestBuildAirConfig_ModelCatalog(t *testing.T) {
-	payload := `{"model_alias":{"gpt-4":"openai/gpt-4"},"accepted_model_alias":{"gpt4":"gpt-4"},"client_model_ids":["gpt-4"],"org_mappings":{"org-1":{"public/a":"openai/gpt-4"}}}`
+	payload := `{"model_alias":{"gpt-4":"openai/gpt-4"},"accepted_model_alias":{"gpt4":"gpt-4"},"client_model_ids":["gpt-4"]}`
 	rows := []queries.AirConfigRow{
 		{ParamName: "air_model_catalog:v1", ParamValue: versionedRow(payload)},
 		{ParamName: "air_model_catalog", ParamValue: json.RawMessage(`{"current_version":"v1"}`)},
@@ -103,12 +103,11 @@ func TestBuildAirConfig_ModelCatalog(t *testing.T) {
 	catalog := result.ModelCatalog["v1"]
 	assert.Equal(t, "openai/gpt-4", catalog.ModelAlias["gpt-4"])
 	assert.Equal(t, []string{"gpt-4"}, catalog.ClientModelIDs)
-	assert.Equal(t, "openai/gpt-4", catalog.OrgMappings["org-1"]["public/a"])
 }
 
 func TestBuildAirConfig_OrgPolicyAndRollout(t *testing.T) {
 	rows := []queries.AirConfigRow{
-		{ParamName: "air_org_policy:org-1", ParamValue: json.RawMessage(`{"price_profile_id":"default","model_allowlist":["public/a"],"model_mappings":{"public/a":"openai/gpt-4"}}`)},
+		{ParamName: "air_org_policy:org-1", ParamValue: json.RawMessage(`{"price_profile_id":"default","model_allowlist":["public/a"],"allowlist_set":true,"model_mappings":{"public/a":"openai/gpt-4"},"credential_denylist":["cred-a"]}`)},
 		{ParamName: "air_rollout", ParamValue: json.RawMessage(`{"prices":{"mode":"shadow"},"catalog":{"mode":"off"}}`)},
 	}
 
@@ -118,9 +117,39 @@ func TestBuildAirConfig_OrgPolicyAndRollout(t *testing.T) {
 	policy := result.OrgPolicies["org-1"]
 	assert.Equal(t, "default", policy.PriceProfileID)
 	assert.Equal(t, []string{"public/a"}, policy.ModelAllowlist)
+	assert.True(t, policy.AllowlistSet)
 	assert.Equal(t, "openai/gpt-4", policy.ModelMappings["public/a"])
+	assert.Equal(t, []string{"cred-a"}, policy.CredentialDenylist)
 	assert.Equal(t, "shadow", result.Rollout.Prices.Mode)
 	assert.Equal(t, "off", result.Rollout.Catalog.Mode)
+}
+
+func TestBuildAirConfig_OrgPolicyResponseCostInBodyAndAllowlistSetFalse(t *testing.T) {
+	// A policy that only opts into response_cost_in_body (no model_allowlist
+	// key at all) must keep AllowlistSet false: "no model_allowlist" and
+	// "model_allowlist: []" are different things (see wbOrg's client.ts policy).
+	rows := []queries.AirConfigRow{
+		{ParamName: "air_org_policy:org-1", ParamValue: json.RawMessage(`{"response_cost_in_body":true}`)},
+	}
+
+	result := buildAirConfig(rows)
+	require.Empty(t, result.Errors)
+	require.Contains(t, result.OrgPolicies, "org-1")
+	policy := result.OrgPolicies["org-1"]
+	assert.True(t, policy.ReturnResponseCostInBody)
+	assert.False(t, policy.AllowlistSet)
+	assert.Empty(t, policy.ModelAllowlist)
+}
+
+func TestBuildAirConfig_OrgPolicyRejectsUnknownField(t *testing.T) {
+	rows := []queries.AirConfigRow{
+		{ParamName: "air_org_policy:org-1", ParamValue: json.RawMessage(`{"return_response_cost_in_body":true}`)},
+	}
+
+	result := buildAirConfig(rows)
+	assert.NotContains(t, result.OrgPolicies, "org-1")
+	require.Len(t, result.Errors, 1)
+	assert.ErrorContains(t, result.Errors[0], "return_response_cost_in_body")
 }
 
 func TestBuildAirConfig_UnrecognizedRowIsReportedNotFatal(t *testing.T) {
@@ -133,19 +162,6 @@ func TestBuildAirConfig_UnrecognizedRowIsReportedNotFatal(t *testing.T) {
 	require.Len(t, result.Errors, 1)
 	assert.ErrorContains(t, result.Errors[0], "air_something_unknown")
 	assert.Equal(t, "off", result.Rollout.Prices.Mode)
-}
-
-func TestBuildAirConfig_OrgPolicyResponseCostInBody(t *testing.T) {
-	// The JSON key must match the established organization-policy field
-	// (response_cost_in_body), not a key unique to this new row shape.
-	rows := []queries.AirConfigRow{
-		{ParamName: "air_org_policy:org-1", ParamValue: json.RawMessage(`{"response_cost_in_body":true}`)},
-	}
-
-	result := buildAirConfig(rows)
-	require.Empty(t, result.Errors)
-	require.Contains(t, result.OrgPolicies, "org-1")
-	assert.True(t, result.OrgPolicies["org-1"].ReturnResponseCostInBody)
 }
 
 func TestBuildAirConfig_ModelCatalogRejectsUnknownField(t *testing.T) {

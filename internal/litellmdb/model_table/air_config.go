@@ -144,7 +144,7 @@ func applyAirConfigRow(result *AirConfigRows, profilePointers map[string]string,
 		// holding part of a row that failed partway through and was
 		// reported as skipped.
 		var rollout queries.AirRollout
-		if err := json.Unmarshal(row.ParamValue, &rollout); err != nil {
+		if err := strictUnmarshal(row.ParamValue, &rollout); err != nil {
 			return err
 		}
 		result.Rollout = rollout
@@ -152,7 +152,7 @@ func applyAirConfigRow(result *AirConfigRows, profilePointers map[string]string,
 
 	case row.ParamName == airModelCatalogKey:
 		var pointer queries.AirPointer
-		if err := json.Unmarshal(row.ParamValue, &pointer); err != nil {
+		if err := strictUnmarshal(row.ParamValue, &pointer); err != nil {
 			return err
 		}
 		*catalogPointer = pointer.CurrentVersion
@@ -170,7 +170,7 @@ func applyAirConfigRow(result *AirConfigRows, profilePointers map[string]string,
 	case strings.HasPrefix(row.ParamName, airOrgPolicyKey+":"):
 		orgID := strings.TrimPrefix(row.ParamName, airOrgPolicyKey+":")
 		var policy queries.AirOrgPolicy
-		if err := json.Unmarshal(row.ParamValue, &policy); err != nil {
+		if err := strictUnmarshal(row.ParamValue, &policy); err != nil {
 			return err
 		}
 		result.OrgPolicies[orgID] = policy
@@ -181,7 +181,7 @@ func applyAirConfigRow(result *AirConfigRows, profilePointers map[string]string,
 		profileID, version, hasVersion := strings.Cut(rest, ":")
 		if !hasVersion {
 			var pointer queries.AirPointer
-			if err := json.Unmarshal(row.ParamValue, &pointer); err != nil {
+			if err := strictUnmarshal(row.ParamValue, &pointer); err != nil {
 				return err
 			}
 			profilePointers[profileID] = pointer.CurrentVersion
@@ -202,6 +202,17 @@ func applyAirConfigRow(result *AirConfigRows, profilePointers map[string]string,
 	default:
 		return errors.New("unrecognized air_* row")
 	}
+}
+
+// strictUnmarshal decodes data into v, rejecting unknown fields. A typo in a
+// key, or a field this version of the router does not yet know about, must
+// surface as an error: the response_cost_in_body/return_response_cost_in_body
+// mismatch this would have caught immediately is exactly the failure mode a
+// lenient json.Unmarshal lets through silently.
+func strictUnmarshal(data json.RawMessage, v any) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(v)
 }
 
 // decodeAirPriceVersion verifies a price-profile version's SHA-256 and runs
@@ -238,9 +249,7 @@ func decodeAirVersionedCatalog(raw json.RawMessage) (queries.AirModelCatalogPayl
 		return queries.AirModelCatalogPayload{}, fmt.Errorf("sha256 mismatch: stored %q, computed %q", versioned.SHA256, got)
 	}
 	var payload queries.AirModelCatalogPayload
-	decoder := json.NewDecoder(bytes.NewReader([]byte(versioned.Payload)))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&payload); err != nil {
+	if err := strictUnmarshal(json.RawMessage(versioned.Payload), &payload); err != nil {
 		return queries.AirModelCatalogPayload{}, fmt.Errorf("invalid catalog payload: %w", err)
 	}
 	return payload, nil
