@@ -941,7 +941,7 @@ type Proxy struct {
 	priceRegistry                *models.ModelPriceRegistry     // Model pricing information (optional)
 	organizationPolicies         *models.OrganizationPolicyRegistry
 	maxProviderRetries           int // Max same-type credential retries on provider errors
-	downloadImage                func(string, string, *converterutil.ImageFetchBudget) (*anthropicconv.ContentBlock, error)
+	downloadImage                anthropicconv.ImageDownloader
 	imageDownload                config.ImageDownloadConfig // Limits on the images the router fetches for a client
 	retryPolicy                  *retryPolicy               // compiled Config.Retry
 	maxFallbackAttempts          int                        // Max fallback proxy hops per request chain
@@ -1101,7 +1101,6 @@ func New(cfg *Config) *Proxy {
 		priceRegistry:                    cfg.PriceRegistry,
 		organizationPolicies:             cfg.OrganizationPolicies,
 		maxProviderRetries:               cfg.MaxProviderRetries,
-		downloadImage:                    anthropicconv.DownloadAndEncodeImage,
 		imageDownload:                    cfg.ImageDownload,
 		maxFallbackAttempts:              cfg.MaxFallbackAttempts,
 		anthropicDefaultMaxTokens:        cfg.AnthropicDefaultMaxTokens,
@@ -2157,6 +2156,7 @@ func (p *Proxy) sendToCredential(
 	body = stripThoughtSignaturesForCredential(body, cred.Type)
 	body = p.applyAnthropicDefaultMaxTokens(cred, prepared, realModelID, body)
 
+	prepared.imageBudget.BeginAttempt()
 	// Create converter and build request body / target URL.
 	// nativeResponses path uses ProviderResponses (Vertex AI, Anthropic) directly.
 	// All other paths use the Chat Completions ProviderConverter.
@@ -2291,7 +2291,8 @@ func (p *Proxy) sendToCredential(
 		}
 		targetURL = conv.BuildURL(cred)
 	}
-	// Only rewrite the final wire body. A retry rebuilds from the original URLs.
+	// The orchestrator and retry loop set r.URL.Path to the outgoing route
+	// (including Messages → Chat and Chat → Responses). Only rewrite this attempt.
 	if cred.Type == config.ProviderTypeOpenAI && cred.InlineImageURLs {
 		inlined, err := p.inlineImageURLs(requestBody, r.URL.Path, prepared.imageBudget)
 		if err != nil {
@@ -4193,6 +4194,9 @@ dispatch:
 			statusMessage = "Rate limit exceeded"
 			errorMsg = "All credentials for this model are currently rate limited"
 			errorOrigin = ErrorOriginAllCredentialsRateLimited
+		case isClientRequestFault(transportErr):
+			writeClientRequestFault(w, logCtx, transportErr)
+			return
 		case transportErr != nil && isTimeoutError(transportErr):
 			statusCode = http.StatusRequestTimeout
 			statusMessage = "Request Timeout"

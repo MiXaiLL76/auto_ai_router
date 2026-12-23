@@ -341,6 +341,9 @@ func (cred *CredentialConfig) validate(i int) error {
 	if cred.AuthType != "" && cred.AuthType != "bearer" && cred.AuthType != "x-api-key" {
 		return fmt.Errorf("credential %s: invalid auth_type: %s (must be 'bearer' or 'x-api-key')", cred.Name, cred.AuthType)
 	}
+	if cred.InlineImageURLs && cred.Type != ProviderTypeOpenAI {
+		return fmt.Errorf("credential %s: inline_image_urls is only supported for 'openai' type, got: %s", cred.Name, cred.Type)
+	}
 	if cred.OpenAIProtocol && cred.Type != ProviderTypeCometAPI {
 		return fmt.Errorf("credential %s: openai_proto is only supported for 'cometapi' type, got: %s", cred.Name, cred.Type)
 	}

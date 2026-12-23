@@ -38,6 +38,8 @@ type ImageFetchBudget struct {
 	maxTotalBytes   int64
 	fetched         int
 	downloadedBytes int64
+	images          map[string][]EncodedImage
+	used            map[string]int
 }
 
 // ImageFetchLimits are the limits one request's image downloads run under.
@@ -194,4 +196,53 @@ func ApplyConversionOptions(opts []ConversionOption) ConversionOptions {
 		}
 	}
 	return options
+}
+
+// EncodedImage holds validated image data for reuse within one request.
+type EncodedImage struct {
+	MediaType string
+	Data      string
+}
+
+// BeginAttempt makes previously fetched images available once per original
+// occurrence. Repeating one URL in a message must still cost one image per
+// part, otherwise a small request can expand into an unbounded base64 body.
+func (b *ImageFetchBudget) BeginAttempt() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	clear(b.used)
+}
+
+// NextImage returns a previously paid-for occurrence or reserves its cache
+// position for a fresh download. A failed download is never cached.
+func (b *ImageFetchBudget) NextImage(url string) (EncodedImage, bool) {
+	if b == nil {
+		return EncodedImage{}, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.used == nil {
+		b.used = make(map[string]int)
+	}
+	i := b.used[url]
+	b.used[url]++
+	if i >= len(b.images[url]) {
+		return EncodedImage{}, false
+	}
+	return b.images[url][i], true
+}
+
+func (b *ImageFetchBudget) RememberImage(url string, img EncodedImage) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.images == nil {
+		b.images = make(map[string][]EncodedImage)
+	}
+	b.images[url] = append(b.images[url], img)
 }

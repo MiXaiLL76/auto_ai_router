@@ -1,8 +1,10 @@
 package anthropic
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -436,4 +438,44 @@ func TestDownloadAndEncodeImageChunkedTotalLimit(t *testing.T) {
 	var imageErr *converterutil.ImageError
 	require.ErrorAs(t, err, &imageErr)
 	assert.Equal(t, converterutil.ImageErrorTooLarge, imageErr.Reason)
+}
+
+func TestImageDownloadLogsOnlyHost(t *testing.T) {
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	const signed = "http://secret-user:secret-password@127.0.0.1:1/secret-path?signature=secret-token"
+	_, err := DownloadAndEncodeImage(signed, imageDownloadParam, nil)
+	require.Error(t, err)
+	withPermissiveImageFetch(t)
+	_, err = DownloadAndEncodeImage(signed, imageDownloadParam, nil)
+	require.Error(t, err)
+	assert.Contains(t, buf.String(), "127.0.0.1")
+	assert.NotContains(t, buf.String(), "secret")
+}
+
+func TestImageDownloadReusesSuccessAcrossAttempts(t *testing.T) {
+	withPermissiveImageFetch(t)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(404)
+			return
+		}
+		_, _ = w.Write([]byte{0xff, 0xd8, 0xff, 0xd9})
+	}))
+	defer server.Close()
+	budget := converterutil.NewImageFetchBudget(converterutil.ImageFetchLimits{MaxImages: 2, MaxTotalBytes: 4})
+	_, err := DownloadAndEncodeImage(server.URL, imageDownloadParam, budget)
+	require.Error(t, err)
+	budget.BeginAttempt()
+	first, err := DownloadAndEncodeImage(server.URL, imageDownloadParam, budget)
+	require.NoError(t, err)
+	budget.BeginAttempt()
+	cached, err := convertImageURLToAnthropic(server.URL, budget)
+	require.NoError(t, err)
+	assert.Equal(t, first, cached)
+	assert.EqualValues(t, 2, calls.Load())
+	assert.Equal(t, 2, budget.Fetched())
 }

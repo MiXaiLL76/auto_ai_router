@@ -357,6 +357,10 @@ func buildAIRModels(
 			)
 			continue
 		}
+		if cfg.InlineImageURLs && cfg.Type != config.ProviderTypeOpenAI {
+			logger.Warn("Ignoring air_inline_image_urls on non-OpenAI credential", "credential", cfg.Name, "provider", cfg.Type)
+			cfg.InlineImageURLs = false
+		}
 		if credByName[*cred.CredentialName] {
 			logger.Warn("Duplicate credential name in DB, skipping",
 				"credential", *cred.CredentialName,

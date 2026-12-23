@@ -20,11 +20,16 @@ func (p *Proxy) inlineImageURLs(body []byte, path string, budget *converterutil.
 		return nil, err
 	}
 	changed := false
-	for _, ref := range collectVisionImages(root, format) {
+	// Normalize only the traversal view. Keep the original object on the wire.
+	view := root
+	if item, ok := root["input"].(map[string]any); ok && format == visionFormatResponses {
+		view = map[string]any{"input": []any{item}}
+	}
+	for _, ref := range collectVisionImages(view, format) {
 		if !isHTTPImageURL(ref.url) {
 			continue
 		}
-		block, err := p.downloadImage(ref.url, param, budget)
+		block, err := p.downloadImage.Fetch(ref.url, param, budget)
 		if err != nil {
 			return nil, err
 		}

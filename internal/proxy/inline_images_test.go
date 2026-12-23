@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter/anthropic"
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
+	"github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
@@ -80,7 +82,7 @@ func TestInlineImageURLs(t *testing.T) {
 					require.Same(t, shared, budget)
 					downloads = append(downloads, url)
 					if mode == "download failure" && len(downloads) == 2 {
-						return anthropic.DownloadAndEncodeImage("http://127.0.0.1/private", param, budget)
+						return nil, converterutil.NewImageError(converterutil.ImageErrorFetchFailed, param)
 					}
 					return &anthropic.ContentBlock{Source: &anthropic.MediaSource{MediaType: "image/jpeg", Data: "Qg=="}}, nil
 				}
@@ -109,8 +111,11 @@ func TestInlineImageURLs(t *testing.T) {
 
 // A second inline credential cannot restart the download budget after a 503.
 func TestInlineImageURLsSharedBudget(t *testing.T) {
-	const part = `{"type":"image_url","image_url":{"url":"https://img.example/photo"}}`
-	body := `{"model":"gpt-6-sol","messages":[{"role":"user","content":[` + strings.Repeat(part+",", 59) + part + `]}]}`
+	var parts []string
+	for i := range 60 {
+		parts = append(parts, fmt.Sprintf(`{"type":"image_url","image_url":{"url":"https://img.example/photo/%d"}}`, i))
+	}
+	body := `{"model":"gpt-6-sol","messages":[{"role":"user","content":[` + strings.Join(parts, ",") + `]}]}`
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, err := io.ReadAll(r.Body)
 		assert.NoError(t, err)
@@ -120,18 +125,18 @@ func TestInlineImageURLsSharedBudget(t *testing.T) {
 			assert.Equal(t, 60, strings.Count(string(b), "data:image/jpeg;base64,Qg=="))
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = io.WriteString(w, `{"error":{"message":"unavailable"}}`)
-		case "Bearer direct":
-			assert.Equal(t, 60, strings.Count(string(b), "https://img.example/photo"))
+		case "Bearer second":
+			assert.Equal(t, 60, strings.Count(string(b), "data:image/jpeg;base64,Qg=="))
 			_, _ = io.WriteString(w, requestHeadersCases[0].response)
 		default:
-			t.Error("credential with exhausted budget reached upstream")
+			t.Error("unexpected credential reached upstream")
 			w.WriteHeader(http.StatusBadRequest)
 		}
 	}))
 	defer upstream.Close()
 	var creds []config.CredentialConfig
-	for i, name := range []string{"first", "second", "direct"} {
-		creds = append(creds, config.CredentialConfig{Name: name, APIKey: name, Type: config.ProviderTypeOpenAI, InlineImageURLs: i < 2, BaseURL: upstream.URL, Priority: i, RPM: 100, TPM: 100000})
+	for i, name := range []string{"first", "second"} {
+		creds = append(creds, config.CredentialConfig{Name: name, APIKey: name, Type: config.ProviderTypeOpenAI, InlineImageURLs: true, BaseURL: upstream.URL, Priority: i, RPM: 100, TPM: 100000})
 	}
 	p := NewTestProxyBuilder().WithCredentials(creds...).WithMaxProviderRetries(2).Build()
 	p.imageDownload.MaxCount = 100
@@ -146,5 +151,70 @@ func TestInlineImageURLsSharedBudget(t *testing.T) {
 	w := httptest.NewRecorder()
 	p.ProxyRequest(w, newRequestHeadersClientRequest("/v1/chat/completions", body))
 	require.Equal(t, 200, w.Code, w.Body.String())
-	assert.Equal(t, 101, attempts)
+	assert.Equal(t, 60, attempts)
+}
+
+func TestInlineImageURLsOutgoingShape(t *testing.T) {
+	for _, tc := range []struct{ path, out, body string }{
+		{"/v1/chat/completions", "/v1/responses", `{"model":"gpt-5-pro","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://img.example/photo"}}]}]}`},
+		{"/v1/messages", "/v1/chat/completions", `{"model":"gpt-5-pro","max_tokens":64,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://img.example/photo"}}]}]}`},
+		{"/v1/responses", "/v1/responses", `{"model":"gpt-5-pro","input":{"role":"user","content":[{"type":"input_image","image_url":"https://img.example/photo"}]}}`},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, err := io.ReadAll(r.Body)
+				assert.NoError(t, err)
+				assert.Equal(t, tc.out, r.URL.Path)
+				assert.Contains(t, string(b), "data:image/jpeg;base64,Qg==")
+				assert.NotContains(t, string(b), "img.example")
+				w.Header().Set("Content-Type", "application/json")
+				if tc.out == "/v1/responses" {
+					_, _ = io.WriteString(w, `{"id":"resp_1","object":"response","status":"completed","model":"gpt-5-pro","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`)
+				} else {
+					_, _ = io.WriteString(w, requestHeadersCases[0].response)
+				}
+			}))
+			defer upstream.Close()
+			cred := config.CredentialConfig{Name: "inline", Type: config.ProviderTypeOpenAI, InlineImageURLs: true, BaseURL: upstream.URL, APIKey: "inline", RPM: -1, TPM: -1}
+			p := NewTestProxyBuilder().WithCredentials(cred).Build()
+			p.modelManager = models.New(p.logger, 50, []config.ModelRPMConfig{{Name: "gpt-5-pro", Credential: cred.Name, ResponsesOnly: tc.path == "/v1/chat/completions", RPM: -1, TPM: -1}})
+			p.modelManager.LoadModelsFromConfig([]config.CredentialConfig{cred})
+			p.downloadImage = func(_ string, _ string, _ *converterutil.ImageFetchBudget) (*anthropic.ContentBlock, error) {
+				return &anthropic.ContentBlock{Source: &anthropic.MediaSource{MediaType: "image/jpeg", Data: "Qg=="}}, nil
+			}
+			if tc.path == "/v1/responses" {
+				// Passthrough normally wraps a single object in an array before inlining.
+				// When the inliner receives an object directly it must preserve that shape.
+				got, err := p.inlineImageURLs([]byte(tc.body), tc.path, p.newImageFetchBudget())
+				require.NoError(t, err)
+				assert.JSONEq(t, strings.Replace(tc.body, "https://img.example/photo", "data:image/jpeg;base64,Qg==", 1), string(got))
+			}
+			w := httptest.NewRecorder()
+			p.ProxyRequest(w, newRequestHeadersClientRequest(tc.path, tc.body))
+			require.Equal(t, 200, w.Code, w.Body.String())
+		})
+	}
+}
+
+func TestInlineImageURLsExhaustedCascade(t *testing.T) {
+	for _, tc := range []struct {
+		reason converterutil.ImageErrorReason
+		status int
+	}{
+		{converterutil.ImageErrorURLNotAllowed, 400}, {converterutil.ImageErrorTooLarge, 413},
+	} {
+		cred := config.CredentialConfig{Name: "inline", Type: config.ProviderTypeOpenAI, InlineImageURLs: true, BaseURL: "https://upstream.invalid", APIKey: "inline", RPM: -1, TPM: -1}
+		p := NewTestProxyBuilder().WithCredentials(cred).WithMaxProviderRetries(1).Build()
+		if tc.status == 413 {
+			p.downloadImage = func(_ string, param string, _ *converterutil.ImageFetchBudget) (*anthropic.ContentBlock, error) {
+				return nil, converterutil.NewImageError(tc.reason, param)
+			}
+		}
+		w := httptest.NewRecorder()
+		p.ProxyRequest(w, newRequestHeadersClientRequest("/v1/chat/completions", `{"model":"gpt-6-sol","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"http://127.0.0.1/private?secret=1"}}]}]}`))
+		require.Equal(t, tc.status, w.Code, w.Body.String())
+		assert.Contains(t, w.Body.String(), converterutil.ImageErrorCode(tc.reason))
+		assert.Contains(t, w.Body.String(), "messages.content.image_url.url")
+		assert.NotContains(t, w.Body.String(), "secret")
+	}
 }
