@@ -1019,6 +1019,7 @@ func TestAuthenticator_TokenFromRow_ReadsEachColumnIntoItsField(t *testing.T) {
 		OrgMemberRPMLimit:  limit("org_member_rpm_limit"),
 
 		Metadata:             metadata("token_metadata"),
+		UserMetadata:         metadata("user_metadata"),
 		TeamMetadata:         metadata("team_metadata"),
 		OrganizationMetadata: metadata("org_metadata"),
 

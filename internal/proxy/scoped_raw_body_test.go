@@ -24,10 +24,12 @@ func TestScopedRawBodyWindow(t *testing.T) {
 	}
 	org := captureWindow(now, now.Add(time.Hour))
 	team := captureWindow(now, now.Add(time.Minute))
+	user := captureWindow(now, now.Add(30*time.Second))
 	key := captureWindow(now, now.Add(time.Second))
-	info := &litellmdb.TokenInfo{OrganizationMetadata: org, TeamMetadata: team, Metadata: key}
+	info := &litellmdb.TokenInfo{OrganizationMetadata: org, TeamMetadata: team, UserMetadata: user, Metadata: key}
 	require.Equal(t, now.Add(time.Second), window(info, now))
-	require.Equal(t, now.Add(time.Minute), window(info, now.Add(time.Second)))
+	require.Equal(t, now.Add(30*time.Second), window(info, now.Add(time.Second)))
+	require.Equal(t, now.Add(time.Minute), window(info, now.Add(30*time.Second)))
 	require.Equal(t, now.Add(time.Hour), window(info, now.Add(time.Minute)))
 	require.Zero(t, window(info, now.Add(time.Hour)))
 	require.Zero(t, window(info, now.Add(-time.Second)))
@@ -40,6 +42,13 @@ func TestScopedRawBodyWindow(t *testing.T) {
 		info.Metadata = invalid
 		require.Zero(t, window(info, now))
 	}
+	// A user-level setting is the owner's own: it outranks team and org, and
+	// its explicit opt-out blocks their inheritance.
+	info.Metadata = nil
+	info.UserMetadata = map[string]any{"air_raw_bodies": map[string]any{"enabled": false}}
+	require.Zero(t, window(info, now))
+	info.UserMetadata = map[string]any{"air_raw_bodies": map[string]any{"enabled": true, "starts_at": "bad", "expires_at": "bad"}}
+	require.Zero(t, window(info, now))
 }
 
 func TestScopedRawBodyPublication(t *testing.T) {
@@ -164,6 +173,9 @@ func TestScopedDiagnostics(t *testing.T) {
 	info := &litellmdb.TokenInfo{TeamMetadata: map[string]any{"air_raw_bodies": "secret"}}
 	_, _, reason := rawBodyWindow(info, time.Now())
 	require.Equal(t, "team: expected object", reason)
+	info.UserMetadata = map[string]any{"air_raw_bodies": "secret"}
+	_, _, reason = rawBodyWindow(info, time.Now())
+	require.Equal(t, "user: expected object", reason)
 	info.Metadata = map[string]any{"air_raw_bodies": map[string]any{"enabled": false}}
 	_, _, reason = rawBodyWindow(info, time.Now())
 	require.Empty(t, reason)

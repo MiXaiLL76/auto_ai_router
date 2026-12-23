@@ -236,7 +236,7 @@ This is deliberately **not** a field on `SpendEvent`/`air.spend_logs`:
 
 **Join back to the spend event / `air.errors` on `(request_id, server_router_id)`, not `request_id` alone.** In a chained deployment (one AIR instance proxying to another as an upstream credential), `request_id` is derived from the upstream provider's own response id and is echoed back through every hop unchanged — two different hops logging the same logical request in the same millisecond can share a `request_id`. `server_router_id` (the hostname/pod of the specific instance that logged the row) disambiguates them; see the `ORDER BY` on `air.logs` in your ClickHouse schema for the same reasoning applied to the spend table.
 
-### Temporary full request capture for a key, team or organization
+### Temporary full request capture for a key, user, team or organization
 
 Enable `kafka.enabled`, `kafka.raw_bodies.enabled`, `store_raw_body` and
 `kafka.raw_bodies.allow_scoped_capture` (default `false`). Keep `store_only_errors`
@@ -245,7 +245,7 @@ where identity metadata writes and access to the raw-bodies topic and downstream
 storage are restricted to authorized operators. Prompts can contain credentials
 or personal data. Expiry stops new capture but does not delete stored records.
 
-Merge this field into the authenticated key, team or organization's database
+Merge this field into the authenticated key, user, team or organization's database
 metadata, replacing the example timestamps with an approved RFC3339 interval.
 
 ```json
@@ -263,7 +263,8 @@ metadata, replacing the example timestamps with an approved RFC3339 interval.
   requests follow the ordinary deployment policy. Omit the field for all
   outcomes. Older routers reject the extra field and skip scoped capture.
 - A window lasts at most 24 hours. Start is inclusive and expiry exclusive.
-  The first active window wins in key, team, organization order. Inactive windows
+  The first active window wins in key, user, team, organization order: the owner's
+  own setting outranks the team's and the organization's. Inactive windows
   fall through. `{"enabled":false}` or an invalid setting blocks inherited capture.
   Invalid settings log the identity level and validation reason without metadata
   values. An explicit opt-out is silent. Startup rejects scoped capture if

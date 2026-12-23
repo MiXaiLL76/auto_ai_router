@@ -41,12 +41,12 @@ func rawBodyWindow(info *litellmdb.TokenInfo, now time.Time) (time.Time, bool, s
 	if info == nil {
 		return time.Time{}, false, ""
 	}
-	for i, level := range []map[string]any{info.Metadata, info.TeamMetadata, info.OrganizationMetadata} {
+	for i, level := range []map[string]any{info.Metadata, info.UserMetadata, info.TeamMetadata, info.OrganizationMetadata} {
 		value, found := level["air_raw_bodies"]
 		if !found {
 			continue
 		}
-		label := [...]string{"key", "team", "organization"}[i]
+		label := [...]string{"key", "user", "team", "organization"}[i]
 		settings, ok := value.(map[string]any)
 		if !ok {
 			return time.Time{}, false, label + ": expected object"
