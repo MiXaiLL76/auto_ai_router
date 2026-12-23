@@ -405,6 +405,52 @@ func (b *VideoBilling) Settle(ctx context.Context, job *video.Job, _ string) err
 	return err
 }
 
-func (b *VideoBilling) Release(context.Context, *video.Job, string) error {
-	return nil
+// Release logs a job the provider charged for but that ended without a result
+// (refused by moderation, cancelled while running): the client is charged
+// nothing, and what the provider charged is in provider_reported_cost.
+func (b *VideoBilling) Release(ctx context.Context, job *video.Job, _ string) error {
+	if job == nil || job.ProviderCost == "" {
+		return nil
+	}
+	if b == nil || b.committer == nil {
+		return video.ErrInvalid
+	}
+	cost, err := strconv.ParseFloat(job.ProviderCost, 64)
+	if err != nil || cost < 0 {
+		return video.ErrInvalid
+	}
+	metadata, err := json.Marshal(map[string]any{
+		"air_event_id":           job.ID,
+		"requested_model":        job.Request.Model,
+		"video_duration_seconds": job.Request.DurationSeconds,
+		"provider_reported_cost": cost,
+		"error_code":             job.ErrorCode,
+		"error_message":          job.ErrorMessage,
+	})
+	if err != nil {
+		return err
+	}
+	end := time.Now().UTC()
+	_, err = b.committer.CommitSpend(ctx, &dbmodels.SpendLogEntry{
+		RequestID:         job.ID,
+		AirEventID:        job.ID,
+		StartTime:         job.CreatedAt,
+		EndTime:           end,
+		RequestDurationMS: int(end.Sub(job.CreatedAt).Milliseconds()),
+		CallType:          "avideo_generation",
+		APIBase:           "/v1/videos",
+		Model:             job.Request.Model,
+		ModelID:           videoProvider + ":" + job.Request.Model,
+		ModelGroup:        job.Request.Model,
+		CustomLLMProvider: videoProvider,
+		Metadata:          string(metadata),
+		APIKey:            job.Principal.APIKeyHash,
+		UserID:            job.Principal.UserID,
+		TeamID:            job.Principal.TeamID,
+		BillingTeamID:     job.Principal.BillingTeamID,
+		OrganizationID:    job.Principal.OrganizationID,
+		Payer:             dbmodels.Payer(job.Principal.Payer),
+		Status:            "failure",
+	})
+	return err
 }

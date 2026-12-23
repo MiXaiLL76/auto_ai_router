@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/url"
 	"strings"
@@ -130,7 +131,7 @@ func (c *RunwayClient) Poll(ctx context.Context, id string) (ProviderResult, err
 		return ProviderResult{}, err
 	}
 	state := strings.ToUpper(findText(out, "status", "state"))
-	r := ProviderResult{ID: id}
+	r := ProviderResult{ID: id, Cost: runwayCost(out)}
 	switch state {
 	case "PENDING", "THROTTLED":
 		r.Status = StatusQueued
@@ -152,6 +153,20 @@ func (c *RunwayClient) Poll(ctx context.Context, id string) (ProviderResult, err
 		return ProviderResult{}, fmt.Errorf("unknown runway state %q", state)
 	}
 	return r, nil
+}
+
+// runwayCost is the task's charge in USD at 1 credit = $0.01: cost once
+// Runway has charged it, estimatedCost while it runs, which cancelling a running
+// task does not refund.
+func runwayCost(task map[string]any) string {
+	for _, field := range []string{"cost", "estimatedCost"} {
+		if c, ok := task[field].(map[string]any); ok {
+			if credits, ok := c["credits"].(float64); ok && credits > 0 {
+				return new(big.Rat).SetFrac64(int64(credits), 100).FloatString(2)
+			}
+		}
+	}
+	return ""
 }
 
 func (c *RunwayClient) Cancel(ctx context.Context, id string) error {

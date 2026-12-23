@@ -38,6 +38,7 @@ type testBilling struct {
 	mu                          sync.Mutex
 	reserved, settled, released int
 	reserveErr                  error
+	lastReleased                Job
 }
 
 func (b *testBilling) Reserve(_ context.Context, j *Job, _ string) (Reservation, error) {
@@ -55,9 +56,10 @@ func (b *testBilling) Settle(_ context.Context, _ *Job, _ string) error {
 	b.mu.Unlock()
 	return nil
 }
-func (b *testBilling) Release(_ context.Context, _ *Job, _ string) error {
+func (b *testBilling) Release(_ context.Context, j *Job, _ string) error {
 	b.mu.Lock()
 	b.released++
+	b.lastReleased = *j
 	b.mu.Unlock()
 	return nil
 }
@@ -590,4 +592,63 @@ func TestQuoteAppliesCostMargin(t *testing.T) {
 	require.Equal(t, "0.10", amount)
 	_, err = quote(Principal{RatePerSecond: "0.05", MarginPercent: "x"}, 2)
 	require.ErrorIs(t, err, ErrInvalid)
+}
+
+// Runway keeps the credits of a task refused by moderation or cancelled while
+// running, so the released job carries that charge.
+func TestReleasedJobCarriesRunwayCharge(t *testing.T) {
+	for name, tc := range map[string]struct {
+		task   string
+		cancel bool
+		status Status
+	}{
+		"moderation":              {task: `{"status":"FAILED","failure":"Text prompt did not pass moderation","failureCode":"SAFETY.INPUT.PUBLIC_FIGURE","cost":{"credits":24}}`, status: StatusFailed},
+		"cancelled while running": {task: `{"status":"RUNNING","estimatedCost":{"credits":60}}`, cancel: true, status: StatusCancelled},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost:
+					_, _ = io.WriteString(w, `{"id":"task-1"}`)
+				case r.Method == http.MethodGet:
+					_, _ = io.WriteString(w, tc.task)
+				case r.Method == http.MethodDelete:
+					w.WriteHeader(http.StatusNoContent)
+				}
+			}))
+			defer server.Close()
+			provider, err := NewRunwayClient(RunwayConfig{BaseURL: server.URL, APIKey: "secret"})
+			require.NoError(t, err)
+			repo := NewMemoryStore()
+			billing := new(testBilling)
+			service, err := NewService(ServiceConfig{Store: repo, Objects: NewMemoryObjectStore(), Billing: billing})
+			require.NoError(t, err)
+			principal := Principal{OrganizationID: "org-a", PriceProfileID: "r8", PriceProfileSHA256: "sha", RatePerSecond: "0.12", Currency: "USD"}
+			job, _, err := service.Create(t.Context(), principal, "idem", CreateRequest{Model: "runway/gen4.5", Prompt: "test", DurationSeconds: 2})
+			require.NoError(t, err)
+			clock := time.Now().UTC()
+			worker, err := NewWorker(WorkerConfig{
+				Store: repo, Provider: provider, Objects: NewMemoryObjectStore(), Billing: billing,
+				ID: "worker", Now: func() time.Time { clock = clock.Add(time.Hour); return clock },
+			})
+			require.NoError(t, err)
+			for range 10 {
+				if tc.cancel && job.State == StateSubmitted {
+					_, err = service.Cancel(t.Context(), principal.OrganizationID, job.ID)
+					require.NoError(t, err)
+				}
+				if err = worker.RunOnce(t.Context()); errors.Is(err, ErrNotFound) {
+					break
+				}
+				require.NoError(t, err)
+				job, err = service.Get(t.Context(), principal.OrganizationID, job.ID)
+				require.NoError(t, err)
+			}
+			job, err = service.Get(t.Context(), principal.OrganizationID, job.ID)
+			require.NoError(t, err)
+			require.Equal(t, tc.status, job.Status)
+			require.Equal(t, 1, billing.released)
+			require.Equal(t, map[bool]string{false: "0.24", true: "0.60"}[tc.cancel], billing.lastReleased.ProviderCost)
+		})
+	}
 }

@@ -196,10 +196,10 @@ func (w *Worker) poll(ctx context.Context, j *Job) error {
 	case StatusFailed:
 		code := first(r.ErrorCode, "provider_failed")
 		message := first(r.ErrorMessage, "video generation failed")
-		_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code, ErrorMessage: &message})
+		_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code, ErrorMessage: &message, ProviderCost: &r.Cost})
 	case StatusCancelled:
 		code := "cancelled"
-		_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code})
+		_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code, ProviderCost: &r.Cost})
 	default:
 		err = ErrStateChanged
 	}
@@ -221,11 +221,18 @@ func (w *Worker) settle(ctx context.Context, j *Job) error {
 	return err
 }
 func (w *Worker) cancel(ctx context.Context, j *Job) error {
+	// The provider forgets a cancelled task, so its charge is read first. A
+	// queued task is refunded on cancel; a failed read only leaves the charge
+	// unknown, the cancel must not wait on it.
+	var cost *string
+	if r, err := w.cfg.Provider.Poll(ctx, j.ProviderJobID); err == nil && r.Status != StatusQueued {
+		cost = &r.Cost
+	}
 	if err := w.cfg.Provider.Cancel(ctx, j.ProviderJobID); err != nil {
 		return w.retryOrFail(ctx, j, err)
 	}
 	code := "cancelled"
-	_, err := w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code})
+	_, err := w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code, ProviderCost: cost})
 	return err
 }
 func (w *Worker) release(ctx context.Context, j *Job) error {

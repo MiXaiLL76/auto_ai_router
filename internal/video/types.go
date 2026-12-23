@@ -88,6 +88,7 @@ type Job struct {
 	ReservationHandle string        `json:"-"`
 	QuotedAmount      string        `json:"-"`
 	Currency          string        `json:"-"`
+	ProviderCost      string        `json:"-"`
 	ErrorCode         string        `json:"error_code,omitempty"`
 	ErrorMessage      string        `json:"error_message,omitempty"`
 	LeaseOwner        string        `json:"-"`
@@ -275,6 +276,7 @@ type JobUpdate struct {
 	ReservationHandle *string
 	QuotedAmount      *string
 	Currency          *string
+	ProviderCost      *string
 	ErrorCode         *string
 	ErrorMessage      *string
 	NextRunAt         *time.Time
@@ -283,9 +285,12 @@ type JobUpdate struct {
 }
 
 type ProviderResult struct {
-	ID           string
-	Status       Status
-	ResultURL    string
+	ID        string
+	Status    Status
+	ResultURL string
+	// Cost is what the provider charges for the task in USD, or its estimate
+	// while it runs; empty when unknown or not charged.
+	Cost         string
 	ErrorCode    string
 	ErrorMessage string
 }

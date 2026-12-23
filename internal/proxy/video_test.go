@@ -211,6 +211,34 @@ func TestVideoBillingUsesStableSpendIdentityAndOrganizationProfile(t *testing.T)
 	}
 }
 
+func TestVideoBillingReleaseLogsProviderChargeWithoutChargingTheClient(t *testing.T) {
+	committer := new(videoSpendCommitter)
+	billing := NewVideoBilling(committer, nil, nil)
+	job := &video.Job{
+		ID:           "vid-refused",
+		QuotedAmount: "0.30",
+		ErrorCode:    "provider_failed",
+		ErrorMessage: "Text prompt did not pass moderation",
+		Request:      video.CreateRequest{Model: "runway/gen4.5", DurationSeconds: 2},
+		Principal:    video.Principal{OrganizationID: "org-1", APIKeyHash: "key-hash", Payer: "organization"},
+	}
+	require.NoError(t, billing.Release(t.Context(), job, job.ID+":release"))
+	require.Empty(t, committer.entries, "a job the provider did not charge leaves no record")
+
+	job.ProviderCost = "0.24"
+	require.NoError(t, billing.Release(t.Context(), job, job.ID+":release"))
+	require.Len(t, committer.entries, 1)
+	entry := committer.entries[0]
+	require.Equal(t, job.ID, entry.RequestID)
+	require.Equal(t, "failure", entry.Status)
+	require.Zero(t, entry.Spend)
+	require.Equal(t, "key-hash", entry.APIKey)
+	var metadata map[string]any
+	require.NoError(t, json.Unmarshal([]byte(entry.Metadata), &metadata))
+	require.Equal(t, 0.24, metadata["provider_reported_cost"])
+	require.Equal(t, "Text prompt did not pass moderation", metadata["error_message"])
+}
+
 // A user or team key without an organization owns its jobs and is priced
 // from model_prices_link with its team's overrides. A key of an organization
 // without a video policy still gets 404.

@@ -167,6 +167,7 @@ func (s *MemoryStore) Transition(_ context.Context, claimed *Job, to State, u Jo
 	set(u.ReservationHandle, &j.ReservationHandle)
 	set(u.QuotedAmount, &j.QuotedAmount)
 	set(u.Currency, &j.Currency)
+	set(u.ProviderCost, &j.ProviderCost)
 	set(u.ErrorCode, &j.ErrorCode)
 	set(u.ErrorMessage, &j.ErrorMessage)
 	if u.ResultSize != nil {
