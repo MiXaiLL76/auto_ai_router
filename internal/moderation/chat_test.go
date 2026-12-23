@@ -2,6 +2,7 @@ package moderation
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -37,7 +38,11 @@ func TestChatModeration(t *testing.T) {
 				assert.Equal(t, "my-instruct", body.Model)
 				if assert.Len(t, body.Messages, 2) {
 					assert.Contains(t, body.Messages[0].Content, "Is this spam?")
-					assert.Equal(t, chatMessage{"user", "hello"}, body.Messages[1])
+					parts, ok := body.Messages[1].Content.([]any)
+					if assert.True(t, ok, "image attachments turn content into a parts array") && assert.Len(t, parts, 2) {
+						assert.Equal(t, map[string]any{"type": "text", "text": "hello"}, parts[0])
+						assert.Equal(t, map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,SGk="}}, parts[1])
+					}
 				}
 				_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"finish_reason": tc.finish, "message": chatMessage{"assistant", tc.answer}}}})
 			}))
@@ -50,11 +55,115 @@ func TestChatModeration(t *testing.T) {
 			require.NoError(t, err)
 			result := m.Check(t.Context(), "/v1/messages", []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"hello"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"SGk="}}]}]}`))
 			require.Equal(t, tc.outcome, result.Outcome)
-			require.Len(t, result.SkippedAttachments, 1)
+			require.Empty(t, result.SkippedAttachments, "an image attachment is now readable by chat moderation")
 			if tc.outcome == "error" {
 				require.Nil(t, result.Score)
 			}
 		})
+	}
+}
+
+// newChatModerator starts an openai_compatible moderator against handler and
+// returns it; the server is closed when the test ends.
+func newChatModerator(t *testing.T, handler http.HandlerFunc) *Moderator {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	path := filepath.Join(t.TempDir(), "questions.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"spam":{"instructions":"Is this spam?"}}`), 0600))
+	cfg := config.ModerationConfig{Enabled: true, Provider: config.ModerationChat, Endpoint: srv.URL + "/v1/", Model: "my-instruct", QuestionsFile: path, ConfidenceThreshold: 58}
+	require.NoError(t, cfg.Validate())
+	m, err := New(t.Context(), cfg)
+	require.NoError(t, err)
+	return m
+}
+
+func allowReply(w http.ResponseWriter) {
+	_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"finish_reason": "stop", "message": chatMessage{"assistant", `{"spam":0.1}`}}}})
+}
+
+// An image MIME type the chat completions API doesn't accept (SVG, here)
+// must not reach the classifier: it would make the whole call fail and lose
+// the verdict on the accompanying text too.
+func TestChatModerationUnsupportedImageTypeKeepsTextVerdict(t *testing.T) {
+	var content any
+	m := newChatModerator(t, func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Messages []chatMessage }
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		content = body.Messages[1].Content
+		allowReply(w)
+	})
+	result := m.Check(t.Context(), "/v1/messages", []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"hello"},{"type":"image","source":{"type":"base64","media_type":"image/svg+xml","data":"SGk="}}]}]}`))
+	require.Equal(t, "allow", result.Outcome)
+	require.Len(t, result.SkippedAttachments, 1)
+	require.Contains(t, result.SkippedAttachments[0], "image/svg+xml")
+	require.Equal(t, "hello", content, "the unsupported image must not turn content into a parts array")
+}
+
+// A media-only message needs a non-empty text part, or a Gemini-compatible
+// classifier rejects the request outright instead of returning a verdict.
+func TestChatModerationImageOnlyGetsTextAnchor(t *testing.T) {
+	var content any
+	m := newChatModerator(t, func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Messages []chatMessage }
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		content = body.Messages[1].Content
+		allowReply(w)
+	})
+	result := m.Check(t.Context(), "/v1/messages", []byte(`{"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"SGk="}}]}]}`))
+	require.Equal(t, "allow", result.Outcome)
+	require.Empty(t, result.SkippedAttachments)
+	parts, ok := content.([]any)
+	require.True(t, ok)
+	if assert.Len(t, parts, 2) {
+		assert.Equal(t, map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,SGk="}}, parts[0])
+		assert.Equal(t, map[string]any{"type": "text", "text": " "}, parts[1])
+	}
+}
+
+// An attachment that only carries a remote URL must never be forwarded to
+// the moderation backend: that backend may run on a more privileged network
+// than the caller, and fetching an attacker-chosen URL on the caller's
+// behalf is an SSRF. Only image data already inlined in the request is
+// screened.
+func TestChatModerationRemoteImageURLNeverForwarded(t *testing.T) {
+	var rawRequest string
+	m := newChatModerator(t, func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		rawRequest = string(b)
+		allowReply(w)
+	})
+	result := m.Check(t.Context(), "/v1/chat/completions", []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"hello"},{"type":"image_url","image_url":{"url":"https://example.invalid/a.png"}}]}]}`))
+	require.Equal(t, "allow", result.Outcome)
+	require.Len(t, result.SkippedAttachments, 1)
+	require.Contains(t, result.SkippedAttachments[0], "remote image")
+	require.NotContains(t, rawRequest, "example.invalid", "a caller-supplied URL must never reach the moderation backend")
+}
+
+// Text and images keep their original relative order instead of every image
+// being moved after all the text, which would detach text that qualifies a
+// specific image from that image.
+func TestChatModerationInterleavedOrderPreserved(t *testing.T) {
+	var content any
+	m := newChatModerator(t, func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Messages []chatMessage }
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		content = body.Messages[1].Content
+		allowReply(w)
+	})
+	result := m.Check(t.Context(), "/v1/messages", []byte(`{"messages":[{"role":"user","content":[`+
+		`{"type":"text","text":"A"},`+
+		`{"type":"image","source":{"type":"base64","media_type":"image/png","data":"SGk="}},`+
+		`{"type":"text","text":"B"}]}]}`))
+	require.Equal(t, "allow", result.Outcome)
+	require.Empty(t, result.SkippedAttachments)
+	parts, ok := content.([]any)
+	require.True(t, ok)
+	if assert.Len(t, parts, 3) {
+		assert.Equal(t, map[string]any{"type": "text", "text": "A"}, parts[0])
+		assert.Equal(t, map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,SGk="}}, parts[1])
+		assert.Equal(t, map[string]any{"type": "text", "text": "B"}, parts[2])
 	}
 }
 
@@ -100,7 +209,10 @@ func TestModerationChatExamples(t *testing.T) {
 			m, err := New(t.Context(), cfg.Moderation)
 			require.NoError(t, err)
 			require.NotNil(t, m)
-			result := m.Check(t.Context(), "/v1/messages", []byte(`{"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"SGk="}}]}]}`))
+			// An audio attachment stays unsupported by chat moderation (only
+			// images are), so this still exercises the no_input path without
+			// a reachable endpoint.
+			result := m.Check(t.Context(), "/v1/messages", []byte(`{"messages":[{"role":"user","content":[{"type":"audio","source":{"type":"base64","media_type":"audio/wav","data":"SGk="}}]}]}`))
 			require.Equal(t, "no_input", result.Outcome)
 			require.Len(t, result.SkippedAttachments, 1)
 		})

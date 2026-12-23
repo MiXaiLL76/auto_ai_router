@@ -770,6 +770,10 @@ func (p *Proxy) finishSimulatedNonStream(
 		return
 	}
 
+	if isClientRequestFault(result.streamErr) {
+		writeClientRequestFault(w, logCtx, result.streamErr)
+		return
+	}
 	if result.streamErr != nil {
 		p.logger.ErrorContext(respCtx(resp), "Simulated non-stream response failed",
 			"credential", cred.Name, "provider", providerLabel, "model", modelID,

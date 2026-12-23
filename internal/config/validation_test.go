@@ -65,3 +65,8 @@ func TestConfigValidateFail2BanDuplicateErrorCodes(t *testing.T) {
 	}
 	require.NoError(t, cfg.Validate())
 }
+
+func TestInlineImageURLsRequiresOpenAI(t *testing.T) {
+	cred := CredentialConfig{Name: "wrong", Type: ProviderTypeVLLM, InlineImageURLs: true}
+	require.ErrorContains(t, cred.validate(0), "inline_image_urls")
+}

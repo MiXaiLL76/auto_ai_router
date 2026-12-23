@@ -413,7 +413,7 @@ func (p *Proxy) orchestrateRequest(
 	// same rule for the REST path. The base body is final at this point (history
 	// prepended, still before the credential is picked), so a refusal here takes
 	// no rate-limit slot.
-	if p.rejectModeratedRequest(w, r, logCtx, baseBody) {
+	if p.rejectModeratedRequest(w, r, logCtx, baseBody, modelID) {
 		return nil, false
 	}
 
@@ -1644,6 +1644,9 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 	body = sanitized.Body
 	logCtx.bodyScan = sanitized.scan
 	logCtx.clientServiceTiers = sanitized.ServiceTiers
+	if p.rawBodyAllowScopedCapture {
+		p.captureScopedBody(logCtx, body)
+	}
 	if p.rawBodyStoreRawBody {
 		// Opt-in only (kafka.raw_bodies.store_raw_body, default false) --
 		// this is the client's own request body, e.g. the prompt, a

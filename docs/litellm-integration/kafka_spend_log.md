@@ -232,9 +232,61 @@ This is deliberately **not** a field on `SpendEvent`/`air.spend_logs`:
 
 - Spend/billing rows are kept for a long time (retention measured in months/years) and are meant to stay light; raw bodies are bulky and only useful for a short debugging window, so they need their own, independently configurable ClickHouse retention (`TTL`) — a separate table gives you that for free, a shared one doesn't.
 - It's independently toggleable (`kafka.raw_bodies.enabled`) precisely so it can be turned on temporarily while debugging without touching the always-on spend-log path, and turned back off (or left permanently off, the default) without affecting spend/billing at all.
-- By default it only fires for failures (`status == "failure"`) — no additional exposure of completion content for successful traffic beyond what already exists today, unless `store_only_errors` is explicitly disabled.
+- By default it only fires for failures (`status == "failure"`) — no additional exposure of completion content for successful traffic beyond what already exists today, unless `store_only_errors` is explicitly disabled or a scoped capture window is active.
 
 **Join back to the spend event / `air.errors` on `(request_id, server_router_id)`, not `request_id` alone.** In a chained deployment (one AIR instance proxying to another as an upstream credential), `request_id` is derived from the upstream provider's own response id and is echoed back through every hop unchanged — two different hops logging the same logical request in the same millisecond can share a `request_id`. `server_router_id` (the hostname/pod of the specific instance that logged the row) disambiguates them; see the `ORDER BY` on `air.logs` in your ClickHouse schema for the same reasoning applied to the spend table.
+
+### Temporary full request capture for a key, user, team or organization
+
+Enable `kafka.enabled`, `kafka.raw_bodies.enabled`, `store_raw_body` and
+`kafka.raw_bodies.allow_scoped_capture` (default `false`). Keep `store_only_errors`
+and `redact_sensitive_fields` true for ordinary traffic. Enable scoped capture only
+where identity metadata writes and access to the raw-bodies topic and downstream
+storage are restricted to authorized operators. Prompts can contain credentials
+or personal data. Expiry stops new capture but does not delete stored records.
+
+Merge this field into the authenticated key, user, team or organization's database
+metadata, replacing the example timestamps with an approved RFC3339 interval.
+
+```json
+{
+  "air_raw_bodies": {
+    "enabled": true,
+    "starts_at": "2026-12-23T12:00:00Z",
+    "expires_at": "2026-12-23T12:15:00Z"
+  }
+}
+```
+
+- Add `"store_only_errors": true` inside `air_raw_bodies` for full requests
+  on failures only, including streaming failures with HTTP 200. Successful
+  requests follow the ordinary deployment policy. Omit the field for all
+  outcomes. Older routers reject the extra field and skip scoped capture.
+- A window lasts at most 24 hours. Start is inclusive and expiry exclusive.
+  The first active window wins in key, user, team, organization order: the owner's
+  own setting outranks the team's and the organization's. Inactive windows
+  fall through. `{"enabled":false}` or an invalid setting blocks inherited capture.
+  Invalid settings log the identity level and validation reason without metadata
+  values. An explicit opt-out is silent. Startup rejects scoped capture if
+  the raw-body publisher or request storage is disabled.
+  Remove the field to inherit again. Manual edits follow the authentication cache
+  TTL. A request already in flight uses its original window and checks expiry
+  again at completion.
+- Eligible successes and failures publish the unredacted request after ingress
+  sanitization, before provider conversion. Client-supplied metadata cannot enable
+  it. WebSocket continuations capture only the submitted turn, without restored
+  history. Compact requests capture the submitted input before chat conversion.
+  Existing proxy exclusions and response redaction rules still apply.
+- The usual 16 KiB request cap is bypassed. Non-UTF-8 requests and events over
+  990,000 encoded bytes fall back to ordinary diagnostics with a warning.
+  The raw-body manager reserves up to 64 MiB total for encoded scoped events
+  across the queue, active batches, retries and dead-letter queue. On exhaustion
+  it falls back to ordinary diagnostics. This budget excludes temporary encoding
+  buffers and in-flight HTTP requests.
+  Kafka publishing remains best effort. Use the existing raw-bodies retention
+  policy or a restricted deployment with shorter retention as appropriate.
+
+### Joining raw bodies to errors
 
 A reference join view for a ClickHouse deployment with the matching `air.errors`/`air.raw_bodies` tables:
 

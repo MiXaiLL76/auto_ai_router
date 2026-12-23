@@ -173,6 +173,67 @@ and latency before changing to `enforce`. A timeout, HTTP error or invalid
 model response forwards the request in either mode. Use a dedicated endpoint
 that does not route moderation calls back through the same moderation policy.
 
+### Restricting moderation to specific providers
+
+```yaml
+moderation:
+  enabled: true
+  mode: observe
+  providers: [anthropic, google]
+  ...
+```
+
+`providers` narrows moderation to requests whose target model routes through
+at least one credential of a listed type. Omit it to screen every model, same
+as today. Each entry is a credential `type` (`anthropic`, `openai`,
+`vertex-ai`, `gemini`, ...) or the alias `google`, which matches both of
+Google's provider types (`vertex-ai` and `gemini`) at once. A model pooling
+several credentials is in scope if any one of them matches; a model served
+only through an aggregator credential (`cometapi`, `proman`, `air`, `proxy`)
+never matches, since the router cannot tell what that aggregator actually
+calls. `bedrock` is its own entry -- it is not implicitly covered by
+`anthropic` even for a Claude model, since the router cannot assume every
+Bedrock deployment serves Claude.
+
+### Fallback classifiers
+
+`fallback` is an ordered list of additional classifiers, each accepting the
+same fields as the moderation section itself (`provider`, `model`, `endpoint`,
+`credentials_file` or `api_key`, `questions_file`, `confidence_threshold`,
+`timeout`). The Router tries the next one only once the one before it (the
+fields above, then each prior fallback entry) returns a classifier failure --
+timeout, auth, transport, HTTP or response error -- never after a real allow,
+block or no_input verdict, so a healthy classifier's own answer is always
+final. If every configured classifier fails, the request is handled like
+today's single-classifier failure: forwarded unmoderated in either mode.
+
+```yaml
+moderation:
+  enabled: true
+  mode: observe
+  project_id: your-gcp-project
+  credentials_file: /app/creds/your-gcp-project.json
+  questions_file: /app/moderation-questions.json
+  model: gemini-decision-2
+  timeout: 2s
+  fallback:
+    - provider: openai_compatible
+      endpoint: http://vllm:8000/v1
+      model: my-qwen-instruct
+      questions_file: /app/moderation-questions.json
+      confidence_threshold: 90
+      timeout: 2s
+```
+
+Entries can mix providers and question sets freely -- a fallback is only ever
+consulted after the one before it has already failed, not for a second
+opinion on a verdict it already returned. Each level adds its own `timeout`
+to the worst case when every classifier before it is down, so keep the chain
+short and the earlier timeouts tight.
+
+`auto_ai_router_moderation_fallback_total{from,to}` counts fallback hops by
+the model that failed and the one tried next.
+
 ### Qwen3Guard-Gen and OpenAI-compatible chat models
 
 Replace the entire moderation section with one of these examples. Set `model`
@@ -425,6 +486,7 @@ Common fields for all credentials:
 | `scopes`                  | list     | Optional client scopes allowed to use and see this credential                                                                                                                                                                        |
 | `denied_scopes`           | list     | Optional client scopes that must not use or see this credential                                                                                                                                                                      |
 | `forbidden_scopes`        | list     | Alias for `denied_scopes`                                                                                                                                                                                                            |
+| `inline_image_urls`       | bool     | For `openai` (default false), inline HTTP(S) images across Chat and Responses history. Attempts share `image_download` limits. On failure the next credential receives the original URLs.                                            |
 | `openai_proto`            | bool     | `cometapi` only: use CometAPI's OpenAI-compatible wire protocol ([details](../providers/cometapi.md#openai-protocol-mode))                                                                                                           |
 | `google_proto`            | bool     | `cometapi` only: use CometAPI's Google GenAI-compatible wire protocol ([details](../providers/cometapi.md#google-protocol-mode))                                                                                                     |
 

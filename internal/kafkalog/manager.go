@@ -16,7 +16,9 @@ package kafkalog
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"sync/atomic"
 )
 
 // Manager is the spend-log write-path interface.
@@ -156,8 +158,9 @@ func (n *NoopRawBodyManager) Shutdown(_ context.Context) error {
 
 // DefaultRawBodyManager is the real implementation of RawBodyManager.
 type DefaultRawBodyManager struct {
-	logger *Logger[*RawBodyEvent]
-	log    *slog.Logger
+	scopedBytes atomic.Int64
+	logger      *Logger[*RawBodyEvent]
+	log         *slog.Logger
 }
 
 // NewRawBody creates a new RawBodyManager instance and starts its
@@ -191,11 +194,45 @@ func NewRawBody(cfg *Config) (RawBodyManager, error) {
 	return m, nil
 }
 
+const maxScopedBytes = 64 << 20
+
+// ErrScopedBudget means the manager did not enqueue or retain the event.
+var ErrScopedBudget = errors.New("scoped capture budget exhausted")
+
 func (m *DefaultRawBodyManager) LogRawBody(event *RawBodyEvent) error {
 	if event == nil {
 		return nil
 	}
-	return m.logger.Log(event)
+	if event.ScopedBytes > 0 {
+		n := int64(event.ScopedBytes)
+		for {
+			used := m.scopedBytes.Load()
+			if n > maxScopedBytes-used {
+				return ErrScopedBudget
+			}
+			if m.scopedBytes.CompareAndSwap(used, used+n) {
+				break
+			}
+		}
+		event.owner = m
+	}
+	if err := m.logger.Log(event); err != nil {
+		releaseScoped(event)
+		return err
+	}
+	return nil
+}
+
+// Ownership passes to the worker on enqueue. Retries (including DLQ)
+// retain the charge until final delivery or permanent discard.
+func releaseScoped[T Keyed](event T) {
+	e, ok := any(event).(*RawBodyEvent)
+	if !ok || e == nil || e.owner == nil {
+		return
+	}
+	e.RequestBody = ""
+	e.owner.scopedBytes.Add(-int64(e.ScopedBytes))
+	e.owner = nil
 }
 
 func (m *DefaultRawBodyManager) IsEnabled() bool { return true }

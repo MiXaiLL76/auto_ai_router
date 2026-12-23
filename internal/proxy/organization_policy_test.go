@@ -3,6 +3,8 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -398,7 +400,7 @@ func TestOrganizationPolicy_DefaultPriceUsesGlobalAliasAndRefresh(t *testing.T) 
 		assert.NotContains(t, spendMetadata, "billing_profile_sha256")
 	}
 	require.Len(t, db.logs, 2)
-	policy, _ := prx.organizationPolicies.Policy("org-1")
+	policy, _ := prx.organizationPolicies.Load().Policy("org-1")
 	logCtx := &RequestLogContext{OrganizationPolicy: policy}
 	_, retryPrice := prx.resolveRetryBillingPrice(logCtx, "public/shared", "route-a", "route-a")
 	require.NotNil(t, retryPrice)
@@ -456,4 +458,346 @@ func TestOrganizationPolicy_InvisibleTargetRejectsBeforePriceAndProvider(t *test
 
 func stringsReader(value string) *strings.Reader {
 	return strings.NewReader(value)
+}
+
+// TestOrganizationPolicy_HotSwapViaSetOrganizationPolicies: the registry
+// must be swappable on a live Proxy without reconstructing it -- today's
+// behavior (a plain pointer set once at New) would need a restart to pick
+// up a changed or newly added organization policy.
+func TestOrganizationPolicy_HotSwapViaSetOrganizationPolicies(t *testing.T) {
+	credential := config.CredentialConfig{
+		Name: "provider", Type: config.ProviderTypeOpenAI, BaseURL: "http://upstream.invalid", APIKey: "provider-key", RPM: 100, TPM: 10000,
+	}
+	manager := routermodels.New(testhelpers.NewTestLogger(), 100, []config.ModelRPMConfig{
+		{Name: "route-a", Credential: credential.Name},
+	})
+	manager.SetModelAliases(map[string]string{"public/shared": "route-a"})
+	manager.LoadModelsFromConfig([]config.CredentialConfig{credential})
+	manager.SetCredentials([]config.CredentialConfig{credential})
+
+	builder := NewTestProxyBuilder().WithCredentials(credential).WithMasterKey("master-key")
+	builder.config.ModelManager = manager
+	prx := builder.Build() // no OrganizationPolicies set: the registry starts nil
+
+	info := &dbmodels.TokenInfo{DirectOrganizationID: "org-1"}
+	policy, dangling := prx.OrganizationPolicyForTokenInfo(info)
+	require.False(t, dangling)
+	require.Nil(t, policy, "expected no policy before any registry has been set")
+
+	registry, err := routermodels.LoadOrganizationPolicies([]config.OrganizationPolicyConfig{
+		{OrganizationID: "org-1"},
+	}, manager, routermodels.OrganizationPolicyLoadOptions{LiteLLMDBEnabled: true, LiteLLMDBRequired: true})
+	require.NoError(t, err)
+
+	prx.SetOrganizationPolicies(registry)
+
+	policy, orgID, dangling := prx.effectiveOrganizationPolicy(info)
+	require.False(t, dangling)
+	require.NotNil(t, policy, "expected the policy installed by SetOrganizationPolicies, with no restart")
+	assert.Equal(t, "org-1", orgID)
+}
+
+// recordingHandler captures every log record's level and message, so a test
+// can assert on what was logged without depending on text formatting.
+type recordingHandler struct {
+	records []slog.Record
+}
+
+func (h *recordingHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *recordingHandler) Handle(_ context.Context, r slog.Record) error {
+	h.records = append(h.records, r)
+	return nil
+}
+func (h *recordingHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *recordingHandler) WithGroup(string) slog.Handler      { return h }
+
+func (h *recordingHandler) attr(r slog.Record, key string) (string, bool) {
+	var value string
+	var found bool
+	r.Attrs(func(a slog.Attr) bool {
+		if a.Key == key {
+			value = a.Value.String()
+			found = true
+			return false
+		}
+		return true
+	})
+	return value, found
+}
+
+// TestLogPriceShadowComparison: shadow mode must only ever read and log --
+// it must never change what a request is billed -- and must stay silent
+// outside shadow mode or without both stores wired.
+func TestEffectiveOrganizationPrice(t *testing.T) {
+	policy := &routermodels.OrganizationPolicy{OrganizationID: "org-1", PriceProfileID: "profile-1"}
+	filePrice := &routermodels.ModelPrice{InputCostPerToken: 1}
+
+	t.Run("silent when rollout is off", func(t *testing.T) {
+		handler := &recordingHandler{}
+		store := routermodels.NewPriceProfileStore()
+		store.Replace(map[string]routermodels.PriceProfileVersion{
+			"profile-1": {Prices: map[string]*routermodels.ModelPrice{"public/a": {InputCostPerToken: 2}}},
+		})
+		rollout := routermodels.NewRolloutStore() // defaults to off
+		prx := &Proxy{logger: slog.New(handler), priceProfileStore: store, rolloutStore: rollout}
+
+		got, _ := prx.effectiveOrganizationPrice(t.Context(), policy, "", "public/a", filePrice)
+		assert.Empty(t, handler.records)
+		assert.Same(t, filePrice, got, "off must never bill from the DB source even though one is available")
+	})
+
+	t.Run("silent without a price profile store", func(t *testing.T) {
+		handler := &recordingHandler{}
+		rollout := routermodels.NewRolloutStore()
+		rollout.Replace(routermodels.Rollout{Mode: routermodels.RolloutShadow}, routermodels.Rollout{})
+		prx := &Proxy{logger: slog.New(handler), priceProfileStore: nil, rolloutStore: rollout}
+
+		got, _ := prx.effectiveOrganizationPrice(t.Context(), policy, "", "public/a", filePrice)
+		assert.Empty(t, handler.records)
+		assert.Same(t, filePrice, got)
+	})
+
+	t.Run("warns when file and DB prices disagree", func(t *testing.T) {
+		handler := &recordingHandler{}
+		store := routermodels.NewPriceProfileStore()
+		store.Replace(map[string]routermodels.PriceProfileVersion{
+			"profile-1": {Prices: map[string]*routermodels.ModelPrice{"public/a": {InputCostPerToken: 2}}},
+		})
+		rollout := routermodels.NewRolloutStore()
+		rollout.Replace(routermodels.Rollout{Mode: routermodels.RolloutShadow}, routermodels.Rollout{})
+		prx := &Proxy{logger: slog.New(handler), priceProfileStore: store, rolloutStore: rollout}
+
+		got, _ := prx.effectiveOrganizationPrice(t.Context(), policy, "", "public/a", filePrice)
+		assert.Same(t, filePrice, got, "shadow must never bill from the DB source, even on a disagreement")
+
+		require.Len(t, handler.records, 1)
+		assert.Equal(t, slog.LevelWarn, handler.records[0].Level)
+		assert.Contains(t, handler.records[0].Message, "disagree")
+		modelID, ok := handler.attr(handler.records[0], "model_id")
+		require.True(t, ok)
+		assert.Equal(t, "public/a", modelID)
+	})
+
+	t.Run("debug-logs when file and DB prices agree", func(t *testing.T) {
+		handler := &recordingHandler{}
+		store := routermodels.NewPriceProfileStore()
+		store.Replace(map[string]routermodels.PriceProfileVersion{
+			"profile-1": {Prices: map[string]*routermodels.ModelPrice{"public/a": filePrice}},
+		})
+		rollout := routermodels.NewRolloutStore()
+		rollout.Replace(routermodels.Rollout{Mode: routermodels.RolloutShadow}, routermodels.Rollout{})
+		prx := &Proxy{logger: slog.New(handler), priceProfileStore: store, rolloutStore: rollout}
+
+		prx.effectiveOrganizationPrice(t.Context(), policy, "", "public/a", filePrice)
+
+		require.Len(t, handler.records, 1)
+		assert.Equal(t, slog.LevelDebug, handler.records[0].Level)
+		assert.Contains(t, handler.records[0].Message, "agree")
+	})
+
+	// A nil map (the file price never set tool_cost_per_call) and an
+	// explicit empty map (the DB payload set it to {}) bill identically --
+	// reflect.DeepEqual would treat them as different and log a false
+	// disagreement on every request for this model.
+	t.Run("nil and empty maps are not a disagreement", func(t *testing.T) {
+		handler := &recordingHandler{}
+		filePriceNilMap := &routermodels.ModelPrice{InputCostPerToken: 1, ToolCostPerCall: nil}
+		dbPriceEmptyMap := &routermodels.ModelPrice{InputCostPerToken: 1, ToolCostPerCall: map[string]float64{}}
+		store := routermodels.NewPriceProfileStore()
+		store.Replace(map[string]routermodels.PriceProfileVersion{
+			"profile-1": {Prices: map[string]*routermodels.ModelPrice{"public/a": dbPriceEmptyMap}},
+		})
+		rollout := routermodels.NewRolloutStore()
+		rollout.Replace(routermodels.Rollout{Mode: routermodels.RolloutShadow}, routermodels.Rollout{})
+		prx := &Proxy{logger: slog.New(handler), priceProfileStore: store, rolloutStore: rollout}
+
+		prx.effectiveOrganizationPrice(t.Context(), policy, "", "public/a", filePriceNilMap)
+
+		require.Len(t, handler.records, 1)
+		assert.Equal(t, slog.LevelDebug, handler.records[0].Level, "a nil vs. empty map must not be reported as a disagreement")
+		assert.Contains(t, handler.records[0].Message, "agree")
+	})
+
+	t.Run("warns when the DB has no profile at all", func(t *testing.T) {
+		handler := &recordingHandler{}
+		store := routermodels.NewPriceProfileStore() // no profiles at all
+		rollout := routermodels.NewRolloutStore()
+		rollout.Replace(routermodels.Rollout{Mode: routermodels.RolloutShadow}, routermodels.Rollout{})
+		prx := &Proxy{logger: slog.New(handler), priceProfileStore: store, rolloutStore: rollout}
+
+		prx.effectiveOrganizationPrice(t.Context(), policy, "", "public/a", filePrice)
+
+		require.Len(t, handler.records, 1)
+		assert.Equal(t, slog.LevelWarn, handler.records[0].Level)
+		assert.Contains(t, handler.records[0].Message, "no DB price")
+	})
+
+	t.Run("warns when the profile exists but not this model", func(t *testing.T) {
+		handler := &recordingHandler{}
+		store := routermodels.NewPriceProfileStore()
+		store.Replace(map[string]routermodels.PriceProfileVersion{
+			"profile-1": {Version: "v1", Prices: map[string]*routermodels.ModelPrice{"public/other": {InputCostPerToken: 1}}},
+		})
+		rollout := routermodels.NewRolloutStore()
+		rollout.Replace(routermodels.Rollout{Mode: routermodels.RolloutShadow}, routermodels.Rollout{})
+		prx := &Proxy{logger: slog.New(handler), priceProfileStore: store, rolloutStore: rollout}
+
+		prx.effectiveOrganizationPrice(t.Context(), policy, "", "public/a", filePrice)
+
+		require.Len(t, handler.records, 1)
+		assert.Equal(t, slog.LevelWarn, handler.records[0].Level)
+		assert.Contains(t, handler.records[0].Message, "no DB price for this model")
+	})
+}
+
+// TestLogPriceShadowComparison_WarnsOnceThenAgainOnANewDBVersion: one
+// mismatched or not-yet-migrated profile must not flood the logs with a
+// warning on every request for the whole 24-48h shadow window -- the same
+// dedup discipline missingPriceReferenceWarnings already applies in
+// billing_price.go. A new DB profile version (a real change, not a repeat)
+// must still get its own fresh warning.
+func TestEffectiveOrganizationPrice_WarnsOnceThenAgainOnANewDBVersion(t *testing.T) {
+	policy := &routermodels.OrganizationPolicy{OrganizationID: "org-dedup", PriceProfileID: "dedup-profile"}
+	filePrice := &routermodels.ModelPrice{InputCostPerToken: 1}
+	rollout := routermodels.NewRolloutStore()
+	rollout.Replace(routermodels.Rollout{Mode: routermodels.RolloutShadow}, routermodels.Rollout{})
+
+	store := routermodels.NewPriceProfileStore()
+	store.Replace(map[string]routermodels.PriceProfileVersion{
+		"dedup-profile": {Version: "v1", Prices: map[string]*routermodels.ModelPrice{"public/a": {InputCostPerToken: 2}}},
+	})
+	handler := &recordingHandler{}
+	prx := &Proxy{logger: slog.New(handler), priceProfileStore: store, rolloutStore: rollout}
+
+	prx.effectiveOrganizationPrice(t.Context(), policy, "", "public/a", filePrice)
+	prx.effectiveOrganizationPrice(t.Context(), policy, "", "public/a", filePrice)
+	prx.effectiveOrganizationPrice(t.Context(), policy, "", "public/a", filePrice)
+	require.Len(t, handler.records, 1, "the same disagreement must warn only once across repeated requests")
+	assert.Contains(t, handler.records[0].Message, "(logged once)")
+
+	// A new DB version is a real change -- even if the disagreement persists,
+	// it must get a fresh warning, not be swallowed by the old key.
+	store.Replace(map[string]routermodels.PriceProfileVersion{
+		"dedup-profile": {Version: "v2", Prices: map[string]*routermodels.ModelPrice{"public/a": {InputCostPerToken: 3}}},
+	})
+	prx.effectiveOrganizationPrice(t.Context(), policy, "", "public/a", filePrice)
+	require.Len(t, handler.records, 2, "a new DB profile version must produce a fresh warning")
+}
+
+// TestEffectiveOrganizationPrice_Full: once the prices rollout stage is
+// "full", every request bills from the DB-sourced price profile instead of
+// the file-sourced one -- the first behavior change any rollout stage
+// actually makes (shadow and canary-miss both still bill from file).
+func TestEffectiveOrganizationPrice_Full(t *testing.T) {
+	policy := &routermodels.OrganizationPolicy{OrganizationID: "org-1", PriceProfileID: "profile-1"}
+	filePrice := &routermodels.ModelPrice{InputCostPerToken: 1}
+	dbPrice := &routermodels.ModelPrice{InputCostPerToken: 2}
+	store := routermodels.NewPriceProfileStore()
+	store.Replace(map[string]routermodels.PriceProfileVersion{
+		"profile-1": {Version: "v1", SHA256: "db-sha", Prices: map[string]*routermodels.ModelPrice{"public/a": dbPrice}},
+	})
+	rollout := routermodels.NewRolloutStore()
+	rollout.Replace(routermodels.Rollout{Mode: routermodels.RolloutFull}, routermodels.Rollout{})
+	handler := &recordingHandler{}
+	prx := &Proxy{logger: slog.New(handler), priceProfileStore: store, rolloutStore: rollout}
+
+	got, source := prx.effectiveOrganizationPrice(t.Context(), policy, "any-key", "public/a", filePrice)
+
+	assert.Same(t, dbPrice, got, "full must bill from the DB source")
+	assert.Equal(t, priceSourceDB, source.Source)
+	assert.Equal(t, "v1", source.Version)
+	assert.Equal(t, "db-sha", source.SHA256, "the identity recorded on the request must be the DB payload's own digest")
+	assert.Empty(t, handler.records, "full billing from a model the DB has a price for logs nothing")
+}
+
+// TestEffectiveOrganizationPrice_FullFallsBackToFileWhenDBHasNoPrice: a
+// model the DB profile doesn't have yet (migration in progress) must still
+// bill -- from the file source -- rather than go unpriced, with a
+// deduplicated warning so the operator can find what's not migrated yet.
+func TestEffectiveOrganizationPrice_FullFallsBackToFileWhenDBHasNoPrice(t *testing.T) {
+	policy := &routermodels.OrganizationPolicy{OrganizationID: "org-1", PriceProfileID: "profile-1"}
+	filePrice := &routermodels.ModelPrice{InputCostPerToken: 1}
+	store := routermodels.NewPriceProfileStore()
+	store.Replace(map[string]routermodels.PriceProfileVersion{
+		"profile-1": {Version: "v1", Prices: map[string]*routermodels.ModelPrice{"public/other": {InputCostPerToken: 2}}},
+	})
+	rollout := routermodels.NewRolloutStore()
+	rollout.Replace(routermodels.Rollout{Mode: routermodels.RolloutFull}, routermodels.Rollout{})
+	handler := &recordingHandler{}
+	prx := &Proxy{logger: slog.New(handler), priceProfileStore: store, rolloutStore: rollout}
+
+	got, _ := prx.effectiveOrganizationPrice(t.Context(), policy, "any-key", "public/a", filePrice)
+
+	assert.Same(t, filePrice, got, "a model missing from the DB profile must still bill, from the file source")
+	require.Len(t, handler.records, 1)
+	assert.Equal(t, slog.LevelWarn, handler.records[0].Level)
+	assert.Contains(t, handler.records[0].Message, "billing from file")
+}
+
+// TestEffectiveOrganizationPrice_CanaryIsStableAndProportional: canary must
+// bucket a stable fraction of keys onto the DB source (same guarantee
+// Rollout.UseDB's own unit test already covers in internal/models) and must
+// leave the rest on the file source, applied through the full
+// effectiveOrganizationPrice path.
+func TestEffectiveOrganizationPrice_CanaryIsStableAndProportional(t *testing.T) {
+	policy := &routermodels.OrganizationPolicy{OrganizationID: "org-1", PriceProfileID: "profile-1"}
+	filePrice := &routermodels.ModelPrice{InputCostPerToken: 1}
+	dbPrice := &routermodels.ModelPrice{InputCostPerToken: 2}
+	store := routermodels.NewPriceProfileStore()
+	store.Replace(map[string]routermodels.PriceProfileVersion{
+		"profile-1": {Version: "v1", Prices: map[string]*routermodels.ModelPrice{"public/a": dbPrice}},
+	})
+	rollout := routermodels.NewRolloutStore()
+	rollout.Replace(routermodels.Rollout{Mode: routermodels.RolloutCanary, DBPercentBP: 5000}, routermodels.Rollout{})
+	prx := &Proxy{logger: slog.New(&recordingHandler{}), priceProfileStore: store, rolloutStore: rollout}
+
+	fromDB := 0
+	const keys = 2000
+	for i := range keys {
+		key := fmt.Sprintf("key-%d", i)
+		got, _ := prx.effectiveOrganizationPrice(t.Context(), policy, key, "public/a", filePrice)
+		if got == dbPrice {
+			fromDB++
+		} else {
+			require.Same(t, filePrice, got, "a canary-miss key must still bill from the file source")
+		}
+		// Stability: the same key must always land on the same source.
+		again, _ := prx.effectiveOrganizationPrice(t.Context(), policy, key, "public/a", filePrice)
+		require.Same(t, got, again, "key %q must not flap between sources across calls", key)
+	}
+	pct := float64(fromDB) / float64(keys)
+	assert.InDelta(t, 0.5, pct, 0.1, "expected roughly 50%% of keys on the DB source at 5000bp")
+}
+
+// TestEffectiveOrganizationPrice_StaleDBProfileFallsBackToFile: a profile
+// PriceProfileStore carried over because the latest sync could not refresh
+// it (PriceProfileVersion.Stale) must not be billed during canary/full --
+// it is last-known-good for diagnostics, not confirmation that it is still
+// correct now. Billing must fall back to the file source instead of an
+// indefinitely-old DB rate.
+func TestEffectiveOrganizationPrice_StaleDBProfileFallsBackToFile(t *testing.T) {
+	policy := &routermodels.OrganizationPolicy{OrganizationID: "org-1", PriceProfileID: "profile-1"}
+	filePrice := &routermodels.ModelPrice{InputCostPerToken: 1}
+	store := routermodels.NewPriceProfileStore()
+	// First sync: a usable profile.
+	store.Replace(map[string]routermodels.PriceProfileVersion{
+		"profile-1": {Version: "v1", Prices: map[string]*routermodels.ModelPrice{"public/a": {InputCostPerToken: 2}}},
+	})
+	// Second sync: this profile's current_version row is now unusable, so
+	// the profile is omitted and the store marks it Stale (see
+	// PriceProfileStore.Replace).
+	store.Replace(map[string]routermodels.PriceProfileVersion{})
+
+	rollout := routermodels.NewRolloutStore()
+	rollout.Replace(routermodels.Rollout{Mode: routermodels.RolloutFull}, routermodels.Rollout{})
+	handler := &recordingHandler{}
+	prx := &Proxy{logger: slog.New(handler), priceProfileStore: store, rolloutStore: rollout}
+
+	got, source := prx.effectiveOrganizationPrice(t.Context(), policy, "any-key", "public/a", filePrice)
+
+	assert.Same(t, filePrice, got, "a stale DB profile must not be billed; fall back to file")
+	assert.Equal(t, priceSourceFile, source.Source)
+	require.Len(t, handler.records, 1)
+	assert.Equal(t, slog.LevelWarn, handler.records[0].Level)
+	assert.Contains(t, handler.records[0].Message, "stale")
 }

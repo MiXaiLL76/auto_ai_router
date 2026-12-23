@@ -18,6 +18,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
+	aimodels "github.com/mixaill76/auto_ai_router/internal/models"
 )
 
 // timeoutError is a mock net.Error that reports timeout.
@@ -454,6 +455,48 @@ func TestAddAIRSpendMetadata(t *testing.T) {
 		spendMetadata, ok := m["spend_logs_metadata"].(map[string]interface{})
 		require.True(t, ok)
 		assert.NotContains(t, spendMetadata, "public_model_name")
+	})
+}
+
+// TestAddOrganizationPolicySpendMetadata_RecordsPriceSource: when the DB
+// price source won (effectiveOrganizationPrice / applyPriceSourceToLogCtx),
+// billing_profile_sha256 in spend metadata must reflect the DB payload that
+// was actually charged, not the organization's file-loaded profile --
+// otherwise the recorded tariff is unidentifiable from the charge.
+func TestAddOrganizationPolicySpendMetadata_RecordsPriceSource(t *testing.T) {
+	t.Run("file source: unchanged, no version", func(t *testing.T) {
+		logCtx := &RequestLogContext{
+			OrganizationPolicy:   &aimodels.OrganizationPolicy{PriceProfileID: "profile-1", ProfileSHA256: "file-sha"},
+			BillingProfileID:     "profile-1",
+			BillingProfileSHA256: "file-sha",
+			BillingPriceSource:   "file",
+		}
+		result := addOrganizationPolicySpendMetadata("{}", logCtx)
+		var doc map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(result), &doc))
+		spendMetadata := doc["spend_logs_metadata"].(map[string]interface{})
+		assert.Equal(t, "file-sha", spendMetadata["billing_profile_sha256"])
+		assert.Equal(t, "file", spendMetadata["billing_price_source"])
+		assert.NotContains(t, spendMetadata, "billing_profile_version")
+	})
+
+	t.Run("db source: sha256 and version reflect the DB payload actually billed", func(t *testing.T) {
+		logCtx := &RequestLogContext{
+			OrganizationPolicy: &aimodels.OrganizationPolicy{PriceProfileID: "profile-1", ProfileSHA256: "file-sha"},
+			BillingProfileID:   "profile-1",
+			// Overwritten by applyPriceSourceToLogCtx once the DB source wins
+			// -- simulated directly here, same as that function does.
+			BillingProfileSHA256:  "db-sha",
+			BillingProfileVersion: "v3",
+			BillingPriceSource:    "db",
+		}
+		result := addOrganizationPolicySpendMetadata("{}", logCtx)
+		var doc map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(result), &doc))
+		spendMetadata := doc["spend_logs_metadata"].(map[string]interface{})
+		assert.Equal(t, "db-sha", spendMetadata["billing_profile_sha256"], "must be the DB payload's digest, not the file profile's")
+		assert.Equal(t, "db", spendMetadata["billing_price_source"])
+		assert.Equal(t, "v3", spendMetadata["billing_profile_version"])
 	})
 }
 
