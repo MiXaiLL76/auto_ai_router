@@ -324,6 +324,39 @@ func TestProviderConverter_RequestFrom_MovesReasoningToReasoningContentForMistra
 	}
 }
 
+// Mistral rejects cache_control; every other destination gets the markers,
+// which some of them (Qwen, a Claude model behind another router) cache by.
+func TestProviderConverter_RequestFrom_StripsCacheControlForMistral(t *testing.T) {
+	marked := map[string]any{"type": "text", "text": "hi", "cache_control": map[string]any{"type": "ephemeral"}}
+	plain := map[string]any{"type": "text", "text": "hi"}
+	body := []byte(`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}]}`)
+
+	for _, tc := range []struct {
+		providerType config.ProviderType
+		baseURL      string
+		want         map[string]any
+	}{
+		{config.ProviderTypeOpenAI, "https://api.mistral.ai/openai", plain},
+		{config.ProviderTypeOpenAI, "https://api.mistral.ai/openai/v1", plain},
+		{config.ProviderTypeOpenAI, "https://api.mistral.ai", marked},
+		{config.ProviderTypeOpenAI, "https://api.openai.com/v1", marked},
+		{config.ProviderTypeOpenAI, "https://openrouter.ai/api/v1", marked},
+		{config.ProviderTypeOpenAI, "https://api.z.ai/api/paas/v4", marked},
+		{config.ProviderTypeOpenAI, "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", marked},
+		{config.ProviderTypeProxy, "https://api.mistral.ai/openai", marked},
+		{config.ProviderTypeAIR, "https://api.mistral.ai/openai", marked},
+	} {
+		got, err := New(tc.providerType, RequestMode{ModelID: "m", BaseURL: tc.baseURL}).RequestFrom(body)
+		if err != nil {
+			t.Fatalf("RequestFrom error: %v", err)
+		}
+		message := mustUnmarshal[map[string]any](t, got)["messages"].([]any)[0].(map[string]any)
+		if part := message["content"].([]any)[0]; !reflect.DeepEqual(part, tc.want) {
+			t.Fatalf("%s %s: content part %v, want %v", tc.providerType, tc.baseURL, part, tc.want)
+		}
+	}
+}
+
 // Z.AI ignores thinking_blocks and reads the history's reasoning from
 // reasoning_content; the blocks stay for a later Claude round trip.
 func TestProviderConverter_RequestFrom_KeepsReasoningBlocksForZAI(t *testing.T) {

@@ -1495,6 +1495,64 @@ func TestReasoningToReasoningContent_ReturnsOtherBodiesAsIs(t *testing.T) {
 	}
 }
 
+// --- StripCacheControl tests ---
+
+func TestStripCacheControl(t *testing.T) {
+	const cc = `"cache_control":{"type":"ephemeral"}`
+	for name, tc := range map[string]struct{ body, want string }{
+		"request":         {`{"model":"m",` + cc + `}`, `{"model":"m"}`},
+		"message":         {`{"messages":[{"role":"user","content":"hi",` + cc + `}]}`, `{"messages":[{"role":"user","content":"hi"}]}`},
+		"content part":    {`{"messages":[{"role":"system","content":[{"type":"text","text":"a"},{"type":"text","text":"b",` + cc + `}]}]}`, `{"messages":[{"role":"system","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}]}`},
+		"tool call":       {`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"1","type":"function","function":{"name":"f","arguments":"{}"},` + cc + `}]}]}`, `{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"1","type":"function","function":{"name":"f","arguments":"{}"}}]}]}`},
+		"called function": {`{"messages":[{"role":"assistant","tool_calls":[{"id":"1","type":"function","function":{"name":"f","arguments":"{}",` + cc + `}}]}]}`, `{"messages":[{"role":"assistant","tool_calls":[{"id":"1","type":"function","function":{"name":"f","arguments":"{}"}}]}]}`},
+		"tool":            {`{"tools":[{"type":"function","function":{"name":"f"},` + cc + `}]}`, `{"tools":[{"type":"function","function":{"name":"f"}}]}`},
+		"function":        {`{"tools":[{"type":"function","function":{"name":"f",` + cc + `}}]}`, `{"tools":[{"type":"function","function":{"name":"f"}}]}`},
+		"null":            {`{"messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":null}]}]}`, `{"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`},
+		"escaped name":    {`{"messages":[{"role":"user","content":"hi","cache\u005fcontrol":{"type":"ephemeral"}}]}`, `{"messages":[{"role":"user","content":"hi"}]}`},
+		"named twice":     {`{"messages":[{"role":"user",` + cc + `,"content":"hi",` + cc + `}]}`, `{"messages":[{"role":"user","content":"hi"}]}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.JSONEq(t, tc.want, string(StripCacheControl([]byte(tc.body))))
+		})
+	}
+}
+
+// A marker is a member of the request's own objects. The same name in a tool's
+// schema, in the model's arguments or in a text is the client's data.
+func TestStripCacheControl_ReturnsOtherBodiesAsIs(t *testing.T) {
+	for name, body := range map[string]string{
+		"no marker":           `{"model":"m","messages":[{"role":"user","content":"hi"}]}`,
+		"schema property":     `{"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"cache_control":{"type":"string"}}}}}]}`,
+		"tool arguments":      `{"messages":[{"role":"assistant","tool_calls":[{"id":"1","function":{"name":"f","arguments":"{\"cache_control\":\"x\"}"}}]}]}`,
+		"text":                `{"messages":[{"role":"user","content":"set \"cache_control\" here"}]}`,
+		"deeper in a part":    `{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"u","cache_control":1}}]}]}`,
+		"other member":        `{"metadata":{"cache_control":"x"},"messages":[]}`,
+		"messages not a list": `{"messages":{"cache_control":1}}`,
+		"invalid JSON":        `{"messages":[{"cache_control":`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			in := []byte(body)
+			got := StripCacheControl(in)
+			require.Equal(t, body, string(got))
+			assert.Same(t, &in[0], &got[0], "the body itself, not a copy")
+		})
+	}
+}
+
+func TestStripCacheControl_KeepsOtherBytes(t *testing.T) {
+	user := `{ "role" : "user", "content" : "line 1\nline 2 \u003cb\u003e" }`
+	got := string(StripCacheControl([]byte(`{"seed":9007199254740993,"messages":[` + user +
+		`,{"role":"user","content":"x","cache_control":{"type":"ephemeral"}}]}`)))
+	assert.Contains(t, got, user)
+	assert.Contains(t, got, `"seed":9007199254740993`)
+	assert.NotContains(t, got, "cache_control")
+}
+
+func TestStripCacheControl_RepairsInvalidUTF8(t *testing.T) {
+	got := StripCacheControl([]byte("{\"seed\":9007199254740993,\"messages\":[{\"role\":\"user\",\"content\":\"a\xff\xfeb\",\"cache_control\":null}]}"))
+	assert.Equal(t, "{\"seed\":9007199254740993,\"messages\":[{\"role\":\"user\",\"content\":\"a\uFFFD\uFFFDb\"}]}", string(got))
+}
+
 // --- StripOpenRouterOnlyFields tests ---
 
 func TestStripOpenRouterOnlyFields_RemovesBothFields(t *testing.T) {

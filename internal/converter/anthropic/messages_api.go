@@ -118,6 +118,12 @@ func MessagesToChatWithReasoning(body []byte, profile *config.MessagesReasoning)
 	for key, value := range request {
 		switch key {
 		case "messages", "system", "metadata", "stop_sequences", "tools", "tool_choice", "thinking", "output_format", "output_config", "anthropic_beta":
+		case "context_management":
+			// Not a Chat field: OpenAI and Mistral answer 400 to it. A gateway in
+			// front of Claude, such as LiteLLM, reads it.
+			if isClaudeModel(model) {
+				chat[key] = value
+			}
 		default:
 			chat[key] = value
 		}

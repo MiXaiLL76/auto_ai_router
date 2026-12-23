@@ -1287,6 +1287,77 @@ func isEmptyAssistantMessage(message map[string]json.RawMessage) bool {
 	return true
 }
 
+var cacheControlKey = []byte(`"cache_control"`)
+
+// StripCacheControl removes Anthropic's cache_control markers from a Chat
+// Completions body: on the request, a message, a content part, a tool call, a
+// tool and the function of either. Mistral rejects the field in each of these
+// places ("Extra inputs are not permitted"), a null one included, and caches a
+// repeated prefix without it. Nothing deeper is touched: a tool's parameters
+// may name a property cache_control, and a tool call's arguments are the
+// model's own text.
+//
+// The body is scanned, not decoded, and everything but the markers keeps its
+// bytes; a changed body that is not valid UTF-8 is repaired, as the other rules
+// repair it.
+func StripCacheControl(body []byte) []byte {
+	fromFunction := func(tool map[string]json.RawMessage) {
+		if function, ok := withoutCacheControl(tool["function"], nil); ok {
+			tool["function"] = function
+		}
+	}
+	stripped, changed := withoutCacheControl(body, func(request map[string]json.RawMessage) {
+		stripCacheControlItems(request, "messages", func(message map[string]json.RawMessage) {
+			stripCacheControlItems(message, "content", nil)
+			stripCacheControlItems(message, "tool_calls", fromFunction)
+		})
+		stripCacheControlItems(request, "tools", fromFunction)
+	})
+	if changed && !utf8.Valid(stripped) {
+		// One U+FFFD per invalid byte, as encoding/json writes it.
+		return []byte(string([]rune(string(stripped))))
+	}
+	return stripped
+}
+
+// withoutCacheControl removes cache_control from one raw object, lets nested
+// clean the members that may hold it too, and reports whether anything changed.
+func withoutCacheControl(raw []byte, nested func(fields map[string]json.RawMessage)) ([]byte, bool) {
+	if !bytes.Contains(raw, cacheControlKey) && !jsonscan.HasEscapedASCII(raw) {
+		return raw, false
+	}
+	obj, ok := jsonscan.ParseObject(raw)
+	if !ok {
+		return raw, false
+	}
+	delete(obj.Fields, "cache_control")
+	if nested != nil {
+		nested(obj.Fields)
+	}
+	if !obj.Changed() {
+		return raw, false
+	}
+	return obj.Encode(), true
+}
+
+// stripCacheControlItems applies withoutCacheControl to each object of the
+// array fields[name].
+func stripCacheControlItems(fields map[string]json.RawMessage, name string, nested func(map[string]json.RawMessage)) {
+	items, ok := jsonscan.ScanArray(fields[name])
+	if !ok {
+		return // absent or not an array
+	}
+	changed := false
+	for i, item := range items {
+		if stripped, ok := withoutCacheControl(item, nested); ok {
+			items[i], changed = stripped, true
+		}
+	}
+	if changed {
+		fields[name] = jsonscan.JoinArray(items)
+	}
+}
+
 // StripOpenRouterOnlyFields removes the `plugins` and `provider` fields from
 // a JSON request body. Both are genuine OpenRouter-only request parameters --
 // `plugins` enables OpenRouter's paid web-search plugin, `provider` picks or

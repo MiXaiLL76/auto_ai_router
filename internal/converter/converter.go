@@ -436,6 +436,10 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 		if !c.mode.IsResponsesAPI {
 			// The helper is a no-op for a destination that gets no move.
 			body = ReasoningToReasoningContentForDestination(c.providerType, c.mode.BaseURL, body)
+			// Other destinations ignore cache_control or, as Qwen does, cache by it.
+			if c.providerType == config.ProviderTypeOpenAI && openaiconv.IsMistralOpenAIEndpoint(c.mode.BaseURL) {
+				body = openaiconv.StripCacheControl(body)
+			}
 		}
 		// A provider that speaks the OpenAI wire protocol but fronts a
 		// Claude model does not read "reasoning_effort": "none" as "no

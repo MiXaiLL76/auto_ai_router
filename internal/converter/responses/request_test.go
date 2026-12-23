@@ -95,6 +95,16 @@ func TestRequestToChat_StringInput(t *testing.T) {
 	assert.Equal(t, 0.5, parsed["temperature"])
 }
 
+// context_management is a Responses field with no Chat counterpart: it goes to
+// a native Responses upstream and is dropped on the way to Chat.
+func TestRequestToChat_DropsContextManagement(t *testing.T) {
+	body := []byte(`{"model":"m","input":"hi","context_management":[{"type":"compaction","compact_threshold":200000}]}`)
+	result, err := RequestToChat(body)
+	require.NoError(t, err)
+	assert.NotContains(t, string(result), "context_management")
+	assert.Contains(t, string(PrepareCodexPassthrough(body, false)), `"context_management"`)
+}
+
 func TestRequestToChat_MessageInput(t *testing.T) {
 	body := `{
 		"model": "gpt-4o",
