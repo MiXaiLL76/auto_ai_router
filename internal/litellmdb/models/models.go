@@ -375,11 +375,13 @@ type TokenInfo struct {
 	// Metadata
 	Metadata map[string]interface{}
 
-	// TeamMetadata and OrganizationMetadata are the key's team's and
-	// organization's own metadata columns, fetched in the same query as
-	// Metadata (QueryValidateTokenWithHierarchy) but kept separate: a
-	// feature flag (e.g. air_scopes) set at team/org level should apply to
-	// every key in that team/org, not be confused with the key's own.
+	// UserMetadata, TeamMetadata and OrganizationMetadata are the key's
+	// owner's, team's and organization's own metadata columns, fetched in the
+	// same query as Metadata (QueryValidateTokenWithHierarchy) but kept
+	// separate: a feature flag (e.g. air_scopes) set at user/team/org level
+	// should apply to every key of that user/team/org, not be confused with
+	// the key's own. UserMetadata is nil when the key has no owner row.
+	UserMetadata         map[string]interface{}
 	TeamMetadata         map[string]interface{}
 	OrganizationMetadata map[string]interface{}
 
@@ -614,6 +616,9 @@ func (t *TokenInfo) Clone() *TokenInfo {
 	clone.BudgetWindows = slices.Clone(t.BudgetWindows)
 	if t.Metadata != nil {
 		clone.Metadata = cloneMetadataValue(t.Metadata).(map[string]interface{})
+	}
+	if t.UserMetadata != nil {
+		clone.UserMetadata = cloneMetadataValue(t.UserMetadata).(map[string]interface{})
 	}
 	if t.TeamMetadata != nil {
 		clone.TeamMetadata = cloneMetadataValue(t.TeamMetadata).(map[string]interface{})
