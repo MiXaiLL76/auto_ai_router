@@ -590,7 +590,7 @@ func (p *Proxy) prepareRequestForCredential(
 	if err != nil {
 		return req, err
 	}
-	req.dropForeignReasoning(r.Context(), cred)
+	req.dropForeignReasoning(r.Context(), cred, isDeepSeekModel(req.realModelID) || isDeepSeekModel(modelID))
 	req.body = p.sanitizeClientParams(r, modelID, cred, req)
 	// Ingress strips client-supplied tiers. Use the outgoing path: a Messages
 	// request can become Chat Completions. Leave retry and proxy bodies untouched.

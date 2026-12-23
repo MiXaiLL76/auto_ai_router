@@ -261,7 +261,7 @@ func TestDropForeignReasoningByAccountKind(t *testing.T) {
 				proxyBody:            []byte(foreignReasoningRequest),
 				passthroughResponses: tc.passthrough,
 			}
-			req.dropForeignReasoning(r.Context(), tc.cred)
+			req.dropForeignReasoning(r.Context(), tc.cred, false)
 			for _, got := range []struct {
 				body  []byte
 				drops bool
@@ -363,4 +363,59 @@ func TestForeignReasoningRefusedInStreamRetriesWithoutReasoning(t *testing.T) {
 			assertNoReasoningHistory(t, bodies[1])
 		})
 	}
+}
+
+const (
+	deepSeekResponsesRequest = `{"model":"deepseek-chat","stream":true,"input":[` +
+		`{"role":"user","content":"hi"},` +
+		`{"type":"reasoning","id":"r_1","summary":[],"encrypted_content":"3f2c0a5e-ref"},` +
+		`{"type":"function_call","id":"fc_1","call_id":"call_1","name":"f","arguments":"{}"},` +
+		`{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`
+	deepSeekReasoningRejection = "{\"error\":{\"message\":\"The `reasoning_text` in the thinking mode must be passed back to the API.\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"invalid_request_error\"}}"
+)
+
+func requireReasoningText(body string, w http.ResponseWriter) {
+	if !strings.Contains(body, `"reasoning_text"`) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, deepSeekReasoningRejection)
+		return
+	}
+	answerCompleted(body, w)
+}
+
+func TestDeepSeekMissingReasoningTextRetriesWithIt(t *testing.T) {
+	primary := &recordingUpstream{answer: requireReasoningText}
+	primaryServer := primary.server(t)
+	defer primaryServer.Close()
+	secondary := &recordingUpstream{answer: answerCompleted}
+	secondaryServer := secondary.server(t)
+	defer secondaryServer.Close()
+
+	prx := tieredProxy(primaryServer.URL, secondaryServer.URL)
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, newRequestHeadersClientRequest("/v1/responses", deepSeekResponsesRequest))
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	got := primary.received()
+	require.Len(t, got, 2)
+	assert.NotContains(t, got[0], "reasoning_text")
+	assert.Contains(t, got[1], `{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":" "}]}`)
+	assert.NotContains(t, got[1], "encrypted_content")
+	assert.Empty(t, secondary.received())
+}
+
+func TestOpenAIForeignReasoningGetsNoPlaceholder(t *testing.T) {
+	primary := &recordingUpstream{answer: rejectReasoning}
+	primaryServer := primary.server(t)
+	defer primaryServer.Close()
+
+	prx := tieredProxy(primaryServer.URL, primaryServer.URL)
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, newRequestHeadersClientRequest("/v1/responses", foreignReasoningRequest))
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	got := primary.received()
+	require.Len(t, got, 2)
+	assert.NotContains(t, got[1], "reasoning_text")
 }

@@ -9,7 +9,8 @@ import (
 
 // DropReasoningHistory removes from a Responses input the reasoning only the
 // account that made it can read (encrypted, id-only, rs_ references) and the
-// ids that pair messages and tool calls with it; plain-text reasoning stays.
+// ids that pair messages and tool calls with it; plain-text reasoning stays,
+// without the id and encrypted_content that bind it to that account.
 func DropReasoningHistory(body []byte) []byte {
 	top, ok := jsonscan.ScanTop(body)
 	if !ok {
@@ -34,6 +35,9 @@ func DropReasoningHistory(body []byte) []byte {
 		switch {
 		case !scanned:
 			kept = append(kept, item)
+		case itemType == "reasoning" && hasEncryptedContent(itemTop) && nonEmptyArray(itemTop, "content"):
+			kept = append(kept, itemTop.Rewrite(jsonscan.Edit{Name: "id"}, jsonscan.Edit{Name: "encrypted_content"}))
+			dropped = true
 		case itemType == "reasoning" && !portableReasoning(itemTop),
 			(itemType == "item_reference" || itemType == "") && referencesReasoning(itemTop):
 			dropped = true
@@ -54,10 +58,12 @@ var pairedWithReasoning = map[string]bool{"message": true, "function_call": true
 
 // portableReasoning reports reasoning with its own text and no encrypted_content.
 func portableReasoning(item *jsonscan.Top) bool {
-	if raw, ok := item.Raw("encrypted_content"); ok && len(raw) > 2 && raw[0] == '"' {
-		return false
-	}
-	return nonEmptyArray(item, "summary") || nonEmptyArray(item, "content")
+	return !hasEncryptedContent(item) && (nonEmptyArray(item, "summary") || nonEmptyArray(item, "content"))
+}
+
+func hasEncryptedContent(item *jsonscan.Top) bool {
+	raw, ok := item.Raw("encrypted_content")
+	return ok && len(raw) > 2 && raw[0] == '"'
 }
 
 func nonEmptyArray(item *jsonscan.Top, name string) bool {

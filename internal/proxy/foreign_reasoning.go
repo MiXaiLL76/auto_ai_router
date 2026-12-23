@@ -11,6 +11,12 @@ import (
 
 var invalidEncryptedContentCode = []byte(`"invalid_encrypted_content"`)
 
+// DeepSeek: "The `reasoning_text` in the thinking mode must be passed back to the API."
+var (
+	reasoningTextField    = []byte("reasoning_text")
+	reasoningTextRequired = []byte("must be passed back")
+)
+
 // reasoningRoute: only owner gets the conversation's encrypted reasoning, and nobody once it is refused.
 type reasoningRoute struct {
 	owner   string
@@ -40,22 +46,27 @@ func conversationOwner(preferredCredentialName string, logCtx *RequestLogContext
 }
 
 // dropForeignReasoning cleans the Responses body cred is sent: the proxy body for a proxy, the passthrough body for a provider.
-func (req *credentialPreparedRequest) dropForeignReasoning(ctx context.Context, cred *config.CredentialConfig) {
+func (req *credentialPreparedRequest) dropForeignReasoning(ctx context.Context, cred *config.CredentialConfig, deepSeek bool) {
 	switch {
 	case cred.IsProxyLike():
-		req.proxyBody = withoutForeignReasoning(ctx, cred, req.proxyBody)
+		req.proxyBody = withoutForeignReasoning(ctx, cred, req.proxyBody, deepSeek)
 	case req.passthroughResponses:
-		req.body = withoutForeignReasoning(ctx, cred, req.body)
+		req.body = withoutForeignReasoning(ctx, cred, req.body, deepSeek)
 	}
 }
 
 // withoutForeignReasoning returns the Responses body cred may receive; the conversation's account and an AIR peer get it whole.
-func withoutForeignReasoning(ctx context.Context, cred *config.CredentialConfig, body []byte) []byte {
+// DeepSeek asks another account for the reasoning text of the tool calls instead, so it is filled in.
+func withoutForeignReasoning(ctx context.Context, cred *config.CredentialConfig, body []byte, deepSeek bool) []byte {
 	route := reasoningRouteFrom(ctx)
 	if route == nil || cred.Type == config.ProviderTypeAIR || (route.owner == cred.Name && !route.refused) {
 		return body
 	}
-	return responses.DropReasoningHistory(body)
+	body = responses.DropReasoningHistory(body)
+	if deepSeek {
+		body = responses.FillReasoningText(body)
+	}
+	return body
 }
 
 // retryAfterForeignReasoning makes the first refusal retry, refusing account included, without the reasoning.
@@ -63,7 +74,11 @@ func withoutForeignReasoning(ctx context.Context, cred *config.CredentialConfig,
 // and one a proxy sends inside a stream is not retried at all.
 func retryAfterForeignReasoning(r *http.Request, cred *config.CredentialConfig, statusCode int, body []byte, triedCreds map[string]bool) bool {
 	route := reasoningRouteFrom(r.Context())
-	if route == nil || route.refused || statusCode < http.StatusBadRequest || !bytes.Contains(body, invalidEncryptedContentCode) {
+	if route == nil || route.refused || statusCode < http.StatusBadRequest {
+		return false
+	}
+	if !bytes.Contains(body, invalidEncryptedContentCode) &&
+		!(bytes.Contains(body, reasoningTextField) && bytes.Contains(body, reasoningTextRequired)) {
 		return false
 	}
 	route.refused = true
