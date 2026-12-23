@@ -38,7 +38,7 @@ type testBilling struct {
 	mu                          sync.Mutex
 	reserved, settled, released int
 	reserveErr                  error
-	lastReleased                Job
+	charged                     string
 }
 
 func (b *testBilling) Reserve(_ context.Context, j *Job, _ string) (Reservation, error) {
@@ -56,10 +56,15 @@ func (b *testBilling) Settle(_ context.Context, _ *Job, _ string) error {
 	b.mu.Unlock()
 	return nil
 }
-func (b *testBilling) Release(_ context.Context, j *Job, _ string) error {
+func (b *testBilling) LogProviderCharge(_ context.Context, _ *Job, cost string) error {
+	b.mu.Lock()
+	b.charged = cost
+	b.mu.Unlock()
+	return nil
+}
+func (b *testBilling) Release(_ context.Context, _ *Job, _ string) error {
 	b.mu.Lock()
 	b.released++
-	b.lastReleased = *j
 	b.mu.Unlock()
 	return nil
 }
@@ -595,15 +600,17 @@ func TestQuoteAppliesCostMargin(t *testing.T) {
 }
 
 // Runway keeps the credits of a task refused by moderation or cancelled while
-// running, so the released job carries that charge.
-func TestReleasedJobCarriesRunwayCharge(t *testing.T) {
+// running, so that charge is logged.
+func TestRunwayChargeOfUnfinishedJobIsLogged(t *testing.T) {
 	for name, tc := range map[string]struct {
-		task   string
-		cancel bool
-		status Status
+		task    string
+		cancel  bool
+		status  Status
+		charged string
 	}{
-		"moderation":              {task: `{"status":"FAILED","failure":"Text prompt did not pass moderation","failureCode":"SAFETY.INPUT.PUBLIC_FIGURE","cost":{"credits":24}}`, status: StatusFailed},
-		"cancelled while running": {task: `{"status":"RUNNING","estimatedCost":{"credits":60}}`, cancel: true, status: StatusCancelled},
+		"moderation":              {task: `{"status":"FAILED","failure":"Text prompt did not pass moderation","failureCode":"SAFETY.INPUT.PUBLIC_FIGURE","cost":{"credits":24}}`, status: StatusFailed, charged: "0.24"},
+		"cancelled while running": {task: `{"status":"RUNNING","estimatedCost":{"credits":60}}`, cancel: true, status: StatusCancelled, charged: "0.60"},
+		"cancelled while queued":  {task: `{"status":"PENDING","estimatedCost":{"credits":60}}`, cancel: true, status: StatusCancelled},
 	} {
 		t.Run(name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -648,7 +655,7 @@ func TestReleasedJobCarriesRunwayCharge(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.status, job.Status)
 			require.Equal(t, 1, billing.released)
-			require.Equal(t, map[bool]string{false: "0.24", true: "0.60"}[tc.cancel], billing.lastReleased.ProviderCost)
+			require.Equal(t, tc.charged, billing.charged)
 		})
 	}
 }

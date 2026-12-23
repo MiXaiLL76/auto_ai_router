@@ -88,7 +88,6 @@ type Job struct {
 	ReservationHandle string        `json:"-"`
 	QuotedAmount      string        `json:"-"`
 	Currency          string        `json:"-"`
-	ProviderCost      string        `json:"-"`
 	ErrorCode         string        `json:"error_code,omitempty"`
 	ErrorMessage      string        `json:"error_message,omitempty"`
 	LeaseOwner        string        `json:"-"`
@@ -276,7 +275,6 @@ type JobUpdate struct {
 	ReservationHandle *string
 	QuotedAmount      *string
 	Currency          *string
-	ProviderCost      *string
 	ErrorCode         *string
 	ErrorMessage      *string
 	NextRunAt         *time.Time
@@ -308,6 +306,9 @@ type Billing interface {
 	Reserve(context.Context, *Job, string) (Reservation, error)
 	Settle(context.Context, *Job, string) error
 	Release(context.Context, *Job, string) error
+	// LogProviderCharge records what the provider charged, in USD, for a job
+	// that ends without a result; the client is not charged for it.
+	LogProviderCharge(ctx context.Context, job *Job, cost string) error
 }
 
 // NoopBilling is an explicit choice for deployments that account outside AIR.
@@ -316,8 +317,9 @@ type NoopBilling struct{}
 func (NoopBilling) Reserve(_ context.Context, j *Job, _ string) (Reservation, error) {
 	return Reservation{Amount: j.QuotedAmount, Currency: j.Currency}, nil
 }
-func (NoopBilling) Settle(context.Context, *Job, string) error  { return nil }
-func (NoopBilling) Release(context.Context, *Job, string) error { return nil }
+func (NoopBilling) Settle(context.Context, *Job, string) error            { return nil }
+func (NoopBilling) Release(context.Context, *Job, string) error           { return nil }
+func (NoopBilling) LogProviderCharge(context.Context, *Job, string) error { return nil }
 
 type Object struct {
 	Body        io.ReadCloser

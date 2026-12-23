@@ -194,12 +194,18 @@ func (w *Worker) poll(ctx context.Context, j *Job) error {
 	case StatusCompleted:
 		_, err = w.cfg.Store.Transition(ctx, j, StateStoring, JobUpdate{ResultURL: &r.ResultURL})
 	case StatusFailed:
+		if err = w.logProviderCharge(ctx, j, r.Cost); err != nil {
+			return w.retryOrFail(ctx, j, err)
+		}
 		code := first(r.ErrorCode, "provider_failed")
 		message := first(r.ErrorMessage, "video generation failed")
-		_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code, ErrorMessage: &message, ProviderCost: &r.Cost})
+		_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code, ErrorMessage: &message})
 	case StatusCancelled:
+		if err = w.logProviderCharge(ctx, j, r.Cost); err != nil {
+			return w.retryOrFail(ctx, j, err)
+		}
 		code := "cancelled"
-		_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code, ProviderCost: &r.Cost})
+		_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code})
 	default:
 		err = ErrStateChanged
 	}
@@ -221,19 +227,29 @@ func (w *Worker) settle(ctx context.Context, j *Job) error {
 	return err
 }
 func (w *Worker) cancel(ctx context.Context, j *Job) error {
-	// The provider forgets a cancelled task, so its charge is read first. A
-	// queued task is refunded on cancel; a failed read only leaves the charge
-	// unknown, the cancel must not wait on it.
-	var cost *string
+	// The provider forgets a cancelled task, so its charge is logged first. A
+	// task still in the provider's queue is refunded on cancel. A failed read
+	// only leaves the charge unknown: the cancel must not wait on it.
 	if r, err := w.cfg.Provider.Poll(ctx, j.ProviderJobID); err == nil && r.Status != StatusQueued {
-		cost = &r.Cost
+		if err = w.logProviderCharge(ctx, j, r.Cost); err != nil {
+			return w.retryOrFail(ctx, j, err)
+		}
 	}
 	if err := w.cfg.Provider.Cancel(ctx, j.ProviderJobID); err != nil {
 		return w.retryOrFail(ctx, j, err)
 	}
 	code := "cancelled"
-	_, err := w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code, ProviderCost: cost})
+	_, err := w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code})
 	return err
+}
+
+// logProviderCharge logs a provider charge, if any, before the job leaves the
+// state it was read in, so a retry logs it again instead of losing it.
+func (w *Worker) logProviderCharge(ctx context.Context, j *Job, cost string) error {
+	if cost == "" {
+		return nil
+	}
+	return w.cfg.Billing.LogProviderCharge(ctx, j, cost)
 }
 func (w *Worker) release(ctx context.Context, j *Job) error {
 	if err := w.cfg.Billing.Release(ctx, j, j.ID+":release"); err != nil {

@@ -405,17 +405,18 @@ func (b *VideoBilling) Settle(ctx context.Context, job *video.Job, _ string) err
 	return err
 }
 
-// Release logs a job the provider charged for but that ended without a result
-// (refused by moderation, cancelled while running): the client is charged
-// nothing, and what the provider charged is in provider_reported_cost.
-func (b *VideoBilling) Release(ctx context.Context, job *video.Job, _ string) error {
-	if job == nil || job.ProviderCost == "" {
-		return nil
-	}
-	if b == nil || b.committer == nil {
+func (b *VideoBilling) Release(context.Context, *video.Job, string) error {
+	return nil
+}
+
+// LogProviderCharge logs a job the provider charged for but that ends without
+// a result (refused by moderation, cancelled while running): the client is
+// charged nothing, and the provider's charge is in provider_reported_cost.
+func (b *VideoBilling) LogProviderCharge(ctx context.Context, job *video.Job, providerCost string) error {
+	if job == nil || b == nil || b.committer == nil {
 		return video.ErrInvalid
 	}
-	cost, err := strconv.ParseFloat(job.ProviderCost, 64)
+	cost, err := strconv.ParseFloat(providerCost, 64)
 	if err != nil || cost < 0 {
 		return video.ErrInvalid
 	}
@@ -424,8 +425,6 @@ func (b *VideoBilling) Release(ctx context.Context, job *video.Job, _ string) er
 		"requested_model":        job.Request.Model,
 		"video_duration_seconds": job.Request.DurationSeconds,
 		"provider_reported_cost": cost,
-		"error_code":             job.ErrorCode,
-		"error_message":          job.ErrorMessage,
 	})
 	if err != nil {
 		return err
