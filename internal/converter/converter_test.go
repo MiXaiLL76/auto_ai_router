@@ -357,6 +357,40 @@ func TestProviderConverter_RequestFrom_StripsCacheControlForMistral(t *testing.T
 	}
 }
 
+// OpenAI, Azure OpenAI and Mistral reject context_management on Chat
+// Completions; any other destination gets it, whatever the model is called.
+func TestProviderConverter_RequestFrom_StripsContextManagementForStrictEndpoints(t *testing.T) {
+	const azure = "https://my-resource.services.ai.azure.com"
+	for _, tc := range []struct {
+		name         string
+		providerType config.ProviderType
+		mode         RequestMode
+		kept         bool
+	}{
+		{"OpenAI", config.ProviderTypeOpenAI, RequestMode{BaseURL: "https://api.openai.com/v1"}, false},
+		{"Azure OpenAI", config.ProviderTypeOpenAI, RequestMode{BaseURL: azure + "/openai/v1"}, false},
+		{"Mistral", config.ProviderTypeOpenAI, RequestMode{BaseURL: "https://api.mistral.ai/openai"}, false},
+		{"self-hosted gateway", config.ProviderTypeOpenAI, RequestMode{BaseURL: "http://litellm:4000"}, true},
+		{"native Responses", config.ProviderTypeOpenAI, RequestMode{BaseURL: "https://api.openai.com/v1", IsResponsesAPI: true}, true},
+		{"native Messages", config.ProviderTypeOpenAI, RequestMode{BaseURL: azure + "/anthropic", MessagesPassthrough: true}, true},
+		{"proxy peer", config.ProviderTypeProxy, RequestMode{BaseURL: "https://api.openai.com/v1"}, true},
+		{"AIR peer", config.ProviderTypeAIR, RequestMode{BaseURL: "https://api.openai.com/v1"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, value := range []string{`{"edits":[{"type":"clear_thinking_20251015"}]}`, `[{"type":"compaction"}]`, `null`} {
+				tc.mode.ModelID = "m"
+				got, err := New(tc.providerType, tc.mode).RequestFrom([]byte(`{"model":"m","messages":[],"context_management":` + value + `}`))
+				if err != nil {
+					t.Fatalf("RequestFrom error: %v", err)
+				}
+				if _, kept := mustUnmarshal[map[string]any](t, got)["context_management"]; kept != tc.kept {
+					t.Fatalf("context_management %s kept = %v, want %v", value, kept, tc.kept)
+				}
+			}
+		})
+	}
+}
+
 // Z.AI ignores thinking_blocks and reads the history's reasoning from
 // reasoning_content; the blocks stay for a later Claude round trip.
 func TestProviderConverter_RequestFrom_KeepsReasoningBlocksForZAI(t *testing.T) {

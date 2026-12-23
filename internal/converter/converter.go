@@ -46,11 +46,12 @@ type RequestMode struct {
 	DisplayModelID      string // alias to echo in responses; falls back to ModelID when empty
 	ContentType         string // original request content type (needed for multipart endpoints)
 	// BaseURL is the credential's configured base_url. Only used to
-	// recognize genuine OpenRouter, Mistral and Z.AI among the third-party
-	// servers that merely speak OpenAI's wire protocol (see
-	// openaiconv.IsOpenRouterHost, openaiconv.IsMistralOpenAIEndpoint,
-	// openaiconv.IsZAIOpenAIEndpoint) -- provider Type alone can't tell them
-	// apart, since all are configured as type: "openai".
+	// recognize genuine OpenAI, OpenRouter, Mistral and Z.AI among the
+	// servers that speak OpenAI's wire protocol (see
+	// openaiconv.RejectsContextManagement, openaiconv.IsOpenRouterHost,
+	// openaiconv.IsMistralOpenAIEndpoint, openaiconv.IsZAIOpenAIEndpoint) --
+	// provider Type alone can't tell them apart, since all are configured as
+	// type: "openai".
 	BaseURL string
 	// ImageBudget bounds the image downloads performed while converting this
 	// request. A request may carry several image_url parts, and each one is
@@ -232,6 +233,15 @@ func (c *ProviderConverter) shouldStripOpenRouterOnlyFields() bool {
 	return !openaiconv.IsOpenRouterHost(c.mode.BaseURL)
 }
 
+// shouldStripContextManagement reports whether context_management must be
+// removed from a Chat Completions body before forwarding: only for an endpoint
+// known to reject it (see openaiconv.RejectsContextManagement). A native
+// Responses or Messages request keeps it, the field is part of both APIs.
+func (c *ProviderConverter) shouldStripContextManagement() bool {
+	return c.providerType == config.ProviderTypeOpenAI && !c.mode.IsResponsesAPI && !c.mode.MessagesPassthrough &&
+		openaiconv.RejectsContextManagement(c.mode.BaseURL)
+}
+
 // MovesReasoningToReasoningContent reports whether a Chat Completions request
 // to an OpenAI-wire credential of providerType at baseURL gets the history's
 // assistant reasoning moved into reasoning_content: Mistral's
@@ -391,7 +401,7 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 		// Native Responses requests must pass through unchanged, while Chat
 		// Completions requests need their tool list normalized.
 		//
-		// The five rules below are applied as one run (openaiconv.RequestRules):
+		// The six rules below are applied as one run (openaiconv.RequestRules):
 		// the body is read once for all of them instead of once per rule. They
 		// take effect in the order listed.
 		body = openaiconv.RequestRules{
@@ -422,6 +432,10 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 			// forward to a router this one doesn't control and could itself be
 			// fronting vLLM.
 			StripVLLMOnlySamplingParams: c.shouldStripVLLMOnlySamplingParams(),
+
+			// See shouldStripContextManagement: OpenAI, Azure OpenAI and Mistral
+			// reject it, a gateway in front of Claude may act on it.
+			StripContextManagement: c.shouldStripContextManagement(),
 		}.Apply(body)
 
 		// AIR and proxy peers convert document parts for their own providers.

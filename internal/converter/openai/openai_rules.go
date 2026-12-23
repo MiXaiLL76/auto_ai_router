@@ -942,6 +942,26 @@ func IsZAICodingEndpoint(baseURL string) bool {
 	return ok && host == "api.z.ai" && strings.HasPrefix(strings.TrimSuffix(path, "/")+"/", "/api/coding/")
 }
 
+// azureOpenAIHostSuffixes are the host names an Azure resource serves OpenAI
+// models on.
+var azureOpenAIHostSuffixes = []string{".openai.azure.com", ".cognitiveservices.azure.com", ".services.ai.azure.com"}
+
+// RejectsContextManagement reports whether the Chat Completions endpoint at
+// baseURL answers 400 to a context_management field, whatever its value:
+// OpenAI, regional hosts included, Azure OpenAI ("Unknown parameter:
+// 'context_management'") and Mistral ("Extra inputs are not permitted"). Other
+// servers ignore the field or, like LiteLLM in front of a Claude model, act on
+// it.
+func RejectsContextManagement(baseURL string) bool {
+	host, _, ok := parseBaseURL(baseURL)
+	if !ok {
+		return false
+	}
+	return host == "api.openai.com" || strings.HasSuffix(host, ".api.openai.com") ||
+		slices.ContainsFunc(azureOpenAIHostSuffixes, func(suffix string) bool { return strings.HasSuffix(host, suffix) }) ||
+		IsMistralOpenAIEndpoint(baseURL)
+}
+
 var zaiGLMVersionPattern = regexp.MustCompile(`^glm-(\d+)(?:\.(\d+))?`)
 
 // ZAIPreservesHistoryReasoning reports whether the request the router is about
@@ -1394,6 +1414,20 @@ func StripVLLMOnlySamplingParams(body []byte) []byte {
 	}
 	return UpdateJSONField(body, ModelParamsMapping{
 		KeysToRemove: []string{"chat_template_kwargs", "repetition_penalty", "length_penalty"},
+	})
+}
+
+// StripContextManagement removes context_management from a Chat Completions
+// body. It is a field of Anthropic's Messages API and of the Responses API
+// that the conversions to Chat Completions copy. Callers decide when to call
+// this based on the destination (see
+// ProviderConverter.shouldStripContextManagement).
+func StripContextManagement(body []byte) []byte {
+	if !bytes.Contains(body, []byte(`"context_management"`)) {
+		return body
+	}
+	return UpdateJSONField(body, ModelParamsMapping{
+		KeysToRemove: []string{"context_management"},
 	})
 }
 

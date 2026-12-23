@@ -1675,5 +1675,4 @@ func deleteResponsesFields(raw map[string]interface{}) {
 	delete(raw, "prompt")
 	delete(raw, "prompt_cache_key")
 	delete(raw, "prompt_cache_retention")
-	delete(raw, "context_management")
 }

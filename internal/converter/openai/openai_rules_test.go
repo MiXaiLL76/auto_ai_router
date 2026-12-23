@@ -1209,6 +1209,32 @@ func TestIsMistralOpenAIEndpoint(t *testing.T) {
 	}
 }
 
+func TestRejectsContextManagement(t *testing.T) {
+	tests := []struct {
+		name    string
+		baseURL string
+		want    bool
+	}{
+		{"OpenAI", "https://api.openai.com/v1", true},
+		{"OpenAI regional host", "https://eu.api.openai.com/v1", true},
+		{"Azure OpenAI", "https://my-resource.openai.azure.com/openai/v1", true},
+		{"Azure AI services", "https://my-resource.cognitiveservices.azure.com/openai/v1", true},
+		{"Azure AI Foundry", "https://my-resource.services.ai.azure.com/openai/v1", true},
+		{"Mistral", "https://api.mistral.ai/openai", true},
+		{"self-hosted gateway", "http://litellm:4000/v1", false},
+		{"other Azure service", "https://my-app.azurewebsites.net/v1", false},
+		{"OpenRouter", "https://openrouter.ai/api/v1", false},
+		{"lookalike OpenAI host", "https://api.openai.com.evil.example.com/v1", false},
+		{"lookalike Azure host", "https://evilopenai.azure.com/openai/v1", false},
+		{"empty", "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, RejectsContextManagement(tt.baseURL))
+		})
+	}
+}
+
 func TestIsZAIOpenAIEndpoint(t *testing.T) {
 	tests := []struct {
 		name    string

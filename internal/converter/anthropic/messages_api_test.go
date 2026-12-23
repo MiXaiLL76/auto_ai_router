@@ -116,21 +116,6 @@ func TestMessagesToChat(t *testing.T) {
 	assert.Equal(t, truncated, got["tool_choice"].(map[string]interface{})["function"].(map[string]interface{})["name"])
 }
 
-// OpenAI and Mistral reject a Chat request over context_management, a gateway in
-// front of Claude reads it. The cache_control markers stay for every model.
-func TestMessagesToChat_ContextManagementOnlyForClaude(t *testing.T) {
-	const edits = `"context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]},`
-	for model, kept := range map[string]string{
-		"mistral-large-4-0":           "",
-		"anthropic/claude-sonnet-4-6": edits,
-	} {
-		rest := `"messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}]}`
-		converted, _, err := MessagesToChat([]byte(`{"model":"` + model + `","max_tokens":10,` + edits + rest))
-		require.NoError(t, err)
-		assert.JSONEq(t, `{"model":"`+model+`","max_tokens":10,`+kept+rest, string(converted))
-	}
-}
-
 // TestMessagesToChat_SystemRoleInMessagesArray covers clients that send the system
 // prompt as a role:"system"/"developer" message inside "messages" instead of using the
 // top-level "system" field the Messages API spec requires — accepted for compatibility
