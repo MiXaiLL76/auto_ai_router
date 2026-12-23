@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -356,6 +357,25 @@ func videoBudgetExceeded(levels []budgetLevel, holds videoHolds, amount float64)
 }
 
 func (b *VideoBilling) Settle(ctx context.Context, job *video.Job, _ string) error {
+	return b.commitSpend(ctx, job, "success", nil)
+}
+
+func (b *VideoBilling) Release(context.Context, *video.Job, string) error {
+	return nil
+}
+
+// SettleUnfinished charges the client the quoted amount for a job the provider
+// charged for but that ends without a result (refused by moderation, cancelled
+// while running). The provider's charge is in provider_reported_cost.
+func (b *VideoBilling) SettleUnfinished(ctx context.Context, job *video.Job, providerCost string) error {
+	cost, err := strconv.ParseFloat(providerCost, 64)
+	if err != nil || cost < 0 {
+		return video.ErrInvalid
+	}
+	return b.commitSpend(ctx, job, "failure", map[string]any{"provider_reported_cost": cost})
+}
+
+func (b *VideoBilling) commitSpend(ctx context.Context, job *video.Job, status string, extra map[string]any) error {
 	if job == nil || b == nil || b.committer == nil {
 		return video.ErrInvalid
 	}
@@ -363,7 +383,7 @@ func (b *VideoBilling) Settle(ctx context.Context, job *video.Job, _ string) err
 	if err != nil || spend < 0 {
 		return video.ErrInvalid
 	}
-	metadata, err := json.Marshal(map[string]any{
+	fields := map[string]any{
 		"air_event_id":                      job.ID,
 		"requested_model":                   job.Request.Model,
 		"video_duration_seconds":            job.Request.DurationSeconds,
@@ -372,7 +392,9 @@ func (b *VideoBilling) Settle(ctx context.Context, job *video.Job, _ string) err
 		"organization_price_profile_sha256": job.Principal.PriceProfileSHA256,
 		"margin_percent":                    job.Principal.MarginPercent,
 		"margin_fixed_amount":               job.Principal.MarginFixedAmount,
-	})
+	}
+	maps.Copy(fields, extra)
+	metadata, err := json.Marshal(fields)
 	if err != nil {
 		return err
 	}
@@ -400,56 +422,7 @@ func (b *VideoBilling) Settle(ctx context.Context, job *video.Job, _ string) err
 		BillingTeamID:     job.Principal.BillingTeamID,
 		OrganizationID:    job.Principal.OrganizationID,
 		Payer:             dbmodels.Payer(job.Principal.Payer),
-		Status:            "success",
-	})
-	return err
-}
-
-func (b *VideoBilling) Release(context.Context, *video.Job, string) error {
-	return nil
-}
-
-// LogProviderCharge logs a job the provider charged for but that ends without
-// a result (refused by moderation, cancelled while running): the client is
-// charged nothing, and the provider's charge is in provider_reported_cost.
-func (b *VideoBilling) LogProviderCharge(ctx context.Context, job *video.Job, providerCost string) error {
-	if job == nil || b == nil || b.committer == nil {
-		return video.ErrInvalid
-	}
-	cost, err := strconv.ParseFloat(providerCost, 64)
-	if err != nil || cost < 0 {
-		return video.ErrInvalid
-	}
-	metadata, err := json.Marshal(map[string]any{
-		"air_event_id":           job.ID,
-		"requested_model":        job.Request.Model,
-		"video_duration_seconds": job.Request.DurationSeconds,
-		"provider_reported_cost": cost,
-	})
-	if err != nil {
-		return err
-	}
-	end := time.Now().UTC()
-	_, err = b.committer.CommitSpend(ctx, &dbmodels.SpendLogEntry{
-		RequestID:         job.ID,
-		AirEventID:        job.ID,
-		StartTime:         job.CreatedAt,
-		EndTime:           end,
-		RequestDurationMS: int(end.Sub(job.CreatedAt).Milliseconds()),
-		CallType:          "avideo_generation",
-		APIBase:           "/v1/videos",
-		Model:             job.Request.Model,
-		ModelID:           videoProvider + ":" + job.Request.Model,
-		ModelGroup:        job.Request.Model,
-		CustomLLMProvider: videoProvider,
-		Metadata:          string(metadata),
-		APIKey:            job.Principal.APIKeyHash,
-		UserID:            job.Principal.UserID,
-		TeamID:            job.Principal.TeamID,
-		BillingTeamID:     job.Principal.BillingTeamID,
-		OrganizationID:    job.Principal.OrganizationID,
-		Payer:             dbmodels.Payer(job.Principal.Payer),
-		Status:            "failure",
+		Status:            status,
 	})
 	return err
 }

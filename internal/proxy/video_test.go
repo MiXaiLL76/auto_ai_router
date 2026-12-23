@@ -211,7 +211,7 @@ func TestVideoBillingUsesStableSpendIdentityAndOrganizationProfile(t *testing.T)
 	}
 }
 
-func TestVideoBillingLogsProviderChargeWithoutChargingTheClient(t *testing.T) {
+func TestVideoBillingChargesUnfinishedJobTheProviderCharged(t *testing.T) {
 	committer := new(videoSpendCommitter)
 	billing := NewVideoBilling(committer, nil, nil)
 	job := &video.Job{
@@ -220,12 +220,12 @@ func TestVideoBillingLogsProviderChargeWithoutChargingTheClient(t *testing.T) {
 		Request:      video.CreateRequest{Model: "runway/gen4.5", DurationSeconds: 2},
 		Principal:    video.Principal{OrganizationID: "org-1", APIKeyHash: "key-hash", Payer: "organization"},
 	}
-	require.NoError(t, billing.LogProviderCharge(t.Context(), job, "0.24"))
+	require.NoError(t, billing.SettleUnfinished(t.Context(), job, "0.24"))
 	require.Len(t, committer.entries, 1)
 	entry := committer.entries[0]
 	require.Equal(t, job.ID, entry.RequestID)
 	require.Equal(t, "failure", entry.Status)
-	require.Zero(t, entry.Spend)
+	require.Equal(t, 0.30, entry.Spend, "the client pays the quoted amount")
 	require.Equal(t, "key-hash", entry.APIKey)
 	var metadata map[string]any
 	require.NoError(t, json.Unmarshal([]byte(entry.Metadata), &metadata))

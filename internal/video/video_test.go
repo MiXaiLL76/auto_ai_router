@@ -56,7 +56,7 @@ func (b *testBilling) Settle(_ context.Context, _ *Job, _ string) error {
 	b.mu.Unlock()
 	return nil
 }
-func (b *testBilling) LogProviderCharge(_ context.Context, _ *Job, cost string) error {
+func (b *testBilling) SettleUnfinished(_ context.Context, _ *Job, cost string) error {
 	b.mu.Lock()
 	b.charged = cost
 	b.mu.Unlock()
@@ -600,8 +600,8 @@ func TestQuoteAppliesCostMargin(t *testing.T) {
 }
 
 // Runway keeps the credits of a task refused by moderation or cancelled while
-// running, so that charge is logged.
-func TestRunwayChargeOfUnfinishedJobIsLogged(t *testing.T) {
+// running, so the client is charged for such a job.
+func TestRunwayChargeOfUnfinishedJobIsSettled(t *testing.T) {
 	for name, tc := range map[string]struct {
 		task    string
 		cancel  bool

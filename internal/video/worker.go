@@ -194,14 +194,14 @@ func (w *Worker) poll(ctx context.Context, j *Job) error {
 	case StatusCompleted:
 		_, err = w.cfg.Store.Transition(ctx, j, StateStoring, JobUpdate{ResultURL: &r.ResultURL})
 	case StatusFailed:
-		if err = w.logProviderCharge(ctx, j, r.Cost); err != nil {
+		if err = w.settleUnfinished(ctx, j, r.Cost); err != nil {
 			return w.retryOrFail(ctx, j, err)
 		}
 		code := first(r.ErrorCode, "provider_failed")
 		message := first(r.ErrorMessage, "video generation failed")
 		_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code, ErrorMessage: &message})
 	case StatusCancelled:
-		if err = w.logProviderCharge(ctx, j, r.Cost); err != nil {
+		if err = w.settleUnfinished(ctx, j, r.Cost); err != nil {
 			return w.retryOrFail(ctx, j, err)
 		}
 		code := "cancelled"
@@ -227,11 +227,11 @@ func (w *Worker) settle(ctx context.Context, j *Job) error {
 	return err
 }
 func (w *Worker) cancel(ctx context.Context, j *Job) error {
-	// The provider forgets a cancelled task, so its charge is logged first. A
+	// The provider forgets a cancelled task, so its charge is settled first. A
 	// task still in the provider's queue is refunded on cancel. A failed read
 	// only leaves the charge unknown: the cancel must not wait on it.
 	if r, err := w.cfg.Provider.Poll(ctx, j.ProviderJobID); err == nil && r.Status != StatusQueued {
-		if err = w.logProviderCharge(ctx, j, r.Cost); err != nil {
+		if err = w.settleUnfinished(ctx, j, r.Cost); err != nil {
 			return w.retryOrFail(ctx, j, err)
 		}
 	}
@@ -243,13 +243,14 @@ func (w *Worker) cancel(ctx context.Context, j *Job) error {
 	return err
 }
 
-// logProviderCharge logs a provider charge, if any, before the job leaves the
-// state it was read in, so a retry logs it again instead of losing it.
-func (w *Worker) logProviderCharge(ctx context.Context, j *Job, cost string) error {
+// settleUnfinished charges the client for what the provider charged, if
+// anything, before the job leaves the state it was read in, so a retry
+// charges again (once per job) instead of losing it.
+func (w *Worker) settleUnfinished(ctx context.Context, j *Job, cost string) error {
 	if cost == "" {
 		return nil
 	}
-	return w.cfg.Billing.LogProviderCharge(ctx, j, cost)
+	return w.cfg.Billing.SettleUnfinished(ctx, j, cost)
 }
 func (w *Worker) release(ctx context.Context, j *Job) error {
 	if err := w.cfg.Billing.Release(ctx, j, j.ID+":release"); err != nil {
