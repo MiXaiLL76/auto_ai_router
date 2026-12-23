@@ -43,6 +43,43 @@ type ModerationConfig struct {
 	// classifier failure, not a real verdict: a healthy backend's allow,
 	// block or no_input is final, whichever position answered it.
 	Fallback []ModerationBackendConfig `yaml:"fallback,omitempty"`
+	// Providers restricts moderation to requests whose target model routes
+	// through at least one credential of a listed type -- an operator who
+	// only needs coverage for, say, Anthropic and Google traffic should not
+	// pay the classifier call (or the false-positive risk) for every other
+	// model too. Each entry is a ProviderType ("anthropic", "vertex-ai",
+	// "gemini", ...) or the alias "google", which matches both of Google's
+	// provider types the same way IsGoogleGeminiProvider does elsewhere.
+	// Empty means every model is in scope, same as today.
+	Providers []string `yaml:"providers,omitempty"`
+}
+
+// googleProviderAlias is accepted in moderation.providers as shorthand for
+// every ProviderType IsGoogleGeminiProvider recognizes (vertex-ai, gemini):
+// an operator writing "google" should not have to know the router models
+// Vertex AI and the direct Gemini API as two distinct provider types.
+const googleProviderAlias = "google"
+
+// MatchesProvider reports whether providerType is in scope for moderation:
+// unconditionally when Providers is empty (no restriction configured), by
+// exact match otherwise, with "google" matching either of Google's own
+// provider types.
+func (c ModerationConfig) MatchesProvider(providerType ProviderType) bool {
+	if len(c.Providers) == 0 {
+		return true
+	}
+	for _, allowed := range c.Providers {
+		if allowed == googleProviderAlias {
+			if IsGoogleGeminiProvider(string(providerType)) {
+				return true
+			}
+			continue
+		}
+		if ProviderType(allowed) == providerType {
+			return true
+		}
+	}
+	return false
 }
 
 // ModerationBackendConfig is one classifier in the fallback chain: the same
@@ -103,6 +140,22 @@ func (c *ModerationConfig) validate() error {
 		if !slices.Contains(moderationPaths, path) {
 			return fmt.Errorf("moderation.paths contains unsupported path %q", path)
 		}
+	}
+	for i, provider := range c.Providers {
+		provider = strings.ToLower(strings.TrimSpace(provider))
+		if provider == googleProviderAlias {
+			c.Providers[i] = provider
+			continue
+		}
+		normalized := normalizeProviderType(provider)
+		if !normalized.IsValid() {
+			return fmt.Errorf("moderation.providers contains unknown provider type %q", provider)
+		}
+		// Store the canonical spelling: MatchesProvider compares it directly
+		// against a credential's own ProviderType, so an alias accepted here
+		// ("comet-api") must become the same string that type uses
+		// ("cometapi") or it would never match.
+		c.Providers[i] = string(normalized)
 	}
 	return nil
 }

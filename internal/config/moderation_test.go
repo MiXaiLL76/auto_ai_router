@@ -26,6 +26,7 @@ func TestModerationConfig(t *testing.T) {
 		func(c *ModerationConfig) { c.Location = "us-central1" }, func(c *ModerationConfig) { c.Timeout = -time.Second },
 		func(c *ModerationConfig) { c.ConfidenceThreshold = 101 }, func(c *ModerationConfig) { c.Mode = "invalid" },
 		func(c *ModerationConfig) { c.Endpoint = "file:///secret" }, func(c *ModerationConfig) { c.Paths = []string{"/unknown"} },
+		func(c *ModerationConfig) { c.Providers = []string{"unknown-provider"} },
 	} {
 		cfg := valid
 		mutate(&cfg)
@@ -34,6 +35,36 @@ func TestModerationConfig(t *testing.T) {
 	disabled := ModerationConfig{}
 	require.NoError(t, disabled.validate())
 	require.False(t, disabled.AppliesTo("/v1/messages"))
+}
+
+func TestModerationConfigProviders(t *testing.T) {
+	valid := ModerationConfig{Enabled: true, ProjectID: "moderation-test", CredentialsFile: "account.json", QuestionsFile: "questions.json"}
+
+	cfg := valid
+	cfg.Providers = []string{"Anthropic", " VERTEX-ai ", "comet-api"}
+	require.NoError(t, cfg.validate())
+	require.Equal(t, []string{"anthropic", "vertex-ai", "cometapi"}, cfg.Providers, "entries are normalized to their canonical ProviderType spelling")
+
+	cfg = valid
+	cfg.Providers = []string{"google"}
+	require.NoError(t, cfg.validate())
+	require.Equal(t, []string{"google"}, cfg.Providers, "the google alias is kept as-is, not expanded")
+
+	cfg = valid
+	cfg.Providers = []string{"not-a-real-provider"}
+	require.ErrorContains(t, cfg.validate(), `unknown provider type "not-a-real-provider"`)
+}
+
+func TestModerationConfigMatchesProvider(t *testing.T) {
+	empty := ModerationConfig{}
+	require.True(t, empty.MatchesProvider(ProviderTypeOpenAI), "no Providers configured means every provider is in scope")
+
+	cfg := ModerationConfig{Providers: []string{"anthropic", "google"}}
+	require.True(t, cfg.MatchesProvider(ProviderTypeAnthropic))
+	require.True(t, cfg.MatchesProvider(ProviderTypeVertexAI), "the google alias matches vertex-ai")
+	require.True(t, cfg.MatchesProvider(ProviderTypeGemini), "the google alias matches gemini")
+	require.False(t, cfg.MatchesProvider(ProviderTypeOpenAI))
+	require.False(t, cfg.MatchesProvider(ProviderTypeBedrock), "bedrock is not implicitly anthropic even though it can serve Claude models")
 }
 
 func TestChatModerationConfig(t *testing.T) {

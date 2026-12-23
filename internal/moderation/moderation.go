@@ -165,6 +165,17 @@ func (m *Moderator) AppliesTo(path string) bool { return m != nil && m.config.Ap
 func (m *Moderator) Observes() bool             { return m != nil && m.config.Mode == config.ModerationObserve }
 func (m *Moderator) CapturesResponseText() bool { return m != nil && m.config.CaptureResponseText }
 
+// RestrictsProviders reports whether moderation.providers narrows which
+// models get screened at all. False means every model is in scope, same as
+// before this setting existed.
+func (m *Moderator) RestrictsProviders() bool { return m != nil && len(m.config.Providers) > 0 }
+
+// MatchesProvider reports whether providerType is one moderation.providers
+// allows (see config.ModerationConfig.MatchesProvider).
+func (m *Moderator) MatchesProvider(providerType config.ProviderType) bool {
+	return m != nil && m.config.MatchesProvider(providerType)
+}
+
 // OversizedResult records the local size decision without a classifier call.
 func (m *Moderator) OversizedResult() Result {
 	r := Result{Mode: m.config.Mode, Model: m.config.Model, Source: "router", RuleID: "input_too_large",
