@@ -1290,12 +1290,25 @@ func syncAirConfig(
 	// the migration plan has no catalog canary stage, unlike prices) -- an
 	// unrecognised value, same as off, clears any override so a typo in the
 	// row can never leave a stale DB catalog silently in effect.
+	currentCatalog := modelCatalogStore.Current()
 	switch rolloutStore.Catalog().Mode {
 	case models.RolloutFull:
-		modelManager.ApplyDBModelCatalog(modelCatalogStore.Current())
+		if currentCatalog.Version == "" {
+			// No catalog has ever synced successfully (fresh process, or
+			// every attempt so far failed to decode): modelCatalogStore's
+			// zero value has nil ClientModelIDs, which ApplyDBModelCatalog
+			// would read as "not configured" and lift a configured
+			// client_model_ids deny-all boundary, exposing backend model
+			// IDs to ordinary keys. Keep config.yaml in effect until a
+			// real version is available.
+			log.Warn("Air config sync: catalog rollout is full but no usable DB catalog has loaded yet, keeping config.yaml in effect")
+			modelManager.ClearDBModelCatalogOverride()
+		} else {
+			modelManager.ApplyDBModelCatalog(currentCatalog)
+		}
 	case models.RolloutShadow:
 		modelManager.ClearDBModelCatalogOverride()
-		modelManager.LogModelCatalogShadowDiff(modelCatalogStore.Current())
+		modelManager.LogModelCatalogShadowDiff(currentCatalog)
 	default:
 		modelManager.ClearDBModelCatalogOverride()
 	}

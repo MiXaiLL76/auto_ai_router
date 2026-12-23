@@ -480,3 +480,35 @@ func TestSyncAirConfig_CatalogRolloutModeDrivesModelManager(t *testing.T) {
 	_, aliased = modelManager.ResolveAlias("gpt-5")
 	assert.False(t, aliased, "shadow mode must never install the DB-sourced alias")
 }
+
+// TestSyncAirConfig_CatalogFullWithNoUsableCatalogKeepsStaticBoundary is a
+// Qodo-flagged regression: catalog rollout can reach "full" before any
+// air_model_catalog row has ever synced successfully (a fresh process, or
+// every attempt so far failed to decode). modelCatalogStore.Current() is
+// then its zero value, whose nil ClientModelIDs ApplyDBModelCatalog would
+// read as "not configured" -- lifting a configured client_model_ids
+// deny-all boundary and exposing a routable backend model ID to ordinary
+// keys. syncAirConfig must keep config.yaml's boundary in effect until a
+// real catalog version is available.
+func TestSyncAirConfig_CatalogFullWithNoUsableCatalogKeepsStaticBoundary(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	modelManager := models.New(logger, 0, nil)
+	creds := []config.CredentialConfig{{Name: "c1"}}
+	modelManager.UpdateDBModels([]config.ModelRPMConfig{{Name: "backend-model", Credential: "c1"}}, creds, creds)
+	modelManager.SetCredentials(creds)
+	modelManager.SetClientModelIDs([]string{"gpt-4"}) // explicit boundary; "backend-model" is not in it
+
+	require.False(t, modelManager.IsClientModelIDRoutable("backend-model"), "sanity: the static boundary must already exclude it")
+
+	fake := &fakeAirSyncManager{
+		NoopManager: litellmdb.NewNoopManager(),
+		airRows:     modeltable.AirConfigRows{Rollout: queries.AirRollout{Catalog: queries.AirRolloutMode{Mode: "full"}}}, // no CatalogVersion
+	}
+	modelCatalogStore := models.NewModelCatalogStore() // never Replace()'d: zero value
+	rolloutStore := models.NewRolloutStore()
+
+	syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, rolloutStore)
+
+	assert.False(t, modelManager.IsClientModelIDRoutable("backend-model"),
+		"full mode with no usable DB catalog must not lift the config.yaml client_model_ids boundary")
+}
