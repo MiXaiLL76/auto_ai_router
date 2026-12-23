@@ -270,3 +270,15 @@ func TestTransformVertexStreamToResponses_SkipsThoughtImages(t *testing.T) {
 	}
 	assert.Equal(t, []string{"ZmluYWw="}, images, "only the final image is a result")
 }
+
+func TestResponsesNanoBanana3Compression(t *testing.T) {
+	const model = "gemini-nano-banana-3"
+	const body = `{"input":"cat","tools":[{"type":"image_generation","output_format":"jpeg","output_compression":`
+	for _, bad := range []string{"-0.1", "100.9", `"90"`} {
+		_, err := ResponsesRequestToVertexForCredential([]byte(body+bad+"}]}"), model, true)
+		require.ErrorContains(t, err, "output_compression")
+	}
+	out, err := ResponsesRequestToVertexForCredential([]byte(body+"0}]}"), model, true)
+	require.NoError(t, err)
+	assert.Contains(t, string(out), `"compressionQuality":0`)
+}

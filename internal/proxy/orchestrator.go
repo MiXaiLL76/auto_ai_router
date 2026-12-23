@@ -18,6 +18,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
+	"github.com/mixaill76/auto_ai_router/internal/converter/vertex"
 	"github.com/mixaill76/auto_ai_router/internal/deepseektools"
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
@@ -822,6 +823,13 @@ func (p *Proxy) applyForceStream(req credentialPreparedRequest, streaming bool, 
 		// response path streams SSE straight to this router's client without
 		// ever reaching handleSimulatedNonStream's reassembly — forcing
 		// stream:true would hand a non-streaming client raw SSE.
+		return req
+	}
+	if vertex.SkipsForceStreamForTTFT(req.realModelID) {
+		// Nano Banana 3 can return an 8K image inline; the request already works
+		// non-streamed, and forcing a stream here would add the simulated-
+		// non-stream reassembly's extra in-memory copies on top of an already
+		// large body.
 		return req
 	}
 	if blocker := forcedStreamBlockerForAttempt(r.Context(), req.body, nil); blocker != "" {

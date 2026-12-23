@@ -215,6 +215,14 @@ type Tool struct {
 	// image_generation: "1024x1536", "auto", ... Untyped, so that a value of another
 	// type fails no request; only the Gemini route reads it (a string).
 	Size interface{} `json:"size,omitempty"`
+	// image_generation, Nano Banana 3 only: background (auto/opaque/transparent),
+	// output_format (png/jpeg), output_compression (0-100, JPEG on Vertex only)
+	// and task (upscale/svg_layering, Gemini-only, no OpenAI equivalent). Untyped
+	// for the same reason as Size; only the Gemini route reads them.
+	Background        interface{} `json:"background,omitempty"`
+	OutputFormat      interface{} `json:"output_format,omitempty"`
+	OutputCompression interface{} `json:"output_compression,omitempty"`
+	Task              interface{} `json:"task,omitempty"`
 
 	// mcp
 	ServerLabel     string      `json:"server_label,omitempty"`

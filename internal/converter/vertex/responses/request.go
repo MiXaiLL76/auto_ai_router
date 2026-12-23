@@ -11,9 +11,13 @@ import (
 	"google.golang.org/genai"
 )
 
-// ResponsesRequestToVertex converts a Responses API request body to the Vertex AI
-// GenerateContent request format (as JSON).
+// ResponsesRequestToVertex defaults to the Gemini API feature set.
 func ResponsesRequestToVertex(body []byte, model string) ([]byte, error) {
+	return ResponsesRequestToVertexForCredential(body, model, false)
+}
+
+// ResponsesRequestToVertexForCredential enables Vertex-only image options.
+func ResponsesRequestToVertexForCredential(body []byte, model string, isVertex bool) ([]byte, error) {
 	var req struct {
 		responses.Request
 		*openai.GeminiThinkingOptions
@@ -29,7 +33,7 @@ func ResponsesRequestToVertex(body []byte, model string) ([]byte, error) {
 		return nil, converterutil.RequestJSONValidationError(err)
 	}
 
-	vertexReq, err := buildVertexRequest(&req.Request, model)
+	vertexReq, err := buildVertexRequest(&req.Request, model, isVertex)
 	if err != nil {
 		return nil, fmt.Errorf("ResponsesRequestToVertex: build request: %w", err)
 	}
@@ -54,7 +58,7 @@ func ResponsesRequestToVertex(body []byte, model string) ([]byte, error) {
 	return result, nil
 }
 
-func buildVertexRequest(req *responses.Request, model string) (*vertex.VertexRequest, error) {
+func buildVertexRequest(req *responses.Request, model string, isVertex bool) (*vertex.VertexRequest, error) {
 	vr := &vertex.VertexRequest{
 		Contents: make([]*genai.Content, 0),
 	}
@@ -100,7 +104,7 @@ func buildVertexRequest(req *responses.Request, model string) (*vertex.VertexReq
 	}
 
 	// Generation config.
-	vr.GenerationConfig, err = buildGenConfig(req, model)
+	vr.GenerationConfig, err = buildGenConfig(req, model, isVertex)
 	if err != nil {
 		return nil, err
 	}
@@ -316,15 +320,17 @@ func messageItemToContent(itemMap map[string]interface{}, role, model string) (*
 }
 
 // buildGenConfig constructs Vertex GenerationConfig from a Responses API request.
-func buildGenConfig(req *responses.Request, model string) (*vertex.VertexGenerationConfig, error) {
+func buildGenConfig(req *responses.Request, model string, isVertex bool) (*vertex.VertexGenerationConfig, error) {
 	cfg := &genai.GenerationConfig{}
 	var imageConfig *genai.ImageConfig
+	var outputFormat, outputCompression any
 	hasParams := false
 
 	// OpenAI exposes image generation as a built-in Responses tool. Vertex does
 	// not have an equivalent tool object; Gemini image models select generated
 	// image output through generationConfig.responseModalities instead, and the
-	// tool's size becomes the imageConfig the images endpoints map it to.
+	// tool's size/background/task/output_format/output_compression become the
+	// imageConfig and responseFormat the chat/images routes build the same way.
 	for _, tool := range req.Tools {
 		if tool.Type == "image_generation" {
 			cfg.ResponseModalities = []genai.Modality{genai.Modality("IMAGE")}
@@ -334,6 +340,13 @@ func buildGenConfig(req *responses.Request, model string) (*vertex.VertexGenerat
 					return nil, err
 				}
 			}
+			background, _ := tool.Background.(string)
+			task, _ := tool.Task.(string)
+			var err error
+			if imageConfig, err = vertex.ApplyImageConfigExtras(imageConfig, model, background, task); err != nil {
+				return nil, err
+			}
+			outputFormat, outputCompression = tool.OutputFormat, tool.OutputCompression
 			hasParams = true
 			break
 		}
@@ -412,5 +425,9 @@ func buildGenConfig(req *responses.Request, model string) (*vertex.VertexGenerat
 	if !hasParams {
 		return nil, nil
 	}
-	return &vertex.VertexGenerationConfig{GenerationConfig: cfg, ImageConfig: imageConfig}, nil
+	vertexCfg := &vertex.VertexGenerationConfig{GenerationConfig: cfg, ImageConfig: imageConfig}
+	if err := vertex.ResolveImageOutputFormat(vertexCfg, model, outputFormat, outputCompression, isVertex); err != nil {
+		return nil, err
+	}
+	return vertexCfg, nil
 }

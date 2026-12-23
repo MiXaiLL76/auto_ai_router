@@ -57,7 +57,16 @@ type geminiModelProfile struct {
 	// only on the first function call of each model turn.
 	prefixBoundSignatures bool
 	// prefixMismatchBehavior is sent only for models that support it.
-	prefixMismatchBehavior string
+	prefixMismatchBehavior  string
+	rejectsMaxOutputTokens  bool
+	rejectsTextOnlyResponse bool
+	skipsForceStreamTTFT    bool
+	// Exact matches on the previous grid keep their price tier when the model changes.
+	legacyImageProfile          *geminiImageProfile
+	exactImageSizePassthrough   bool
+	coversRequestedImageSize    bool
+	supportsImageOutputOptions  bool
+	limitsConcurrentGenerations bool
 }
 
 var geminiModelProfiles = []geminiModelProfile{
@@ -76,6 +85,30 @@ var geminiModelProfiles = []geminiModelProfile{
 		rejectsSamplingParams: true,
 		maxInputImages:        14,
 		unbilledSearchContext: true,
+	},
+	{
+		// Nano Banana 3: checked live on the Gemini API and Vertex, 2026-12-11.
+		id:              "gemini-nano-banana-3",
+		imageGeneration: true,
+		image:           geminiImageProfile{ratios: nanoBanana3ImageRatios, resolutions: nanoBanana3ImageResolutions},
+		thinkingLevels: []genai.ThinkingLevel{
+			genai.ThinkingLevelMinimal,
+			genai.ThinkingLevelMedium,
+			genai.ThinkingLevelHigh,
+		},
+		defaultThinkingLevel:        genai.ThinkingLevelMedium,
+		rejectsSamplingParams:       true,
+		rejectsMaxOutputTokens:      true,
+		rejectsTextOnlyResponse:     true,
+		skipsForceStreamTTFT:        true,
+		singleCandidate:             true,
+		maxInputImages:              14,
+		unbilledSearchContext:       true,
+		legacyImageProfile:          &nanoBanana2_1ImageProfile,
+		exactImageSizePassthrough:   true,
+		coversRequestedImageSize:    true,
+		supportsImageOutputOptions:  true,
+		limitsConcurrentGenerations: true,
 	},
 	{
 		// Gemini 4 Argon. Its name passes the Gemini 2.5 budget checks and a Gemini 3
@@ -188,6 +221,10 @@ func matchesGeminiModelID(name, id string) bool {
 // hasThinkingLevels reports whether the profile pins the model's thinking levels.
 func (p *geminiModelProfile) hasThinkingLevels() bool {
 	return p != nil && len(p.thinkingLevels) > 0
+}
+
+func (p *geminiModelProfile) hasImageOptions() bool {
+	return p != nil && p.supportsImageOutputOptions
 }
 
 // thinkingLevel resolves a level or effort name to the highest supported level not

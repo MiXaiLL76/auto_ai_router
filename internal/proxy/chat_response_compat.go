@@ -18,10 +18,11 @@ import (
 	// (map[string]interface{} decode+encode, not just typed structs).
 	goccyjson "github.com/goccy/go-json"
 
+	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
 )
 
-const maxSSEModelRewriteLineBytes = 64 * 1024 * 1024
+const maxSSEModelRewriteLineBytes = converterutil.MaxSSELineBytes
 
 // existingModelOnlyResponseRoutes are surfaces where a top-level "model" is
 // rewritten to the client alias when the backend already emits one, but is

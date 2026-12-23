@@ -418,6 +418,7 @@ func main() {
 		ResponseHeaderMode:           cfg.Server.ResponseHeaders.Mode,
 		CredentialNameAsTeamID:       cfg.Server.CredentialNameAsTeamID,
 
+		MaxConcurrentImageGenerations:    cfg.Server.MaxConcurrentImageGenerations,
 		BudgetReserver:                   budgetReserver,
 		KeyRateLimiter:                   keyRateLimiter,
 		BudgetReservationEnabled:         cfg.LiteLLMDB.EnforceBudgetReservation,

@@ -2,12 +2,12 @@ package vertexresponses
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/base64"
 	"fmt"
 	"io"
 	"log/slog"
 	"sort"
-	"strings"
 	"time"
 
 	// goccy/go-json instead of encoding/json: both json.* calls in this file run
@@ -104,30 +104,27 @@ func TransformVertexStreamToResponses(
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 1024*1024), converterutil.MaxSSELineBytes)
 
-	lineCount := 0
 	for scanner.Scan() {
-		line := scanner.Text()
-		lineCount++
+		line := scanner.Bytes()
 
-		if line == vertex.ContinuationStreamBoundary {
+		if string(line) == vertex.ContinuationStreamBoundary {
 			acc.usage.CloseRequest(&acc.toolUse, acc.model)
 			acc.webSearch.CloseResponse()
 			acc.finishReason = ""
 			continue
 		}
 
-		if !strings.HasPrefix(line, "data: ") {
+		data, ok := bytes.CutPrefix(line, []byte("data: "))
+		if !ok {
 			continue
 		}
-
-		data := strings.TrimPrefix(line, "data: ")
-		if data == "[DONE]" {
+		if string(data) == "[DONE]" {
 			acc.terminalSeen = true
 			break
 		}
 
 		var chunk vertex.VertexStreamingChunk
-		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+		if err := json.Unmarshal(data, &chunk); err != nil {
 			slog.Debug("[vertexresponses/streaming] failed to parse chunk", "error", err)
 			continue
 		}
@@ -222,7 +219,7 @@ func processImagePart(w io.Writer, acc *vertexStreamAccumulator, blob *genai.Blo
 	image := accumulatedImage{
 		itemID:      generateItemID("ig_"),
 		result:      base64.StdEncoding.EncodeToString(blob.Data),
-		format:      imageOutputFormat(blob.MIMEType),
+		format:      vertex.ImageOutputFormat(blob.MIMEType),
 		outputIndex: currentOutputIndex(acc),
 	}
 	acc.images = append(acc.images, image)

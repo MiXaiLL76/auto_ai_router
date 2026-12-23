@@ -332,7 +332,8 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 
 	switch c.providerType {
 	case config.ProviderTypeVertexAI, config.ProviderTypeGemini:
-		return vertex.OpenAIToVertex(body, c.mode.IsImageGeneration, c.mode.IsImageEdit, c.mode.ModelID, c.mode.ContentType)
+		return vertex.OpenAIToVertexForCredential(body, c.mode.IsImageGeneration, c.mode.IsImageEdit, c.mode.ModelID, c.mode.ContentType,
+			c.providerType == config.ProviderTypeVertexAI)
 	case config.ProviderTypeAnthropic, config.ProviderTypeCometAPI, config.ProviderTypeProMan:
 		// Anthropic-compatible providers do not support image generation. The client
 		// picked a model that can't do what it asked for -- its mistake, not ours;

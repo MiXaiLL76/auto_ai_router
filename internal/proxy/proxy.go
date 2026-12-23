@@ -31,6 +31,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
 	promanutils "github.com/mixaill76/auto_ai_router/internal/converter/proman/utils"
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
+	"github.com/mixaill76/auto_ai_router/internal/converter/vertex"
 	"github.com/mixaill76/auto_ai_router/internal/deepseektools"
 	"github.com/mixaill76/auto_ai_router/internal/httputil"
 	"github.com/mixaill76/auto_ai_router/internal/imagepolicycache"
@@ -793,14 +794,16 @@ type Config struct {
 	// BanDecisionsExternal gates the local fail2ban counters: true only
 	// when an external ban source (the worker's reader) is actually wired,
 	// so a misconfigured publisher alone never disables local bans.
-	BanDecisionsExternal      bool
-	PriceRegistry             *models.ModelPriceRegistry // Model pricing information (optional)
-	OrganizationPolicies      *models.OrganizationPolicyRegistry
-	MaxProviderRetries        int                        // Max same-type credential retries (default: 2)
-	ImageDownload             config.ImageDownloadConfig // Limits on the images the router fetches for a client
-	MaxFallbackAttempts       int                        // Max fallback proxy hops per request chain (default: 5)
-	AnthropicDefaultMaxTokens int                        // max_tokens sent to a Claude model when the client sends none (default: 32000)
-	DeepSeekTools             config.DeepSeekToolsConfig // The router-run DeepSeek Search/Fetch adapter's settings
+	BanDecisionsExternal bool
+	PriceRegistry        *models.ModelPriceRegistry // Model pricing information (optional)
+	OrganizationPolicies *models.OrganizationPolicyRegistry
+	MaxProviderRetries   int                        // Max same-type credential retries (default: 2)
+	ImageDownload        config.ImageDownloadConfig // Limits on the images the router fetches for a client
+	// MaxConcurrentImageGenerations limits concurrent requests to large image models per pod. Zero disables it.
+	MaxConcurrentImageGenerations int
+	MaxFallbackAttempts           int                        // Max fallback proxy hops per request chain (default: 5)
+	AnthropicDefaultMaxTokens     int                        // max_tokens sent to a Claude model when the client sends none (default: 32000)
+	DeepSeekTools                 config.DeepSeekToolsConfig // The router-run DeepSeek Search/Fetch adapter's settings
 	// DeepSeekToolsRedisClient, when set, backs the adapter's per-account QPS
 	// pools so the limit is shared by the router's replicas and platforms. A
 	// nil client keeps the pools in-process.
@@ -969,14 +972,15 @@ type Proxy struct {
 	moonshotToolsClients             *toolhttp.Cache
 	responseStore                    responsestore.Store // Optional: Responses API store (bbolt or Redis)
 	imagePolicyCache                 *imagepolicycache.RedisCache
-	sessionStore                     sessionBindingStore // Optional: session-sticky credential routing
-	stickyAutoCacheCtrl              bool                // Auto-inject Anthropic cache_control when session is active
-	stickyPromptHash                 bool                // Bind cache_control requests without a session marker by prompt prefix hash
-	drainUpstreamOnAbort             bool                // Keep reading upstream after client disconnect to get real usage chunk
-	drainTimeout                     time.Duration       // How long a drain may keep reading upstream after a client disconnect; resolved per model/credential, StreamDrainTimeout when unset
-	forceStreamForTTFT               bool                // Force stream:true upstream for non-streaming chat requests and reassemble the response back to non-stream JSON (TTFT on every request)
-	responseCostInBody               bool                // Add usage.cost to every client response of the text endpoints
-	tiktokenEnabled                  bool                // Local tiktoken-based prompt/completion token fallback estimation
+	sessionStore                     sessionBindingStore  // Optional: session-sticky credential routing
+	stickyAutoCacheCtrl              bool                 // Auto-inject Anthropic cache_control when session is active
+	stickyPromptHash                 bool                 // Bind cache_control requests without a session marker by prompt prefix hash
+	drainUpstreamOnAbort             bool                 // Keep reading upstream after client disconnect to get real usage chunk
+	drainTimeout                     time.Duration        // How long a drain may keep reading upstream after a client disconnect; resolved per model/credential, StreamDrainTimeout when unset
+	forceStreamForTTFT               bool                 // Force stream:true upstream for non-streaming chat requests and reassemble the response back to non-stream JSON (TTFT on every request)
+	imageGenerationLimit             imageGenerationLimit // Caps concurrent requests to a model whose profile asks for it (see Config.MaxConcurrentImageGenerations)
+	responseCostInBody               bool                 // Add usage.cost to every client response of the text endpoints
+	tiktokenEnabled                  bool                 // Local tiktoken-based prompt/completion token fallback estimation
 	strictAllTeamModelsACL           bool
 	responseHeaderMode               config.ResponseHeaderMode
 	credentialNameAsTeamID           bool
@@ -1117,6 +1121,7 @@ func New(cfg *Config) *Proxy {
 		stickyPromptHash:                 cfg.SessionStickyPromptHash,
 		drainUpstreamOnAbort:             cfg.DrainUpstreamOnAbort,
 		forceStreamForTTFT:               cfg.ForceStreamForTTFT,
+		imageGenerationLimit:             imageGenerationLimit{max: int64(cfg.MaxConcurrentImageGenerations)},
 		responseCostInBody:               cfg.ResponseCostInBody,
 		tiktokenEnabled:                  cfg.TiktokenEnabled,
 		strictAllTeamModelsACL:           cfg.StrictAllTeamModelsACL,
@@ -2898,7 +2903,30 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 	proxyBody = prepared.proxyBody
 	realModelID = prepared.realModelID
 	cred = prepared.cred
-	if !p.enforceBudgetAndRateLimits(w, r, logCtx, modelID, realModelID, body) {
+	// A retry can resolve the same public name to a different provider model.
+	// Keep the first slot acquired until the whole request has finished.
+	imageSlotHeld := false
+	acquireImageSlot := func(model string) bool {
+		if imageSlotHeld || p.imageGenerationLimit.max == 0 || !vertex.LimitsConcurrentImageGenerations(model) {
+			return true
+		}
+		if !p.imageGenerationLimit.acquire() {
+			w.Header().Set("Retry-After", "1")
+			logCtx.Status = "failure"
+			logCtx.HTTPStatus = http.StatusTooManyRequests
+			logCtx.ErrorMsg = "Too many concurrent image generations for this model, retry shortly"
+			WriteErrorRateLimit(w, logCtx.ErrorMsg)
+			return false
+		}
+		imageSlotHeld = true
+		return true
+	}
+	defer func() {
+		if imageSlotHeld {
+			p.imageGenerationLimit.release()
+		}
+	}()
+	if !acquireImageSlot(realModelID) || !p.enforceBudgetAndRateLimits(w, r, logCtx, modelID, realModelID, body) {
 		return
 	}
 	logCtx.mark(markAdmitted)
@@ -2939,7 +2967,10 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		logCtx.billingPriceModelID = priorRetryPriceModelID
 		logCtx.billingPrice = priorRetryPrice
 	}
-	useRetryCredential := func(next *config.CredentialConfig, nextReq credentialPreparedRequest) {
+	useRetryCredential := func(next *config.CredentialConfig, nextReq credentialPreparedRequest) bool {
+		if !acquireImageSlot(nextReq.realModelID) {
+			return false
+		}
 		cred = next
 		triedCreds[cred.Name] = true
 		logCtx.Credential = cred
@@ -2951,6 +2982,7 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		r.URL.Path = nextReq.path
 		prepared.useCredential(next, nextReq)
 		logCtx.RealModelID = realModelID
+		return p.adjustReservationForRetry(w, r, logCtx, next, modelID, realModelID, body)
 	}
 
 dispatch:
@@ -3002,8 +3034,7 @@ dispatch:
 				if !ok {
 					break
 				}
-				useRetryCredential(nextCred, nextReq)
-				if !p.adjustReservationForRetry(w, r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body) {
+				if !useRetryCredential(nextCred, nextReq) {
 					return
 				}
 				httputil.AttemptsFrom(r.Context()).Next(httputil.AttemptRetry, string(retryReason))
@@ -3646,8 +3677,7 @@ dispatch:
 			resp = nil
 			responseBody = nil
 
-			useRetryCredential(nextCred, nextReq)
-			if !p.adjustReservationForRetry(w, r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body) {
+			if !useRetryCredential(nextCred, nextReq) {
 				return
 			}
 			httputil.AttemptsFrom(r.Context()).Next(httputil.AttemptRetry, string(retryReason))

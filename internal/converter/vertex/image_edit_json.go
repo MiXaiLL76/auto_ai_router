@@ -10,11 +10,8 @@ import (
 )
 
 func imageEditJSONToOpenAIChatRequest(body []byte, model string) ([]byte, error) {
-	chatBody, err := imageRequestToOpenAIChatRequest(body, model)
-	if err != nil {
-		return nil, err
-	}
 	var fields struct {
+		imageRequest
 		Image  json.RawMessage `json:"image"`
 		Images json.RawMessage `json:"images"`
 		Mask   json.RawMessage `json:"mask"`
@@ -37,42 +34,37 @@ func imageEditJSONToOpenAIChatRequest(body []byte, model string) ([]byte, error)
 	} else if len(rawImages) > 0 && string(rawImages) != "null" {
 		images = append(images, rawImages)
 	}
-	if len(images) == 0 {
-		return nil, imageValidationError("image", "Missing required parameter", "missing_required_parameter")
-	}
-	var chat openai.OpenAIRequest
-	if err := json.Unmarshal(chatBody, &chat); err != nil {
-		return nil, err
-	}
-	blocks := []openai.ContentBlock{{Type: "text", Text: chat.Messages[0].Content.(string)}}
+	inputs := make([]*openai.ImageURL, 0, len(images))
 	for _, raw := range images {
 		imageURL, err := imageEditJSONURL(raw, "image")
 		if err != nil {
 			return nil, err
 		}
-		blocks = append(blocks, openai.ContentBlock{Type: "image_url", ImageURL: imageURL})
+		inputs = append(inputs, imageURL)
 	}
-	if len(fields.Mask) > 0 && string(fields.Mask) != "null" {
+	var masks []*openai.ImageURL
+	if !isAbsentJSON(fields.Mask) {
 		mask, err := imageEditJSONURL(fields.Mask, "mask")
 		if err != nil {
 			return nil, err
 		}
-		blocks = append(blocks, openai.ContentBlock{Type: "text", Text: "Use the provided mask image to constrain the edit."}, openai.ContentBlock{Type: "image_url", ImageURL: mask})
+		masks = append(masks, mask)
 	}
-	chat.Messages[0].Content = blocks
-	return json.Marshal(chat)
+	return fields.editRequest(model, inputs, masks)
 }
 
 func imageEditJSONURL(raw json.RawMessage, param string) (*openai.ImageURL, error) {
-	var value string
+	var value, resolution string
 	if json.Unmarshal(raw, &value) != nil {
 		var object struct {
-			URL      string `json:"url"`
-			ImageURL string `json:"image_url"`
+			URL             string `json:"url"`
+			ImageURL        string `json:"image_url"`
+			MediaResolution string `json:"media_resolution"`
 		}
 		if json.Unmarshal(raw, &object) != nil {
 			return nil, converterutil.NewInvalidTypeError(param)
 		}
+		resolution = object.MediaResolution
 		value = object.ImageURL
 		if value == "" {
 			value = object.URL
@@ -95,5 +87,5 @@ func imageEditJSONURL(raw json.RawMessage, param string) (*openai.ImageURL, erro
 			return nil, err
 		}
 	}
-	return &openai.ImageURL{URL: value}, nil
+	return &openai.ImageURL{URL: value, MediaResolution: resolution}, nil
 }
