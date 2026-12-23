@@ -54,3 +54,28 @@ func TestHandlePassthroughResponsesStreaming_ErrorStatusIsMasked(t *testing.T) {
 	assert.Equal(t, "failure", logCtx.Status)
 	assert.Equal(t, http.StatusBadRequest, logCtx.HTTPStatus)
 }
+
+// TestHandlePassthroughResponsesStreaming_ContentRefusalBehind403Is400: a
+// content-policy refusal is the request's fault, so this path answers the same
+// 400 the other paths do even though the provider used a 403.
+func TestHandlePassthroughResponsesStreaming_ContentRefusalBehind403Is400(t *testing.T) {
+	prx := NewTestProxyBuilder().Build()
+	rawProviderBody := `{"error":{"type":"403","message":"The request is prohibited due to a violation of provider Terms Of Service."},"type":"error"}`
+
+	req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{}`))
+	logCtx := &RequestLogContext{Request: req, StartTime: time.Now()}
+	resp := &http.Response{
+		StatusCode: http.StatusForbidden,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(rawProviderBody)),
+	}
+	rec := httptest.NewRecorder()
+
+	err := prx.handlePassthroughResponsesStreaming(rec, resp, "r_inference.cheap_global", "openai/gpt-6.1-sol", logCtx, nil)
+	require.NoError(t, err)
+
+	assert.Equal(t, http.StatusBadRequest, rec.Code, "a content refusal behind a 403 must reach the client as a 400")
+	assert.Contains(t, rec.Body.String(), `"code":"content_policy_violation"`, rec.Body.String())
+	assert.NotContains(t, rec.Body.String(), "violation of provider", "the provider's own wording must never reach the client")
+	assert.Equal(t, http.StatusBadRequest, logCtx.HTTPStatus)
+}

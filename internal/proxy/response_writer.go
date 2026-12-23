@@ -141,6 +141,12 @@ func statusCodeFromProviderBodyError(statusCode int, body []byte) (int, bool) {
 		if mappedStatus == http.StatusTooManyRequests && statusCode != http.StatusTooManyRequests {
 			return mappedStatus, true
 		}
+		// A content-policy refusal is the request's fault: the client gets
+		// 400, as for any other refusal. A 403 about the key or the account
+		// keeps its status.
+		if statusCode == http.StatusForbidden && upstreamerror.IsContentPolicyRefusal(body) {
+			return http.StatusBadRequest, true
+		}
 	}
 
 	return 0, false
@@ -315,6 +321,16 @@ func statusCodeFromProviderStreamError(payload string) int {
 	}
 	if err := json.Unmarshal([]byte(payload), &evt); err != nil {
 		return http.StatusBadGateway
+	}
+
+	// The Responses API also sends {type:"error", code:..., message:...}.
+	// Classify the original event before masking its message. Keep unrelated
+	// errors on the existing path, including credential-scoped failures.
+	if evt.Type == "error" && (len(evt.Error) == 0 || string(evt.Error) == "null") &&
+		upstreamerror.IsContentPolicyRefusal([]byte(payload)) {
+		if info, ok := upstreamerror.ExtractProviderErrorInfo([]byte(payload)); ok {
+			return upstreamerror.ClassifyProviderErrorInfo(info)
+		}
 	}
 
 	// The same single reader the other paths use, so a terminal stream event
@@ -751,6 +767,7 @@ func (p *Proxy) writeProxyStreamingResponseWithTokens(
 			nil,
 			cost,
 			logCtx,
+			providerStreamError,
 		)
 		if err != nil && p.effectiveDrainUpstreamOnAbort(cred, modelID) {
 			// Drain upstream so the usage chunk arrives even though the client left.

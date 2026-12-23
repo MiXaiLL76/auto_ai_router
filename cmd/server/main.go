@@ -35,6 +35,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/logger"
 	"github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/mixaill76/auto_ai_router/internal/modelupdate"
+	"github.com/mixaill76/auto_ai_router/internal/moderation"
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
 	"github.com/mixaill76/auto_ai_router/internal/proxy"
 	"github.com/mixaill76/auto_ai_router/internal/ratelimit"
@@ -137,6 +138,7 @@ func main() {
 	}
 
 	litellmDBManager := initializeLiteLLMDB(cfg, log)
+	moderator := moderationOrExit(log, cfg.Moderation)
 	kafkaLogManager := initializeKafkaLog(cfg, log, litellmDBManager)
 	rawBodyLogManager := initializeRawBodyLog(cfg, log)
 	routerResponseLogManager := initializeRouterResponseLog(cfg, log)
@@ -355,6 +357,7 @@ func main() {
 
 	prx := proxy.New(&proxy.Config{
 		Balancer:                     bal,
+		Moderation:                   moderator,
 		Logger:                       log,
 		MaxBodySizeMB:                cfg.Server.MaxBodySizeMB,
 		ImageDownload:                cfg.ImageDownload,
@@ -709,6 +712,20 @@ const (
 // defer hasn't bought anything to skip yet (no background work has produced
 // anything worth draining before the listener is even bound), so moving the
 // exit into its own defer-free function is the correct fix, not a workaround.
+// moderationOrExit is its own defer-free function for the same reason as
+// bindOrExit: main holds `defer redisBackend.Close()` by the time the moderator
+// loads, and gocritic's exitAfterDefer flags any os.Exit that would skip it.
+// A broken moderation configuration is a fatal startup misconfiguration, before
+// a single request can reach the router.
+func moderationOrExit(log *slog.Logger, cfg config.ModerationConfig) *moderation.Moderator {
+	moderator, err := moderation.New(context.Background(), cfg)
+	if err != nil {
+		log.Error("Failed to load moderation", "error", err)
+		os.Exit(1)
+	}
+	return moderator
+}
+
 // loadOrganizationPoliciesOrExit is its own defer-free function for the same
 // reason as bindOrExit: by this point main holds `defer hybridBackend.Close()`,
 // and gocritic's exitAfterDefer flags any os.Exit that would skip it. A failed

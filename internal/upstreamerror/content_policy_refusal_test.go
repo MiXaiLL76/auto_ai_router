@@ -17,6 +17,16 @@ func TestIsContentPolicyRefusal(t *testing.T) {
 		want bool
 	}{
 		{
+			name: "usage policy",
+			body: `{"error":{"message":"Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try again with a different prompt: https://platform.openai.com/docs/guides/reasoning#advice-on-prompting","type":"invalid_request_error","param":null,"code":"invalid_prompt"}}`,
+			want: true,
+		},
+		{
+			name: "ordinary invalid prompt",
+			body: `{"error":{"code":"invalid_prompt","message":"Invalid prompt."}}`,
+			want: false,
+		},
+		{
 			name: "a refusal behind a 403",
 			body: `{"error":{"message":"request blocked by content policy","type":"invalid_request_error","code":"content_policy_violation"}}`,
 			want: true,
@@ -30,6 +40,20 @@ func TestIsContentPolicyRefusal(t *testing.T) {
 			name: "Alibaba's own code",
 			body: `{"error":{"code":"data_inspection_failed","message":"Input/Output data may contain inappropriate content."}}`,
 			want: true,
+		},
+		{
+			// CometAPI answers this for some requests to Claude models.
+			name: "CometAPI's Terms Of Service wording",
+			body: `{"error":{"type":"403","message":"The request is prohibited due to a violation of provider Terms Of Service. ({\"previous_errors\":[],\"provider_name\":null})"},"type":"error"}`,
+			want: true,
+		},
+		{
+			// The same words without "provider" name the account, not the
+			// content: a disabled account is the credential's fault and stays
+			// retryable.
+			name: "a disabled account named by the same words",
+			body: `{"error":{"message":"This service has been disabled in this account for violation of Terms of Service"}}`,
+			want: false,
 		},
 		{
 			name: "a revoked key",

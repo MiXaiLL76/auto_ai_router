@@ -164,3 +164,27 @@ func TestSpendEvent_JSONMarshal_IncludesTTFTWhenSet(t *testing.T) {
 	assert.Equal(t, float64(300), raw["ttft_ms"])
 	assert.Contains(t, raw, "completion_start_time")
 }
+
+func TestModerationObservationJSONKeepsZeroAndNullScores(t *testing.T) {
+	zero := 0.0
+	threshold := 90.0
+	for _, score := range []*float64{nil, &zero} {
+		event := &RouterResponseEvent{RequestID: "request", ModerationObservation: &ModerationObservation{Score: score, Threshold: &threshold, Mode: "observe"}}
+		data, err := json.Marshal(event)
+		require.NoError(t, err)
+		var decoded map[string]any
+		require.NoError(t, json.Unmarshal(data, &decoded))
+		require.Contains(t, decoded, "moderation_score")
+		if score == nil {
+			require.Nil(t, decoded["moderation_score"])
+		} else {
+			require.Equal(t, 0.0, decoded["moderation_score"])
+		}
+		require.Equal(t, 90.0, decoded["moderation_threshold"])
+	}
+	data, err := json.Marshal(&RouterResponseEvent{RequestID: "unmoderated"})
+	require.NoError(t, err)
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(data, &decoded))
+	require.NotContains(t, decoded, "moderation_score")
+}

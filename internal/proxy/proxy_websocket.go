@@ -293,6 +293,7 @@ outerLoop:
 			}
 		}
 		prevRespID, _ := reqMap["previous_response_id"].(string)
+		ctx := r.Context()
 
 		// Handle connection-local cache for store:false continuations.
 		// Only when store:false was explicit — for store:true the orchestrator
@@ -370,7 +371,7 @@ outerLoop:
 		}
 
 		internalReq, err := http.NewRequestWithContext(
-			r.Context(), "POST",
+			ctx, http.MethodPost,
 			"http://internal/v1/responses",
 			bytes.NewReader(bodyBytes),
 		)

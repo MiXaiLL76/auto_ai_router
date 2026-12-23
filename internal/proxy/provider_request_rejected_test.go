@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -388,4 +389,112 @@ func TestProxyRequest_AllTransportFailuresKeepTheir502(t *testing.T) {
 	assert.Equal(t, http.StatusBadGateway, rec.Code,
 		"a genuine outage must stay a 502: body: %s", rec.Body.String())
 	assert.Positive(t, hits.Load())
+}
+
+// providerTOSBody is what CometAPI answers on part of the requests to the
+// Claude models (production, December 2026): an HTTP 200 or 403 whose body
+// carries a 403 "the request is prohibited due to a violation of provider
+// Terms Of Service". It is a content-policy refusal however the provider
+// words its status, so the client must see the 400 the rest of the refusals
+// carry -- not a "permission_denied" 403 that reads like the client's own key
+// was rejected.
+const providerTOSBody = `{"error":{"type":"403","message":"The request is prohibited due to a violation of provider Terms Of Service. ({\"previous_errors\":[],\"provider_name\":null})"},"type":"error"}`
+
+// TestProxyRequest_ProviderTOSRefusalIs400: the refusal is answered on the
+// first credential, and the next one is not tried -- every credential would
+// refuse the same content.
+func TestProxyRequest_ProviderTOSRefusalIs400(t *testing.T) {
+	var refusalHits atomic.Int32
+	refusing := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		refusalHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(providerTOSBody))
+	}))
+	defer refusing.Close()
+
+	var healthyHits atomic.Int32
+	healthy := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		healthyHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"msg_ok","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}}`))
+	}))
+	defer healthy.Close()
+
+	prx := NewTestProxyBuilder().WithCredentials(
+		config.CredentialConfig{Name: "cometapi-a", Type: config.ProviderTypeCometAPI, BaseURL: refusing.URL, APIKey: "k", RPM: 1000, TPM: 1000000},
+		config.CredentialConfig{Name: "cometapi-b", Type: config.ProviderTypeCometAPI, BaseURL: healthy.URL, APIKey: "k", RPM: 1000, TPM: 1000000},
+	).WithMaxProviderRetries(3).Build()
+	events := &fakeAccountEvents{}
+	prx.events = events
+
+	req := httptest.NewRequest("POST", "/v1/messages",
+		strings.NewReader(`{"model":"claude-haiku-4.5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer master-key")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	prx.ProxyRequest(rec, req)
+
+	require.Equal(t, http.StatusBadRequest, rec.Code,
+		"a content-policy refusal must be a 400, not a 403: body: %s", rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "content_policy_violation", rec.Body.String())
+	assert.EqualValues(t, 1, refusalHits.Load())
+	assert.EqualValues(t, 0, healthyHits.Load(), "a refusal must not spend another credential")
+	require.Len(t, events.reported, 1)
+	assert.Equal(t, "cometapi-a", events.reported[0].credential)
+	assert.Equal(t, http.StatusBadRequest, events.reported[0].statusCode,
+		"the health worker is told the 400 the client saw")
+	assert.Equal(t, http.StatusForbidden, events.reported[0].providerStatusCode,
+		"the provider's own 403 is kept beside it")
+}
+
+// TestProxyRequest_ProviderTOSRefusalIs400OnForcedStream covers the second
+// request path: with force_stream_for_ttft the router asks for a stream, and a
+// credential that answers with a plain JSON 403 instead of a stream surfaces
+// the error through stream_simulated -- which must answer 400 as well.
+func TestProxyRequest_ProviderTOSRefusalIs400OnForcedStream(t *testing.T) {
+	primary := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hijackAfterPartialSSE(w, `data: {"id":"c1","object":"chat.completion.chunk","model":"gpt-4o","choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":null}]}`+"\n\n")
+	}))
+	defer primary.Close()
+	secondary := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, providerTOSBody)
+	}))
+	defer secondary.Close()
+
+	prx := NewTestProxyBuilder().WithCredentials(
+		config.CredentialConfig{Name: "primary", Type: config.ProviderTypeOpenAI, BaseURL: primary.URL, APIKey: "k", RPM: 100, TPM: 100000},
+		config.CredentialConfig{Name: "secondary", Type: config.ProviderTypeOpenAI, BaseURL: secondary.URL, APIKey: "k", Priority: 1, RPM: 100, TPM: 100000},
+	).WithMaxProviderRetries(2).WithForceStreamForTTFT(true).Build()
+	events := &fakeAccountEvents{}
+	prx.events = events
+
+	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{
+		"model":"gpt-4o",
+		"messages":[{"role":"user","content":"hi"}],
+		"stream":false
+	}`))
+	req.Header.Set("Authorization", "Bearer master-key")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	prx.ProxyRequest(rec, req)
+
+	require.Equal(t, http.StatusBadRequest, rec.Code,
+		"the refusal that ended a forced stream must be a 400 too: body: %s", rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "content_policy_violation", rec.Body.String())
+
+	var refused *reportedEvent
+	for i := range events.reported {
+		if events.reported[i].credential == "secondary" {
+			refused = &events.reported[i]
+		}
+	}
+	require.NotNil(t, refused, "the credential that refused must be reported to the worker")
+	assert.Equal(t, http.StatusBadRequest, refused.statusCode,
+		"the health worker is told the 400 the client saw")
+	assert.Equal(t, http.StatusForbidden, refused.providerStatusCode,
+		"the forced-stream event keeps the provider's own 403")
 }

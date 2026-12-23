@@ -387,6 +387,7 @@ func (p *Proxy) buildKafkaSpendEvent(
 		event.OutputChars = logCtx.outputCharsFn()
 	}
 	event.UsageSource = outcome.usageSource
+	event.ModerationObservation = logCtx.moderationObservation
 	if outcome.isFailure() {
 		event.ErrorCode = outcome.errorCode
 	}
@@ -478,14 +479,16 @@ func (p *Proxy) logRouterResponseToKafka(logCtx *RequestLogContext, outcome spen
 // is not re-read from the response, which is gone by now.
 func (p *Proxy) buildRouterResponseEvent(logCtx *RequestLogContext, outcome spendOutcome, endTime time.Time) *kafkalog.RouterResponseEvent {
 	event := &kafkalog.RouterResponseEvent{
-		RequestID:      logCtx.spendRequestID(),
-		ServerRouterID: p.routerID,
-		StartTime:      logCtx.StartTime,
-		EndTime:        endTime,
-		HTTPStatus:     outcome.httpStatus,
-		Status:         outcome.status,
-		ResponseBody:   logCtx.RouterResponseBody,
-		IsStreaming:    logCtx.RouterResponseIsStreaming,
+		RequestID:             logCtx.spendRequestID(),
+		AirEventID:            logCtx.EventID,
+		ServerRouterID:        p.routerID,
+		StartTime:             logCtx.StartTime,
+		EndTime:               endTime,
+		HTTPStatus:            outcome.httpStatus,
+		Status:                outcome.status,
+		ResponseBody:          logCtx.RouterResponseBody,
+		IsStreaming:           logCtx.RouterResponseIsStreaming,
+		ModerationObservation: logCtx.moderationObservation,
 	}
 	if logCtx.Credential != nil {
 		event.Credential = logCtx.Credential.Name

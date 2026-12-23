@@ -571,22 +571,29 @@ func (p *Proxy) setPromptTokensEstimate(logCtx *RequestLogContext, body []byte, 
 	logCtx.promptTokensEstimateVal = 0
 	cred := logCtx.Credential
 	logCtx.promptTokensEstimateFn = func() int {
-		tokens := estimatePromptTokensForModel(promptBodyForEstimate(cred, body), model)
+		tokens := estimatePromptTokensForModel(promptBodyForEstimate(cred, model, body), model)
 		tokens = addNativeWSHistoryTokens(logCtx.Context(), tokens)
 		return tokens
 	}
 }
 
-// promptBodyForEstimate returns body with the assistant reasoning moved into
-// reasoning_content where the request to cred gets that move
-// (converter.MovesReasoningToReasoningContent): the count reads
-// reasoning_content, not thinking_blocks, and the provider bills that text as
-// input. Every other body is counted as is.
-func promptBodyForEstimate(cred *config.CredentialConfig, body []byte) []byte {
-	if cred != nil && converter.MovesReasoningToReasoningContent(cred.EffectiveProviderType(), cred.BaseURL) {
-		return openai.ReasoningToReasoningContent(body)
+// promptBodyForEstimate returns body as the request to cred is counted: the
+// assistant reasoning moved into reasoning_content where the destination gets
+// that move (converter.ReasoningToReasoningContentForDestination), because the
+// count reads reasoning_content, not thinking_blocks. A Z.AI request that does
+// not preserve the history's reasoning drops that text, so it is not counted
+// either (openai.ZAIPreservesHistoryReasoning). Every other body is counted as
+// is.
+func promptBodyForEstimate(cred *config.CredentialConfig, model string, body []byte) []byte {
+	if cred == nil {
+		return body
 	}
-	return body
+	providerType := cred.EffectiveProviderType()
+	counted := converter.ReasoningToReasoningContentForDestination(providerType, cred.BaseURL, body)
+	if openai.IsZAIOpenAIEndpoint(cred.BaseURL) && !openai.ZAIPreservesHistoryReasoning(cred.BaseURL, model, body) {
+		return openai.DropReasoningContent(counted)
+	}
+	return counted
 }
 
 func (a *completionTokenAccumulator) AddChunk(chunk []byte) {

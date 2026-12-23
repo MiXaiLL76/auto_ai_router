@@ -530,7 +530,7 @@ func (p *Proxy) logSpendToLiteLLMDB(logCtx *RequestLogContext) error {
 	// The body itself was captured (and masked) at the point the response
 	// was produced -- see captureRouterResponse -- so nothing here has to
 	// parse it again.
-	if p.routerResponsesEnabled && !logCtx.IsProxyRequest && logCtx.RouterResponseBody != "" {
+	if p.routerResponsesEnabled && !logCtx.IsProxyRequest && logCtx.moderationObservation == nil && logCtx.RouterResponseBody != "" {
 		p.logRouterResponseToKafka(logCtx, outcome, utils.NowUTC())
 	}
 
