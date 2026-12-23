@@ -797,9 +797,16 @@ type Config struct {
 	// BanDecisionsExternal gates the local fail2ban counters: true only
 	// when an external ban source (the worker's reader) is actually wired,
 	// so a misconfigured publisher alone never disables local bans.
-	BanDecisionsExternal      bool
-	PriceRegistry             *models.ModelPriceRegistry // Model pricing information (optional)
-	OrganizationPolicies      *models.OrganizationPolicyRegistry
+	BanDecisionsExternal bool
+	PriceRegistry        *models.ModelPriceRegistry // Model pricing information (optional)
+	OrganizationPolicies *models.OrganizationPolicyRegistry
+	// PriceProfileStore and RolloutStore are optional: nil until an
+	// operator turns on litellm_db.sync_config. When set, a custom-priced
+	// organization's billed price is shadow-compared against the DB-sourced
+	// price profile while the air_rollout row's prices stage is "shadow";
+	// serving from the DB source is not implemented yet.
+	PriceProfileStore         *models.PriceProfileStore
+	RolloutStore              *models.RolloutStore
 	MaxProviderRetries        int                        // Max same-type credential retries (default: 2)
 	ImageDownload             config.ImageDownloadConfig // Limits on the images the router fetches for a client
 	MaxFallbackAttempts       int                        // Max fallback proxy hops per request chain (default: 5)
@@ -944,18 +951,25 @@ type Proxy struct {
 	events                       accountEventReporter           // Account outcome events publisher (kafka; nil when disabled)
 	banDecisionsExternal         bool                           // external ban source wired (see recordBanSignal)
 	priceRegistry                *models.ModelPriceRegistry     // Model pricing information (optional)
-	organizationPolicies         *models.OrganizationPolicyRegistry
-	maxProviderRetries           int // Max same-type credential retries on provider errors
-	downloadImage                anthropicconv.ImageDownloader
-	imageDownload                config.ImageDownloadConfig // Limits on the images the router fetches for a client
-	retryPolicy                  *retryPolicy               // compiled Config.Retry
-	maxFallbackAttempts          int                        // Max fallback proxy hops per request chain
-	anthropicDefaultMaxTokens    int                        // max_tokens sent to a Claude model when the client sends none (0 = config.AnthropicDefaultMaxTokens)
-	deepSeekToolsEnabled         bool                       // the router runs DeepSeek's own Search/Fetch tools for models that cannot
-	deepSeekToolsTimeout         time.Duration              // timeout of one Search/Fetch call
-	deepSeekToolsMaxSteps        int                        // bound of the router-run tool loop
-	deepSeekToolsMaxRetries      int                        // retries of a Search/Fetch call after a 429 or 5xx
-	deepSeekToolsQuota           *deepseektools.Quota       // per-account QPS pools for Search and Fetch
+	// organizationPolicies is hot-swappable (SetOrganizationPolicies): a
+	// plain field here would need a restart to pick up a changed policy.
+	organizationPolicies atomic.Pointer[models.OrganizationPolicyRegistry]
+	// priceProfileStore and rolloutStore are themselves already safe for
+	// concurrent hot-swap internally; the Proxy's own reference to them
+	// never changes after construction.
+	priceProfileStore         *models.PriceProfileStore
+	rolloutStore              *models.RolloutStore
+	maxProviderRetries        int // Max same-type credential retries on provider errors
+	downloadImage             anthropicconv.ImageDownloader
+	imageDownload             config.ImageDownloadConfig // Limits on the images the router fetches for a client
+	retryPolicy               *retryPolicy               // compiled Config.Retry
+	maxFallbackAttempts       int                        // Max fallback proxy hops per request chain
+	anthropicDefaultMaxTokens int                        // max_tokens sent to a Claude model when the client sends none (0 = config.AnthropicDefaultMaxTokens)
+	deepSeekToolsEnabled      bool                       // the router runs DeepSeek's own Search/Fetch tools for models that cannot
+	deepSeekToolsTimeout      time.Duration              // timeout of one Search/Fetch call
+	deepSeekToolsMaxSteps     int                        // bound of the router-run tool loop
+	deepSeekToolsMaxRetries   int                        // retries of a Search/Fetch call after a 429 or 5xx
+	deepSeekToolsQuota        *deepseektools.Quota       // per-account QPS pools for Search and Fetch
 	// deepSeekToolsClients holds one client per distinct destination, so the
 	// router's calls to DeepSeek reuse the connections between the requests
 	// instead of paying a fresh handshake each time.
@@ -1105,7 +1119,8 @@ func New(cfg *Config) *Proxy {
 		events:                           accountEventReporterFrom(cfg.Events),
 		banDecisionsExternal:             cfg.BanDecisionsExternal,
 		priceRegistry:                    cfg.PriceRegistry,
-		organizationPolicies:             cfg.OrganizationPolicies,
+		priceProfileStore:                cfg.PriceProfileStore,
+		rolloutStore:                     cfg.RolloutStore,
 		maxProviderRetries:               cfg.MaxProviderRetries,
 		imageDownload:                    cfg.ImageDownload,
 		maxFallbackAttempts:              cfg.MaxFallbackAttempts,
@@ -1207,7 +1222,15 @@ func New(cfg *Config) *Proxy {
 		cfg.MoonshotTools.FetchQPS,
 	)
 	p.moonshotToolsClients = toolhttp.NewCache()
+	p.organizationPolicies.Store(cfg.OrganizationPolicies)
 	return p
+}
+
+// SetOrganizationPolicies hot-swaps the live organization policy registry:
+// a request already in flight keeps using whatever it already loaded, and
+// the next one sees the new registry, all without a restart.
+func (p *Proxy) SetOrganizationPolicies(registry *models.OrganizationPolicyRegistry) {
+	p.organizationPolicies.Store(registry)
 }
 
 // resolveDurationOverride implements the shared three-level chain for the

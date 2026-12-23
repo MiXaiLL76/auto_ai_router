@@ -202,6 +202,7 @@ func main() {
 	// consulted anywhere on the request path.
 	priceProfileStore := models.NewPriceProfileStore()
 	modelCatalogStore := models.NewModelCatalogStore()
+	rolloutStore := models.NewRolloutStore()
 
 	// The tool price document: the price of the tools the ROUTER runs on
 	// the model's behalf (the provider's own Search/Fetch APIs), apart from
@@ -400,6 +401,8 @@ func main() {
 		BanDecisionsExternal:         banDecisionsExternal,
 		PriceRegistry:                priceRegistry,
 		OrganizationPolicies:         organizationPolicies,
+		PriceProfileStore:            priceProfileStore,
+		RolloutStore:                 rolloutStore,
 		MaxProviderRetries:           cfg.Server.MaxProviderRetries,
 		Retry:                        cfg.Retry,
 		MaxFallbackAttempts:          cfg.Server.MaxFallbackAttempts,
@@ -477,7 +480,7 @@ func main() {
 		}
 		if cfg.LiteLLMDB.LoadLitellmDBModels || cfg.LiteLLMDB.SyncConfig {
 			startDBModelTableSyncLoop(bgCtx, log, litellmDBManager, staticCreds,
-				bal, modelManager, rateLimiter, priceRegistry, priceProfileStore, modelCatalogStore,
+				bal, modelManager, rateLimiter, priceRegistry, priceProfileStore, modelCatalogStore, rolloutStore,
 				cfg, cfg.LiteLLMDB.LitellmDBSyncInterval, &wg)
 		}
 	}
@@ -1054,6 +1057,7 @@ func startDBModelTableSyncLoop(
 	priceRegistry *models.ModelPriceRegistry,
 	priceProfileStore *models.PriceProfileStore,
 	modelCatalogStore *models.ModelCatalogStore,
+	rolloutStore *models.RolloutStore,
 	cfg *config.Config,
 	interval time.Duration,
 	wg *sync.WaitGroup,
@@ -1072,7 +1076,7 @@ func startDBModelTableSyncLoop(
 				return
 			case <-ticker.C:
 				syncDBModelTable(bgCtx, log, dbManager, staticCreds, bal, modelManager, rateLimiter,
-					priceRegistry, priceProfileStore, modelCatalogStore, cfg)
+					priceRegistry, priceProfileStore, modelCatalogStore, rolloutStore, cfg)
 			}
 		}
 	}()
@@ -1095,13 +1099,14 @@ func syncDBModelTable(
 	priceRegistry *models.ModelPriceRegistry,
 	priceProfileStore *models.PriceProfileStore,
 	modelCatalogStore *models.ModelCatalogStore,
+	rolloutStore *models.RolloutStore,
 	cfg *config.Config,
 ) {
 	if cfg.LiteLLMDB.LoadLitellmDBModels {
 		syncDBModels(ctx, log, dbManager, staticCreds, bal, modelManager, rateLimiter, priceRegistry, cfg)
 	}
 	if cfg.LiteLLMDB.SyncConfig {
-		syncAirConfig(ctx, log, dbManager, priceProfileStore, modelCatalogStore)
+		syncAirConfig(ctx, log, dbManager, priceProfileStore, modelCatalogStore, rolloutStore)
 	}
 }
 
@@ -1186,11 +1191,13 @@ func syncDBModels(
 }
 
 // syncAirConfig reads this router's air_* rows from LiteLLM_Config and
-// applies the price profiles and the model catalog to priceProfileStore and
-// modelCatalogStore. Organization policies and the rollout switch are read
-// (rows.OrgPolicies, rows.Rollout) but not yet applied anywhere: hot-swapping
-// the live OrganizationPolicyRegistry, and anything on the request path
-// actually consulting these stores, are separate changes.
+// applies the price profiles, the model catalog and the rollout stages to
+// priceProfileStore, modelCatalogStore and rolloutStore. Organization
+// policies are read (rows.OrgPolicies) but not yet applied anywhere:
+// hot-swapping the live OrganizationPolicyRegistry from them is a separate
+// change. The rollout stages, once applied, only ever gate a shadow-mode
+// price comparison on the request path (internal/proxy's
+// logPriceShadowComparison) -- nothing bills from the DB source yet.
 //
 // Price profiles are merged into priceProfileStore one at a time (see
 // PriceProfileStore.Replace): a profile this sync found no usable current
@@ -1205,6 +1212,7 @@ func syncAirConfig(
 	dbManager litellmdb.Manager,
 	priceProfileStore *models.PriceProfileStore,
 	modelCatalogStore *models.ModelCatalogStore,
+	rolloutStore *models.RolloutStore,
 ) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -1256,12 +1264,28 @@ func syncAirConfig(
 		}
 	}
 
+	// A malformed air_rollout row must not silently revert an already-active
+	// shadow/canary/full stage to off: rows.Rollout is the zero value in
+	// that case, same as "never configured" -- only RolloutInvalid tells
+	// them apart. Skipping the replace leaves the rollout store's last
+	// valid stage in effect until a later sync decodes the row cleanly.
+	if rows.RolloutInvalid {
+		log.Warn("Air config sync: air_rollout row invalid, keeping the previous rollout stage")
+	} else {
+		rolloutStore.Replace(
+			models.Rollout{Mode: models.RolloutMode(rows.Rollout.Prices.Mode), DBPercentBP: rows.Rollout.Prices.DBPercentBP},
+			models.Rollout{Mode: models.RolloutMode(rows.Rollout.Catalog.Mode), DBPercentBP: rows.Rollout.Catalog.DBPercentBP},
+		)
+	}
+
 	log.Debug("Air config sync completed",
 		"price_profiles_applied", len(priceProfiles),
 		"price_profiles_seen", len(rows.PriceProfiles),
 		"catalog_applied", catalogApplied,
 		"catalog_version", rows.CatalogVersion,
 		"org_policies", len(rows.OrgPolicies),
+		"prices_rollout_mode", rows.Rollout.Prices.Mode,
+		"catalog_rollout_mode", rows.Rollout.Catalog.Mode,
 		"errors", len(rows.Errors),
 	)
 }

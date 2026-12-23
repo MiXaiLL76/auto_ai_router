@@ -334,6 +334,7 @@ func TestSyncDBModelTable_LoadModelsAndSyncConfigAreIndependent(t *testing.T) {
 			priceRegistry := models.NewModelPriceRegistry()
 			priceProfileStore := models.NewPriceProfileStore()
 			modelCatalogStore := models.NewModelCatalogStore()
+			rolloutStore := models.NewRolloutStore()
 
 			fake := &fakeAirSyncManager{NoopManager: litellmdb.NewNoopManager()}
 			cfg := &config.Config{
@@ -344,7 +345,7 @@ func TestSyncDBModelTable_LoadModelsAndSyncConfigAreIndependent(t *testing.T) {
 			}
 
 			syncDBModelTable(t.Context(), logger, fake, nil, bal, modelManager, limiter,
-				priceRegistry, priceProfileStore, modelCatalogStore, cfg)
+				priceRegistry, priceProfileStore, modelCatalogStore, rolloutStore, cfg)
 
 			assert.Equal(t, tt.wantModelsCall, fake.fetchedModels, "FetchModelsForAIR")
 			assert.Equal(t, tt.wantAirCall, fake.fetchedAir, "FetchAirConfig")
@@ -377,12 +378,17 @@ func TestSyncAirConfig_AppliesPriceProfilesAndCatalogToStores(t *testing.T) {
 			ModelCatalog: map[string]queries.AirModelCatalogPayload{
 				"v1": {ModelAlias: map[string]string{"gpt-4": "openai/gpt-4"}, ClientModelIDs: []string{"gpt-4"}},
 			},
+			Rollout: queries.AirRollout{
+				Prices:  queries.AirRolloutMode{Mode: "shadow"},
+				Catalog: queries.AirRolloutMode{Mode: "canary", DBPercentBP: 500},
+			},
 		},
 	}
 
 	priceProfileStore := models.NewPriceProfileStore()
 	modelCatalogStore := models.NewModelCatalogStore()
-	syncAirConfig(t.Context(), logger, fake, priceProfileStore, modelCatalogStore)
+	rolloutStore := models.NewRolloutStore()
+	syncAirConfig(t.Context(), logger, fake, priceProfileStore, modelCatalogStore, rolloutStore)
 
 	got, ok := priceProfileStore.Price("default", "openai/gpt-5.2")
 	require.True(t, ok)
@@ -393,6 +399,9 @@ func TestSyncAirConfig_AppliesPriceProfilesAndCatalogToStores(t *testing.T) {
 	catalog := modelCatalogStore.Current()
 	assert.Equal(t, "v1", catalog.Version)
 	assert.Equal(t, "openai/gpt-4", catalog.ModelAlias["gpt-4"])
+
+	assert.True(t, rolloutStore.Prices().Shadow(), "expected the prices rollout stage to be applied")
+	assert.Equal(t, models.RolloutCanary, rolloutStore.Catalog().Mode)
 }
 
 // TestSyncAirConfig_NoUsableCatalogVersionKeepsPrevious: a sync cycle that
@@ -405,8 +414,26 @@ func TestSyncAirConfig_NoUsableCatalogVersionKeepsPrevious(t *testing.T) {
 	modelCatalogStore.Replace(models.ModelCatalog{Version: "v1", ModelAlias: map[string]string{"gpt-4": "openai/gpt-4"}})
 
 	fake := &fakeAirSyncManager{NoopManager: litellmdb.NewNoopManager()} // airRows zero value: no catalog version
-	syncAirConfig(t.Context(), logger, fake, models.NewPriceProfileStore(), modelCatalogStore)
+	syncAirConfig(t.Context(), logger, fake, models.NewPriceProfileStore(), modelCatalogStore, models.NewRolloutStore())
 
 	catalog := modelCatalogStore.Current()
 	assert.Equal(t, "v1", catalog.Version, "the previous catalog version must still be in effect")
+}
+
+// TestSyncAirConfig_InvalidRolloutRowKeepsPreviousStage: a malformed
+// air_rollout row (RolloutInvalid) must not revert an already-active
+// rollout stage to off for the cycle -- that would silently interrupt a
+// running shadow/canary/full window over one bad sync.
+func TestSyncAirConfig_InvalidRolloutRowKeepsPreviousStage(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	rolloutStore := models.NewRolloutStore()
+	rolloutStore.Replace(models.Rollout{Mode: models.RolloutShadow}, models.Rollout{})
+
+	fake := &fakeAirSyncManager{
+		NoopManager: litellmdb.NewNoopManager(),
+		airRows:     modeltable.AirConfigRows{RolloutInvalid: true},
+	}
+	syncAirConfig(t.Context(), logger, fake, models.NewPriceProfileStore(), models.NewModelCatalogStore(), rolloutStore)
+
+	assert.True(t, rolloutStore.Prices().Shadow(), "the previous rollout stage must still be in effect")
 }
