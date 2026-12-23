@@ -453,7 +453,7 @@ func (p *Proxy) buildKafkaSpendEvent(
 // to flag a fallback reason on for this one, it's purely supplementary.
 func (p *Proxy) logRawBodyToKafka(logCtx *RequestLogContext, outcome spendOutcome, endTime time.Time) {
 	event := p.buildRawBodyEvent(logCtx, outcome, endTime)
-	if logCtx.scopedBodyActive(endTime) {
+	if logCtx.scopedBodyActive(endTime, outcome) {
 		// Escaping JSON strings can push an otherwise acceptable body over the limit.
 		encoded, err := json.Marshal(event)
 		if err != nil || len(encoded) > maxScopedEventBytes {
@@ -609,7 +609,7 @@ func (p *Proxy) buildRawBodyEvent(logCtx *RequestLogContext, outcome spendOutcom
 		event.ErrorClass = outcome.errorClass
 		event.ErrorOrigin = string(logCtx.ErrorOrigin)
 	}
-	if logCtx.scopedBodyActive(endTime) {
+	if logCtx.scopedBodyActive(endTime, outcome) {
 		event.RequestBody = logCtx.scopedRawRequest
 	} else if p.rawBodyStoreRawBody {
 		event.RequestBody = logCtx.RequestBodyRaw

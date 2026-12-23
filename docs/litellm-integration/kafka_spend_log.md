@@ -258,6 +258,10 @@ metadata, replacing the example timestamps with an approved RFC3339 interval.
 }
 ```
 
+- Add `"store_only_errors": true` inside `air_raw_bodies` for full requests
+  on failures only, including streaming failures with HTTP 200. Successful
+  requests follow the ordinary deployment policy. Omit the field for all
+  outcomes. Older routers reject the extra field and skip scoped capture.
 - A window lasts at most 24 hours. Start is inclusive and expiry exclusive.
   The first active window wins in key, team, organization order. Inactive windows
   fall through. `{"enabled":false}` or an invalid setting blocks inherited capture.
