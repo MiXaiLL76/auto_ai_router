@@ -26,7 +26,7 @@ func TestNeonParallelCallsRoundTrip(t *testing.T) {
 	stream := "data: " + strings.ReplaceAll(strings.ReplaceAll(raw, "\t", ""), "\n", "") + "\n\n"
 	user := map[string]string{"role": "user", "content": "Look up both entries"}
 
-	checkWire := func(t *testing.T, wire []byte) {
+	checkWire := func(t *testing.T, wire, textSignature []byte) {
 		t.Helper()
 		var upstream vertex.VertexRequest
 		require.NoError(t, json.Unmarshal(wire, &upstream))
@@ -37,7 +37,7 @@ func TestNeonParallelCallsRoundTrip(t *testing.T) {
 		require.Len(t, calls.Parts, 3)
 		require.Len(t, results.Parts, 2)
 		require.Equal(t, "Checking", calls.Parts[0].Text)
-		require.Equal(t, []byte("text"), calls.Parts[0].ThoughtSignature)
+		require.Equal(t, textSignature, calls.Parts[0].ThoughtSignature)
 		require.Equal(t, []byte("sig"), calls.Parts[1].ThoughtSignature)
 		require.Empty(t, calls.Parts[2].ThoughtSignature)
 		for i, id := range []string{"lookup-a", "lookup-b"} {
@@ -47,19 +47,31 @@ func TestNeonParallelCallsRoundTrip(t *testing.T) {
 		}
 	}
 	for _, streaming := range []bool{false, true} {
-		t.Run(fmt.Sprintf("chat/stream=%t", streaming), func(t *testing.T) {
-			message := neonChatMessage(t, raw, stream, streaming)
-			require.Len(t, message.ToolCalls, 2)
-			history := []any{user, message}
-			for i := len(message.ToolCalls) - 1; i >= 0; i-- {
-				history = append(history, map[string]string{
-					"role": "tool", "tool_call_id": message.ToolCalls[i].ID, "content": "ok",
-				})
-			}
-			wire, err := geminiWire(t, "chat", neon, map[string]any{"messages": history})
-			require.NoError(t, err)
-			checkWire(t, wire)
-		})
+		// A client may drop provider_specific_fields: the text signature is lost with
+		// them, the call signature comes back in the tool call ID.
+		for _, keepFields := range []bool{true, false} {
+			t.Run(fmt.Sprintf("chat/stream=%t/keepFields=%t", streaming, keepFields), func(t *testing.T) {
+				message := neonChatMessage(t, raw, stream, streaming)
+				require.Len(t, message.ToolCalls, 2)
+				textSignature := []byte("text")
+				if !keepFields {
+					textSignature = nil
+					message.ProviderSpecificFields = nil
+					for i := range message.ToolCalls {
+						message.ToolCalls[i].ProviderSpecificFields = nil
+					}
+				}
+				history := []any{user, message}
+				for i := len(message.ToolCalls) - 1; i >= 0; i-- {
+					history = append(history, map[string]string{
+						"role": "tool", "tool_call_id": message.ToolCalls[i].ID, "content": "ok",
+					})
+				}
+				wire, err := geminiWire(t, "chat", neon, map[string]any{"messages": history})
+				require.NoError(t, err)
+				checkWire(t, wire, textSignature)
+			})
+		}
 		t.Run(fmt.Sprintf("responses/stream=%t", streaming), func(t *testing.T) {
 			var response *responses.Response
 			if streaming {
@@ -87,7 +99,7 @@ func TestNeonParallelCallsRoundTrip(t *testing.T) {
 			}
 			wire, err := geminiWire(t, "responses", neon, map[string]any{"input": history})
 			require.NoError(t, err)
-			checkWire(t, wire)
+			checkWire(t, wire, []byte("text"))
 		})
 	}
 }

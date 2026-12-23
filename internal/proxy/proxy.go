@@ -2151,7 +2151,7 @@ func (p *Proxy) sendToCredential(
 	}
 	// A retry or model switch may replay Gemini's signed tool IDs through an
 	// unrelated provider. Keep the suffix only for Gemini and downstream AIR.
-	body = stripThoughtSignaturesForCredential(body, cred.Type)
+	body = stripThoughtSignaturesForCredential(body, cred.EffectiveProviderType())
 	body = p.applyAnthropicDefaultMaxTokens(cred, prepared, realModelID, body)
 
 	// Create converter and build request body / target URL.

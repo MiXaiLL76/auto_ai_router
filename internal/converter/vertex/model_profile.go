@@ -44,8 +44,8 @@ type geminiModelProfile struct {
 	longDecode bool
 	// functionCallIDs: a function response must carry its call's ID, and the call
 	// its own thought signature. The chat route keeps the IDs Gemini gives calls and
-	// sends them back on calls and responses; the Responses route carries the
-	// signature in call_id (see vertex/responses/call_id.go). Without it the chat
+	// sends them back on calls and responses; both routes append the signature to the
+	// ID the client sees (converterutil.EncodeToolCallIDWithSignature). Without it the chat
 	// route makes up tool call IDs and sends none, and a call_id stays the bare ID
 	// (with a signature it runs past the 64 characters OpenAI takes).
 	functionCallIDs bool
