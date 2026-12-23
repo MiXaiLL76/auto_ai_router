@@ -17,6 +17,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
+	"github.com/mixaill76/auto_ai_router/internal/litellmdb/queries"
 	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/mixaill76/auto_ai_router/internal/testhelpers"
 	"github.com/stretchr/testify/assert"
@@ -800,4 +801,93 @@ func TestEffectiveOrganizationPrice_StaleDBProfileFallsBackToFile(t *testing.T) 
 	require.Len(t, handler.records, 1)
 	assert.Equal(t, slog.LevelWarn, handler.records[0].Level)
 	assert.Contains(t, handler.records[0].Message, "stale")
+}
+
+// TestEffectiveOrganizationPrice_DBOnlyOrgBaselineIsLabeledDBNotFile is a
+// Qodo-flagged regression: a DB-only organization's baseline price (its
+// policy snapshot, used whenever rollout isn't live-selecting the DB
+// profile for this request) is itself DB-derived -- it must be labeled
+// "db" with the snapshot's version/digest, not "file" with none, or spend
+// metadata records a database organization's charge as if it had a file
+// tariff.
+func TestEffectiveOrganizationPrice_DBOnlyOrgBaselineIsLabeledDBNotFile(t *testing.T) {
+	priceProfileStore := routermodels.NewPriceProfileStore()
+	priceProfileStore.Replace(map[string]routermodels.PriceProfileVersion{
+		"profile-1": {Version: "v7", SHA256: "db-sha", Prices: map[string]*routermodels.ModelPrice{"public/a": {InputCostPerToken: 1}}},
+	})
+	manager := routermodels.New(slog.New(slog.DiscardHandler), 0, nil)
+	built := routermodels.BuildDBOrganizationPolicies(
+		map[string]queries.AirOrgPolicy{"org-1": {PriceProfileID: "profile-1"}},
+		manager, priceProfileStore,
+		routermodels.OrganizationPolicyLoadOptions{LiteLLMDBEnabled: true, LiteLLMDBRequired: true},
+		slog.New(slog.DiscardHandler),
+	)
+	policy := built["org-1"]
+	require.NotNil(t, policy, "sanity: the DB-only policy must have built")
+
+	rollout := routermodels.NewRolloutStore() // zero value: off
+	prx := &Proxy{logger: slog.New(slog.DiscardHandler), priceProfileStore: priceProfileStore, rolloutStore: rollout}
+
+	filePrice, _ := policy.Price("public/a") // the policy's own snapshot -- what effectiveOrganizationPrice must return here
+	got, source := prx.effectiveOrganizationPrice(t.Context(), policy, "any-key", "public/a", filePrice)
+
+	assert.Same(t, filePrice, got, "rollout off must still bill from the policy's own (DB-derived) snapshot")
+	assert.Equal(t, priceSourceDB, source.Source, "a DB-only organization's baseline must never be labeled \"file\"")
+	assert.Equal(t, "v7", source.Version)
+	assert.Equal(t, "db-sha", source.SHA256)
+	assert.False(t, source.Live, "no live priceProfileStore lookup happened for this request -- billingPriceResolver must stay on the snapshot")
+}
+
+// TestBillingPriceResolver_DBOnlyOrgBaselineStaysOnTheSnapshot is the
+// deeper half of the same Qodo-flagged regression: billingPriceResolver
+// must not treat BillingPriceSource == "db" alone as license to re-query
+// priceProfileStore live for an ImageGenerationToolModel reference. If it
+// did, a DB-only organization's baseline request (rollout off/shadow/a
+// canary miss) would resolve its base price from the policy's snapshot but
+// its referenced price from whatever priceProfileStore holds right now --
+// two different profile versions on one request, exactly the bug class
+// TestOrganizationTariff_ImageToolReferenceFollowsTheWinningPriceSource
+// already guards for canary/full's live lookup. BillingPriceLive is the
+// guard for this baseline case.
+func TestBillingPriceResolver_DBOnlyOrgBaselineStaysOnTheSnapshot(t *testing.T) {
+	priceProfileStore := routermodels.NewPriceProfileStore()
+	priceProfileStore.Replace(map[string]routermodels.PriceProfileVersion{
+		"profile-1": {Version: "v1", Prices: map[string]*routermodels.ModelPrice{
+			"public/a":  {InputCostPerToken: 1, ImageGenerationToolModel: "org-image"},
+			"org-image": {OutputCostPerImage: 5},
+		}},
+	})
+	manager := routermodels.New(slog.New(slog.DiscardHandler), 0, nil)
+	built := routermodels.BuildDBOrganizationPolicies(
+		map[string]queries.AirOrgPolicy{"org-1": {PriceProfileID: "profile-1"}},
+		manager, priceProfileStore,
+		routermodels.OrganizationPolicyLoadOptions{LiteLLMDBEnabled: true, LiteLLMDBRequired: true},
+		slog.New(slog.DiscardHandler),
+	)
+	policy := built["org-1"]
+	require.NotNil(t, policy)
+
+	// A later sync moves the live profile to a different org-image rate --
+	// simulating the race the Live flag exists to prevent: if the
+	// resolver read this live value instead of the policy's own snapshot,
+	// it would get 50, not the snapshot's 5.
+	priceProfileStore.Replace(map[string]routermodels.PriceProfileVersion{
+		"profile-1": {Version: "v2", Prices: map[string]*routermodels.ModelPrice{
+			"public/a":  {InputCostPerToken: 1, ImageGenerationToolModel: "org-image"},
+			"org-image": {OutputCostPerImage: 50},
+		}},
+	})
+
+	logCtx := testLogCtx(t)
+	logCtx.OrganizationPolicy = policy
+	logCtx.BillingPriceSource = priceSourceDB
+	logCtx.BillingPriceLive = false // the baseline case this test is about
+	logCtx.BillingProfileVersion = policy.ProfileVersion
+
+	prx := &Proxy{logger: slog.New(slog.DiscardHandler), priceProfileStore: priceProfileStore}
+	resolved := prx.billingPriceResolver(logCtx)("org-image")
+
+	require.NotNil(t, resolved)
+	assert.Equal(t, float64(5), resolved.OutputCostPerImage,
+		"a non-live db baseline must resolve the reference from the policy's own snapshot (5), not a live priceProfileStore lookup (50)")
 }

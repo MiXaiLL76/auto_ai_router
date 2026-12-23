@@ -10,6 +10,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// metOrgPolicyPrereqs is the litellm_db prerequisite set
+// BuildDBOrganizationPolicies requires before it will build anything --
+// every test in this file wants that path exercised, not the prerequisite
+// gate itself (see TestBuildDBOrganizationPolicies_SkipsEverythingWhenPrerequisitesUnmet
+// for that).
+func metOrgPolicyPrereqs() OrganizationPolicyLoadOptions {
+	return OrganizationPolicyLoadOptions{LiteLLMDBEnabled: true, LiteLLMDBRequired: true}
+}
+
 func newTestManagerWithRoutableModel(t *testing.T, modelID string) *Manager {
 	t.Helper()
 	m := New(slog.New(slog.DiscardHandler), 0, nil)
@@ -30,7 +39,7 @@ func TestBuildDBOrganizationPolicies_NoPriceProfileIsASimplePolicy(t *testing.T)
 		"org-1": {ResponseCostMode: "total", CredentialDenylist: []string{"banned-cred", ""}},
 	}
 
-	result := BuildDBOrganizationPolicies(rows, manager, NewPriceProfileStore(), slog.New(slog.DiscardHandler))
+	result := BuildDBOrganizationPolicies(rows, manager, NewPriceProfileStore(), metOrgPolicyPrereqs(), slog.New(slog.DiscardHandler))
 
 	policy, ok := result["org-1"]
 	require.True(t, ok)
@@ -51,7 +60,7 @@ func TestBuildDBOrganizationPolicies_PopulatesPricesFromPriceProfileStore(t *tes
 	})
 	rows := map[string]queries.AirOrgPolicy{"org-1": {PriceProfileID: "profile-1"}}
 
-	result := BuildDBOrganizationPolicies(rows, manager, priceProfileStore, slog.New(slog.DiscardHandler))
+	result := BuildDBOrganizationPolicies(rows, manager, priceProfileStore, metOrgPolicyPrereqs(), slog.New(slog.DiscardHandler))
 
 	policy, ok := result["org-1"]
 	require.True(t, ok)
@@ -70,7 +79,7 @@ func TestBuildDBOrganizationPolicies_SkipsRowWithUnresolvedPriceProfile(t *testi
 	manager := New(slog.New(slog.DiscardHandler), 0, nil)
 	rows := map[string]queries.AirOrgPolicy{"org-1": {PriceProfileID: "missing-profile"}}
 
-	result := BuildDBOrganizationPolicies(rows, manager, NewPriceProfileStore(), slog.New(slog.DiscardHandler))
+	result := BuildDBOrganizationPolicies(rows, manager, NewPriceProfileStore(), metOrgPolicyPrereqs(), slog.New(slog.DiscardHandler))
 
 	_, ok := result["org-1"]
 	assert.False(t, ok)
@@ -90,7 +99,7 @@ func TestBuildDBOrganizationPolicies_RejectsInvalidMappingTarget(t *testing.T) {
 		"org-1": {PriceProfileID: "profile-1", ModelMappings: map[string]string{"alias": "not-a-real-model"}},
 	}
 
-	result := BuildDBOrganizationPolicies(rows, manager, priceProfileStore, slog.New(slog.DiscardHandler))
+	result := BuildDBOrganizationPolicies(rows, manager, priceProfileStore, metOrgPolicyPrereqs(), slog.New(slog.DiscardHandler))
 
 	_, ok := result["org-1"]
 	assert.False(t, ok)
@@ -107,7 +116,7 @@ func TestBuildDBOrganizationPolicies_RejectsAllowlistedModelWithoutPrice(t *test
 		"org-1": {PriceProfileID: "profile-1", AllowlistSet: true, ModelAllowlist: []string{"gpt-5"}},
 	}
 
-	result := BuildDBOrganizationPolicies(rows, manager, priceProfileStore, slog.New(slog.DiscardHandler))
+	result := BuildDBOrganizationPolicies(rows, manager, priceProfileStore, metOrgPolicyPrereqs(), slog.New(slog.DiscardHandler))
 
 	_, ok := result["org-1"]
 	assert.False(t, ok)
@@ -126,7 +135,7 @@ func TestBuildDBOrganizationPolicies_AcceptsValidAllowlistedModel(t *testing.T) 
 		"org-1": {PriceProfileID: "profile-1", AllowlistSet: true, ModelAllowlist: []string{"gpt-5"}},
 	}
 
-	result := BuildDBOrganizationPolicies(rows, manager, priceProfileStore, slog.New(slog.DiscardHandler))
+	result := BuildDBOrganizationPolicies(rows, manager, priceProfileStore, metOrgPolicyPrereqs(), slog.New(slog.DiscardHandler))
 
 	policy, ok := result["org-1"]
 	require.True(t, ok)
@@ -140,7 +149,7 @@ func TestBuildDBOrganizationPolicies_RejectsInvalidResponseCostMode(t *testing.T
 	manager := New(slog.New(slog.DiscardHandler), 0, nil)
 	rows := map[string]queries.AirOrgPolicy{"org-1": {ResponseCostMode: "not-a-real-mode"}}
 
-	result := BuildDBOrganizationPolicies(rows, manager, NewPriceProfileStore(), slog.New(slog.DiscardHandler))
+	result := BuildDBOrganizationPolicies(rows, manager, NewPriceProfileStore(), metOrgPolicyPrereqs(), slog.New(slog.DiscardHandler))
 
 	_, ok := result["org-1"]
 	assert.False(t, ok)
@@ -156,7 +165,7 @@ func TestBuildDBOrganizationPolicies_OneBadRowDoesNotBlockOthers(t *testing.T) {
 		"org-bad":  {ResponseCostMode: "not-a-real-mode"},
 	}
 
-	result := BuildDBOrganizationPolicies(rows, manager, NewPriceProfileStore(), slog.New(slog.DiscardHandler))
+	result := BuildDBOrganizationPolicies(rows, manager, NewPriceProfileStore(), metOrgPolicyPrereqs(), slog.New(slog.DiscardHandler))
 
 	_, ok := result["org-good"]
 	assert.True(t, ok)
@@ -173,8 +182,8 @@ func TestBuildDBOrganizationPolicies_LogsFailureOncePerDistinctError(t *testing.
 	manager := New(slog.New(slog.DiscardHandler), 0, nil)
 	rows := map[string]queries.AirOrgPolicy{"org-logs-once-test": {ResponseCostMode: "not-a-real-mode"}}
 
-	BuildDBOrganizationPolicies(rows, manager, NewPriceProfileStore(), logger)
-	BuildDBOrganizationPolicies(rows, manager, NewPriceProfileStore(), logger)
+	BuildDBOrganizationPolicies(rows, manager, NewPriceProfileStore(), metOrgPolicyPrereqs(), logger)
+	BuildDBOrganizationPolicies(rows, manager, NewPriceProfileStore(), metOrgPolicyPrereqs(), logger)
 
 	var warnings int
 	for _, r := range handler.records {
@@ -183,4 +192,97 @@ func TestBuildDBOrganizationPolicies_LogsFailureOncePerDistinctError(t *testing.
 		}
 	}
 	assert.Equal(t, 1, warnings, "the same failure must be logged exactly once")
+}
+
+// TestBuildDBOrganizationPolicies_RejectsRestrictionsWithNoPriceProfile is a
+// Qodo-flagged regression: a row that sets allowlist_set/model_allowlist/
+// model_mappings but no price_profile_id must be rejected, the same way
+// config.ValidateOrganizationPolicies rejects the equivalent config.yaml
+// entry -- not silently installed as an unrestricted simple policy (whose
+// HasCustomPricing() is false, so request admission skips every
+// organization model check for it).
+func TestBuildDBOrganizationPolicies_RejectsRestrictionsWithNoPriceProfile(t *testing.T) {
+	manager := New(slog.New(slog.DiscardHandler), 0, nil)
+	rows := map[string]queries.AirOrgPolicy{
+		"org-allowlist": {AllowlistSet: true, ModelAllowlist: []string{"gpt-5"}},
+		"org-mapping":   {ModelMappings: map[string]string{"alias": "gpt-5"}},
+	}
+
+	result := BuildDBOrganizationPolicies(rows, manager, NewPriceProfileStore(), metOrgPolicyPrereqs(), slog.New(slog.DiscardHandler))
+
+	_, ok := result["org-allowlist"]
+	assert.False(t, ok, "allowlist_set with no price_profile_id must be rejected")
+	_, ok = result["org-mapping"]
+	assert.False(t, ok, "model_mappings with no price_profile_id must be rejected")
+}
+
+// TestBuildDBOrganizationPolicies_RejectsStalePriceProfile is a
+// Qodo-flagged regression: a Stale price profile (the latest sync could not
+// refresh it) must not be baked into a "freshly confirmed" organization
+// policy -- building one would let OrganizationPolicyStore.Replace mark
+// this organization fresh even though its prices are a cycle behind,
+// defeating the Stale signal PriceProfileStore exists to carry. Treating
+// it as unresolved (same as "profile not loaded yet") instead leaves
+// OrganizationPolicyStore holding whatever this organization last
+// resolved to.
+func TestBuildDBOrganizationPolicies_RejectsStalePriceProfile(t *testing.T) {
+	manager := New(slog.New(slog.DiscardHandler), 0, nil)
+	priceProfileStore := NewPriceProfileStore()
+	priceProfileStore.Replace(map[string]PriceProfileVersion{
+		"profile-1": {Version: "v1", Prices: map[string]*ModelPrice{"gpt-5": {InputCostPerToken: 1}}},
+	})
+	priceProfileStore.Replace(map[string]PriceProfileVersion{}) // profile-1 is now Stale
+	rows := map[string]queries.AirOrgPolicy{"org-1": {PriceProfileID: "profile-1"}}
+
+	result := BuildDBOrganizationPolicies(rows, manager, priceProfileStore, metOrgPolicyPrereqs(), slog.New(slog.DiscardHandler))
+
+	_, ok := result["org-1"]
+	assert.False(t, ok, "a Stale price profile must not be read as this cycle's confirmed-fresh organization policy")
+}
+
+// TestBuildDBOrganizationPolicies_SkipsEverythingWhenPrerequisitesUnmet is a
+// Qodo-flagged regression: LoadOrganizationPolicies refuses any
+// config.yaml organization policy unless litellm_db is enabled, required,
+// and spend-logs writing isn't disabled (custom pricing depends on spend
+// logs being written); BuildDBOrganizationPolicies must enforce the exact
+// same gate for air_org_policy rows, logging once rather than installing
+// enforced-but-unaudited DB organizations.
+func TestBuildDBOrganizationPolicies_SkipsEverythingWhenPrerequisitesUnmet(t *testing.T) {
+	handler := &recordingHandler{}
+	manager := New(slog.New(slog.DiscardHandler), 0, nil)
+	rows := map[string]queries.AirOrgPolicy{"org-1": {ResponseCostMode: "total"}}
+
+	result := BuildDBOrganizationPolicies(rows, manager, NewPriceProfileStore(),
+		OrganizationPolicyLoadOptions{LiteLLMDBEnabled: true, LiteLLMDBRequired: true, DisableSpendLogsWrite: true},
+		slog.New(handler))
+
+	assert.Empty(t, result)
+	var warnings int
+	for _, r := range handler.records {
+		if r.Level == slog.LevelWarn {
+			warnings++
+		}
+	}
+	assert.Equal(t, 1, warnings, "the unmet prerequisite must be logged")
+}
+
+// TestBuildDBOrganizationPolicies_SetsProfileVersionForDBSourcedPolicy
+// confirms the groundwork effectiveOrganizationPrice (internal/proxy)
+// relies on to label a DB-only organization's baseline price "db" instead
+// of "file": ProfileVersion must be set, and DBSourced() must be true,
+// for a policy built from an air_org_policy row.
+func TestBuildDBOrganizationPolicies_SetsProfileVersionForDBSourcedPolicy(t *testing.T) {
+	manager := New(slog.New(slog.DiscardHandler), 0, nil)
+	priceProfileStore := NewPriceProfileStore()
+	priceProfileStore.Replace(map[string]PriceProfileVersion{
+		"profile-1": {Version: "v3", SHA256: "abc", Prices: map[string]*ModelPrice{}},
+	})
+	rows := map[string]queries.AirOrgPolicy{"org-1": {PriceProfileID: "profile-1"}}
+
+	result := BuildDBOrganizationPolicies(rows, manager, priceProfileStore, metOrgPolicyPrereqs(), slog.New(slog.DiscardHandler))
+
+	policy, ok := result["org-1"]
+	require.True(t, ok)
+	assert.Equal(t, "v3", policy.ProfileVersion)
+	assert.True(t, policy.DBSourced())
 }

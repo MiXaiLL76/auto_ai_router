@@ -617,13 +617,29 @@ type RequestLogContext struct {
 	BillingProfileSHA256  string
 	BillingOrganizationID string
 	// BillingPriceSource and BillingProfileVersion identify which price
-	// actually billed this request: "file" (the default; BillingProfileVersion
-	// stays empty) or "db" once canary/full selects the DB-sourced price
-	// profile, in which case BillingProfileSHA256 above is overwritten with
-	// that version's digest -- it must always match whichever rate was
-	// actually charged, not always claim the file source.
+	// actually billed this request: "file" for a config.yaml-loaded
+	// organization tariff (BillingProfileVersion stays empty), or "db" for
+	// any price that traces back to an air_price_profile row -- either a
+	// DB-only organization's own baseline price (its snapshot, taken from
+	// the profile at the air_org_policy row's last successful sync) or the
+	// profile canary/full selected live from priceProfileStore -- in which
+	// case BillingProfileSHA256 above is overwritten with that version's
+	// digest. It must always match whichever rate was actually charged, not
+	// always claim the file source.
 	BillingPriceSource    string
 	BillingProfileVersion string
+	// BillingPriceLive is true only when BillingPriceSource is "db" because
+	// canary/full looked priceProfileStore up live for this request, as
+	// opposed to a DB-only organization's own baseline (its policy
+	// snapshot). billingPriceResolver (billing_price.go) uses this to decide
+	// where an ImageGenerationToolModel reference resolves: a live lookup
+	// must re-consult priceProfileStore so the reference follows the same
+	// live profile version the base price just did, while a baseline must
+	// stay on the policy's own snapshot -- querying priceProfileStore live
+	// for the reference there could land on a newer version than the base
+	// price's snapshot and bill one request from two different profile
+	// versions.
+	BillingPriceLive bool
 
 	// visionInject holds image descriptions of this request to prepend to the answer
 	// (vision fallback, describe mode); nil when there is nothing to write.

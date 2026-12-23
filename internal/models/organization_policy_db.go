@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/queries"
@@ -17,6 +18,12 @@ import (
 // different key, so it is free to warn again.
 var dbOrganizationPolicyWarnings sync.Map
 
+// dbOrganizationPolicyPrereqWarned dedups the one log line BuildDBOrganizationPolicies
+// emits for as long as opts' litellm_db prerequisites stay unmet, instead of
+// repeating it every sync cycle. Reset once the prerequisites are met again,
+// so a later regression warns afresh.
+var dbOrganizationPolicyPrereqWarned atomic.Bool
+
 // BuildDBOrganizationPolicies decodes every air_org_policy row into an
 // *OrganizationPolicy, skipping (and logging once) any row whose price
 // profile has not resolved in priceProfileStore yet, or that fails the same
@@ -25,12 +32,34 @@ var dbOrganizationPolicyWarnings sync.Map
 // from being applied this cycle; OrganizationPolicyStore.Replace keeps the
 // previous value (marked Stale) for any organization this call omits, so a
 // transient failure degrades the same way a stuck price-profile sync does.
+//
+// opts gates the whole call exactly the way LoadOrganizationPolicies gates
+// config.yaml's organization_policies: custom-priced policies depend on
+// spend logs actually being written, so sync_config being on is not enough
+// on its own. Unlike the file loader (which fails startup), an unmet
+// prerequisite here returns no policies at all rather than erroring the
+// whole sync cycle -- the operator fixes the config and the next cycle
+// picks DB organizations up, instead of load_db_models being held hostage
+// by an organization_policies misconfiguration.
 func BuildDBOrganizationPolicies(
 	orgPolicies map[string]queries.AirOrgPolicy,
 	manager *Manager,
 	priceProfileStore *PriceProfileStore,
+	opts OrganizationPolicyLoadOptions,
 	logger *slog.Logger,
 ) map[string]*OrganizationPolicy {
+	if len(orgPolicies) == 0 {
+		return nil
+	}
+	if !opts.LiteLLMDBEnabled || !opts.LiteLLMDBRequired || opts.DisableSpendLogsWrite {
+		if !dbOrganizationPolicyPrereqWarned.Swap(true) && logger != nil {
+			logger.Warn("Air config sync: air_org_policy rows present but litellm_db prerequisites (enabled, is_required, !disable_spend_logs_write) are not all met; ignoring every row until they are (logged once)",
+				"organizations_seen", len(orgPolicies))
+		}
+		return nil
+	}
+	dbOrganizationPolicyPrereqWarned.Store(false)
+
 	result := make(map[string]*OrganizationPolicy, len(orgPolicies))
 	for organizationID, row := range orgPolicies {
 		policy, err := buildDBOrganizationPolicy(organizationID, row, manager, priceProfileStore)
@@ -67,6 +96,15 @@ func buildDBOrganizationPolicy(
 		disableForceStreamForTTFT: row.DisableForceStreamForTTFT,
 	}
 	if row.PriceProfileID == "" {
+		// Mirrors config.ValidateOrganizationPolicies: model overrides
+		// require a price profile. Without this check a row that sets
+		// restrictions but no price_profile_id would silently install as
+		// an unrestricted simple policy (HasCustomPricing() false skips
+		// every organization model check on admission) instead of being
+		// rejected the way the equivalent config.yaml entry is.
+		if row.AllowlistSet || len(row.ModelAllowlist) > 0 || len(row.ModelMappings) > 0 {
+			return nil, fmt.Errorf("model_allowlist/model_mappings/allowlist_set require a price_profile_id")
+		}
 		return policy, nil
 	}
 	if manager == nil || priceProfileStore == nil {
@@ -76,8 +114,21 @@ func buildDBOrganizationPolicy(
 	if !ok {
 		return nil, fmt.Errorf("price profile %q has not loaded yet", row.PriceProfileID)
 	}
+	if profile.Stale {
+		// Treated the same as "not loaded yet": a DB-only organization has
+		// no file tariff to fall back to, so building (and thereby
+		// confirming fresh) a policy from a Stale profile would bake a
+		// possibly-outdated snapshot into ProfileSHA256/prices while
+		// reporting it as this cycle's good state. Returning an error
+		// instead leaves OrganizationPolicyStore.Replace holding whatever
+		// this organization last resolved to (see its own doc comment),
+		// which keeps serving the previous, confirmed-non-stale snapshot.
+		return nil, fmt.Errorf("price profile %q is stale (not refreshed by the latest sync)", row.PriceProfileID)
+	}
 	policy.PriceProfileID = row.PriceProfileID
 	policy.ProfileSHA256 = profile.SHA256
+	policy.ProfileVersion = profile.Version
+	policy.dbSourced = true
 	policy.prices = profile.Prices
 	policy.AllowlistSet = row.AllowlistSet
 	policy.allowlist = make(map[string]struct{}, len(row.ModelAllowlist))

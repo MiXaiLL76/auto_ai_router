@@ -52,19 +52,19 @@ func (s *OrganizationPolicyStore) Replace(policies map[string]*OrganizationPolic
 	s.snapshot.Store(&next)
 }
 
-// Policy returns the DB-sourced policy for organizationID, or false if
-// there is none or the held one is Stale.
+// Policy returns the DB-sourced policy for organizationID (Stale or not --
+// see MergeOrganizationPolicies for why a Stale entry must still be
+// served), or false if there is none at all.
 func (s *OrganizationPolicyStore) Policy(organizationID string) (*OrganizationPolicy, bool) {
 	entry, ok := (*s.snapshot.Load())[organizationID]
-	if !ok || entry.Stale {
+	if !ok {
 		return nil, false
 	}
 	return entry.Policy, true
 }
 
 // Snapshot returns every DB-sourced policy this store currently holds,
-// Stale ones included -- used by MergeOrganizationPolicies, which is
-// responsible for excluding Stale entries itself.
+// Stale ones included.
 func (s *OrganizationPolicyStore) Snapshot() map[string]DBOrganizationPolicy {
 	return *s.snapshot.Load()
 }
@@ -73,10 +73,26 @@ func (s *OrganizationPolicyStore) Snapshot() map[string]DBOrganizationPolicy {
 // policies with the DB-sourced ones from air_org_policy: for any
 // organization id static already defines, static always wins -- client.ts
 // stays the source of truth for an organization it already configures, and
-// is never silently overridden by a database row. A non-Stale DB-sourced
-// policy is added only for an organization id static does not have, so a
-// brand-new organization can be defined purely through the database,
-// without a client.ts entry.
+// is never silently overridden by a database row. A DB-sourced policy is
+// added only for an organization id static does not have, so a brand-new
+// organization can be defined purely through the database, without a
+// client.ts entry.
+//
+// A Stale DB-sourced policy is installed exactly the same as a fresh one --
+// it is NOT excluded. A DB-only organization has no file fallback: if a
+// Stale entry were skipped, a transient failure to rebuild it (the price
+// profile not loaded yet, a mapping target briefly not routable after a
+// model-table sync, one bad decode) would make the organization vanish
+// from the live registry for that cycle, and effectiveOrganizationPolicy
+// (internal/proxy/organization_policy.go) would then find no policy at all
+// -- fail-open: the request proceeds with none of that organization's
+// model allowlist, credential denylist, or custom pricing enforced. Serving
+// the last successfully-built policy (even if its prices are a cycle
+// behind) keeps every restriction enforced across the hiccup; only
+// BuildDBOrganizationPolicies' own refusal to confirm a policy built from a
+// Stale price profile (see its "is stale" error in organization_policy_db.go)
+// prevents a transiently-stale price *profile* from being read as this
+// cycle's confirmed-fresh organization policy in the first place.
 func MergeOrganizationPolicies(static *OrganizationPolicyRegistry, dbStore *OrganizationPolicyStore) *OrganizationPolicyRegistry {
 	merged := NewOrganizationPolicyRegistry()
 	if static != nil {
@@ -86,9 +102,6 @@ func MergeOrganizationPolicies(static *OrganizationPolicyRegistry, dbStore *Orga
 	}
 	if dbStore != nil {
 		for organizationID, entry := range dbStore.Snapshot() {
-			if entry.Stale {
-				continue
-			}
 			if _, exists := merged.byOrganization[organizationID]; exists {
 				continue
 			}

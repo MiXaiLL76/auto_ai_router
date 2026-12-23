@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/scope"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -88,4 +89,27 @@ func TestHealthCheck_AirConfigReportsCatalogAndRollout(t *testing.T) {
 	assert.Equal(t, "canary", status.AirConfig.Rollout.Prices.Mode)
 	assert.Equal(t, 2500, status.AirConfig.Rollout.Prices.DBPercentBP)
 	assert.Equal(t, "full", status.AirConfig.Rollout.Catalog.Mode)
+}
+
+// TestHealthCheckScoped_AirConfigOmittedForPublicScope is a Qodo-flagged
+// regression: every price profile id/version/SHA-256 and both rollout
+// stages are internal deployment details, the same sensitivity as the rest
+// of /health's admin-only content. handleHealth falls back to
+// scope.PublicContext() for an unauthenticated request, so air_config must
+// stay nil for anything but visibility.Admin -- not returned to every
+// caller regardless of scope.
+func TestHealthCheckScoped_AirConfigOmittedForPublicScope(t *testing.T) {
+	modelCatalogStore := models.NewModelCatalogStore()
+	modelCatalogStore.Replace(models.ModelCatalog{Version: "v2", SHA256: "catalog-sha"})
+
+	prx := NewTestProxyBuilder().
+		WithMasterKey("test-key").
+		WithAirConfigStores(models.NewPriceProfileStore(), modelCatalogStore, models.NewRolloutStore()).
+		Build()
+
+	_, adminStatus := prx.HealthCheckScoped(scope.AdminContext())
+	require.NotNil(t, adminStatus.AirConfig, "sanity: admin scope must still see it")
+
+	_, publicStatus := prx.HealthCheckScoped(scope.PublicContext())
+	assert.Nil(t, publicStatus.AirConfig, "an unauthenticated/public-scope caller must not see air_config")
 }

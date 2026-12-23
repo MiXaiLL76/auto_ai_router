@@ -8,7 +8,10 @@ import (
 
 // TestOrganizationPolicyStore_ReplaceMarksMissingEntriesStale: the same
 // contract PriceProfileStore.Replace gives price profiles -- an
-// organization this cycle's map omits is kept, marked Stale, not dropped.
+// organization this cycle's map omits is kept, marked Stale, not dropped,
+// and Policy keeps returning it (Stale or not; see MergeOrganizationPolicies'
+// doc comment on why a DB-only organization's restrictions must stay
+// enforced across a transient sync failure rather than fail open).
 func TestOrganizationPolicyStore_ReplaceMarksMissingEntriesStale(t *testing.T) {
 	store := NewOrganizationPolicyStore()
 	first := &OrganizationPolicy{OrganizationID: "org-1"}
@@ -21,8 +24,9 @@ func TestOrganizationPolicyStore_ReplaceMarksMissingEntriesStale(t *testing.T) {
 	// A sync that no longer reports org-1 must not make it vanish outright.
 	store.Replace(map[string]*OrganizationPolicy{})
 
-	_, ok = store.Policy("org-1")
-	assert.False(t, ok, "a Stale entry must not be returned by Policy")
+	policy, ok = store.Policy("org-1")
+	assert.True(t, ok, "Policy must keep serving a Stale entry, not just Snapshot")
+	assert.Same(t, first, policy)
 	snapshot := store.Snapshot()
 	entry, exists := snapshot["org-1"]
 	assert.True(t, exists, "Replace must keep the entry, only mark it Stale")
@@ -36,8 +40,8 @@ func TestOrganizationPolicyStore_ReplaceRefreshesStaleEntries(t *testing.T) {
 	store := NewOrganizationPolicyStore()
 	store.Replace(map[string]*OrganizationPolicy{"org-1": {OrganizationID: "org-1"}})
 	store.Replace(map[string]*OrganizationPolicy{})
-	_, ok := store.Policy("org-1")
-	assert.False(t, ok)
+	snapshot := store.Snapshot()
+	assert.True(t, snapshot["org-1"].Stale, "sanity: org-1 must be Stale before the refresh")
 
 	refreshed := &OrganizationPolicy{OrganizationID: "org-1"}
 	store.Replace(map[string]*OrganizationPolicy{"org-1": refreshed})
@@ -45,6 +49,7 @@ func TestOrganizationPolicyStore_ReplaceRefreshesStaleEntries(t *testing.T) {
 	policy, ok := store.Policy("org-1")
 	assert.True(t, ok)
 	assert.Same(t, refreshed, policy)
+	assert.False(t, store.Snapshot()["org-1"].Stale)
 }
 
 // TestMergeOrganizationPolicies_StaticWinsOnConflict: an organization id
@@ -81,20 +86,26 @@ func TestMergeOrganizationPolicies_DBAddsNewOrganization(t *testing.T) {
 	assert.Same(t, dbPolicy, policy)
 }
 
-// TestMergeOrganizationPolicies_ExcludesStaleDBEntries: a Stale DB-sourced
-// policy (the row disappeared, or the last sync couldn't rebuild it) must
-// not be served -- falling silently back to "no organization" would be
-// wrong here too, but that is exactly what a DB-only organization having no
-// static fallback means; the safety is that Stale is excluded rather than
-// served as if it were still fresh.
-func TestMergeOrganizationPolicies_ExcludesStaleDBEntries(t *testing.T) {
+// TestMergeOrganizationPolicies_ServesStaleDBEntries is a Qodo-flagged
+// regression: a Stale DB-sourced policy (the row disappeared, failed to
+// decode, or failed validation on the latest sync) must still be served,
+// not excluded. A DB-only organization has no static (config.yaml)
+// fallback -- excluding it would make effectiveOrganizationPolicy
+// (internal/proxy/organization_policy.go) find no policy at all for that
+// organization's keys, and the request would proceed with none of its
+// model allowlist, credential denylist, or custom pricing enforced: a
+// transient sync hiccup failing open into unrestricted access instead of
+// continuing to enforce the last successfully-built policy.
+func TestMergeOrganizationPolicies_ServesStaleDBEntries(t *testing.T) {
 	static := NewOrganizationPolicyRegistry()
 	dbStore := NewOrganizationPolicyStore()
-	dbStore.Replace(map[string]*OrganizationPolicy{"org-db-only": {OrganizationID: "org-db-only"}})
+	dbPolicy := &OrganizationPolicy{OrganizationID: "org-db-only"}
+	dbStore.Replace(map[string]*OrganizationPolicy{"org-db-only": dbPolicy})
 	dbStore.Replace(map[string]*OrganizationPolicy{}) // org-db-only is now Stale
 
 	merged := MergeOrganizationPolicies(static, dbStore)
 
-	_, ok := merged.Policy("org-db-only")
-	assert.False(t, ok, "a Stale DB-sourced policy must not be served")
+	policy, ok := merged.Policy("org-db-only")
+	assert.True(t, ok, "a Stale DB-sourced policy must still be served -- see MergeOrganizationPolicies' doc comment")
+	assert.Same(t, dbPolicy, policy)
 }

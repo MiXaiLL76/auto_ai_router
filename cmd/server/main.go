@@ -362,6 +362,9 @@ func main() {
 		log.Info("Provider message rules loaded", "count", len(rules))
 	}
 
+	proxyPriceProfileStore, proxyModelCatalogStore, proxyRolloutStore := airConfigProxyStores(
+		cfg, priceProfileStore, modelCatalogStore, rolloutStore)
+
 	prx := proxy.New(&proxy.Config{
 		Balancer:                     bal,
 		Moderation:                   moderator,
@@ -402,9 +405,9 @@ func main() {
 		BanDecisionsExternal:         banDecisionsExternal,
 		PriceRegistry:                priceRegistry,
 		OrganizationPolicies:         organizationPolicies,
-		PriceProfileStore:            priceProfileStore,
-		ModelCatalogStore:            modelCatalogStore,
-		RolloutStore:                 rolloutStore,
+		PriceProfileStore:            proxyPriceProfileStore,
+		ModelCatalogStore:            proxyModelCatalogStore,
+		RolloutStore:                 proxyRolloutStore,
 		MaxProviderRetries:           cfg.Server.MaxProviderRetries,
 		Retry:                        cfg.Retry,
 		MaxFallbackAttempts:          cfg.Server.MaxFallbackAttempts,
@@ -737,6 +740,26 @@ func moderationOrExit(log *slog.Logger, cfg config.ModerationConfig) *moderation
 		os.Exit(1)
 	}
 	return moderator
+}
+
+// airConfigProxyStores decides which of priceProfileStore, modelCatalogStore
+// and rolloutStore the Proxy is actually given: all three, or all nil. They
+// are only ever populated by syncAirConfig, which itself only runs while
+// litellm_db.sync_config is on, so wiring the real ones into the Proxy
+// regardless would leave /health's air_config (see health.go's
+// airConfigHealth) present-but-empty for the common case of sync_config
+// off, instead of absent -- the response shape every caller not using this
+// feature already asserts on.
+func airConfigProxyStores(
+	cfg *config.Config,
+	priceProfileStore *models.PriceProfileStore,
+	modelCatalogStore *models.ModelCatalogStore,
+	rolloutStore *models.RolloutStore,
+) (*models.PriceProfileStore, *models.ModelCatalogStore, *models.RolloutStore) {
+	if !cfg.LiteLLMDB.SyncConfig {
+		return nil, nil, nil
+	}
+	return priceProfileStore, modelCatalogStore, rolloutStore
 }
 
 // loadOrganizationPoliciesOrExit is its own defer-free function for the same
@@ -1117,7 +1140,11 @@ func syncDBModelTable(
 	}
 	if cfg.LiteLLMDB.SyncConfig {
 		syncAirConfig(ctx, log, dbManager, modelManager, priceProfileStore, modelCatalogStore, rolloutStore,
-			orgPolicyStore, staticOrgPolicies, setOrganizationPolicies)
+			orgPolicyStore, staticOrgPolicies, setOrganizationPolicies, models.OrganizationPolicyLoadOptions{
+				LiteLLMDBEnabled:      cfg.LiteLLMDB.Enabled,
+				LiteLLMDBRequired:     cfg.LiteLLMDB.IsRequired,
+				DisableSpendLogsWrite: cfg.LiteLLMDB.DisableSpendLogsWrite,
+			})
 	}
 }
 
@@ -1210,12 +1237,10 @@ func syncDBModels(
 // "shadow" leaves config.yaml in effect and only logs the diff
 // (LogModelCatalogShadowDiff); anything else (including "off" or an
 // unrecognised value) clears any previously-installed override
-// (ClearDBModelCatalogOverride). Organization policies are read
-// (rows.OrgPolicies) but not yet applied anywhere: hot-swapping the live
-// OrganizationPolicyRegistry from them is a separate change. The prices
-// rollout stage, once applied, only ever gates a shadow-mode price
-// comparison and canary/full DB billing on the request path (see
-// internal/proxy's effectiveOrganizationPrice).
+// (ClearDBModelCatalogOverride). The prices rollout stage, once applied,
+// only ever gates a shadow-mode price comparison and canary/full DB
+// billing on the request path (see internal/proxy's
+// effectiveOrganizationPrice).
 //
 // Price profiles are merged into priceProfileStore one at a time (see
 // PriceProfileStore.Replace): a profile this sync found no usable current
@@ -1231,7 +1256,11 @@ func syncDBModels(
 // models.MergeOrganizationPolicies) -- unconditionally, with no rollout
 // gate: an air_org_policy row is understood to define a brand-new
 // organization client.ts never had, not to shadow-compare against one it
-// already defines.
+// already defines. orgPolicyOpts gates BuildDBOrganizationPolicies exactly
+// like LoadOrganizationPolicies gates config.yaml's organization_policies
+// (custom pricing requires spend logs to actually be written): unmet, no
+// DB organization is ever installed, same as config.yaml's would fail to
+// load at startup.
 func syncAirConfig(
 	ctx context.Context,
 	log *slog.Logger,
@@ -1243,6 +1272,7 @@ func syncAirConfig(
 	orgPolicyStore *models.OrganizationPolicyStore,
 	staticOrgPolicies *models.OrganizationPolicyRegistry,
 	setOrganizationPolicies func(*models.OrganizationPolicyRegistry),
+	orgPolicyOpts models.OrganizationPolicyLoadOptions,
 ) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -1336,7 +1366,7 @@ func syncAirConfig(
 		modelManager.ClearDBModelCatalogOverride()
 	}
 
-	dbOrgPolicies := models.BuildDBOrganizationPolicies(rows.OrgPolicies, modelManager, priceProfileStore, log)
+	dbOrgPolicies := models.BuildDBOrganizationPolicies(rows.OrgPolicies, modelManager, priceProfileStore, orgPolicyOpts, log)
 	orgPolicyStore.Replace(dbOrgPolicies)
 	setOrganizationPolicies(models.MergeOrganizationPolicies(staticOrgPolicies, orgPolicyStore))
 

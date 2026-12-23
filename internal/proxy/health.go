@@ -196,7 +196,7 @@ func (p *Proxy) HealthCheckScoped(visibility scope.Context) (bool, *httputil.Pro
 		TotalCredentials:     totalCreds,
 		Credentials:          credentialsInfo,
 		Models:               modelsInfo,
-		AirConfig:            p.airConfigHealth(),
+		AirConfig:            p.airConfigHealth(visibility),
 	}
 
 	if !healthy {
@@ -209,11 +209,20 @@ func (p *Proxy) HealthCheckScoped(visibility scope.Context) (bool, *httputil.Pro
 // airConfigHealth reports the air_price_profile / air_model_catalog /
 // air_rollout state this router currently has loaded, for an operator
 // promoting a migration stage to confirm against without reading logs or
-// the database directly. Returns nil (omitted from the response) until
-// litellm_db.sync_config wires at least one of these stores -- see
-// AirConfigHealth's doc comment on why this must never change the response
-// shape for a caller not using the feature.
-func (p *Proxy) airConfigHealth() *httputil.AirConfigHealth {
+// the database directly. Every price profile id/version/SHA-256 and the
+// current rollout percentages are internal deployment details, same
+// sensitivity as the rest of /health's admin-only content -- unlike
+// Credentials/Models (filtered, not hidden, for a scoped caller),
+// airConfigHealth returns nil for anything but visibility.Admin, including
+// the unauthenticated scope.PublicContext() handleHealth falls back to.
+// Also nil (regardless of visibility) until litellm_db.sync_config wires at
+// least one of these stores -- see AirConfigHealth's doc comment on why
+// this must never change the response shape for a caller not using the
+// feature.
+func (p *Proxy) airConfigHealth(visibility scope.Context) *httputil.AirConfigHealth {
+	if !visibility.Admin {
+		return nil
+	}
 	if p.priceProfileStore == nil && p.modelCatalogStore == nil && p.rolloutStore == nil {
 		return nil
 	}
