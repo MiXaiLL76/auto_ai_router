@@ -53,6 +53,9 @@ type Moderator struct {
 	token            *oauth2.Token
 	refreshDone      chan struct{}
 	refreshErr       error
+	// fallback backends are tried in order by Check, each only once the one
+	// before it (this backend first) returns a classifier failure.
+	fallback []*Moderator
 }
 
 type Result struct {
@@ -88,6 +91,24 @@ func New(_ context.Context, cfg config.ModerationConfig) (*Moderator, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	m, err := newBackend(cfg)
+	if err != nil {
+		return nil, err
+	}
+	for i, backendCfg := range cfg.Fallback {
+		fallback, err := newBackend(cfg.WithBackend(backendCfg))
+		if err != nil {
+			return nil, fmt.Errorf("moderation.fallback[%d]: %w", i, err)
+		}
+		m.fallback = append(m.fallback, fallback)
+	}
+	return m, nil
+}
+
+// newBackend builds one classifier -- the primary backend, or one fallback
+// entry -- from an already-validated config. cfg.Fallback is ignored: New
+// assembles the chain itself, so no one backend carries its own.
+func newBackend(cfg config.ModerationConfig) (*Moderator, error) {
 	questions, version, err := loadQuestions(cfg)
 	if err != nil {
 		return nil, err
@@ -156,7 +177,31 @@ func (m *Moderator) OversizedResult() Result {
 	return r
 }
 
-func (m *Moderator) Check(ctx context.Context, path string, body []byte) (result Result) {
+// Check runs the primary backend and, only while the result so far is a
+// classifier failure (Outcome == "error": timeout, transport, auth, malformed
+// response, non-200 -- never a real allow/block/no_input verdict), tries each
+// configured fallback in order. The first non-error result wins; if every
+// backend fails, the last one's error is returned, same as a single
+// unconfigured backend failing today.
+//
+// A backend's own timeout never cancels ctx (each derives its own deadline
+// from it in check()), so ctx.Err() here means the caller itself gave up.
+// That is checked before every fallback attempt: once it is set, no later
+// backend can succeed either, and trying one would misattribute the
+// cancellation to it instead of to the caller.
+func (m *Moderator) Check(ctx context.Context, path string, body []byte) Result {
+	result := m.check(ctx, path, body)
+	for _, fallback := range m.fallback {
+		if result.Outcome != "error" || ctx.Err() != nil {
+			break
+		}
+		monitoring.ModerationFallback.WithLabelValues(result.Model, fallback.config.Model).Inc()
+		result = fallback.check(ctx, path, body)
+	}
+	return result
+}
+
+func (m *Moderator) check(ctx context.Context, path string, body []byte) (result Result) {
 	started := time.Now()
 	result = Result{Mode: m.config.Mode, Model: m.config.Model, Source: "model", Outcome: "error", Threshold: m.config.ConfidenceThreshold, QuestionsVersion: m.questionsVersion}
 	defer func() {

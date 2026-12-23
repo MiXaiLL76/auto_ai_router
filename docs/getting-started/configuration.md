@@ -173,6 +173,45 @@ and latency before changing to `enforce`. A timeout, HTTP error or invalid
 model response forwards the request in either mode. Use a dedicated endpoint
 that does not route moderation calls back through the same moderation policy.
 
+### Fallback classifiers
+
+`fallback` is an ordered list of additional classifiers, each accepting the
+same fields as the moderation section itself (`provider`, `model`, `endpoint`,
+`credentials_file` or `api_key`, `questions_file`, `confidence_threshold`,
+`timeout`). The Router tries the next one only once the one before it (the
+fields above, then each prior fallback entry) returns a classifier failure --
+timeout, auth, transport, HTTP or response error -- never after a real allow,
+block or no_input verdict, so a healthy classifier's own answer is always
+final. If every configured classifier fails, the request is handled like
+today's single-classifier failure: forwarded unmoderated in either mode.
+
+```yaml
+moderation:
+  enabled: true
+  mode: observe
+  project_id: your-gcp-project
+  credentials_file: /app/creds/your-gcp-project.json
+  questions_file: /app/moderation-questions.json
+  model: gemini-decision-2
+  timeout: 2s
+  fallback:
+    - provider: openai_compatible
+      endpoint: http://vllm:8000/v1
+      model: my-qwen-instruct
+      questions_file: /app/moderation-questions.json
+      confidence_threshold: 90
+      timeout: 2s
+```
+
+Entries can mix providers and question sets freely -- a fallback is only ever
+consulted after the one before it has already failed, not for a second
+opinion on a verdict it already returned. Each level adds its own `timeout`
+to the worst case when every classifier before it is down, so keep the chain
+short and the earlier timeouts tight.
+
+`auto_ai_router_moderation_fallback_total{from,to}` counts fallback hops by
+the model that failed and the one tried next.
+
 ### Qwen3Guard-Gen and OpenAI-compatible chat models
 
 Replace the entire moderation section with one of these examples. Set `model`
