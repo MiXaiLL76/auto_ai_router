@@ -1,0 +1,96 @@
+package proxy
+
+import (
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
+	pricingmodels "github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/stretchr/testify/require"
+)
+
+func captureWindow(start, end time.Time) map[string]any {
+	return map[string]any{"air_raw_bodies": map[string]any{"enabled": true, "starts_at": start.Format(time.RFC3339), "expires_at": end.Format(time.RFC3339)}}
+}
+
+func TestScopedRawBodyWindow(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	org := captureWindow(now, now.Add(time.Hour))
+	team := captureWindow(now, now.Add(time.Minute))
+	key := captureWindow(now, now.Add(time.Second))
+	info := &litellmdb.TokenInfo{OrganizationMetadata: org, TeamMetadata: team, Metadata: key}
+	require.Equal(t, now.Add(time.Second), rawBodyWindow(info, now))
+	require.Equal(t, now.Add(time.Minute), rawBodyWindow(info, now.Add(time.Second)))
+	require.Equal(t, now.Add(time.Hour), rawBodyWindow(info, now.Add(time.Minute)))
+	require.Zero(t, rawBodyWindow(info, now.Add(time.Hour)))
+	require.Zero(t, rawBodyWindow(info, now.Add(-time.Second)))
+	require.Zero(t, rawBodyWindow(nil, now))
+	for _, invalid := range []map[string]any{
+		captureWindow(now, now.Add(25*time.Hour)), captureWindow(now, now),
+		{"air_raw_bodies": true}, {"air_raw_bodies": map[string]any{"enabled": false}},
+		{"air_raw_bodies": map[string]any{"enabled": true, "expires_at": "never", "starts_at": "bad"}},
+	} {
+		info.Metadata = invalid
+		require.Zero(t, rawBodyWindow(info, now))
+	}
+}
+
+func TestScopedRawBodyPublication(t *testing.T) {
+	p := NewTestProxyBuilder().WithSingleCredential("openai_primary", "openai", "http://test.local", "upstream-key").Build()
+	sink := &stubKafkaRawBodyManager{enabled: true}
+	p.rawBodyLog = sink
+	p.kafkaLog = &stubKafkaManager{enabled: true}
+	p.rawBodyStoreRawBody = true
+	p.rawBodyStoreOnlyErrors = true
+	p.rawBodyRedactSensitiveFields = true
+	p.modelManager.SetExternalModelIDs([]string{"deepseek-v4-flash-0731"})
+	setTestModelPrice(p, "deepseek-v4-flash-0731", &pricingmodels.ModelPrice{})
+	now := time.Now()
+	window := captureWindow(now.Add(-time.Minute), now.Add(time.Hour))
+	prompt := strings.Repeat("x", maxErrorBodyRawBytes+1) + "sensitive-tail"
+	body := `{"model":"deepseek-v4-flash-0731","messages":[{"role":"user","content":"` + prompt + `"}],"metadata":{"air_raw_bodies":{"enabled":true}}}`
+	request := func(info *litellmdb.TokenInfo, proxy bool) *RequestLogContext {
+		ctx := testLogCtx(t)
+		ctx.ModelID = "deepseek-v4-flash-0731"
+		ctx.StartTime = time.Now()
+		ctx.TokenInfo = info
+		ctx.IsProxyRequest = proxy
+		ctx.HTTPStatus = 200
+		ctx.Status = "success"
+		ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body))
+		ctx.Request.Header.Set("Content-Type", "application/json")
+		_, _, _, _, ok := p.readRequestBodyAndSelectModel(httptest.NewRecorder(), ctx.Request, ctx)
+		require.True(t, ok, ctx.ErrorMsg)
+		return ctx
+	}
+	info := &litellmdb.TokenInfo{Metadata: window}
+	require.Empty(t, request(info, false).scopedRawRequest)
+	p.rawBodyAllowScopedCapture = true
+	require.Empty(t, request(info, true).scopedRawRequest)
+	require.Empty(t, request(nil, false).scopedRawRequest)
+	for _, identity := range []*litellmdb.TokenInfo{info, {TeamMetadata: window}, {OrganizationMetadata: window}} {
+		ctx := request(identity, false)
+		require.NotContains(t, ctx.RequestBodyRaw, prompt)
+		require.NoError(t, p.logSpendToLiteLLMDB(ctx))
+		require.Len(t, sink.events, 1)
+		require.Contains(t, sink.events[0].RequestBody, prompt)
+		sink.events = nil
+	}
+	oversized := request(info, false)
+	oversized.scopedRawRequest = strings.Repeat("\n", maxScopedEventBytes/2+1)
+	require.NoError(t, p.logSpendToLiteLLMDB(oversized))
+	require.Empty(t, sink.events)
+	ordinary := request(&litellmdb.TokenInfo{}, false)
+	require.NoError(t, p.logSpendToLiteLLMDB(ordinary))
+	require.Empty(t, sink.events)
+	expired := request(info, false)
+	expired.scopedRawUntil = now
+	require.NoError(t, p.logSpendToLiteLLMDB(expired))
+	require.Empty(t, sink.events)
+	for _, ctx := range []*RequestLogContext{ordinary, expired, request(info, false)} {
+		event := p.buildRawBodyEvent(ctx, testOutcome(ctx, "failure"), time.Now())
+		require.Equal(t, ctx.scopedBodyActive(time.Now()), strings.Contains(event.RequestBody, prompt))
+	}
+}

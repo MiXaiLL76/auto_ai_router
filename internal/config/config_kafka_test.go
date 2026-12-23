@@ -317,6 +317,14 @@ topic: air.spend_logs
 	a.True(kafkaCfg.RawBodies.RedactSensitiveFields)
 }
 
+func TestScopedRawBodyOptIn(t *testing.T) {
+	var k KafkaConfig
+	assert.NoError(t, yaml.Unmarshal([]byte("raw_bodies: {enabled: true}"), &k))
+	assert.False(t, k.RawBodies.AllowScopedCapture)
+	assert.NoError(t, yaml.Unmarshal([]byte("raw_bodies: {allow_scoped_capture: true}"), &k))
+	assert.True(t, k.RawBodies.AllowScopedCapture)
+}
+
 func TestKafkaConfig_UnmarshalYAML_RawBodiesStoreToggles(t *testing.T) {
 	yamlDoc := `
 enabled: true

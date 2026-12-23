@@ -236,6 +236,45 @@ This is deliberately **not** a field on `SpendEvent`/`air.spend_logs`:
 
 **Join back to the spend event / `air.errors` on `(request_id, server_router_id)`, not `request_id` alone.** In a chained deployment (one AIR instance proxying to another as an upstream credential), `request_id` is derived from the upstream provider's own response id and is echoed back through every hop unchanged — two different hops logging the same logical request in the same millisecond can share a `request_id`. `server_router_id` (the hostname/pod of the specific instance that logged the row) disambiguates them; see the `ORDER BY` on `air.logs` in your ClickHouse schema for the same reasoning applied to the spend table.
 
+### Temporary full request capture for a key, team or organization
+
+Enable `kafka.enabled`, `kafka.raw_bodies.enabled`, `store_raw_body` and
+`kafka.raw_bodies.allow_scoped_capture` (default `false`). Keep `store_only_errors`
+and `redact_sensitive_fields` true for ordinary traffic. Enable scoped capture only
+where identity metadata writes and access to the raw-bodies topic and downstream
+storage are restricted to authorized operators. Prompts can contain credentials
+or personal data. Expiry stops new capture but does not delete stored records.
+
+Merge this field into the authenticated key, team or organization's database
+metadata, replacing the example timestamps with an approved RFC3339 interval.
+
+```json
+{
+  "air_raw_bodies": {
+    "enabled": true,
+    "starts_at": "2026-12-23T12:00:00Z",
+    "expires_at": "2026-12-23T12:15:00Z"
+  }
+}
+```
+
+- A window lasts at most 24 hours. Start is inclusive and expiry exclusive.
+  The first active window wins in key, team, organization order. Inactive windows
+  fall through. `{"enabled":false}` or an invalid setting blocks inherited capture.
+  Remove the field to inherit again. Manual edits follow the authentication cache
+  TTL. A request already in flight uses its original window and checks expiry
+  again at completion.
+- Eligible successes and failures publish the unredacted request after ingress
+  sanitization, before provider conversion. Client-supplied metadata cannot enable
+  it. Existing proxy exclusions and response redaction rules still apply.
+- The usual 16 KiB request cap is bypassed. Non-UTF-8 requests and events over
+  990,000 encoded bytes fall back to ordinary diagnostics with a warning.
+  Kafka publishing remains best effort. Use the existing raw-bodies retention
+  policy or a restricted deployment with shorter retention as appropriate.
+
+
+### Joining raw bodies to errors
+
 A reference join view for a ClickHouse deployment with the matching `air.errors`/`air.raw_bodies` tables:
 
 ```sql

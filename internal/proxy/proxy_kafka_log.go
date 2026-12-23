@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/converter"
@@ -451,6 +452,17 @@ func (p *Proxy) buildKafkaSpendEvent(
 // to flag a fallback reason on for this one, it's purely supplementary.
 func (p *Proxy) logRawBodyToKafka(logCtx *RequestLogContext, outcome spendOutcome, endTime time.Time) {
 	event := p.buildRawBodyEvent(logCtx, outcome, endTime)
+	if logCtx.scopedBodyActive(endTime) {
+		// Escaping JSON strings can push an otherwise acceptable body over the limit.
+		encoded, err := json.Marshal(event)
+		if err != nil || len(encoded) > maxScopedEventBytes {
+			p.logger.WarnContext(logCtx.Context(), "Scoped raw-body event exceeds Kafka budget", "request_id", logCtx.RequestID)
+			if !outcome.isFailure() && p.rawBodyStoreOnlyErrors {
+				return
+			}
+			event.RequestBody = logCtx.RequestBodyRaw
+		}
+	}
 	if err := p.rawBodyLog.LogRawBody(event); err != nil {
 		p.logger.WarnContext(logCtx.Context(), "Failed to queue Kafka raw-body event",
 			"error", err,
@@ -583,7 +595,9 @@ func (p *Proxy) buildRawBodyEvent(logCtx *RequestLogContext, outcome spendOutcom
 		event.ErrorClass = outcome.errorClass
 		event.ErrorOrigin = string(logCtx.ErrorOrigin)
 	}
-	if p.rawBodyStoreRawBody {
+	if logCtx.scopedBodyActive(endTime) {
+		event.RequestBody = logCtx.scopedRawRequest
+	} else if p.rawBodyStoreRawBody {
 		event.RequestBody = logCtx.RequestBodyRaw
 	}
 	return event
