@@ -18,6 +18,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
+	aimodels "github.com/mixaill76/auto_ai_router/internal/models"
 )
 
 // timeoutError is a mock net.Error that reports timeout.
@@ -455,6 +456,79 @@ func TestAddAIRSpendMetadata(t *testing.T) {
 		require.True(t, ok)
 		assert.NotContains(t, spendMetadata, "public_model_name")
 	})
+}
+
+// TestAddOrganizationPolicySpendMetadata_RecordsPriceSource: when the DB
+// price source won (effectiveOrganizationPrice / applyPriceSourceToLogCtx),
+// billing_profile_sha256 in spend metadata must reflect the DB payload that
+// was actually charged, not the organization's file-loaded profile --
+// otherwise the recorded tariff is unidentifiable from the charge.
+func TestAddOrganizationPolicySpendMetadata_RecordsPriceSource(t *testing.T) {
+	t.Run("file source: unchanged, no version", func(t *testing.T) {
+		logCtx := &RequestLogContext{
+			OrganizationPolicy:   &aimodels.OrganizationPolicy{PriceProfileID: "profile-1", ProfileSHA256: "file-sha"},
+			BillingProfileID:     "profile-1",
+			BillingProfileSHA256: "file-sha",
+			BillingPriceSource:   "file",
+		}
+		result := addOrganizationPolicySpendMetadata("{}", logCtx)
+		var doc map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(result), &doc))
+		spendMetadata := doc["spend_logs_metadata"].(map[string]interface{})
+		assert.Equal(t, "file-sha", spendMetadata["billing_profile_sha256"])
+		assert.Equal(t, "file", spendMetadata["billing_price_source"])
+		assert.NotContains(t, spendMetadata, "billing_profile_version")
+	})
+
+	t.Run("db source: sha256 and version reflect the DB payload actually billed", func(t *testing.T) {
+		logCtx := &RequestLogContext{
+			OrganizationPolicy: &aimodels.OrganizationPolicy{PriceProfileID: "profile-1", ProfileSHA256: "file-sha"},
+			BillingProfileID:   "profile-1",
+			// Overwritten by applyPriceSourceToLogCtx once the DB source wins
+			// -- simulated directly here, same as that function does.
+			BillingProfileSHA256:  "db-sha",
+			BillingProfileVersion: "v3",
+			BillingPriceSource:    "db",
+		}
+		result := addOrganizationPolicySpendMetadata("{}", logCtx)
+		var doc map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(result), &doc))
+		spendMetadata := doc["spend_logs_metadata"].(map[string]interface{})
+		assert.Equal(t, "db-sha", spendMetadata["billing_profile_sha256"], "must be the DB payload's digest, not the file profile's")
+		assert.Equal(t, "db", spendMetadata["billing_price_source"])
+		assert.Equal(t, "v3", spendMetadata["billing_profile_version"])
+	})
+}
+
+// TestAddOrganizationPolicySpendMetadata_RecordsVATIncluded: vat_included is
+// the organization's own tax treatment, so unlike billing_profile_* it must
+// be recorded even for a policy with no custom pricing at all -- and even
+// for a request with no organization policy whatsoever (a key/org this
+// router has no policy entry for at all), the same way the Kafka spend
+// event's VATIncluded is never omitted either (Qodo review finding on
+// #543: Postgres previously skipped the whole spend_logs_metadata write
+// for a nil OrganizationPolicy, so it silently disagreed with Kafka's
+// always-present false for the identical request).
+func TestAddOrganizationPolicySpendMetadata_RecordsVATIncluded(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy *aimodels.OrganizationPolicy
+		want   bool
+	}{
+		{"no organization policy at all", nil, false},
+		{"no custom pricing, VAT on", &aimodels.OrganizationPolicy{ReturnResponseCostInBody: true, VATIncluded: true}, true},
+		{"custom pricing, VAT on", &aimodels.OrganizationPolicy{PriceProfileID: "profile-1", VATIncluded: true}, true},
+		{"custom pricing, VAT off", &aimodels.OrganizationPolicy{PriceProfileID: "profile-1"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logCtx := &RequestLogContext{OrganizationPolicy: tc.policy}
+			result := addOrganizationPolicySpendMetadata("{}", logCtx)
+			var doc map[string]interface{}
+			require.NoError(t, json.Unmarshal([]byte(result), &doc))
+			spendMetadata := doc["spend_logs_metadata"].(map[string]interface{})
+			assert.Equal(t, tc.want, spendMetadata["vat_included"])
+		})
+	}
 }
 
 func TestAddRequestSpendMetadata(t *testing.T) {

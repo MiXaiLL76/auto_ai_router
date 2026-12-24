@@ -121,6 +121,22 @@ CREATE TABLE air.spend_logs_kafka
     total_cost Float64,
     provider_reported_cost Nullable(Float64),
 
+    -- The tariff this request was actually billed from (see
+    -- internal/kafkalog.SpendEvent's BillingPriceSource/BillingProfileID/
+    -- BillingProfileSHA256/BillingProfileVersion doc comment): empty/NULL
+    -- for the default price list, set only for an organization with custom
+    -- pricing. billing_price_source is "file" (an organization's
+    -- model_prices_link) or "db" (an air_price_profile row); billing_profile_version
+    -- is the air_price_profile version and stays NULL for the file source.
+    billing_price_source Nullable(String),
+    billing_profile_id Nullable(String),
+    billing_profile_sha256 Nullable(String),
+    billing_profile_version Nullable(String),
+    -- vat_included is the organization's own tax treatment (vat_included on
+    -- its policy), independent of whether it has custom pricing at all --
+    -- unlike the billing_* fields above, always present, never NULL.
+    vat_included UInt8,
+
     api_key_hash String,
     user_id String,
     team_id String,
@@ -268,6 +284,22 @@ CREATE TABLE air.spend_logs
     tool_usage_cost Float64,
     total_cost Float64,
     provider_reported_cost Nullable(Float64),
+
+    -- The tariff this request was actually billed from (see
+    -- internal/kafkalog.SpendEvent's BillingPriceSource/BillingProfileID/
+    -- BillingProfileSHA256/BillingProfileVersion doc comment): empty/NULL
+    -- for the default price list, set only for an organization with custom
+    -- pricing. billing_price_source is "file" (an organization's
+    -- model_prices_link) or "db" (an air_price_profile row); billing_profile_version
+    -- is the air_price_profile version and stays NULL for the file source.
+    billing_price_source Nullable(String),
+    billing_profile_id Nullable(String),
+    billing_profile_sha256 Nullable(String),
+    billing_profile_version Nullable(String),
+    -- vat_included is the organization's own tax treatment (vat_included on
+    -- its policy), independent of whether it has custom pricing at all --
+    -- unlike the billing_* fields above, always present, never NULL.
+    vat_included UInt8,
 
     api_key_hash String,
     user_id String,

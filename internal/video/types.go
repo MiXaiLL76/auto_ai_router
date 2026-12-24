@@ -338,7 +338,12 @@ type Principal struct {
 	BillingTeamID      string `json:"billing_team_id,omitempty"`
 	PriceProfileID     string `json:"price_profile_id"`
 	PriceProfileSHA256 string `json:"price_profile_sha256"`
-	RatePerSecond      string `json:"rate_per_second"`
+	// PriceSource is "file" or "db": which price profile RatePerSecond was
+	// actually billed from. PriceProfileVersion is the DB price-profile
+	// version when PriceSource is "db", empty otherwise.
+	PriceSource         string `json:"price_source,omitempty"`
+	PriceProfileVersion string `json:"price_profile_version,omitempty"`
+	RatePerSecond       string `json:"rate_per_second"`
 	// The key hierarchy's cost margin: a fraction of the base amount and a fixed USD amount per job.
 	MarginPercent     string `json:"margin_percent,omitempty"`
 	MarginFixedAmount string `json:"margin_fixed_amount,omitempty"`

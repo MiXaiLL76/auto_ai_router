@@ -748,6 +748,19 @@ func TestProxyRequest_ResponseCostInBody(t *testing.T) {
 		assert.Contains(t, db.loggedEntries[0].Metadata, `"provider_reported_cost":9.99`)
 	})
 
+	t.Run("a Responses stream prices a cache write reported only as cache_write_tokens", func(t *testing.T) {
+		upstream := costInBodyUpstream(t, "text/event-stream", "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"test-model\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15,\"input_tokens_details\":{\"cache_write_tokens\":4}}}}\n\n")
+		prx, db := costInBodyProxy(config.ProviderTypeOpenAI, upstream.URL, true)
+		prx.priceRegistry.Update(map[string]*models.ModelPrice{"test-model": {InputCostPerToken: 0.5, OutputCostPerToken: 1, CacheCreationInputTokenCost: 2}})
+		w := httptest.NewRecorder()
+		prx.ProxyRequest(w, costInBodyRequest("/v1/responses", `{"model":"test-model","stream":true,"input":"hi"}`))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Len(t, db.loggedEntries, 1)
+		// 6 regular input x0.5 + 4 cache writes x2 + 5 output x1
+		assert.Equal(t, 16.0, db.loggedEntries[0].Spend)
+		assert.Contains(t, w.Body.String(), `"cost":16}`)
+	})
+
 	t.Run("usage the spend log could not read gets no cost", func(t *testing.T) {
 		content := "data: {\"id\":\"c1\",\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n"
 		// One usage object over two data lines: the usage observers read

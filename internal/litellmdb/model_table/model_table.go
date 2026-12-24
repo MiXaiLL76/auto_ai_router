@@ -357,6 +357,10 @@ func buildAIRModels(
 			)
 			continue
 		}
+		if cfg.InlineImageURLs && cfg.Type != config.ProviderTypeOpenAI {
+			logger.Warn("Ignoring air_inline_image_urls on non-OpenAI credential", "credential", cfg.Name, "provider", cfg.Type)
+			cfg.InlineImageURLs = false
+		}
 		if credByName[*cred.CredentialName] {
 			logger.Warn("Duplicate credential name in DB, skipping",
 				"credential", *cred.CredentialName,
@@ -843,6 +847,9 @@ func applyAirCredentialInfo(cfg *config.CredentialConfig, info *queries.Credenti
 	}
 	if info.AirGoogleProto != nil {
 		cfg.GoogleProtocol = *info.AirGoogleProto
+	}
+	if info.AirInlineImageURLs != nil {
+		cfg.InlineImageURLs = *info.AirInlineImageURLs
 	}
 	if info.AirOpenAIProto != nil {
 		cfg.OpenAIProtocol = *info.AirOpenAIProto

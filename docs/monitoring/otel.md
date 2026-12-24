@@ -119,20 +119,20 @@ A request the router makes inside another has a span of its own beneath the oute
 
 Each client span is one upstream request, and says which attempt of the client's request it is, how it left and what the provider answered:
 
-| Attribute                 | Example               | Description                                                                                                                                                           |
-| ------------------------- | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `aar.credential`          | `openai_eu`           | Credential the request was sent to                                                                                                                                    |
-| `aar.attempt.number`      | `2`                   | Which attempt of the client's request this is, from 1                                                                                                                 |
-| `aar.attempt.kind`        | `retry`               | `first`, `retry` (the next credential after one failed) or `fallback` (a fallback credential)                                                                         |
-| `aar.attempt.reason`      | `rate_limit`          | Why the attempt before it failed: `rate_limit`, `server_error`, `auth_error`, `network_error`, `payment_error` or `empty_stream`. Absent on the first                 |
-| `aar.connection.reused`   | `true`                | Whether the request was sent on a pooled connection. Absent when it never got one                                                                                     |
-| `aar.exit`                | `de-ber-01`           | Exit the connection leaves through: the name the farthest proxy gave itself in the `Via` of its reply to `CONNECT`. Absent without a proxy, or when it names nothing  |
-| `aar.exit_rtt_ms`         | `52`                  | Round trip to that exit when the connection was opened, in milliseconds: the `CONNECT` written to its reply, less `aar.exit_connect_ms`                               |
-| `aar.exit_connect_ms`     | `98`                  | The exit's connect to the provider when the connection was opened, as its reply to `CONNECT` says it in `Server-Timing`. Both absent without that header              |
-| `aar.upstream_request_id` | `req_8f3a`            | The id the provider gave the request, the one its support asks for: the response's `x-request-id`, `request-id`, `apim-request-id` or `x-amzn-requestid`              |
-| `aar.error.message`       | `Rate limit reached`  | What the provider said of a failure (a status of 400 or more): the message of its error body, or the body's beginning when it is of no known shape. At most 512 bytes |
-| `aar.error.type`          | `rate_limit_error`    | The error's type, when the body gives one (`error.type`, or Google's `error.status`)                                                                                  |
-| `aar.error.code`          | `rate_limit_exceeded` | The error's code, when the body gives one                                                                                                                             |
+| Attribute                 | Example               | Description                                                                                                                                                                |
+| ------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `aar.credential`          | `openai_eu`           | Credential the request was sent to                                                                                                                                         |
+| `aar.attempt.number`      | `2`                   | Which attempt of the client's request this is, from 1                                                                                                                      |
+| `aar.attempt.kind`        | `retry`               | `first`, `retry` (the next credential after one failed) or `fallback` (a fallback credential)                                                                              |
+| `aar.attempt.reason`      | `rate_limit`          | Why the attempt before it failed: `rate_limit`, `server_error`, `auth_error`, `network_error`, `payment_error`, `empty_stream` or `foreign_reasoning`. Absent on the first |
+| `aar.connection.reused`   | `true`                | Whether the request was sent on a pooled connection. Absent when it never got one                                                                                          |
+| `aar.exit`                | `de-ber-01`           | Exit the connection leaves through: the name the farthest proxy gave itself in the `Via` of its reply to `CONNECT`. Absent without a proxy, or when it names nothing       |
+| `aar.exit_rtt_ms`         | `52`                  | Round trip to that exit when the connection was opened, in milliseconds: the `CONNECT` written to its reply, less `aar.exit_connect_ms`                                    |
+| `aar.exit_connect_ms`     | `98`                  | The exit's connect to the provider when the connection was opened, as its reply to `CONNECT` says it in `Server-Timing`. Both absent without that header                   |
+| `aar.upstream_request_id` | `req_8f3a`            | The id the provider gave the request, the one its support asks for: the response's `x-request-id`, `request-id`, `apim-request-id` or `x-amzn-requestid`                   |
+| `aar.error.message`       | `Rate limit reached`  | What the provider said of a failure (a status of 400 or more): the message of its error body, or the body's beginning when it is of no known shape. At most 512 bytes      |
+| `aar.error.type`          | `rate_limit_error`    | The error's type, when the body gives one (`error.type`, or Google's `error.status`)                                                                                       |
+| `aar.error.code`          | `rate_limit_exceeded` | The error's code, when the body gives one                                                                                                                                  |
 
 Beneath a client span, each step of the attempt that took time is a span of its own, with the same attributes:
 

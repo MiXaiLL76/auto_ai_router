@@ -341,6 +341,9 @@ func (cred *CredentialConfig) validate(i int) error {
 	if cred.AuthType != "" && cred.AuthType != "bearer" && cred.AuthType != "x-api-key" {
 		return fmt.Errorf("credential %s: invalid auth_type: %s (must be 'bearer' or 'x-api-key')", cred.Name, cred.AuthType)
 	}
+	if cred.InlineImageURLs && cred.Type != ProviderTypeOpenAI {
+		return fmt.Errorf("credential %s: inline_image_urls is only supported for 'openai' type, got: %s", cred.Name, cred.Type)
+	}
 	if cred.OpenAIProtocol && cred.Type != ProviderTypeCometAPI {
 		return fmt.Errorf("credential %s: openai_proto is only supported for 'cometapi' type, got: %s", cred.Name, cred.Type)
 	}
@@ -681,6 +684,12 @@ func (c *OTELConfig) validate() error {
 }
 
 func (c *LiteLLMDBConfig) validate() error {
+	// The air_* sync loop only starts inside the "DB module enabled" branch
+	// of main.go: without litellm_db.enabled, sync_config would parse fine
+	// and do nothing, silently.
+	if c.SyncConfig && !c.Enabled {
+		return fmt.Errorf("litellm_db.sync_config requires litellm_db.enabled=true")
+	}
 	if !c.Enabled {
 		return nil
 	}
@@ -739,6 +748,9 @@ func (c *KafkaConfig) validate() error {
 }
 
 func (c *KafkaConfig) validateAuxiliaryTopics() error {
+	if c.RawBodies.AllowScopedCapture && (!c.RawBodies.Enabled || !c.RawBodies.StoreRawBody) {
+		return fmt.Errorf("kafka.raw_bodies.allow_scoped_capture requires kafka.raw_bodies.enabled=true and store_raw_body=true")
+	}
 	if c.RawBodies.Enabled {
 		if !c.Enabled {
 			return fmt.Errorf("kafka.raw_bodies.enabled requires kafka.enabled=true")

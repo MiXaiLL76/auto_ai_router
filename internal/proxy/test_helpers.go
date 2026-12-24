@@ -120,6 +120,9 @@ type TestProxyConfig struct {
 	ResponseHeaderMode     config.ResponseHeaderMode
 	CredentialNameAsTeamID bool
 	OrganizationPolicies   *models.OrganizationPolicyRegistry
+	PriceProfileStore      *models.PriceProfileStore
+	ModelCatalogStore      *models.ModelCatalogStore
+	RolloutStore           *models.RolloutStore
 	VisionFallback         config.VisionFallbackConfig
 	LoopGate               config.LoopGateConfig
 	RouterResponseLog      kafkalog.RouterResponseManager
@@ -273,6 +276,17 @@ func (b *TestProxyBuilder) WithModelManager(mm *models.Manager) *TestProxyBuilde
 	return b
 }
 
+// WithAirConfigStores wires the three air_* stores (PriceProfileStore,
+// ModelCatalogStore, RolloutStore) a test needs to exercise
+// effectiveOrganizationPrice, ModelCatalogStore consultation, or the
+// /health air_config report -- nil until litellm_db.sync_config is on.
+func (b *TestProxyBuilder) WithAirConfigStores(priceProfileStore *models.PriceProfileStore, modelCatalogStore *models.ModelCatalogStore, rolloutStore *models.RolloutStore) *TestProxyBuilder {
+	b.config.PriceProfileStore = priceProfileStore
+	b.config.ModelCatalogStore = modelCatalogStore
+	b.config.RolloutStore = rolloutStore
+	return b
+}
+
 // WithSessionSticky enables session-sticky credential routing with the given TTL.
 func (b *TestProxyBuilder) WithSessionSticky(ttl time.Duration) *TestProxyBuilder {
 	b.config.SessionStickyEnabled = true
@@ -400,6 +414,9 @@ func (b *TestProxyBuilder) Build() *Proxy {
 		ResponseHeaderMode:     b.config.ResponseHeaderMode,
 		CredentialNameAsTeamID: b.config.CredentialNameAsTeamID,
 		OrganizationPolicies:   b.config.OrganizationPolicies,
+		PriceProfileStore:      b.config.PriceProfileStore,
+		ModelCatalogStore:      b.config.ModelCatalogStore,
+		RolloutStore:           b.config.RolloutStore,
 		VisionFallback:         b.config.VisionFallback,
 		LoopGate:               b.config.LoopGate,
 		RouterResponseLog:      b.config.RouterResponseLog,

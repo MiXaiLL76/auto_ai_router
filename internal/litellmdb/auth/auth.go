@@ -422,6 +422,7 @@ func (a *Authenticator) tokenFromRow(row pgx.Row, hashedToken string) (*models.T
 	}
 	info.Models = tokenModels
 	info.Metadata = decodeMetadata(tokenMetadata)
+	info.UserMetadata = decodeMetadata(userMetadata)
 	info.TeamMetadata = decodeMetadata(teamMetadata)
 	info.OrganizationMetadata = decodeMetadata(orgMetadata)
 	if orgAlias != nil {

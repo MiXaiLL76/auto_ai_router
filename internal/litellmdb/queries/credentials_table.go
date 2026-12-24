@@ -40,6 +40,7 @@ type CredentialLiteLLMInfo struct {
 	AirDeepseekTools    *bool   `json:"air_deepseek_tools,omitempty"`
 	AirMoonshotTools    *bool   `json:"air_moonshot_tools,omitempty"`
 	AirGoogleProto      *bool   `json:"air_google_proto,omitempty"`
+	AirInlineImageURLs  *bool   `json:"air_inline_image_urls,omitempty"`
 	AirOpenAIProto      *bool   `json:"air_openai_proto,omitempty"`
 	AirProbeMaxTokens   *int    `json:"air_probe_max_tokens,omitempty"`
 	// AirCredentialsFile is a Vertex service account's path, as config.yaml's `credentials_file` states it (the

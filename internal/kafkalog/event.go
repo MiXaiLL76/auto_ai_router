@@ -170,6 +170,31 @@ type SpendEvent struct {
 	// total_cost.
 	ProviderReportedCost *float64 `json:"provider_reported_cost,omitempty"`
 
+	// BillingPriceSource, BillingProfileID, BillingProfileSHA256 and
+	// BillingProfileVersion identify the tariff actually used to price this
+	// request, the same way LiteLLM_SpendLogs.metadata's spend_logs_metadata
+	// object already does (see addOrganizationPolicySpendMetadata) -- set
+	// only for an organization with custom pricing (HasCustomPricing()), so
+	// a request billed from the default price list carries none of them.
+	// BillingPriceSource is "file" (an organization's model_prices_link) or
+	// "db" (an air_price_profile row selected by canary/full rollout, or a
+	// DB-only organization's own baseline); BillingProfileVersion is the
+	// air_price_profile version and is empty for the file source, which has
+	// no notion of one.
+	BillingPriceSource    string `json:"billing_price_source,omitempty"`
+	BillingProfileID      string `json:"billing_profile_id,omitempty"`
+	BillingProfileSHA256  string `json:"billing_profile_sha256,omitempty"`
+	BillingProfileVersion string `json:"billing_profile_version,omitempty"`
+
+	// VATIncluded marks this request's billed amount as including VAT, per
+	// the organization's own vat_included setting (OrganizationPolicy.
+	// IncludesVAT) -- independent of custom pricing, so unlike the billing_*
+	// fields above this is always present, never omitted: it is a plain
+	// yes/no on every row, not an optional identity that only applies to
+	// some of them. The router never computes or applies a VAT rate itself;
+	// this only records the organization's own configured setting.
+	VATIncluded bool `json:"vat_included"`
+
 	APIKeyHash        string `json:"api_key_hash"`
 	UserID            string `json:"user_id"`
 	TeamID            string `json:"team_id"`
@@ -351,6 +376,9 @@ func (e *SpendEvent) Key() []byte {
 // millisecond (see air.logs' ORDER BY, which includes server_router_id for
 // the same reason).
 type RawBodyEvent struct {
+	// ScopedBytes charges full capture against the manager's in-flight budget.
+	ScopedBytes    int `json:"-"`
+	owner          *DefaultRawBodyManager
 	RequestID      string    `json:"request_id"`
 	ServerRouterID string    `json:"server_router_id"`
 	StartTime      time.Time `json:"start_time"`
@@ -385,7 +413,7 @@ type RawBodyEvent struct {
 	// credential does not ride along with it.
 	ResponseBody string `json:"response_body,omitempty"`
 	// RequestBody is the client's own request body (e.g. the prompt),
-	// capped at the same limit as ResponseBody. Only ever populated when
+	// capped like ResponseBody except during scoped capture. Populated when
 	// KafkaRawBodiesConfig.StoreRawBody is explicitly enabled -- off by
 	// default, since this is a materially bigger privacy commitment than
 	// shipping a provider's own error text and must be an explicit,
