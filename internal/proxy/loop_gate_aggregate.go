@@ -139,21 +139,20 @@ func mergeJSONArrayByIndex(existing, incoming json.RawMessage) json.RawMessage {
 	if json.Unmarshal(existing, &oldItems) != nil || json.Unmarshal(incoming, &newItems) != nil {
 		return append(json.RawMessage(nil), incoming...)
 	}
-	type entry struct {
-		index int
-		raw   json.RawMessage
-	}
 	indexed := make(map[int]json.RawMessage, len(oldItems)+len(newItems))
 	order := make([]int, 0, len(oldItems)+len(newItems))
+	// Unindexed elements get a synthetic negative key of their own, never
+	// colliding with an element's index (which is >= 0).
+	nextSynthetic := -1
 	add := func(raw json.RawMessage) {
 		var head struct {
 			Index *int `json:"index"`
 		}
 		_ = json.Unmarshal(raw, &head)
-		if head.Index == nil {
-			// No index: keep as its own element.
-			order = append(order, -len(order)-1)
-			indexed[-len(order)] = raw
+		if head.Index == nil || *head.Index < 0 {
+			order = append(order, nextSynthetic)
+			indexed[nextSynthetic] = raw
+			nextSynthetic--
 			return
 		}
 		if _, seen := indexed[*head.Index]; !seen {
