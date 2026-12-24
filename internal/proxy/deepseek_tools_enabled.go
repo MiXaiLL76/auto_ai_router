@@ -41,6 +41,15 @@ func deepSeekNativeMode(modelID string, cred *config.CredentialConfig, body []by
 	return deepSeekNativeToolsAllowedFor(modelID, cred, body)
 }
 
+// deepSeekNativeCapableFor reports whether a credential can run DeepSeek's
+// native server tools at all (deepseek_tools + a DeepSeek model), regardless of
+// what the current request declares: a continuation that only carries tool
+// history still needs its web_search_call items passed back as
+// server_tool_calls.
+func deepSeekNativeCapableFor(modelID string, cred *config.CredentialConfig) bool {
+	return deepSeekToolsEnabledFor(modelID, cred)
+}
+
 // deepSeekAccountKey names the DeepSeek account the calls belong to, for the
 // per-account QPS pools.
 //

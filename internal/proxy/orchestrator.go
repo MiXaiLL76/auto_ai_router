@@ -452,6 +452,9 @@ func (p *Proxy) orchestrateRequest(
 	if !ok {
 		return nil, false
 	}
+	if responsesMetadata != nil && deepSeekNativeMode(modelID, cred, body) {
+		responsesMetadata.DeepSeekNative = true
+	}
 	logCtx.mark(markRouted)
 
 	p.logger.DebugContext(r.Context(), "Responses API detection",
@@ -1247,7 +1250,7 @@ func (p *Proxy) buildCredentialRequestInner(
 					"model", modelID, "credential", cred.Name, "plan", describeToolPlan(plan))
 			}
 		}
-		chatBody, err := responses.RequestToChatForModel(body, deepSeekNativeMode(modelID, cred, body))
+		chatBody, err := responses.RequestToChatForModel(body, deepSeekNativeCapableFor(modelID, cred))
 		if err != nil {
 			return req, err
 		}

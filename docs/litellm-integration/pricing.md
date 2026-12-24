@@ -511,7 +511,10 @@ API requests (streaming and non-streaming). DeepSeek runs them inside the
 request and bills only the tokens the results add to the context; the calls
 themselves are free and are logged in `deepseek_search_calls`,
 `deepseek_fetch_calls` and `deepseek_image_search_calls` instead of
-`web_search_requests`. On any other credential (including other providers
+`web_search_requests`. The Kafka/ClickHouse fields (and the spend event) are
+always present and are `0` when no native tool ran; the `server_tool_use` object
+of the request's logged `usage_object` metadata includes them only when they
+are non-zero. On any other credential (including other providers
 serving DeepSeek models) the native tools are dropped as before. `web_search`,
 `web_search_preview` and `web_fetch` keep using the router-run adapter described
 below.

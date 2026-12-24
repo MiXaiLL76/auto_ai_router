@@ -52,6 +52,10 @@ type streamAccumulator struct {
 	deepSeekItems         []OutputItem
 	deepSeekItemIndexes   []int
 	deepSeekItemsResolved bool
+	// deferMessage holds the answer text until the stream's final chunk so
+	// DeepSeek native web_search_call items can be indexed before the
+	// message (the non-streamed order).
+	deferMessage bool
 
 	// Reasoning output items, one per contiguous run of reasoning deltas.
 	// Usually a single item at output_index 0: DeepSeek-style providers
@@ -319,6 +323,7 @@ func transformChatStreamToResponsesInner(
 		acc.previousResponseID = meta.PreviousResponseID
 		acc.requestMetadata = meta.Metadata
 		acc.requestText = meta.Text
+		acc.deferMessage = meta.DeepSeekNative
 	}
 
 	callOnComplete := func() {
@@ -514,7 +519,9 @@ func processChatStreamChoice(writer io.Writer, acc *streamAccumulator, choice *c
 	}
 
 	if choice.Delta.Content != "" {
-		if err := emitChatTextDelta(writer, acc, choice.Delta.Content); err != nil {
+		if acc.deferMessage {
+			acc.fullText += choice.Delta.Content
+		} else if err := emitChatTextDelta(writer, acc, choice.Delta.Content); err != nil {
 			return err
 		}
 	}
@@ -911,6 +918,11 @@ func emitMessageStartEvents(w io.Writer, acc *streamAccumulator) error {
 
 // emitCompletionEvents emits all closing events and the final response.completed.
 func emitCompletionEvents(w io.Writer, acc *streamAccumulator) error {
+	// A deferred (DeepSeek native) stream may emit its first events only here
+	// (calls precede the message), so the response header has to be there.
+	if err := ensureChatResponseHeader(w, acc); err != nil {
+		return err
+	}
 	// Safety net: close a reasoning item that was opened but never followed
 	// by a message or tool_call (e.g. max_output_tokens was exhausted entirely
 	// by reasoning, before any visible content).
@@ -951,7 +963,16 @@ func emitCompletionEvents(w io.Writer, acc *streamAccumulator) error {
 		if err := writeSSEWithSeq(w, "response.output_item.added", added, acc); err != nil {
 			return err
 		}
-		for _, eventType := range []string{"response.web_search_call.in_progress", "response.web_search_call.searching", "response.web_search_call.completed"} {
+		// A failed call keeps its item status "failed": it must not be
+		// announced as completed. DeepSeek's own streaming progress events
+		// are in_progress -> searching -> completed, so a failed call gets
+		// the opening events only, then its output_item.done with status
+		// failed and error.
+		events := []string{"response.web_search_call.in_progress", "response.web_search_call.searching"}
+		if call.Status != "failed" {
+			events = append(events, "response.web_search_call.completed")
+		}
+		for _, eventType := range events {
 			event := map[string]interface{}{
 				"type":         eventType,
 				"item_id":      call.ID,
@@ -971,6 +992,21 @@ func emitCompletionEvents(w io.Writer, acc *streamAccumulator) error {
 		}
 	}
 
+	if acc.deferMessage && !acc.messageStarted && acc.fullText != "" {
+		if err := emitMessageStartEvents(w, acc); err != nil {
+			return err
+		}
+		deltaEvent := map[string]interface{}{
+			"type":          "response.output_text.delta",
+			"item_id":       acc.messageItemID,
+			"output_index":  acc.messageOutputIndex,
+			"content_index": 0,
+			"delta":         acc.fullText,
+		}
+		if err := writeSSEWithSeq(w, "response.output_text.delta", deltaEvent, acc); err != nil {
+			return err
+		}
+	}
 	msgOutputIndex := acc.messageOutputIndex
 
 	// only emit text closing events if there's actual text content.

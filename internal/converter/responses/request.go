@@ -23,6 +23,10 @@ type ResponsesMetadata struct {
 	TTL                int             // seconds; 0 = no expiry
 	AccumulatedInput   json.RawMessage // full input array after history prepending; used for multi-turn storage
 	Text               interface{}     // {"format": <request text.format>} echoed in responses the router builds; nil = no format
+	// DeepSeekNative marks a request to a DeepSeek credential that can run its
+	// native server tools: the streamed conversion defers the message item
+	// so web_search_call items precede it, as in the non-streamed response.
+	DeepSeekNative bool
 }
 
 // ExtractResponsesMetadata extracts store / previous_response_id / metadata / ttl
@@ -973,7 +977,7 @@ func RequestToChatForModel(body []byte, allowDeepSeekNative bool) ([]byte, error
 		delete(raw, "web_search_options")
 	}
 
-	messages, err := convertInputValue(raw["input"])
+	messages, err := convertInputValueForModel(raw["input"], allowDeepSeekNative)
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert input: %w", err)
 	}
@@ -1027,6 +1031,10 @@ func RequestToChatForModel(body []byte, allowDeepSeekNative bool) ([]byte, error
 
 // convertInputValue converts the "input" value to Chat Completions "messages".
 func convertInputValue(input interface{}) ([]interface{}, error) {
+	return convertInputValueForModel(input, false)
+}
+
+func convertInputValueForModel(input interface{}, allowDeepSeekNative bool) ([]interface{}, error) {
 	if input == nil {
 		return nil, fmt.Errorf("missing input field")
 	}
@@ -1051,7 +1059,7 @@ func convertInputValue(input interface{}) ([]interface{}, error) {
 		return nil, fmt.Errorf("input must be string, object, or array")
 	}
 
-	converter := inputMessageConverter{lastUserIdx: -1}
+	converter := inputMessageConverter{lastUserIdx: -1, allowDeepSeekNative: allowDeepSeekNative}
 	for _, item := range inputArr {
 		if fields, ok := item.(map[string]interface{}); ok {
 			if err := converter.addItem(fields); err != nil {
@@ -1066,6 +1074,7 @@ func convertInputValue(input interface{}) ([]interface{}, error) {
 // a single Chat message. Reasoning waits for the next item to claim it.
 type inputMessageConverter struct {
 	messages               []interface{}
+	allowDeepSeekNative    bool
 	lastUserIdx            int
 	pendingAssistant       map[string]interface{}
 	pendingToolCalls       []interface{}
@@ -1161,9 +1170,11 @@ func (c *inputMessageConverter) addItem(itemMap map[string]interface{}) error {
 		// client declares: pass them back in the assistant turn's
 		// server_tool_calls, so DeepSeek can restore a page read from a link
 		// (api-docs.deepseek.com/guides/web_tools, Multi-turn Conversations).
-		if kind, _ := itemMap["kind"].(string); kind != "" {
-			c.addDeepSeekWebSearchCall(itemMap)
-			return nil
+		if c.allowDeepSeekNative {
+			if kind, _ := itemMap["kind"].(string); kind != "" {
+				c.addDeepSeekWebSearchCall(itemMap)
+				return nil
+			}
 		}
 		c.addSyntheticToolTurn(itemType, itemMap)
 
@@ -1714,6 +1725,13 @@ func convertToolChoiceForModel(raw map[string]interface{}, allowDeepSeekNative b
 	if openai.IsDeepSeekNativeTool(tcType) {
 		// DeepSeek rejects a tool_choice naming its native server tools with
 		// 400: drop it (the model decides whether to search or read links).
+		delete(raw, "tool_choice")
+		return nil
+	}
+	if allowDeepSeekNative && hasResponsesDeepSeekNativeTool(raw["tools"]) &&
+		(tcType == "web_search" || strings.HasPrefix(tcType, "web_search_")) {
+		// The built-in web search was dropped beside the native tools; a
+		// choice naming it would point at a tool no longer in the request.
 		delete(raw, "tool_choice")
 		return nil
 	}

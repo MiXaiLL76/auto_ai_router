@@ -2310,7 +2310,7 @@ func (p *Proxy) sendToCredential(
 			// (unlike Chat Completions) actually supports.
 			IsResponsesAPI:      prepared.passthroughResponses || prepared.convertedToResponses,
 			IsSystemOne:         logCtx.IsSystemOne,
-			DeepSeekNative:      deepSeekNativeMode(modelID, cred, body),
+			DeepSeekNative:      deepSeekNativeCapableFor(modelID, cred),
 			MessagesPassthrough: prepared.convertedMessages && r.URL.Path == "/v1/messages",
 			ModelID:             realModelID,
 			DisplayModelID:      modelID,

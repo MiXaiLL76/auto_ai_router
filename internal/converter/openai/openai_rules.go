@@ -360,8 +360,9 @@ func SupportsReasoningEffortNone(modelID string) bool {
 	}
 	// DeepSeek's flash model takes reasoning_effort "none" (Responses:
 	// reasoning.effort) to turn thinking off: a plain web search instead of
-	// deep thinking search.
-	if IsDeepSeekModelID(modelID) {
+	// deep thinking search. Other DeepSeek models (chat, reasoner) do not
+	// document it, so they keep the previous value.
+	if IsDeepSeekFlashModelID(modelID) {
 		return true
 	}
 	lower := strings.ToLower(modelID)
@@ -585,6 +586,15 @@ func IsDeepSeekNativeTool(toolType string) bool {
 // (deepseek-chat, deepseek-flash, deepseek/deepseek-v4.1-flash-1214, ...).
 func IsDeepSeekModelID(modelID string) bool {
 	return strings.Contains(strings.ToLower(modelID), "deepseek")
+}
+
+// IsDeepSeekFlashModelID reports whether a model id names DeepSeek's flash
+// model (deepseek-flash, deepseek-flash-1214, deepseek/deepseek-v4.1-flash-1214):
+// the only family whose own web tools and reasoning_effort "none" the router
+// relies on.
+func IsDeepSeekFlashModelID(modelID string) bool {
+	base := strings.ToLower(extractBaseModelName(modelID))
+	return strings.HasPrefix(base, "deepseek") && strings.Contains(base, "flash")
 }
 
 // HasDeepSeekNativeTool reports whether a Chat Completions request body
@@ -831,15 +841,22 @@ func convertWebSearchToolsInForModel(data map[string]any, allowDeepSeekNative bo
 	}
 
 	if !hasWebSearch && !nonFunctionDropped {
-		// Nothing changed -- unless a native-tool request still carries the
-		// built-in web_search_options, which DeepSeek rejects beside them.
+		// Nothing in the tools changed -- but a native-tool request still
+		// needs two cleanups before it can reach DeepSeek: the built-in
+		// web_search_options goes, and a tool_choice naming a native tool
+		// (or another non-function) is dropped (DeepSeek answers 400 for
+		// tool_choice: `deepseek_web_search` cannot be forced).
+		changed := false
 		if nativePresent {
 			if _, exists := data["web_search_options"]; exists {
 				delete(data, "web_search_options")
-				return true
+				changed = true
+			}
+			if dropNonFunctionToolChoice(data, false) {
+				changed = true
 			}
 		}
-		return false
+		return changed
 	}
 
 	if nativePresent {

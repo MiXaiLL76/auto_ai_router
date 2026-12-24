@@ -50,3 +50,35 @@ func TestConvertWebSearchToolsForModel_NoNativeToolsUnaffected(t *testing.T) {
 	out := ConvertWebSearchToolsForModel(body, true)
 	assert.Equal(t, string(body), string(out))
 }
+
+func TestConvertWebSearchToolsForModel_NativeOnlyDropsNativeToolChoice(t *testing.T) {
+	body := []byte(`{"model":"deepseek-flash-1214","tools":[{"type":"deepseek_web_search"}],"tool_choice":{"type":"deepseek_web_search"}}`)
+	out := ConvertWebSearchToolsForModel(body, true)
+	if string(out) == string(body) {
+		t.Fatalf("native-only request with native tool_choice must be rewritten, got %s", out)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if _, has := parsed["tool_choice"]; has {
+		t.Fatalf("tool_choice naming a native tool must be dropped: %s", out)
+	}
+}
+
+func TestSupportsReasoningEffortNone_DeepSeekFlashOnly(t *testing.T) {
+	for model, want := range map[string]bool{
+		"deepseek-flash":                            true,
+		"deepseek-flash-1214":                       true,
+		"deepseek/deepseek-v4.1-flash-1214":         true,
+		"deepseek/deepseek-v4.1-flash-1017-baseten": true,
+		"deepseek-chat":                             false,
+		"deepseek-reasoner":                         false,
+		"bedrock/deepseek.v3":                       false,
+		"deepseek.r1":                               false,
+	} {
+		if got := SupportsReasoningEffortNone(model); got != want {
+			t.Errorf("SupportsReasoningEffortNone(%q) = %v, want %v", model, got, want)
+		}
+	}
+}

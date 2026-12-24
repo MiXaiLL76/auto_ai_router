@@ -171,3 +171,74 @@ func TestTransformChatStreamToResponses_DeepSeekNativeTools(t *testing.T) {
 	assert.Equal(t, 1, wsCount, "web_search_call should appear once")
 	assert.Equal(t, 1, msgCount)
 }
+
+func TestRequestToChatForModel_DeepSeekHistoryOnlyKeptOnCapableRoute(t *testing.T) {
+	body := []byte(`{
+		"model":"deepseek-flash",
+		"tools":[{"type":"function","name":"f"}],
+		"input":[
+			{"role":"user","content":"Read https://example.com"},
+			{"type":"web_search_call","id":"srvtoolu_rl_00_test","status":"completed","kind":"read_link","action":{"type":"open_page","url":"https://example.com"},"page":{"url":"https://example.com","title":"Example Domain"},"signature":"sig"},
+			{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done."}]},
+			{"role":"user","content":"Next"}
+		]
+	}`)
+	// Capable DeepSeek route: the history is restored, even without the native
+	// tool being declared on this turn.
+	capable, err := RequestToChatForModel(body, true)
+	require.NoError(t, err)
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal(capable, &parsed))
+	msgs := parsed["messages"].([]any)
+	assistant, ok := msgs[1].(map[string]any)
+	require.True(t, ok)
+	steps, _ := assistant["server_tool_calls"].([]any)
+	require.Len(t, steps, 1)
+
+	// Any other provider: the DeepSeek-only field must not leak there; the
+	// native item becomes a plain synthetic tool turn instead.
+	other, err := RequestToChatForModel(body, false)
+	require.NoError(t, err)
+	var otherParsed map[string]any
+	require.NoError(t, json.Unmarshal(other, &otherParsed))
+	for _, m := range otherParsed["messages"].([]any) {
+		if msg, ok := m.(map[string]any); ok {
+			_, has := msg["server_tool_calls"]
+			assert.False(t, has, "server_tool_calls must not reach a non-DeepSeek route")
+		}
+	}
+}
+
+func TestTransformChatStreamToResponses_DeepSeekOrderCallsBeforeMessage(t *testing.T) {
+	stream := "data: " + `{"id":"chatcmpl-ds-1","object":"chat.completion.chunk","created":1766000000,"model":"deepseek-flash","choices":[{"index":0,"delta":{"role":"assistant","content":"Iceland has about 394,000 people."}}]}` + "\n\n" +
+		"data: " + `{"id":"chatcmpl-ds-1","object":"chat.completion.chunk","created":1766000000,"model":"deepseek-flash","choices":[{"index":0,"delta":{"server_tool_calls":[{"index":0,"calls":[{"index":0,"id":"srvtoolu_s_00_test","type":"deepseek_web_search","kind":"search","action":{"type":"search","queries":["q"]},"status":"completed"}]}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"server_tool_use":{"tool_search":1}}}` + "\n\n" +
+		"data: [DONE]\n\n"
+	var out strings.Builder
+	var completed *Response
+	meta := &ResponsesMetadata{DeepSeekNative: true}
+	err := TransformChatStreamToResponsesWithMeta(strings.NewReader(stream), &out, "deepseek-flash", meta, func(r *Response) { completed = r })
+	require.NoError(t, err)
+	require.NotNil(t, completed)
+	require.Len(t, completed.Output, 2)
+	assert.Equal(t, "web_search_call", completed.Output[0].Type)
+	assert.Equal(t, "message", completed.Output[1].Type)
+	// SSE order: the added event of the call comes before the message.
+	addedCall := strings.Index(out.String(), `"type":"web_search_call"`)
+	addedMsg := strings.Index(out.String(), `"type":"message"`)
+	assert.Greater(t, addedMsg, addedCall, "the web_search_call item must be announced before the message")
+}
+
+func TestTransformChatStreamToResponses_DeepSeekFailedCallNotCompleted(t *testing.T) {
+	stream := "data: " + `{"id":"chatcmpl-ds-1","object":"chat.completion.chunk","created":1766000000,"model":"deepseek-flash","choices":[{"index":0,"delta":{"server_tool_calls":[{"index":0,"calls":[{"index":0,"id":"srvtoolu_rl_00_fail","type":"deepseek_read_url","kind":"read_link","action":{"type":"read_link","url":"https://bad.example"},"status":"failed","error":{"code":"url_not_accessible"}}]}],"content":"Could not read the link."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"server_tool_use":{"tool_fetch":1}}}` + "\n\n" + "data: [DONE]\n\n"
+	var out strings.Builder
+	var completed *Response
+	meta := &ResponsesMetadata{DeepSeekNative: true}
+	err := TransformChatStreamToResponsesWithMeta(strings.NewReader(stream), &out, "deepseek-flash", meta, func(r *Response) { completed = r })
+	require.NoError(t, err)
+	assert.NotContains(t, out.String(), "response.web_search_call.completed")
+	assert.Contains(t, out.String(), `"status":"failed"`)
+	require.NotNil(t, completed)
+	require.NotEmpty(t, completed.Output)
+	assert.Equal(t, "web_search_call", completed.Output[0].Type)
+	assert.Equal(t, "failed", completed.Output[0].Status)
+}
