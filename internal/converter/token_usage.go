@@ -77,6 +77,22 @@ type TokenUsage struct {
 	// MoonshotFetchRequests counts the router's own successful Moonshot
 	// fetches -- the ones that returned page content.
 	MoonshotFetchRequests int
+	// DeepSeekSearchCalls, DeepSeekFetchCalls and DeepSeekImageSearchCalls
+	// count the native DeepSeek server tools (deepseek_web_search,
+	// deepseek_read_url) the provider executed inside the request
+	// (usage.server_tool_use.tool_search/tool_fetch/tool_image_search).
+	// These calls are free at DeepSeek -- only the tokens they add to the
+	// context are billed -- and are logged apart from WebSearchRequests,
+	// which counts the paid searchers (the router's own adapter and other
+	// providers' built-in web search).
+	DeepSeekSearchCalls      int
+	DeepSeekFetchCalls       int
+	DeepSeekImageSearchCalls int
+	// DeepSeekToolUsageReported is true when the provider sent the
+	// server_tool_use object with the DeepSeek counters: their zero is then
+	// authoritative, and a response's citations must not turn into a paid
+	// web_search_requests count.
+	DeepSeekToolUsageReported bool
 	// ImageBilling carries per-image pricing inputs for image generation/edit
 	// requests (nil otherwise). A pointer keeps TokenUsage comparable.
 	ImageBilling *ImageBillingDetails
@@ -136,7 +152,7 @@ func (tu *TokenUsage) HasServerToolUsage() bool {
 			return true
 		}
 	}
-	return false
+	return tu.DeepSeekToolUsageReported || tu.DeepSeekSearchCalls > 0 || tu.DeepSeekFetchCalls > 0 || tu.DeepSeekImageSearchCalls > 0
 }
 
 // serverToolCounters lists the built-in tool counters other than
@@ -214,6 +230,9 @@ func (tu *TokenUsage) Normalize() *TokenUsage {
 	tu.MoonshotSearchRequests = converterutil.NonNegativeTokenCount(tu.MoonshotSearchRequests)
 	tu.MoonshotSearchProRequests = converterutil.NonNegativeTokenCount(tu.MoonshotSearchProRequests)
 	tu.MoonshotFetchRequests = converterutil.NonNegativeTokenCount(tu.MoonshotFetchRequests)
+	tu.DeepSeekSearchCalls = converterutil.NonNegativeTokenCount(tu.DeepSeekSearchCalls)
+	tu.DeepSeekFetchCalls = converterutil.NonNegativeTokenCount(tu.DeepSeekFetchCalls)
+	tu.DeepSeekImageSearchCalls = converterutil.NonNegativeTokenCount(tu.DeepSeekImageSearchCalls)
 	if tu.WebSearchRequests > 0 || tu.WebSearchContextSize != "" {
 		tu.WebSearchContextSize = NormalizeWebSearchContextSize(tu.WebSearchContextSize)
 	}
@@ -398,6 +417,15 @@ func (tu *TokenUsage) mergeToolUsage(src *TokenUsage) {
 	tu.MoonshotSearchRequests += converterutil.NonNegativeTokenCount(src.MoonshotSearchRequests)
 	tu.MoonshotSearchProRequests += converterutil.NonNegativeTokenCount(src.MoonshotSearchProRequests)
 	tu.MoonshotFetchRequests += converterutil.NonNegativeTokenCount(src.MoonshotFetchRequests)
+	// The DeepSeek native counters are provider-reported and cumulative for
+	// the whole request (the last usage frame carries the totals), so the
+	// latest report replaces them, zeros included; without a report a
+	// non-zero count replaces the earlier one.
+	replaceDeepSeek := src.DeepSeekToolUsageReported
+	mergeToolCounter(&tu.DeepSeekSearchCalls, src.DeepSeekSearchCalls, replaceDeepSeek)
+	mergeToolCounter(&tu.DeepSeekFetchCalls, src.DeepSeekFetchCalls, replaceDeepSeek)
+	mergeToolCounter(&tu.DeepSeekImageSearchCalls, src.DeepSeekImageSearchCalls, replaceDeepSeek)
+	tu.DeepSeekToolUsageReported = tu.DeepSeekToolUsageReported || src.DeepSeekToolUsageReported
 	srcCounters := src.serverToolCounters()
 	for i, counter := range tu.serverToolCounters() {
 		mergeToolCounter(counter, *srcCounters[i], replace)

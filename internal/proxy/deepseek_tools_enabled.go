@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
 	"github.com/mixaill76/auto_ai_router/internal/deepseektools"
 )
 
@@ -18,6 +19,26 @@ func deepSeekToolsEnabledFor(modelID string, cred *config.CredentialConfig) bool
 		return false
 	}
 	return isDeepSeekModel(modelID)
+}
+
+// deepSeekNativeToolsAllowedFor reports whether the request carries DeepSeek's
+// native server tools (deepseek_web_search, deepseek_read_url) toward a
+// credential that can run them: the same opt-in as the adapter (deepseek_tools
+// and a DeepSeek model), and the request must actually declare one of the
+// native tools. On every other credential the native tools stay dropped.
+func deepSeekNativeToolsAllowedFor(modelID string, cred *config.CredentialConfig, body []byte) bool {
+	if !deepSeekToolsEnabledFor(modelID, cred) {
+		return false
+	}
+	return openai.HasDeepSeekNativeTool(body)
+}
+
+// deepSeekNativeMode reports whether the request goes to the DeepSeek
+// credential that runs the native server tools. When it does, the router's own
+// adapter must stay out of the request: its search function is named
+// deepseek_web_search, the same as the provider's native tool.
+func deepSeekNativeMode(modelID string, cred *config.CredentialConfig, body []byte) bool {
+	return deepSeekNativeToolsAllowedFor(modelID, cred, body)
 }
 
 // deepSeekAccountKey names the DeepSeek account the calls belong to, for the

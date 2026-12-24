@@ -2310,6 +2310,7 @@ func (p *Proxy) sendToCredential(
 			// (unlike Chat Completions) actually supports.
 			IsResponsesAPI:      prepared.passthroughResponses || prepared.convertedToResponses,
 			IsSystemOne:         logCtx.IsSystemOne,
+			DeepSeekNative:      deepSeekNativeMode(modelID, cred, body),
 			MessagesPassthrough: prepared.convertedMessages && r.URL.Path == "/v1/messages",
 			ModelID:             realModelID,
 			DisplayModelID:      modelID,
@@ -4568,7 +4569,7 @@ func (p *Proxy) writeDirectStreamingResponse(
 			// As on the Chat path, only a request that offers one of the
 			// router's tools needs the buffered loop; without them the
 			// stream is relayed as it is.
-			if (p.deepSeekToolsEnabled && deepSeekToolsEnabledFor(modelID, cred) && deepseektools.ExposesTool(body)) ||
+			if (p.deepSeekToolsEnabled && deepSeekToolsEnabledFor(modelID, cred) && !deepSeekNativeMode(modelID, cred, body) && deepseektools.ExposesTool(body)) ||
 				(p.moonshotToolsEnabled && moonshotToolsEnabledFor(modelID, cred) && moonshottools.ExposesTool(body)) {
 				var buffered []byte
 				var loopUsage *converter.TokenUsage
@@ -4683,7 +4684,7 @@ func (p *Proxy) writeDirectStreamingResponse(
 		// client cannot be shown a tool call for a tool it never declared.
 		// The stream is buffered, the tool run, and the model asked again.
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 &&
-			((p.deepSeekToolsEnabled && deepSeekToolsEnabledFor(modelID, cred) && deepseektools.ExposesTool(body)) ||
+			((p.deepSeekToolsEnabled && deepSeekToolsEnabledFor(modelID, cred) && !deepSeekNativeMode(modelID, cred, body) && deepseektools.ExposesTool(body)) ||
 				(p.moonshotToolsEnabled && moonshotToolsEnabledFor(modelID, cred) && moonshottools.ExposesTool(body))) {
 			// The two adapters never overlap: each engages only for its
 			// own provider's credential, so exactly one of them runs.

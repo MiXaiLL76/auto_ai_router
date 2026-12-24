@@ -26,6 +26,10 @@ type RequestRules struct {
 	// ChatTools applies ConvertWebSearchTools, then ForceWebSearchResults.
 	// For Chat Completions bodies only.
 	ChatTools bool
+	// AllowDeepSeekNative lets ConvertWebSearchTools keep DeepSeek's own
+	// server tools (deepseek_web_search, deepseek_read_url) on a credential
+	// that runs them (deepseek_tools + a DeepSeek model).
+	AllowDeepSeekNative bool
 	// StripCacheSalt applies StripCacheSalt.
 	StripCacheSalt bool
 	// StreamOptionsIncludeUsageOnly applies RebuildStreamOptionsIncludeUsageOnly.
@@ -44,6 +48,8 @@ func (r RequestRules) Apply(body []byte) []byte {
 	if r == (RequestRules{}) {
 		return body
 	}
+	// RequestRules equality with a true AllowDeepSeekNative differs from the
+	// zero value; both flags matter below.
 	var obj json.ObjectView
 	if err := json.Unmarshal(body, &obj); err != nil || obj.Fields == nil || obj.Top().EscapedASCII() || obj.Top().HasInvalidNames() {
 		// Not a JSON object: every rule leaves such a body alone, each in its
@@ -63,7 +69,7 @@ func (r RequestRules) Apply(body []byte) []byte {
 	}
 	fields := obj.Fields
 	if r.ChatTools {
-		convertWebSearchToolsFields(fields)
+		convertWebSearchToolsFieldsForModel(fields, r.AllowDeepSeekNative)
 		forceWebSearchResultsFields(fields, true)
 	}
 	if r.StripCacheSalt {
@@ -109,7 +115,7 @@ func (r RequestRules) Apply(body []byte) []byte {
 // after another.
 func (r RequestRules) applyOneByOne(body []byte) []byte {
 	if r.ChatTools {
-		body = ConvertWebSearchTools(body)
+		body = ConvertWebSearchToolsForModel(body, r.AllowDeepSeekNative)
 		body = ForceWebSearchResults(body)
 	}
 	if r.StripCacheSalt {

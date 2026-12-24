@@ -358,6 +358,12 @@ func SupportsReasoningEffortNone(modelID string) bool {
 	if matchModelFamily(modelID, "qwen4-35b-a3b") || matchModelFamily(modelID, "qwen4-max") {
 		return true
 	}
+	// DeepSeek's flash model takes reasoning_effort "none" (Responses:
+	// reasoning.effort) to turn thinking off: a plain web search instead of
+	// deep thinking search.
+	if IsDeepSeekModelID(modelID) {
+		return true
+	}
 	lower := strings.ToLower(modelID)
 	for _, variant := range []string{"codex", "-pro", "chat", "astra"} {
 		if strings.Contains(lower, variant) {
@@ -561,6 +567,57 @@ func normalizeDeveloperRoleDecode(body []byte) []byte {
 	return result
 }
 
+// DeepSeekNativeWebSearchTool and DeepSeekNativeReadURLTool are the type names
+// of DeepSeek's own server tools (api-docs.deepseek.com/guides/web_tools):
+// executed inside the DeepSeek service, billed as tokens only.
+const (
+	DeepSeekNativeWebSearchTool = "deepseek_web_search"
+	DeepSeekNativeReadURLTool   = "deepseek_read_url"
+)
+
+// IsDeepSeekNativeTool reports whether a tool type is one of DeepSeek's
+// native server tools.
+func IsDeepSeekNativeTool(toolType string) bool {
+	return toolType == DeepSeekNativeWebSearchTool || toolType == DeepSeekNativeReadURLTool
+}
+
+// IsDeepSeekModelID reports whether a model id names a DeepSeek model
+// (deepseek-chat, deepseek-flash, deepseek/deepseek-v4.1-flash-1214, ...).
+func IsDeepSeekModelID(modelID string) bool {
+	return strings.Contains(strings.ToLower(modelID), "deepseek")
+}
+
+// HasDeepSeekNativeTool reports whether a Chat Completions request body
+// declares one of DeepSeek's native server tools.
+func HasDeepSeekNativeTool(body []byte) bool {
+	if !bytes.Contains(body, []byte(`deepseek_web_search`)) &&
+		!bytes.Contains(body, []byte(`deepseek_read_url`)) &&
+		!jsonscan.HasEscapedASCII(body) {
+		return false
+	}
+	obj, ok := jsonscan.ParseObject(body)
+	if !ok {
+		return false
+	}
+	return hasDeepSeekNativeToolField(obj.Fields["tools"])
+}
+
+// hasDeepSeekNativeToolField inspects a decoded tools field.
+func hasDeepSeekNativeToolField(raw json.RawMessage) bool {
+	var tools []struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(raw, &tools) != nil {
+		return false
+	}
+	for _, tool := range tools {
+		if IsDeepSeekNativeTool(tool.Type) {
+			return true
+		}
+	}
+	return false
+}
+
 // ConvertWebSearchTools normalises non-function tools in an OpenAI Chat
 // Completions request body.
 //
@@ -584,6 +641,17 @@ func normalizeDeveloperRoleDecode(body []byte) []byte {
 // convertWebSearchToolsDecode is the whole-body implementation and the
 // reference this one is tested against.
 func ConvertWebSearchTools(body []byte) []byte {
+	return ConvertWebSearchToolsForModel(body, false)
+}
+
+// ConvertWebSearchToolsForModel is ConvertWebSearchTools with DeepSeek's
+// native server tools allowed: on a credential that can run them
+// (deepseek_tools + a DeepSeek model), deepseek_web_search and
+// deepseek_read_url are passed through instead of being dropped, and the
+// built-in web_search / web_search_preview / web_fetch tools and
+// web_search_options go away (DeepSeek rejects them together with the native
+// tools). False keeps the previous behaviour for every other credential.
+func ConvertWebSearchToolsForModel(body []byte, allowDeepSeekNative bool) []byte {
 	// Both keys the rules act on must be present literally, or be spelled
 	// with an escape.
 	if !bytes.Contains(body, []byte(`"tools"`)) &&
@@ -595,11 +663,11 @@ func ConvertWebSearchTools(body []byte) []byte {
 	if !ok {
 		return body
 	}
-	if !convertWebSearchToolsFields(obj.Fields) {
+	if !convertWebSearchToolsFieldsForModel(obj.Fields, allowDeepSeekNative) {
 		return body
 	}
 	if !utf8.Valid(body) {
-		return convertWebSearchToolsDecode(body) // see updateJSONFieldDecode
+		return convertWebSearchToolsDecodeForModel(body, allowDeepSeekNative) // see updateJSONFieldDecode
 	}
 	return obj.Encode()
 }
@@ -608,6 +676,10 @@ func ConvertWebSearchTools(body []byte) []byte {
 // top-level members. It reports whether it changed them; when it does not,
 // they are left exactly as they were.
 func convertWebSearchToolsFields(fields map[string]json.RawMessage) bool {
+	return convertWebSearchToolsFieldsForModel(fields, false)
+}
+
+func convertWebSearchToolsFieldsForModel(fields map[string]json.RawMessage, allowDeepSeekNative bool) bool {
 	// The four fields the rules read, decoded as a whole-body decode would
 	// have decoded them.
 	data := make(map[string]any, 4)
@@ -622,7 +694,7 @@ func convertWebSearchToolsFields(fields map[string]json.RawMessage) bool {
 		}
 		data[key] = value
 	}
-	if !convertWebSearchToolsIn(data) {
+	if !convertWebSearchToolsInForModel(data, allowDeepSeekNative) {
 		return false
 	}
 	// tools and web_search_options are rebuilt by the rules and written back
@@ -653,11 +725,15 @@ func convertWebSearchToolsFields(fields map[string]json.RawMessage) bool {
 // convertWebSearchToolsDecode applies the same rules by decoding the whole
 // body and encoding it again.
 func convertWebSearchToolsDecode(body []byte) []byte {
+	return convertWebSearchToolsDecodeForModel(body, false)
+}
+
+func convertWebSearchToolsDecodeForModel(body []byte, allowDeepSeekNative bool) []byte {
 	var data map[string]any
 	if err := json.Unmarshal(body, &data); err != nil {
 		return body
 	}
-	if !convertWebSearchToolsIn(data) {
+	if !convertWebSearchToolsInForModel(data, allowDeepSeekNative) {
 		return body
 	}
 	result, err := json.Marshal(data)
@@ -671,6 +747,10 @@ func convertWebSearchToolsDecode(body []byte) []byte {
 // request (or to just the four fields the rules read) and reports whether
 // they changed anything.
 func convertWebSearchToolsIn(data map[string]any) bool {
+	return convertWebSearchToolsInForModel(data, false)
+}
+
+func convertWebSearchToolsInForModel(data map[string]any, allowDeepSeekNative bool) bool {
 	modelID, _ := data["model"].(string)
 	preserveWebSearch := !isOpenAIModel(modelID) || !isWebSearchModel(modelID)
 
@@ -682,6 +762,18 @@ func convertWebSearchToolsIn(data map[string]any) bool {
 	toolsArr, ok := toolsRaw.([]any)
 	if !ok {
 		return false
+	}
+
+	nativePresent := false
+	if allowDeepSeekNative {
+		for _, t := range toolsArr {
+			if toolMap, ok := t.(map[string]any); ok {
+				if toolType, _ := toolMap["type"].(string); IsDeepSeekNativeTool(toolType) {
+					nativePresent = true
+					break
+				}
+			}
+		}
 	}
 
 	var retainedTools []any
@@ -697,7 +789,20 @@ func convertWebSearchToolsIn(data map[string]any) bool {
 		}
 		toolType, _ := toolMap["type"].(string)
 		switch toolType {
+		case DeepSeekNativeWebSearchTool, DeepSeekNativeReadURLTool:
+			if allowDeepSeekNative {
+				// DeepSeek runs these inside the request; pass them through.
+				retainedTools = append(retainedTools, t)
+				continue
+			}
+			nonFunctionDropped = true
 		case "web_search", "web_search_preview":
+			if nativePresent {
+				// DeepSeek rejects the built-in web search together with its
+				// native tools.
+				nonFunctionDropped = true
+				continue
+			}
 			if preserveWebSearch {
 				// Non-legacy model: leave the built-in tool as-is and let the
 				// selected upstream validate its own tool contract.
@@ -726,11 +831,22 @@ func convertWebSearchToolsIn(data map[string]any) bool {
 	}
 
 	if !hasWebSearch && !nonFunctionDropped {
-		// Nothing changed.
+		// Nothing changed -- unless a native-tool request still carries the
+		// built-in web_search_options, which DeepSeek rejects beside them.
+		if nativePresent {
+			if _, exists := data["web_search_options"]; exists {
+				delete(data, "web_search_options")
+				return true
+			}
+		}
 		return false
 	}
 
-	if hasWebSearch && isWebSearchModel(modelID) {
+	if nativePresent {
+		// The native tools are free inside DeepSeek: drop the adapter's
+		// built-in tool options so the request has one tool contract.
+		delete(data, "web_search_options")
+	} else if hasWebSearch && isWebSearchModel(modelID) {
 		if existing, ok := data["web_search_options"].(map[string]any); ok {
 			for key, value := range webSearchOptions {
 				if _, exists := existing[key]; !exists {
@@ -750,7 +866,9 @@ func convertWebSearchToolsIn(data map[string]any) bool {
 	}
 
 	// If tool_choice still references a non-function built-in, remove it.
-	dropNonFunctionToolChoice(data, preserveWebSearch)
+	// With the native tools present, a web_search tool_choice would name a
+	// tool this request no longer carries, so it goes too.
+	dropNonFunctionToolChoice(data, preserveWebSearch && !nativePresent)
 	return true
 }
 

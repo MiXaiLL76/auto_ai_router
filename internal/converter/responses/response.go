@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
+	"github.com/mixaill76/auto_ai_router/internal/deepseeknative"
 )
 
 // chatToResponseConfig holds optional parameters for ChatToResponse.
@@ -67,6 +68,20 @@ func ChatToResponse(body []byte, opts ...ChatToResponseOption) ([]byte, error) {
 						Arguments string `json:"arguments"`
 					} `json:"function"`
 				} `json:"tool_calls,omitempty"`
+				ServerToolCalls json.RawMessage `json:"server_tool_calls,omitempty"`
+				Annotations     []struct {
+					Type        string `json:"type"`
+					URLCitation *struct {
+						URL        string `json:"url"`
+						Title      string `json:"title"`
+						StartIndex int    `json:"start_index"`
+						EndIndex   int    `json:"end_index"`
+					} `json:"url_citation"`
+					URL        string `json:"url"`
+					Title      string `json:"title"`
+					StartIndex int    `json:"start_index"`
+					EndIndex   int    `json:"end_index"`
+				} `json:"annotations,omitempty"`
 			} `json:"message"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
@@ -99,6 +114,9 @@ func ChatToResponse(body []byte, opts ...ChatToResponseOption) ([]byte, error) {
 			} `json:"completion_tokens_details,omitempty"`
 			ServerToolUse *struct {
 				WebSearchRequests int `json:"web_search_requests,omitempty"`
+				ToolSearch        int `json:"tool_search,omitempty"`
+				ToolFetch         int `json:"tool_fetch,omitempty"`
+				ToolImageSearch   int `json:"tool_image_search,omitempty"`
 			} `json:"server_tool_use,omitempty"`
 		} `json:"usage,omitempty"`
 	}
@@ -137,8 +155,26 @@ func ChatToResponse(body []byte, opts ...ChatToResponseOption) ([]byte, error) {
 				})
 			}
 
+			// DeepSeek native server tool steps: each call becomes a
+			// web_search_call item before the message (the provider's own
+			// order: calls, then the answer).
+			for _, step := range deepseeknative.ParseChatServerToolCalls(choice.Message.ServerToolCalls) {
+				for _, call := range step.Calls {
+					output = append(output, chatCallToOutputItem(call))
+				}
+			}
+
 			// Add message output item if there's content or refusal
 			msgContent := convertChatMessageContent(choice.Message.Content)
+			if annotations := chatAnnotationsToResponses(choice.Message.Annotations); len(annotations) > 0 && len(msgContent) > 0 {
+				// url_citation annotations belong to the output_text part.
+				for i := range msgContent {
+					if msgContent[i].Type == "output_text" {
+						msgContent[i].Annotations = annotations
+						break
+					}
+				}
+			}
 			if choice.Message.Refusal != "" {
 				msgContent = append(msgContent, OutputContent{
 					Type:    "refusal",
@@ -253,9 +289,14 @@ func ChatToResponse(body []byte, opts ...ChatToResponseOption) ([]byte, error) {
 			usage.OutputTokensDetails.AudioTokens = ccResp.Usage.CompletionTokensDetails.AudioTokens
 			usage.OutputTokensDetails.ImageTokens = ccResp.Usage.CompletionTokensDetails.ImageTokens
 		}
-		if ccResp.Usage.ServerToolUse != nil && ccResp.Usage.ServerToolUse.WebSearchRequests > 0 {
+		if ccResp.Usage.ServerToolUse != nil &&
+			(ccResp.Usage.ServerToolUse.WebSearchRequests > 0 || ccResp.Usage.ServerToolUse.ToolSearch > 0 ||
+				ccResp.Usage.ServerToolUse.ToolFetch > 0 || ccResp.Usage.ServerToolUse.ToolImageSearch > 0) {
 			usage.ServerToolUse = &ServerToolUseDetails{
 				WebSearchRequests: ccResp.Usage.ServerToolUse.WebSearchRequests,
+				ToolSearch:        ccResp.Usage.ServerToolUse.ToolSearch,
+				ToolFetch:         ccResp.Usage.ServerToolUse.ToolFetch,
+				ToolImageSearch:   ccResp.Usage.ServerToolUse.ToolImageSearch,
 			}
 		}
 	}
@@ -279,6 +320,57 @@ func ChatToResponse(body []byte, opts ...ChatToResponseOption) ([]byte, error) {
 		return nil, fmt.Errorf("failed to marshal responses API response: %w", err)
 	}
 	return result, nil
+}
+
+// chatCallToOutputItem converts a DeepSeek Chat server_tool_call into a
+// Responses web_search_call item (see deepseeknative.ChatCallToResponseItem).
+func chatCallToOutputItem(call deepseeknative.ChatServerToolCall) OutputItem {
+	item := deepseeknative.ChatCallToResponseItem(call)
+	encoded, err := json.Marshal(item)
+	if err != nil {
+		return OutputItem{Type: "web_search_call", Status: "completed"}
+	}
+	var out OutputItem
+	if json.Unmarshal(encoded, &out) != nil {
+		return OutputItem{Type: "web_search_call", Status: "completed"}
+	}
+	return out
+}
+
+// chatAnnotationsToResponses converts Chat message.url_citation annotations
+// (nested under url_citation) to Responses flat url_citation annotations.
+func chatAnnotationsToResponses(annotations []struct {
+	Type        string `json:"type"`
+	URLCitation *struct {
+		URL        string `json:"url"`
+		Title      string `json:"title"`
+		StartIndex int    `json:"start_index"`
+		EndIndex   int    `json:"end_index"`
+	} `json:"url_citation"`
+	URL        string `json:"url"`
+	Title      string `json:"title"`
+	StartIndex int    `json:"start_index"`
+	EndIndex   int    `json:"end_index"`
+}) []Annotation {
+	var out []Annotation
+	for _, a := range annotations {
+		if a.Type != "url_citation" {
+			continue
+		}
+		url := a.URL
+		title := a.Title
+		start, end := a.StartIndex, a.EndIndex
+		if a.URLCitation != nil {
+			url = a.URLCitation.URL
+			title = a.URLCitation.Title
+			start, end = a.URLCitation.StartIndex, a.URLCitation.EndIndex
+		}
+		if url == "" {
+			continue
+		}
+		out = append(out, Annotation{Type: "url_citation", URL: url, Title: title, StartIndex: start, EndIndex: end})
+	}
+	return out
 }
 
 func responseImageResult(b64JSON string, imageURL *struct {

@@ -63,6 +63,7 @@ type aggChoice struct {
 	refusal         strings.Builder
 	images          []json.RawMessage
 	annotations     []json.RawMessage
+	serverToolCalls json.RawMessage
 	toolCalls       map[int]*aggToolCall
 	callByIndex     map[int]int
 	finishReason    *string
@@ -101,6 +102,7 @@ type aggStreamChunk struct {
 			Refusal          *string           `json:"refusal"`
 			Images           []json.RawMessage `json:"images"`
 			Annotations      []json.RawMessage `json:"annotations"`
+			ServerToolCalls  json.RawMessage   `json:"server_tool_calls"`
 			ToolCalls        []struct {
 				Index    int    `json:"index"`
 				ID       string `json:"id"`
@@ -112,7 +114,8 @@ type aggStreamChunk struct {
 			} `json:"tool_calls"`
 		} `json:"delta"`
 		Message *struct {
-			Annotations []json.RawMessage `json:"annotations"`
+			Annotations     []json.RawMessage `json:"annotations"`
+			ServerToolCalls json.RawMessage   `json:"server_tool_calls"`
 		} `json:"message"`
 		FinishReason *string         `json:"finish_reason"`
 		StopReason   json.RawMessage `json:"stop_reason"`
@@ -269,9 +272,15 @@ func (a *chatStreamAggregator) addChunk(chunk *aggStreamChunk, payload []byte) {
 		for _, ann := range d.Annotations {
 			c.annotations = append(c.annotations, append(json.RawMessage(nil), ann...))
 		}
+		if !isJSONNull(d.ServerToolCalls) {
+			c.serverToolCalls = append(json.RawMessage(nil), d.ServerToolCalls...)
+		}
 		if in.Message != nil {
 			for _, ann := range in.Message.Annotations {
 				c.annotations = append(c.annotations, append(json.RawMessage(nil), ann...))
+			}
+			if !isJSONNull(in.Message.ServerToolCalls) {
+				c.serverToolCalls = append(json.RawMessage(nil), in.Message.ServerToolCalls...)
 			}
 		}
 		for _, tc := range d.ToolCalls {
@@ -388,6 +397,7 @@ type aggMessage struct {
 	Images           []json.RawMessage `json:"images,omitempty"`
 	ToolCalls        []aggToolCallOut  `json:"tool_calls,omitempty"`
 	Annotations      []json.RawMessage `json:"annotations,omitempty"`
+	ServerToolCalls  json.RawMessage   `json:"server_tool_calls,omitempty"`
 }
 
 type aggToolCallOut struct {
@@ -447,6 +457,7 @@ func (c *aggChoice) out() aggChoiceOut {
 	}
 	msg.Images = c.images
 	msg.Annotations = c.annotations
+	msg.ServerToolCalls = c.serverToolCalls
 	if len(c.toolCalls) > 0 {
 		indexes := make([]int, 0, len(c.toolCalls))
 		for i := range c.toolCalls {

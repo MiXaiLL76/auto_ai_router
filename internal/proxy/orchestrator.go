@@ -679,6 +679,11 @@ func (p *Proxy) sanitizeClientParams(r *http.Request, modelID string, cred *conf
 				"model", modelID, "credential", cred.Name, "plan", describeMoonshotToolPlan(plan))
 		}
 	}
+	if deepSeekNativeMode(modelID, cred, body) {
+		// DeepSeek runs these itself; its own tool type would collide with
+		// the adapter's function of the same name.
+		return body
+	}
 	return p.applyDeepSeekToolTools(r, modelID, cred, body)
 }
 
@@ -695,7 +700,7 @@ func (p *Proxy) routerRunsBuiltInTools(modelID string, cred *config.CredentialCo
 		return true
 	}
 	if p.deepSeekToolsEnabled && deepSeekToolsEnabledFor(modelID, cred) &&
-		deepseektools.HasBuiltInTool(body) {
+		deepseektools.HasBuiltInTool(body) && !deepSeekNativeMode(modelID, cred, body) {
 		return true
 	}
 	return false
@@ -709,6 +714,9 @@ func (p *Proxy) routerRunsBuiltInTools(modelID string, cred *config.CredentialCo
 // DeepSeek's.
 func (p *Proxy) applyDeepSeekToolTools(r *http.Request, modelID string, cred *config.CredentialConfig, body []byte) []byte {
 	if !p.deepSeekToolsEnabled || !deepSeekToolsEnabledFor(modelID, cred) {
+		return body
+	}
+	if deepSeekNativeMode(modelID, cred, body) {
 		return body
 	}
 	plan := deepseektools.PlanTools(body)
@@ -1225,7 +1233,7 @@ func (p *Proxy) buildCredentialRequestInner(
 					"model", modelID, "credential", cred.Name, "plan", describeMoonshotToolPlan(plan))
 			}
 		}
-		if p.deepSeekToolsEnabled && deepSeekToolsEnabledFor(modelID, cred) {
+		if p.deepSeekToolsEnabled && deepSeekToolsEnabledFor(modelID, cred) && !deepSeekNativeMode(modelID, cred, body) {
 			rewritten, plan, rewriteErr := deepseektools.RewriteResponsesRequest(body)
 			switch {
 			case rewriteErr != nil:
@@ -1239,7 +1247,7 @@ func (p *Proxy) buildCredentialRequestInner(
 					"model", modelID, "credential", cred.Name, "plan", describeToolPlan(plan))
 			}
 		}
-		chatBody, err := responses.RequestToChat(body)
+		chatBody, err := responses.RequestToChatForModel(body, deepSeekNativeMode(modelID, cred, body))
 		if err != nil {
 			return req, err
 		}

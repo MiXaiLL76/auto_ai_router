@@ -502,6 +502,20 @@ Kafka and ClickHouse expose the same breakdown as typed fields, including `web_s
 
 When a request completes, the router calls `GetPrice(modelName)` which normalises the name and returns the `*ModelPrice`. If no entry is found, cost calculation is skipped, `spend` is stored as `0`, and the metadata cost breakdown is omitted.
 
+## DeepSeek native web tools (deepseek_web_search, deepseek_read_url)
+
+On a DeepSeek credential with `deepseek_tools: true` (and a DeepSeek model), the
+router passes DeepSeek's own server tools `deepseek_web_search` and
+`deepseek_read_url` through to the provider in Chat Completions and Responses
+API requests (streaming and non-streaming). DeepSeek runs them inside the
+request and bills only the tokens the results add to the context; the calls
+themselves are free and are logged in `deepseek_search_calls`,
+`deepseek_fetch_calls` and `deepseek_image_search_calls` instead of
+`web_search_requests`. On any other credential (including other providers
+serving DeepSeek models) the native tools are dropped as before. `web_search`,
+`web_search_preview` and `web_fetch` keep using the router-run adapter described
+below.
+
 ## The router-run DeepSeek Search and Fetch tools
 
 DeepSeek's flash model cannot run the built-in `web_search` tool itself: a Chat Completions request carrying it is rejected (HTTP 422), and `web_fetch` is ignored — the model answers that it cannot search the web. DeepSeek runs both as separate REST endpoints outside the chat protocol:

@@ -121,6 +121,16 @@ type SpendEvent struct {
 	MoonshotSearchRequests    int `json:"moonshot_search_requests"`
 	MoonshotSearchProRequests int `json:"moonshot_search_pro_requests"`
 	MoonshotFetchRequests     int `json:"moonshot_fetch_requests"`
+	// DeepSeekSearchCalls, DeepSeekFetchCalls and DeepSeekImageSearchCalls
+	// count DeepSeek's own server tools (deepseek_web_search and
+	// deepseek_read_url) executed inside the request: searches (no image
+	// searches), page fetches and image searches. They are free at DeepSeek
+	// -- only the tokens the results add to the context are billed -- so
+	// they carry no cost and are apart from web_search_requests (the paid
+	// search, the router's DeepSeek adapter or another provider's built-in).
+	DeepSeekSearchCalls      int `json:"deepseek_search_calls"`
+	DeepSeekFetchCalls       int `json:"deepseek_fetch_calls"`
+	DeepSeekImageSearchCalls int `json:"deepseek_image_search_calls"`
 	// MoonshotSearchCost, MoonshotSearchProCost and MoonshotFetchCost are
 	// what those calls cost, at the tool price document's per-call prices.
 	// They are apart from the model's own token costs, and they are what

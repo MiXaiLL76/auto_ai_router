@@ -10,6 +10,7 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
+	"github.com/mixaill76/auto_ai_router/internal/deepseeknative"
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 )
 
@@ -340,6 +341,21 @@ func outputToInputItems(output []OutputItem) []interface{} {
 			}
 			if len(item.Queries) > 0 {
 				wsItem["queries"] = item.Queries
+			}
+			if item.Kind != "" {
+				wsItem["kind"] = item.Kind
+				if item.Status != "" {
+					wsItem["status"] = item.Status
+				}
+				if item.Action != nil {
+					wsItem["action"] = item.Action
+				}
+				if item.Page != nil {
+					wsItem["page"] = item.Page
+				}
+				if item.Signature != "" {
+					wsItem["signature"] = item.Signature
+				}
 			}
 			items = append(items, wsItem)
 
@@ -940,9 +956,21 @@ func IsResponsesAPITop(top *jsonscan.Top) bool {
 // RequestToChat converts a Responses API request body to Chat Completions format.
 // Returns the converted body ready for orchestrateRequest + provider converters.
 func RequestToChat(body []byte) ([]byte, error) {
+	return RequestToChatForModel(body, false)
+}
+
+// RequestToChatForModel is RequestToChat with DeepSeek's native server tools
+// allowed: on a credential that can run them, deepseek_web_search and
+// deepseek_read_url stay in the Chat tools array, and web_search (which
+// DeepSeek rejects beside them) goes away. False keeps the previous behavior.
+func RequestToChatForModel(body []byte, allowDeepSeekNative bool) ([]byte, error) {
 	var raw map[string]interface{}
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, converterutil.RequestJSONValidationError(err)
+	}
+	if allowDeepSeekNative && hasResponsesDeepSeekNativeTool(raw["tools"]) {
+		raw["tools"], _ = responsesToolsWithoutBuiltinWebSearch(raw["tools"], true)
+		delete(raw, "web_search_options")
 	}
 
 	messages, err := convertInputValue(raw["input"])
@@ -972,12 +1000,12 @@ func RequestToChat(body []byte) ([]byte, error) {
 	}
 
 	// Convert tools from flat to nested format
-	if err := convertTools(raw); err != nil {
+	if err := convertToolsForModel(raw, allowDeepSeekNative); err != nil {
 		return nil, err
 	}
 
 	// Convert tool_choice
-	if err := convertToolChoice(raw); err != nil {
+	if err := convertToolChoiceForModel(raw, allowDeepSeekNative); err != nil {
 		return nil, err
 	}
 
@@ -1037,12 +1065,13 @@ func convertInputValue(input interface{}) ([]interface{}, error) {
 // inputMessageConverter folds the Responses items of one assistant turn into
 // a single Chat message. Reasoning waits for the next item to claim it.
 type inputMessageConverter struct {
-	messages           []interface{}
-	lastUserIdx        int
-	pendingAssistant   map[string]interface{}
-	pendingToolCalls   []interface{}
-	pendingReasoning   []string
-	unclaimedReasoning []string
+	messages               []interface{}
+	lastUserIdx            int
+	pendingAssistant       map[string]interface{}
+	pendingToolCalls       []interface{}
+	pendingServerToolCalls []interface{}
+	pendingReasoning       []string
+	unclaimedReasoning     []string
 }
 
 func (c *inputMessageConverter) claimReasoning() {
@@ -1055,7 +1084,7 @@ func (c *inputMessageConverter) claimReasoning() {
 func (c *inputMessageConverter) flushAssistantTurn() {
 	msg := c.pendingAssistant
 	if msg == nil {
-		if len(c.pendingToolCalls) == 0 {
+		if len(c.pendingToolCalls) == 0 && len(c.pendingServerToolCalls) == 0 {
 			// Reasoning-only turn (e.g. max_output_tokens ran out mid-reasoning).
 			// Dropped: an assistant message with empty content, or two assistant
 			// messages in a row, is rejected by several Chat providers, and
@@ -1068,11 +1097,14 @@ func (c *inputMessageConverter) flushAssistantTurn() {
 	if len(c.pendingToolCalls) > 0 {
 		msg["tool_calls"] = c.pendingToolCalls
 	}
+	if len(c.pendingServerToolCalls) > 0 {
+		msg["server_tool_calls"] = c.pendingServerToolCalls
+	}
 	if len(c.pendingReasoning) > 0 {
 		msg["reasoning_content"] = strings.Join(c.pendingReasoning, "\n\n")
 	}
 	c.messages = append(c.messages, msg)
-	c.pendingAssistant, c.pendingToolCalls, c.pendingReasoning = nil, nil, nil
+	c.pendingAssistant, c.pendingToolCalls, c.pendingServerToolCalls, c.pendingReasoning = nil, nil, nil, nil
 }
 
 // endAssistantTurn closes the turn before an item that is not part of it
@@ -1123,7 +1155,19 @@ func (c *inputMessageConverter) addItem(itemMap map[string]interface{}) error {
 			c.unclaimedReasoning = append(c.unclaimedReasoning, text)
 		}
 
-	case "web_search_call", "code_interpreter_call", "file_search_call", "mcp_tool_call":
+	case "web_search_call":
+		// DeepSeek's own web_search_call items (with kind, action and a link's
+		// signature) are a server tool inside the request, not a tool the
+		// client declares: pass them back in the assistant turn's
+		// server_tool_calls, so DeepSeek can restore a page read from a link
+		// (api-docs.deepseek.com/guides/web_tools, Multi-turn Conversations).
+		if kind, _ := itemMap["kind"].(string); kind != "" {
+			c.addDeepSeekWebSearchCall(itemMap)
+			return nil
+		}
+		c.addSyntheticToolTurn(itemType, itemMap)
+
+	case "code_interpreter_call", "file_search_call", "mcp_tool_call":
 		c.addSyntheticToolTurn(itemType, itemMap)
 
 	case "computer_call_output":
@@ -1171,6 +1215,19 @@ func (c *inputMessageConverter) addMessage(itemType string, itemMap map[string]i
 		return err
 	}
 	if msg["role"] == "assistant" {
+		// A DeepSeek native tool turn and the answer that follows it are one
+		// assistant message in Chat (server_tool_calls + content): fold the
+		// message into the pending server-tool turn instead of splitting it.
+		if len(c.pendingServerToolCalls) > 0 && len(c.pendingToolCalls) == 0 && c.pendingAssistant != nil {
+			c.claimReasoning()
+			if content, ok := msg["content"]; ok {
+				c.pendingAssistant["content"] = content
+			}
+			c.flushAssistantTurn()
+			c.claimReasoning()
+			c.flushAssistantTurn()
+			return nil
+		}
 		// A terminal refusal belongs to the pending turn, including its
 		// tool calls. A separate assistant message would split a call
 		// from the function_call_output supplied by the client next.
@@ -1217,6 +1274,30 @@ func chatFunctionCall(id, name, arguments string) map[string]interface{} {
 	}
 }
 
+// addDeepSeekWebSearchCall collects a DeepSeek web_search_call item into the
+// assistant turn's server_tool_calls (a Chat assistant message's extension
+// field), keeping the item's kind, action, page and signature.
+func (c *inputMessageConverter) addDeepSeekWebSearchCall(item map[string]interface{}) {
+	c.claimReasoning()
+	call := deepseekNativeWebSearchCallToChat(item)
+	if call == nil {
+		return
+	}
+	stepIdx := len(c.pendingServerToolCalls)
+	call["index"] = 0
+	step := map[string]interface{}{
+		"index": stepIdx,
+		"calls": []interface{}{call},
+	}
+	if stepIdx == 0 {
+		step["reasoning_content"] = ""
+	}
+	c.pendingServerToolCalls = append(c.pendingServerToolCalls, step)
+	if c.pendingAssistant == nil {
+		c.pendingAssistant = map[string]interface{}{"role": "assistant"}
+	}
+}
+
 func (c *inputMessageConverter) addSyntheticToolTurn(itemType string, item map[string]interface{}) {
 	// Built-in tool calls are emitted as their own assistant/tool pair. Flush
 	// the previous assistant turn before reading the ID, while keeping any
@@ -1255,6 +1336,20 @@ func (c *inputMessageConverter) addSyntheticToolTurn(itemType string, item map[s
 		"tool_call_id": callID,
 		"content":      syntheticToolJSON(output),
 	})
+}
+
+// deepseekNativeWebSearchCallToChat converts an incoming Responses
+// web_search_call item (a DeepSeek one, with kind) into a Chat
+// server_tool_call entry.
+func deepseekNativeWebSearchCallToChat(item map[string]interface{}) map[string]interface{} {
+	call := deepseeknative.ResponseWebSearchCallToChatCall(item)
+	if _, ok := call["type"].(string); !ok || call["type"] == "" {
+		return nil
+	}
+	if kind, _ := item["kind"].(string); kind != "" {
+		call["kind"] = kind
+	}
+	return call
 }
 
 func syntheticToolJSON(value interface{}) string {
@@ -1481,6 +1576,10 @@ func convertInstructions(instructions interface{}) ([]interface{}, error) {
 
 // convertTools converts Responses API flat tools to Chat Completions nested format.
 func convertTools(raw map[string]interface{}) error {
+	return convertToolsForModel(raw, false)
+}
+
+func convertToolsForModel(raw map[string]interface{}, allowDeepSeekNative bool) error {
 	toolsRaw, ok := raw["tools"]
 	if !ok {
 		return nil
@@ -1500,6 +1599,12 @@ func convertTools(raw map[string]interface{}) error {
 		toolType, _ := toolMap["type"].(string)
 
 		if toolType != "function" {
+			if allowDeepSeekNative && openai.IsDeepSeekNativeTool(toolType) {
+				// DeepSeek's own server tools travel to Chat as the same type;
+				// the provider runs them inside the request.
+				converted = append(converted, toolMap)
+				continue
+			}
 			// Non-function tools (web_search_preview, file_search, code_interpreter,
 			// computer_use, etc.) are Responses-API built-in constructs with no
 			// equivalent in the generic Chat Completions tools array. Providers that
@@ -1547,8 +1652,53 @@ func convertTools(raw map[string]interface{}) error {
 	return nil
 }
 
+// hasResponsesDeepSeekNativeTool reports whether a Responses tools value
+// declares deepseek_web_search or deepseek_read_url.
+func hasResponsesDeepSeekNativeTool(tools interface{}) bool {
+	items, _ := tools.([]interface{})
+	for _, item := range items {
+		tool, _ := item.(map[string]interface{})
+		if toolType, _ := tool["type"].(string); openai.IsDeepSeekNativeTool(toolType) {
+			return true
+		}
+	}
+	return false
+}
+
+// responsesToolsWithoutBuiltinWebSearch drops the built-in web_search tool
+// (and converts web_search_preview to a function tool through the adapter's
+// own... no: it simply drops every built-in search/fetch type) when DeepSeek
+// native tools are present. Native flag keeps them.
+func responsesToolsWithoutBuiltinWebSearch(tools interface{}, keepNative bool) ([]interface{}, bool) {
+	items, ok := tools.([]interface{})
+	if !ok {
+		return nil, false
+	}
+	out := make([]interface{}, 0, len(items))
+	for _, item := range items {
+		tool, _ := item.(map[string]interface{})
+		toolType, _ := tool["type"].(string)
+		switch {
+		case openai.IsDeepSeekNativeTool(toolType):
+			if keepNative {
+				out = append(out, tool)
+			}
+		case toolType == "web_search", strings.HasPrefix(toolType, "web_search_"), toolType == "web_fetch":
+			// Dropped beside the native tools: DeepSeek rejects the built-in
+			// web search together with them.
+		default:
+			out = append(out, tool)
+		}
+	}
+	return out, true
+}
+
 // convertToolChoice converts Responses API tool_choice to Chat Completions format.
 func convertToolChoice(raw map[string]interface{}) error {
+	return convertToolChoiceForModel(raw, false)
+}
+
+func convertToolChoiceForModel(raw map[string]interface{}, allowDeepSeekNative bool) error {
 	tc, ok := raw["tool_choice"]
 	if !ok {
 		return nil
@@ -1561,6 +1711,12 @@ func convertToolChoice(raw map[string]interface{}) error {
 	}
 
 	tcType, _ := tcMap["type"].(string)
+	if openai.IsDeepSeekNativeTool(tcType) {
+		// DeepSeek rejects a tool_choice naming its native server tools with
+		// 400: drop it (the model decides whether to search or read links).
+		delete(raw, "tool_choice")
+		return nil
+	}
 	if tcType == "function" {
 		name, _ := tcMap["name"].(string)
 		raw["tool_choice"] = map[string]interface{}{

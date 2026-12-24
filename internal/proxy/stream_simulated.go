@@ -104,6 +104,7 @@ func (p *Proxy) attemptSimulatedNonStream(
 		ModelID:        converterModelID,
 		DisplayModelID: publicModel,
 		IsStreaming:    true,
+		DeepSeekNative: deepSeekNativeMode(modelID, cred, prepared.body),
 		Stops:          logCtx.stops(),
 	})
 	providerLabel := streamingProviderLabel(cred, prepared.convertedMessages)

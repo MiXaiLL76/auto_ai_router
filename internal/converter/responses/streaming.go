@@ -2,6 +2,7 @@ package responses
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	json "github.com/goccy/go-json"
 
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
+	"github.com/mixaill76/auto_ai_router/internal/deepseeknative"
 )
 
 // streamState tracks the current state of the Responses API stream transformer.
@@ -41,6 +43,15 @@ type streamAccumulator struct {
 	// the call currently streaming under it. Slots are allocated on demand,
 	// so a sparse or huge upstream index never allocates the gap before it.
 	toolSlots map[int]int
+
+	// DeepSeek native server tool calls: the final chunk's server_tool_calls
+	// (step entries with calls), converted to web_search_call items, and the
+	// url_citation annotations attached to the output_text message.
+	serverToolCalls       json.RawMessage
+	annotations           []json.RawMessage
+	deepSeekItems         []OutputItem
+	deepSeekItemIndexes   []int
+	deepSeekItemsResolved bool
 
 	// Reasoning output items, one per contiguous run of reasoning deltas.
 	// Usually a single item at output_index 0: DeepSeek-style providers
@@ -175,12 +186,16 @@ type chatCompletionsUsage struct {
 	CacheWriteTokensDetails *CacheWriteTokensDetails
 	// CacheType is Alibaba/Qwen's explicit cache mode marker
 	// (converter.CacheTypeExplicit) from prompt_tokens_details.cache_type.
-	CacheType         string
-	ReasoningTokens   int
-	AudioInputTokens  int
-	AudioOutputTokens int
-	ImageOutputTokens int
-	WebSearchRequests int
+	CacheType                 string
+	ReasoningTokens           int
+	AudioInputTokens          int
+	AudioOutputTokens         int
+	ImageOutputTokens         int
+	WebSearchRequests         int
+	DeepSeekSearchCalls       int
+	DeepSeekFetchCalls        int
+	DeepSeekImageSearchCalls  int
+	DeepSeekToolUsageReported bool
 }
 
 // chatStreamChunk represents a parsed Chat Completions streaming chunk.
@@ -199,6 +214,10 @@ type chatStreamChoice struct {
 		Role    string `json:"role,omitempty"`
 		Content string `json:"content,omitempty"`
 		Refusal string `json:"refusal,omitempty"`
+		// DeepSeek native server tool steps: the final chunk carries the whole
+		// server_tool_calls and annotations in delta (with finish_reason).
+		ServerToolCalls json.RawMessage   `json:"server_tool_calls,omitempty"`
+		Annotations     []json.RawMessage `json:"annotations,omitempty"`
 		// See converterutil.PickReasoningField for the two spellings and why interface{}.
 		ReasoningContent interface{} `json:"reasoning_content,omitempty"`
 		Reasoning        interface{} `json:"reasoning,omitempty"`
@@ -232,6 +251,9 @@ type chatStreamUsage struct {
 	} `json:"completion_tokens_details,omitempty"`
 	ServerToolUse *struct {
 		WebSearchRequests int `json:"web_search_requests,omitempty"`
+		ToolSearch        int `json:"tool_search,omitempty"`
+		ToolFetch         int `json:"tool_fetch,omitempty"`
+		ToolImageSearch   int `json:"tool_image_search,omitempty"`
 	} `json:"server_tool_use,omitempty"`
 }
 
@@ -463,8 +485,16 @@ func usageFromChatStreamChunk(raw *chatStreamUsage, audioInputIncludesCachedAudi
 		usage.AudioOutputTokens = raw.CompletionTokensDetails.AudioTokens
 		usage.ImageOutputTokens = raw.CompletionTokensDetails.ImageTokens
 	}
-	if raw.ServerToolUse != nil && raw.ServerToolUse.WebSearchRequests > 0 {
-		usage.WebSearchRequests = raw.ServerToolUse.WebSearchRequests
+	if raw.ServerToolUse != nil {
+		if raw.ServerToolUse.WebSearchRequests > 0 {
+			usage.WebSearchRequests = raw.ServerToolUse.WebSearchRequests
+		}
+		if raw.ServerToolUse.ToolSearch > 0 || raw.ServerToolUse.ToolFetch > 0 || raw.ServerToolUse.ToolImageSearch > 0 {
+			usage.DeepSeekSearchCalls = raw.ServerToolUse.ToolSearch
+			usage.DeepSeekFetchCalls = raw.ServerToolUse.ToolFetch
+			usage.DeepSeekImageSearchCalls = raw.ServerToolUse.ToolImageSearch
+			usage.DeepSeekToolUsageReported = true
+		}
 	}
 	return usage
 }
@@ -492,6 +522,12 @@ func processChatStreamChoice(writer io.Writer, acc *streamAccumulator, choice *c
 		if err := emitChatRefusalDelta(writer, acc, choice.Delta.Refusal); err != nil {
 			return err
 		}
+	}
+	if len(choice.Delta.ServerToolCalls) > 0 && string(bytes.TrimSpace(choice.Delta.ServerToolCalls)) != "null" {
+		acc.serverToolCalls = append(json.RawMessage(nil), choice.Delta.ServerToolCalls...)
+	}
+	for _, ann := range choice.Delta.Annotations {
+		acc.annotations = append(acc.annotations, append(json.RawMessage(nil), ann...))
 	}
 
 	// Handle tool call deltas
@@ -533,6 +569,16 @@ func processChatStreamChoice(writer io.Writer, acc *streamAccumulator, choice *c
 				return err
 			}
 		}
+	}
+
+	// DeepSeek native server tool calls arrive once, in the final chunk with
+	// finish_reason: emit each as its own web_search_call item before the
+	// message item that is already open? They come before the message in the
+	// non-streamed shape; in a stream the output_item.done for them is emitted
+	// at completion (see emitCompletionEvents and completedOutputItems),
+	// where their output_index is allocated.
+	if choice.FinishReason != nil && len(choice.Delta.ServerToolCalls) > 0 {
+		acc.serverToolCalls = append(json.RawMessage(nil), choice.Delta.ServerToolCalls...)
 	}
 
 	// Handle finish_reason AFTER content and tool_calls so that chunks
@@ -628,6 +674,8 @@ func completedOutputItems(acc *streamAccumulator) []OutputItem {
 	// stable sort keeps for items without an assigned index.
 	var items []indexedItem
 
+	acc.resolveDeepSeekItems()
+	deepSeekCalls := acc.deepSeekItems
 	for _, r := range acc.reasoningItems {
 		if r.text == "" {
 			continue
@@ -642,6 +690,9 @@ func completedOutputItems(acc *streamAccumulator) []OutputItem {
 		}})
 	}
 
+	for i, call := range deepSeekCalls {
+		items = append(items, indexedItem{acc.deepSeekItemIndexes[i], call})
+	}
 	if acc.messageStarted && acc.fullText != "" {
 		items = append(items, indexedItem{acc.messageOutputIndex, OutputItem{
 			Type:   "message",
@@ -651,7 +702,7 @@ func completedOutputItems(acc *streamAccumulator) []OutputItem {
 			Content: []OutputContent{{
 				Type:        "output_text",
 				Text:        acc.fullText,
-				Annotations: []Annotation{},
+				Annotations: acc.deepSeekAnnotations(),
 			}},
 		}})
 	}
@@ -706,8 +757,13 @@ func (usage *chatCompletionsUsage) toResponsesUsage() *Usage {
 			ImageTokens:     usage.ImageOutputTokens,
 		},
 	}
-	if usage.WebSearchRequests > 0 {
-		result.ServerToolUse = &ServerToolUseDetails{WebSearchRequests: usage.WebSearchRequests}
+	if usage.WebSearchRequests > 0 || usage.DeepSeekToolUsageReported {
+		result.ServerToolUse = &ServerToolUseDetails{
+			WebSearchRequests: usage.WebSearchRequests,
+			ToolSearch:        usage.DeepSeekSearchCalls,
+			ToolFetch:         usage.DeepSeekFetchCalls,
+			ToolImageSearch:   usage.DeepSeekImageSearchCalls,
+		}
 	}
 	if usage.CacheCreation5mTokens > 0 || usage.CacheCreation1hTokens > 0 {
 		result.InputTokensDetails.CacheCreationTokenDetails = &CacheCreationTokenDetails{
@@ -862,11 +918,85 @@ func emitCompletionEvents(w io.Writer, acc *streamAccumulator) error {
 		return err
 	}
 
+	// DeepSeek native server tool calls: the final chunk carried them whole;
+	// announce and close each as a web_search_call item before the message.
+	acc.resolveDeepSeekItems()
+	for i, call := range acc.deepSeekItems {
+		outputIndex := acc.deepSeekItemIndexes[i]
+		item := map[string]interface{}{
+			"type":   call.Type,
+			"id":     call.ID,
+			"status": call.Status,
+		}
+		if call.Kind != "" {
+			item["kind"] = call.Kind
+		}
+		if call.Action != nil {
+			item["action"] = call.Action
+		}
+		if call.Page != nil {
+			item["page"] = call.Page
+		}
+		if call.Signature != "" {
+			item["signature"] = call.Signature
+		}
+		if call.Error != nil {
+			item["error"] = call.Error
+		}
+		added := map[string]interface{}{
+			"type":         "response.output_item.added",
+			"output_index": outputIndex,
+			"item":         item,
+		}
+		if err := writeSSEWithSeq(w, "response.output_item.added", added, acc); err != nil {
+			return err
+		}
+		for _, eventType := range []string{"response.web_search_call.in_progress", "response.web_search_call.searching", "response.web_search_call.completed"} {
+			event := map[string]interface{}{
+				"type":         eventType,
+				"item_id":      call.ID,
+				"output_index": outputIndex,
+			}
+			if err := writeSSEWithSeq(w, eventType, event, acc); err != nil {
+				return err
+			}
+		}
+		done := map[string]interface{}{
+			"type":         "response.output_item.done",
+			"output_index": outputIndex,
+			"item":         item,
+		}
+		if err := writeSSEWithSeq(w, "response.output_item.done", done, acc); err != nil {
+			return err
+		}
+	}
+
 	msgOutputIndex := acc.messageOutputIndex
 
 	// only emit text closing events if there's actual text content.
 	// This matches the condition in buildCompletedResponse (messageStarted && fullText != "").
 	if acc.messageStarted && acc.fullText != "" {
+		// DeepSeek citations: each url_citation reaches the client as an
+		// output_text.annotation.added event before output_text.done.
+		for i, ann := range acc.deepSeekAnnotations() {
+			annotationEvent := map[string]interface{}{
+				"type":             "response.output_text.annotation.added",
+				"item_id":          acc.messageItemID,
+				"output_index":     msgOutputIndex,
+				"content_index":    0,
+				"annotation_index": i,
+				"annotation": map[string]interface{}{
+					"type":        ann.Type,
+					"url":         ann.URL,
+					"title":       ann.Title,
+					"start_index": ann.StartIndex,
+					"end_index":   ann.EndIndex,
+				},
+			}
+			if err := writeSSEWithSeq(w, "response.output_text.annotation.added", annotationEvent, acc); err != nil {
+				return err
+			}
+		}
 		// output_text.done
 		textDoneEvent := BuildOutputTextDoneEvent(acc.messageItemID, msgOutputIndex, 0, acc.fullText)
 		if err := writeSSEWithSeq(w, "response.output_text.done", textDoneEvent, acc); err != nil {
@@ -892,7 +1022,7 @@ func emitCompletionEvents(w io.Writer, acc *streamAccumulator) error {
 					map[string]interface{}{
 						"type":        "output_text",
 						"text":        acc.fullText,
-						"annotations": []interface{}{},
+						"annotations": acc.deepSeekAnnotations(),
 					},
 				},
 			},
@@ -1042,6 +1172,45 @@ func buildCompletedResponse(acc *streamAccumulator) map[string]interface{} {
 		ToolChoice:         "auto",
 		Text:               acc.requestText,
 	}))
+}
+
+// deepSeekAnnotations decodes the final chunk's url_citation annotations into
+// Responses url_citation annotations (nil when none).
+func (acc *streamAccumulator) deepSeekAnnotations() []Annotation {
+	if len(acc.annotations) == 0 {
+		return []Annotation{}
+	}
+	var out []Annotation
+	for _, flat := range deepseeknative.ParseChatAnnotations(acc.annotations) {
+		url, _ := flat["url"].(string)
+		title, _ := flat["title"].(string)
+		start, _ := flat["start_index"].(int)
+		end, _ := flat["end_index"].(int)
+		out = append(out, Annotation{Type: "url_citation", URL: url, Title: title, StartIndex: start, EndIndex: end})
+	}
+	if out == nil {
+		out = []Annotation{}
+	}
+	return out
+}
+
+// resolveDeepSeekItems converts the final chunk's server_tool_calls into
+// web_search_call output items once and reserves their output_index values, so
+// the completion event and the final response object carry the same indexes.
+func (acc *streamAccumulator) resolveDeepSeekItems() {
+	if acc.deepSeekItemsResolved {
+		return
+	}
+	acc.deepSeekItemsResolved = true
+	if len(acc.serverToolCalls) == 0 || string(bytes.TrimSpace(acc.serverToolCalls)) == "null" {
+		return
+	}
+	for _, step := range deepseeknative.ParseChatServerToolCalls(acc.serverToolCalls) {
+		for _, call := range step.Calls {
+			acc.deepSeekItems = append(acc.deepSeekItems, chatCallToOutputItem(call))
+			acc.deepSeekItemIndexes = append(acc.deepSeekItemIndexes, acc.allocOutputIndex())
+		}
+	}
 }
 
 // writeSSEWithSeq writes a single SSE event to the writer, injecting the
