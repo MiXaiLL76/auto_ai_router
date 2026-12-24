@@ -159,6 +159,7 @@ func (p *Proxy) admitOrganizationModel(
 // from a different payload entirely.
 func applyPriceSourceToLogCtx(logCtx *RequestLogContext, source priceSourceInfo) {
 	logCtx.BillingPriceSource = source.Source
+	logCtx.BillingPriceLive = source.Live
 	if source.Source != priceSourceDB {
 		return
 	}
@@ -200,15 +201,21 @@ const (
 )
 
 // priceSourceInfo identifies which price actually billed a request: the
-// file-sourced organization tariff (the default), or a specific version of
-// the DB-sourced price profile once canary/full selects it. Callers record
-// this on audit trails (spend metadata, video settlement) instead of
-// always claiming the file source, so the recorded checksum always matches
-// whatever rate was actually charged.
+// file-sourced organization tariff (the default), a DB-only organization's
+// own baseline (its policy snapshot, Live: false), or a specific version of
+// the DB-sourced price profile once canary/full selects it live (Live:
+// true). Callers record this on audit trails (spend metadata, video
+// settlement) instead of always claiming the file source, so the recorded
+// checksum always matches whatever rate was actually charged; Live tells
+// billingPriceResolver whether an ImageGenerationToolModel reference must
+// follow a live priceProfileStore lookup or stay on the same snapshot the
+// base price came from (see RequestLogContext.BillingPriceLive's doc
+// comment on why mixing the two is a bug, not a simplification).
 type priceSourceInfo struct {
 	Source  string // priceSourceFile or priceSourceDB
 	Version string // the DB price-profile version; empty for the file source
 	SHA256  string // digest of whichever side was actually billed
+	Live    bool   // true only when Source is priceSourceDB because of a live priceProfileStore lookup this call
 }
 
 // effectiveOrganizationPrice decides which price actually bills this
@@ -218,27 +225,41 @@ type priceSourceInfo struct {
 // price against it and logs a disagreement. Outside shadow,
 // Rollout.UseDB(keyHash) decides per request -- a stable bucket for canary,
 // always for full -- whether to bill from the DB-sourced price profile
-// instead of the file-sourced one. A model the DB profile has no price for,
-// or whose profile is Stale (the most recent sync could not refresh it --
-// see PriceProfileStore.Replace), falls back to the file-sourced price
-// (logged once; see priceSourceFallbackWarnings) rather than leaving the
-// request unbilled or billing an indefinitely-old DB rate that no longer
-// reflects the latest completed sync.
+// instead of the baseline. A model the DB profile has no price for, or
+// whose profile is Stale (the most recent sync could not refresh it -- see
+// PriceProfileStore.Replace), falls back to the baseline price (logged
+// once; see priceSourceFallbackWarnings) rather than leaving the request
+// unbilled or billing an indefinitely-old DB rate that no longer reflects
+// the latest completed sync.
+//
+// "Baseline" (filePrice/baselineSource below) is not always file-sourced:
+// for a DB-only organization (policy.DBSourced(), built by
+// BuildDBOrganizationPolicies from an air_org_policy row with no
+// model_prices_link at all), filePrice is that policy's own price
+// snapshot -- itself DB-derived -- and baselineSource is labeled
+// priceSourceDB (with the snapshot's version/digest, Live: false) so
+// spend metadata never claims a database organization's charge came from a
+// file tariff with no version. A config.yaml organization's baseline stays
+// priceSourceFile exactly as before.
 func (p *Proxy) effectiveOrganizationPrice(ctx context.Context, policy *routermodels.OrganizationPolicy, keyHash, priceModelID string, filePrice *routermodels.ModelPrice) (*routermodels.ModelPrice, priceSourceInfo) {
-	fileSource := priceSourceInfo{Source: priceSourceFile}
+	baselineSource := priceSourceInfo{Source: priceSourceFile}
 	if policy != nil {
-		fileSource.SHA256 = policy.ProfileSHA256
+		baselineSource.SHA256 = policy.ProfileSHA256
+		if policy.DBSourced() {
+			baselineSource.Source = priceSourceDB
+			baselineSource.Version = policy.ProfileVersion
+		}
 	}
 	if p.priceProfileStore == nil || p.rolloutStore == nil || policy == nil || policy.PriceProfileID == "" {
-		return filePrice, fileSource
+		return filePrice, baselineSource
 	}
 	rollout := p.rolloutStore.Prices()
 	if rollout.Shadow() {
 		p.logPriceShadowComparison(ctx, policy, priceModelID, filePrice)
-		return filePrice, fileSource
+		return filePrice, baselineSource
 	}
 	if !rollout.UseDB(keyHash) {
-		return filePrice, fileSource
+		return filePrice, baselineSource
 	}
 	fields := []any{
 		"organization_id", policy.OrganizationID,
@@ -249,20 +270,20 @@ func (p *Proxy) effectiveOrganizationPrice(ctx context.Context, policy *routermo
 	if !ok {
 		p.warnPriceEventOnce(ctx, &priceSourceFallbackWarnings, "missing-profile", policy, "", priceModelID,
 			"Price source: no DB price profile, billing from file", fields)
-		return filePrice, fileSource
+		return filePrice, baselineSource
 	}
 	if dbProfile.Stale {
 		p.warnPriceEventOnce(ctx, &priceSourceFallbackWarnings, "stale-profile", policy, dbProfile.Version, priceModelID,
 			"Price source: DB price profile is stale (not refreshed by the latest sync), billing from file", fields)
-		return filePrice, fileSource
+		return filePrice, baselineSource
 	}
 	dbPrice, ok := dbProfile.Prices[priceModelID]
 	if !ok {
 		p.warnPriceEventOnce(ctx, &priceSourceFallbackWarnings, "missing-price", policy, dbProfile.Version, priceModelID,
 			"Price source: no DB price for this model, billing from file", fields)
-		return filePrice, fileSource
+		return filePrice, baselineSource
 	}
-	return dbPrice, priceSourceInfo{Source: priceSourceDB, Version: dbProfile.Version, SHA256: dbProfile.SHA256}
+	return dbPrice, priceSourceInfo{Source: priceSourceDB, Version: dbProfile.Version, SHA256: dbProfile.SHA256, Live: true}
 }
 
 // logPriceShadowComparison compares the file-sourced price this request was

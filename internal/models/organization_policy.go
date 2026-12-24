@@ -25,7 +25,12 @@ type OrganizationPolicy struct {
 	PriceProfileID  string
 	ModelPricesLink string
 	ProfileSHA256   string
-	AllowlistSet    bool
+	// ProfileVersion is the air_price_profile version this policy's prices
+	// were snapshotted from -- set only for a DB-sourced policy (see
+	// BuildDBOrganizationPolicies in organization_policy_db.go), empty for
+	// a config.yaml one, which has no notion of a version at all.
+	ProfileVersion string
+	AllowlistSet   bool
 	// ResponseCostMode selects how much of the request's billed cost this
 	// organization receives in the response headers: off, total (X-Total-Cost),
 	// or breakdown (X-Total-Cost and X-Cost-Breakdown).
@@ -42,6 +47,13 @@ type OrganizationPolicy struct {
 	credentialDenylist        []string
 	disableAutoCacheControl   bool
 	disableForceStreamForTTFT bool
+	// dbSourced is set only by BuildDBOrganizationPolicies, when it
+	// resolved this policy's prices from a DB-sourced air_price_profile
+	// (as opposed to ModelPricesLink's file). An explicit flag rather than
+	// inferring it from ModelPricesLink being empty: any OrganizationPolicy
+	// built directly (a hand-built test fixture, or future code) without
+	// setting ModelPricesLink would otherwise be misread as DB-sourced too.
+	dbSourced bool
 }
 
 type OrganizationModelResolution struct {
@@ -169,6 +181,17 @@ func LoadOrganizationPolicies(
 
 func (p *OrganizationPolicy) HasCustomPricing() bool {
 	return p != nil && p.PriceProfileID != ""
+}
+
+// DBSourced reports whether this policy's prices came from a DB-sourced
+// air_price_profile (BuildDBOrganizationPolicies), rather than a
+// model_prices_link file (LoadOrganizationPolicies) or not being
+// custom-priced at all. Used by effectiveOrganizationPrice to label a
+// DB-only organization's billed price as "db" (with its ProfileVersion)
+// even outside canary/full's live priceProfileStore lookup, instead of
+// mislabeling it "file" with no version.
+func (p *OrganizationPolicy) DBSourced() bool {
+	return p != nil && p.dbSourced
 }
 
 // ReturnsResponseCost reports whether this organization opted into receiving the

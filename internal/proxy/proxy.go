@@ -617,13 +617,29 @@ type RequestLogContext struct {
 	BillingProfileSHA256  string
 	BillingOrganizationID string
 	// BillingPriceSource and BillingProfileVersion identify which price
-	// actually billed this request: "file" (the default; BillingProfileVersion
-	// stays empty) or "db" once canary/full selects the DB-sourced price
-	// profile, in which case BillingProfileSHA256 above is overwritten with
-	// that version's digest -- it must always match whichever rate was
-	// actually charged, not always claim the file source.
+	// actually billed this request: "file" for a config.yaml-loaded
+	// organization tariff (BillingProfileVersion stays empty), or "db" for
+	// any price that traces back to an air_price_profile row -- either a
+	// DB-only organization's own baseline price (its snapshot, taken from
+	// the profile at the air_org_policy row's last successful sync) or the
+	// profile canary/full selected live from priceProfileStore -- in which
+	// case BillingProfileSHA256 above is overwritten with that version's
+	// digest. It must always match whichever rate was actually charged, not
+	// always claim the file source.
 	BillingPriceSource    string
 	BillingProfileVersion string
+	// BillingPriceLive is true only when BillingPriceSource is "db" because
+	// canary/full looked priceProfileStore up live for this request, as
+	// opposed to a DB-only organization's own baseline (its policy
+	// snapshot). billingPriceResolver (billing_price.go) uses this to decide
+	// where an ImageGenerationToolModel reference resolves: a live lookup
+	// must re-consult priceProfileStore so the reference follows the same
+	// live profile version the base price just did, while a baseline must
+	// stay on the policy's own snapshot -- querying priceProfileStore live
+	// for the reference there could land on a newer version than the base
+	// price's snapshot and bill one request from two different profile
+	// versions.
+	BillingPriceLive bool
 
 	// visionInject holds image descriptions of this request to prepend to the answer
 	// (vision fallback, describe mode); nil when there is nothing to write.
@@ -808,12 +824,17 @@ type Config struct {
 	BanDecisionsExternal bool
 	PriceRegistry        *models.ModelPriceRegistry // Model pricing information (optional)
 	OrganizationPolicies *models.OrganizationPolicyRegistry
-	// PriceProfileStore and RolloutStore are optional: nil until an
-	// operator turns on litellm_db.sync_config. When set, a custom-priced
-	// organization's billed price is shadow-compared against the DB-sourced
-	// price profile while the air_rollout row's prices stage is "shadow";
-	// serving from the DB source is not implemented yet.
+	// PriceProfileStore, ModelCatalogStore and RolloutStore are optional:
+	// nil until an operator turns on litellm_db.sync_config. A custom-priced
+	// organization's billed price is shadow-compared against (while
+	// air_rollout.prices is "shadow") or served from (canary/full) the
+	// DB-sourced price profile -- see effectiveOrganizationPrice in
+	// organization_policy.go. ModelCatalogStore itself is consulted by
+	// internal/models.Manager, not read here directly; it and
+	// PriceProfileStore are only kept on Proxy so HealthCheckScoped can
+	// report their current version/SHA-256 on /health.
 	PriceProfileStore         *models.PriceProfileStore
+	ModelCatalogStore         *models.ModelCatalogStore
 	RolloutStore              *models.RolloutStore
 	MaxProviderRetries        int                        // Max same-type credential retries (default: 2)
 	ImageDownload             config.ImageDownloadConfig // Limits on the images the router fetches for a client
@@ -962,10 +983,11 @@ type Proxy struct {
 	// organizationPolicies is hot-swappable (SetOrganizationPolicies): a
 	// plain field here would need a restart to pick up a changed policy.
 	organizationPolicies atomic.Pointer[models.OrganizationPolicyRegistry]
-	// priceProfileStore and rolloutStore are themselves already safe for
-	// concurrent hot-swap internally; the Proxy's own reference to them
-	// never changes after construction.
+	// priceProfileStore, modelCatalogStore and rolloutStore are themselves
+	// already safe for concurrent hot-swap internally; the Proxy's own
+	// reference to them never changes after construction.
 	priceProfileStore         *models.PriceProfileStore
+	modelCatalogStore         *models.ModelCatalogStore
 	rolloutStore              *models.RolloutStore
 	maxProviderRetries        int // Max same-type credential retries on provider errors
 	downloadImage             anthropicconv.ImageDownloader
@@ -1128,6 +1150,7 @@ func New(cfg *Config) *Proxy {
 		banDecisionsExternal:             cfg.BanDecisionsExternal,
 		priceRegistry:                    cfg.PriceRegistry,
 		priceProfileStore:                cfg.PriceProfileStore,
+		modelCatalogStore:                cfg.ModelCatalogStore,
 		rolloutStore:                     cfg.RolloutStore,
 		maxProviderRetries:               cfg.MaxProviderRetries,
 		imageDownload:                    cfg.ImageDownload,
