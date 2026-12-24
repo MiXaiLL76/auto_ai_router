@@ -186,10 +186,14 @@ func TestPeekStreamStartErrorReplaysBytesAndReadError(t *testing.T) {
 }
 
 func TestPeekStreamStartErrorDetectsFragmentedErrorFrame(t *testing.T) {
-	body := &chunkedReadCloser{chunks: [][]byte{[]byte(streamStartRateLimitEvent[:40]), []byte(streamStartRateLimitEvent[40:])}, err: io.EOF}
-	payload := peekStreamStartError(&http.Response{Body: body})
-	assert.Contains(t, payload, "rate_limit_exceeded")
-	assert.Equal(t, http.StatusTooManyRequests, statusCodeFromProviderStreamError(payload))
+	for _, frame := range []string{streamStartRateLimitEvent, "event: response.failed\r\n" + streamStartRateLimitEvent} {
+		for _, cut := range []int{1, 2, 3, 4, 5, 40} {
+			body := &chunkedReadCloser{chunks: [][]byte{[]byte(frame[:cut]), []byte(frame[cut:])}, err: io.EOF}
+			payload := peekStreamStartError(&http.Response{Body: body})
+			assert.Contains(t, payload, "rate_limit_exceeded", "split at byte %d", cut)
+			assert.Equal(t, http.StatusTooManyRequests, statusCodeFromProviderStreamError(payload))
+		}
+	}
 }
 
 func TestNonRetryableStreamStartErrorStillReachesClient(t *testing.T) {

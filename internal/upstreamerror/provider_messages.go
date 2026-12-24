@@ -179,23 +179,9 @@ type ProviderMessageRule struct {
 	Retryable *bool
 }
 
-// builtinProviderMessages are the provider messages the router relays out of
-// the box -- the ones production produced, in the shape "<400>
-// InternalError.Algo.InvalidParameter: <explanation>".
-//
-// They match on the explanation only, and not on the provider's code: the
-// same refusal is worth reporting whether the provider calls it
-// "InvalidParameter" or something else.
-//
-// A limit that belongs to a model (the thinking budget below) is written out
-// as it was observed. Should the provider change the limit, the rule stops
-// matching and the client gets the generic wording again -- the status stays
-// the 400 the provider stated, so the request is still reported as the
-// provider's own refusal of it.
-//
-// All three are about the REQUEST's own fault -- the model cannot do what
-// was asked of it -- so they are not retryable: every credential refuses
-// them identically, and replaying them only multiplies the attempts.
+// builtinProviderMessages maps known input errors to actionable responses.
+// Limits are matched as observed. A different limit may be specific to a
+// provider and should still go through the normal retry policy.
 func builtinProviderMessages() []ProviderMessageRule {
 	notRetryable := false
 	return []ProviderMessageRule{
@@ -219,6 +205,16 @@ func builtinProviderMessages() []ProviderMessageRule {
 			Message:   "The thinking_budget parameter must be a positive integer and not greater than 131072",
 			Status:    http.StatusBadRequest,
 			Retryable: &notRetryable,
+		},
+		{
+			// invalid_value alone also covers unrelated input and account errors.
+			// Match the image refusal in both HTTP and Responses stream errors.
+			ProviderCode: "invalid_value",
+			Match:        "limit of 30000. please resize the image",
+			Code:         "invalid_request",
+			Message:      "The input image exceeds the 30,000-patch limit. Reduce its width and height and try again.",
+			Status:       http.StatusBadRequest,
+			Retryable:    &notRetryable,
 		},
 	}
 }
@@ -291,58 +287,27 @@ func buildProviderMessageRuleSet(rules []ProviderMessageRule) providerMessageRul
 	return set
 }
 
-// SetProviderMessageRules adds the deployment's own rules to the built-in
-// ones.
-//
-// It is called once, at startup, with the router's provider_messages config
-// section: from then on the rules are read on the request path, and a config
-// change needs a restart (the deployment rolls the pods when the config
-// changes).
-//
-// A configured rule that names the same text as a built-in one REPLACES it,
-// in place: the deployment may reword what the router says about a failure
-// the router already knows. A rule that names something else is added after
-// the built-in ones, so it cannot shadow one of them by being broader.
-//
-// A rule that names no text matches every failure carrying its code, so
-// another such rule with the same code REPLACES it rather than shadowing it:
-// two of them are the same rule twice, and the second would never fire. The
-// config validation refuses that outright, so this is the belt to that
-// braces.
+// SetProviderMessageRules installs the deployment's rules before the built-ins
+// at startup. A configured rule with the same text replaces a built-in only
+// if it also covers the built-in's provider code.
 func SetProviderMessageRules(rules []ProviderMessageRule) {
-	// The deployment's own rules come FIRST.
-	//
-	// The order is the order the rules are tried in, and a rule that comes
-	// first wins. A deployment's rule has to be able to say something
-	// DIFFERENT about a failure the router already knows -- reword it, or
-	// (the case this exists for) say that it must not be replayed on another
-	// credential. A rule behind the built-in one could never do either: the
-	// built-in rule matched first, and the operator's wording and its
-	// retryable answer were both lost -- the operator saw their rule in the
-	// config and a different answer on the wire.
-	//
-	// A rule that names the same text as a built-in one still REPLACES it
-	// rather than sitting beside it: the same text is the same rule, and
-	// two rules for one failure would be one of them dead.
-	merged := make([]ProviderMessageRule, 0, len(rules)+len(builtinProviderMessages()))
+	builtins := builtinProviderMessages()
+	merged := make([]ProviderMessageRule, 0, len(rules)+len(builtins))
 	merged = append(merged, rules...)
 
-	for _, builtin := range builtinProviderMessages() {
-		// A built-in rule whose text a deployment rule already names is NOT
-		// added: the deployment's rule is the same rule, and the
-		// deployment's wording (and its retryable answer) is the one that
-		// must stand.
-		alreadyNamed := false
-		for i := range merged {
-			if merged[i].Match == "" || builtin.Match == "" {
+	for _, builtin := range builtins {
+		replaced := false
+		text := normalizeProviderMessageText(builtin.Match)
+		for _, configured := range rules {
+			if configured.ProviderCode != "" && !strings.EqualFold(configured.ProviderCode, builtin.ProviderCode) {
 				continue
 			}
-			if normalizeProviderMessageText(merged[i].Match) == normalizeProviderMessageText(builtin.Match) {
-				alreadyNamed = true
+			if text != "" && normalizeProviderMessageText(configured.Match) == text {
+				replaced = true
 				break
 			}
 		}
-		if !alreadyNamed {
+		if !replaced {
 			merged = append(merged, builtin)
 		}
 	}

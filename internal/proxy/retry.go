@@ -230,6 +230,12 @@ func providerMessageRetryable(respBody []byte) (retryable bool, said bool) {
 	return upstreamerror.ProviderMessageRetryable(info)
 }
 
+// terminalProviderMessage is true only for an explicit no-retry rule.
+func terminalProviderMessage(body []byte) bool {
+	retryable, specified := providerMessageRetryable(body)
+	return specified && !retryable
+}
+
 // containsAnyMarker reports whether the body carries one of the markers as text, skipping a marker that appears only
 // as the NAME of a JSON field.
 //
