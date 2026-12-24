@@ -40,6 +40,13 @@ type OrganizationPolicy struct {
 	// comment) -- independent of ResponseCostMode, and the only one of the
 	// two that also works for streaming responses.
 	ReturnResponseCostInBody bool
+	// VATIncluded marks every request this organization is billed for as
+	// including VAT -- independent of PriceProfileID/dbSourced, since the
+	// organization's own tax treatment has nothing to do with which upstream
+	// provider served a request. Exported like ReturnResponseCostInBody
+	// (for direct construction in tests and simple call sites); prefer the
+	// nil-safe IncludesVAT() wherever the policy itself might be nil.
+	VATIncluded bool
 
 	allowlist                 map[string]struct{}
 	mappings                  map[string]string
@@ -120,6 +127,7 @@ func LoadOrganizationPolicies(
 				credentialDenylist:        append([]string(nil), cfg.CredentialDenylist...),
 				disableAutoCacheControl:   cfg.DisableAutoCacheControl,
 				disableForceStreamForTTFT: cfg.DisableForceStreamForTTFT,
+				VATIncluded:               cfg.VATIncluded,
 			}
 			continue
 		}
@@ -154,6 +162,7 @@ func LoadOrganizationPolicies(
 			credentialDenylist:        append([]string(nil), cfg.CredentialDenylist...),
 			disableAutoCacheControl:   cfg.DisableAutoCacheControl,
 			disableForceStreamForTTFT: cfg.DisableForceStreamForTTFT,
+			VATIncluded:               cfg.VATIncluded,
 		}
 		for _, modelID := range cfg.ModelAllowlist {
 			policy.allowlist[modelID] = struct{}{}
@@ -235,6 +244,13 @@ func (p *OrganizationPolicy) DisablesAutoCacheControl() bool {
 // nil policy never disables it.
 func (p *OrganizationPolicy) DisablesForceStreamForTTFT() bool {
 	return p != nil && p.disableForceStreamForTTFT
+}
+
+// IncludesVAT reports whether this organization's billed requests include
+// VAT (vat_included), independently of whether it has custom pricing at
+// all. A nil policy never includes it.
+func (p *OrganizationPolicy) IncludesVAT() bool {
+	return p != nil && p.VATIncluded
 }
 
 func (r *OrganizationPolicyRegistry) Empty() bool {

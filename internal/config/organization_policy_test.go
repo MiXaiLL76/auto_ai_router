@@ -278,3 +278,27 @@ func TestOrganizationPolicyConfig_DisableForceStreamForTTFT(t *testing.T) {
 		}
 	}
 }
+
+// TestOrganizationPolicyConfig_VATIncluded: vat_included parses independently
+// of price_profile_id -- it is the organization's own tax treatment, not a
+// property of a price profile, so a policy with no custom pricing at all
+// must still be able to set it.
+func TestOrganizationPolicyConfig_VATIncluded(t *testing.T) {
+	cases := []struct {
+		doc  string
+		want bool
+	}{
+		{"organization_id: o\nvat_included: true\n", true},
+		{"organization_id: o\nvat_included: false\n", false},
+		{"organization_id: o\n", false},
+	}
+	for _, c := range cases {
+		var p OrganizationPolicyConfig
+		if err := yaml.Unmarshal([]byte(c.doc), &p); err != nil {
+			t.Fatalf("unmarshal %q: %v", c.doc, err)
+		}
+		if p.VATIncluded != c.want {
+			t.Fatalf("%q: VATIncluded=%v want %v", c.doc, p.VATIncluded, c.want)
+		}
+	}
+}

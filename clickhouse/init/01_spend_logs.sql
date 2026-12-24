@@ -132,6 +132,10 @@ CREATE TABLE air.spend_logs_kafka
     billing_profile_id Nullable(String),
     billing_profile_sha256 Nullable(String),
     billing_profile_version Nullable(String),
+    -- vat_included is the organization's own tax treatment (vat_included on
+    -- its policy), independent of whether it has custom pricing at all --
+    -- unlike the billing_* fields above, always present, never NULL.
+    vat_included UInt8,
 
     api_key_hash String,
     user_id String,
@@ -292,6 +296,10 @@ CREATE TABLE air.spend_logs
     billing_profile_id Nullable(String),
     billing_profile_sha256 Nullable(String),
     billing_profile_version Nullable(String),
+    -- vat_included is the organization's own tax treatment (vat_included on
+    -- its policy), independent of whether it has custom pricing at all --
+    -- unlike the billing_* fields above, always present, never NULL.
+    vat_included UInt8,
 
     api_key_hash String,
     user_id String,

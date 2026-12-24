@@ -36,7 +36,7 @@ func newTestManagerWithRoutableModel(t *testing.T, modelID string) *Manager {
 func TestBuildDBOrganizationPolicies_NoPriceProfileIsASimplePolicy(t *testing.T) {
 	manager := New(slog.New(slog.DiscardHandler), 0, nil)
 	rows := map[string]queries.AirOrgPolicy{
-		"org-1": {ResponseCostMode: "total", CredentialDenylist: []string{"banned-cred", ""}},
+		"org-1": {ResponseCostMode: "total", CredentialDenylist: []string{"banned-cred", ""}, VATIncluded: true},
 	}
 
 	result := BuildDBOrganizationPolicies(rows, manager, NewPriceProfileStore(), metOrgPolicyPrereqs(), slog.New(slog.DiscardHandler))
@@ -46,6 +46,32 @@ func TestBuildDBOrganizationPolicies_NoPriceProfileIsASimplePolicy(t *testing.T)
 	assert.False(t, policy.HasCustomPricing())
 	assert.Equal(t, config.ResponseCostModeTotal, policy.ResponseCostMode)
 	assert.Equal(t, []string{"banned-cred"}, policy.CredentialDenylist(), "an empty credential_denylist entry must be dropped, not reject the row")
+	assert.True(t, policy.IncludesVAT(), "vat_included must apply even with no price_profile_id at all")
+}
+
+// TestBuildDBOrganizationPolicies_VATIncludedIndependentOfPricing: vat_included
+// is the organization's own tax treatment, not a property of the price
+// profile, so it must read the same way whether or not the row has one.
+func TestBuildDBOrganizationPolicies_VATIncludedIndependentOfPricing(t *testing.T) {
+	manager := newTestManagerWithRoutableModel(t, "public/a")
+	store := NewPriceProfileStore()
+	store.Replace(map[string]PriceProfileVersion{
+		"profile-vat": {Version: "v1", SHA256: "sha", Prices: map[string]*ModelPrice{"public/a": {InputCostPerToken: 0.001}}},
+	})
+	rows := map[string]queries.AirOrgPolicy{
+		"org-priced": {PriceProfileID: "profile-vat", VATIncluded: true},
+		"org-off":    {PriceProfileID: "profile-vat", VATIncluded: false},
+	}
+
+	result := BuildDBOrganizationPolicies(rows, manager, store, metOrgPolicyPrereqs(), slog.New(slog.DiscardHandler))
+
+	priced, ok := result["org-priced"]
+	require.True(t, ok)
+	assert.True(t, priced.IncludesVAT())
+
+	off, ok := result["org-off"]
+	require.True(t, ok)
+	assert.False(t, off.IncludesVAT())
 }
 
 // TestBuildDBOrganizationPolicies_PopulatesPricesFromPriceProfileStore: a

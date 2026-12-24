@@ -1238,6 +1238,9 @@ func addOrganizationPolicySpendMetadata(metadata string, logCtx *RequestLogConte
 	}
 	spendMetadata["billing_price_model_name"] = logCtx.PriceModelID
 	spendMetadata["billing_organization_id"] = logCtx.BillingOrganizationID
+	// Independent of HasCustomPricing(): VAT is the organization's own tax
+	// treatment, not a property of a price profile.
+	spendMetadata["vat_included"] = logCtx.OrganizationPolicy.IncludesVAT()
 	encoded, err := json.Marshal(doc)
 	if err != nil {
 		return metadata

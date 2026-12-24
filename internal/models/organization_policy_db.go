@@ -94,6 +94,7 @@ func buildDBOrganizationPolicy(
 		credentialDenylist:        filterNonEmptyStrings(row.CredentialDenylist),
 		disableAutoCacheControl:   row.DisableAutoCacheControl,
 		disableForceStreamForTTFT: row.DisableForceStreamForTTFT,
+		VATIncluded:               row.VATIncluded,
 	}
 	if row.PriceProfileID == "" {
 		// Mirrors config.ValidateOrganizationPolicies: model overrides

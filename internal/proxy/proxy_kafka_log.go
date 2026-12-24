@@ -274,6 +274,10 @@ func (p *Proxy) buildKafkaSpendEvent(
 		billingProfileSHA256 = logCtx.BillingProfileSHA256
 		billingProfileVersion = logCtx.BillingProfileVersion
 	}
+	// Unlike the tariff identity above, VAT applies independently of custom
+	// pricing -- it's the organization's own tax treatment, not a property
+	// of a price profile -- so this is not gated on HasCustomPricing().
+	vatIncluded := logCtx.OrganizationPolicy.IncludesVAT()
 
 	event := &kafkalog.SpendEvent{
 		RequestID:           logCtx.spendRequestID(),
@@ -359,6 +363,7 @@ func (p *Proxy) buildKafkaSpendEvent(
 		BillingProfileID:      billingProfileID,
 		BillingProfileSHA256:  billingProfileSHA256,
 		BillingProfileVersion: billingProfileVersion,
+		VATIncluded:           vatIncluded,
 
 		APIKeyHash:        hashedToken,
 		UserID:            userID,
