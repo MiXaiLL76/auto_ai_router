@@ -88,14 +88,18 @@ type Job struct {
 	ReservationHandle string        `json:"-"`
 	QuotedAmount      string        `json:"-"`
 	Currency          string        `json:"-"`
-	ErrorCode         string        `json:"error_code,omitempty"`
-	ErrorMessage      string        `json:"error_message,omitempty"`
-	LeaseOwner        string        `json:"-"`
-	LeaseExpiresAt    *time.Time    `json:"-"`
-	NextRunAt         time.Time     `json:"-"`
-	Attempts          int           `json:"-"`
-	CreatedAt         time.Time     `json:"created_at"`
-	UpdatedAt         time.Time     `json:"updated_at"`
+
+	ProviderCost       string `json:"-"`
+	ProviderCostReason string `json:"-"`
+
+	ErrorCode      string     `json:"error_code,omitempty"`
+	ErrorMessage   string     `json:"error_message,omitempty"`
+	LeaseOwner     string     `json:"-"`
+	LeaseExpiresAt *time.Time `json:"-"`
+	NextRunAt      time.Time  `json:"-"`
+	Attempts       int        `json:"-"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
 }
 
 type UploadRequest struct {
@@ -286,6 +290,10 @@ type JobUpdate struct {
 	ReservationHandle *string
 	QuotedAmount      *string
 	Currency          *string
+
+	ProviderCost       *string
+	ProviderCostReason *string
+
 	ErrorCode         *string
 	ErrorMessage      *string
 	NextRunAt         *time.Time

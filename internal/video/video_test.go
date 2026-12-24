@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,6 +41,7 @@ type testBilling struct {
 	reserved, settled, released int
 	reserveErr                  error
 	charged                     string
+	settlementFailures          int
 }
 
 func (b *testBilling) Reserve(_ context.Context, j *Job, _ string) (Reservation, error) {
@@ -59,8 +61,12 @@ func (b *testBilling) Settle(_ context.Context, _ *Job, _ string) error {
 }
 func (b *testBilling) SettleUnfinished(_ context.Context, _ *Job, cost, reason string) error {
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.settlementFailures > 0 {
+		b.settlementFailures--
+		return errors.New("billing temporarily unavailable")
+	}
 	b.charged = cost + " " + reason
-	b.mu.Unlock()
 	return nil
 }
 func (b *testBilling) Release(_ context.Context, _ *Job, _ string) error {
@@ -623,31 +629,43 @@ func TestQuoteAppliesCostMargin(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalid)
 }
 
-// Runway keeps the credits of a task whose input moderation refused or that
-// was cancelled while running, so the client is charged for such a job; any
-// other failure is refunded and not charged.
 func TestRunwayChargeOfUnfinishedJobIsSettled(t *testing.T) {
 	for name, tc := range map[string]struct {
-		task    string
-		cancel  bool
-		status  Status
-		charged string
+		task                                         string
+		cancel                                       bool
+		status                                       Status
+		charged                                      string
+		readFailures, settleFailures, reads, deletes int
+		chargeUnknown, rejectDelete                  bool
 	}{
-		"moderation":              {task: `{"status":"FAILED","failure":"Text prompt did not pass moderation","failureCode":"SAFETY.INPUT.PUBLIC_FIGURE","cost":{"credits":24}}`, status: StatusFailed, charged: "0.24 SAFETY.INPUT.PUBLIC_FIGURE"},
-		"internal failure":        {task: `{"status":"FAILED","failure":"An unexpected error occurred","failureCode":"INTERNAL.BAD_OUTPUT.CODE01","cost":{"credits":24}}`, status: StatusFailed},
-		"cancelled while running": {task: `{"status":"RUNNING","estimatedCost":{"credits":60}}`, cancel: true, status: StatusCancelled, charged: "0.60 cancelled"},
-		"cancelled while queued":  {task: `{"status":"PENDING","estimatedCost":{"credits":60}}`, cancel: true, status: StatusCancelled},
-		"cancelled when finished": {task: `{"status":"SUCCEEDED","output":["https://example.com/v.mp4"],"cost":{"credits":60}}`, cancel: true, status: StatusCancelled, charged: "0.60 cancelled"},
-		"already cancelled":       {task: `{"status":"CANCELLED","estimatedCost":{"credits":60}}`, cancel: true, status: StatusCancelled},
+		"moderation":              {task: `{"status":"FAILED","failure":"Text prompt did not pass moderation","failureCode":"SAFETY.INPUT.PUBLIC_FIGURE","cost":{"credits":24}}`, status: StatusFailed, charged: "0.24 SAFETY.INPUT.PUBLIC_FIGURE", settleFailures: 3, reads: 1},
+		"internal failure":        {task: `{"status":"FAILED","failure":"An unexpected error occurred","failureCode":"INTERNAL.BAD_OUTPUT.CODE01","cost":{"credits":24}}`, status: StatusFailed, reads: 1},
+		"cancelled while running": {task: `{"status":"RUNNING","estimatedCost":{"credits":60}}`, cancel: true, status: StatusCancelled, reads: 1, deletes: 1, chargeUnknown: true},
+		"cancelled while queued":  {task: `{"status":"PENDING","estimatedCost":{"credits":60}}`, cancel: true, status: StatusCancelled, reads: 1, deletes: 1, chargeUnknown: true},
+		"cancel rejected":         {task: `{"status":"RUNNING","cost":{"credits":60}}`, cancel: true, status: StatusFailed, reads: 2, deletes: 2, rejectDelete: true},
+		"cancelled when finished": {task: `{"status":"SUCCEEDED","output":["https://example.com/v.mp4"],"cost":{"credits":60}}`, cancel: true, status: StatusCancelled, charged: "0.60 cancelled", settleFailures: 3, reads: 1},
+		"already cancelled":       {task: `{"status":"CANCELLED","estimatedCost":{"credits":60}}`, cancel: true, status: StatusCancelled, reads: 1},
+		"transient read failure":  {task: `{"status":"FAILED","failureCode":"SAFETY.INPUT.PUBLIC_FIGURE","cost":{"credits":24}}`, cancel: true, status: StatusCancelled, charged: "0.24 SAFETY.INPUT.PUBLIC_FIGURE", readFailures: 1, reads: 2},
+		"persistent read failure": {cancel: true, status: StatusCancelled, readFailures: 2, reads: 2, deletes: 1, chargeUnknown: true},
 	} {
 		t.Run(name, func(t *testing.T) {
+			var reads, deletes atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.Method == http.MethodPost:
 					_, _ = io.WriteString(w, `{"id":"task-1"}`)
 				case r.Method == http.MethodGet:
+					if reads.Add(1) <= int32(tc.readFailures) {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
 					_, _ = io.WriteString(w, tc.task)
 				case r.Method == http.MethodDelete:
+					deletes.Add(1)
+					if tc.rejectDelete {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
 					w.WriteHeader(http.StatusNoContent)
 				}
 			}))
@@ -655,7 +673,7 @@ func TestRunwayChargeOfUnfinishedJobIsSettled(t *testing.T) {
 			provider, err := NewRunwayClient(RunwayConfig{BaseURL: server.URL, APIKey: "secret"})
 			require.NoError(t, err)
 			repo := NewMemoryStore()
-			billing := new(testBilling)
+			billing := &testBilling{settlementFailures: tc.settleFailures}
 			service, err := NewService(ServiceConfig{Store: repo, Objects: NewMemoryObjectStore(), Billing: billing})
 			require.NoError(t, err)
 			principal := Principal{OrganizationID: "org-a", PriceProfileID: "r8", PriceProfileSHA256: "sha", RatePerSecond: "0.12", Currency: "USD"}
@@ -664,10 +682,10 @@ func TestRunwayChargeOfUnfinishedJobIsSettled(t *testing.T) {
 			clock := time.Now().UTC()
 			worker, err := NewWorker(WorkerConfig{
 				Store: repo, Provider: provider, Objects: NewMemoryObjectStore(), Billing: billing,
-				ID: "worker", Now: func() time.Time { clock = clock.Add(time.Hour); return clock },
+				ID: "worker", MaxAttempts: 2, Now: func() time.Time { clock = clock.Add(time.Hour); return clock },
 			})
 			require.NoError(t, err)
-			for range 10 {
+			for range 15 {
 				if tc.cancel && job.State == StateSubmitted {
 					_, err = service.Cancel(t.Context(), principal.OrganizationID, job.ID)
 					require.NoError(t, err)
@@ -684,6 +702,9 @@ func TestRunwayChargeOfUnfinishedJobIsSettled(t *testing.T) {
 			require.Equal(t, tc.status, job.Status)
 			require.Equal(t, 1, billing.released)
 			require.Equal(t, tc.charged, billing.charged)
+			require.Equal(t, int32(tc.reads), reads.Load())
+			require.Equal(t, int32(tc.deletes), deletes.Load())
+			require.Equal(t, tc.chargeUnknown, strings.Contains(job.ErrorMessage, "charge could not be confirmed"))
 		})
 	}
 }

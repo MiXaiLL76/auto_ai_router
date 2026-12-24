@@ -65,7 +65,7 @@ func TestVideoMigrationsFreshAndConcurrent(t *testing.T) {
 	require.NoError(t, MigrateDatabase(t.Context(), databaseURL))
 	require.NoError(t, NewPostgresStore(pool).CheckSchema(t.Context()))
 	var count int
-	require.NoError(t, pool.QueryRow(t.Context(), `SELECT count(*) FROM air_schema_migrations WHERE version=1 AND NOT dirty`).Scan(&count))
+	require.NoError(t, pool.QueryRow(t.Context(), `SELECT count(*) FROM air_schema_migrations WHERE version=2 AND NOT dirty`).Scan(&count))
 	require.Equal(t, 1, count)
 	for _, name := range []string{"air_video_jobs_work", "air_video_provider_job", "air_video_uploads_expiry"} {
 		var index *string
@@ -75,7 +75,7 @@ func TestVideoMigrationsFreshAndConcurrent(t *testing.T) {
 	_, err := pool.Exec(t.Context(), `UPDATE air_schema_migrations SET dirty=true`)
 	require.NoError(t, err)
 	require.Error(t, NewPostgresStore(pool).CheckSchema(t.Context()))
-	_, err = pool.Exec(t.Context(), `UPDATE air_schema_migrations SET version=2,dirty=false`)
+	_, err = pool.Exec(t.Context(), `UPDATE air_schema_migrations SET version=3,dirty=false`)
 	require.NoError(t, err)
 	require.Error(t, NewPostgresStore(pool).CheckSchema(t.Context()))
 }
@@ -93,7 +93,7 @@ func TestVideoMigrationsAdoptExistingTables(t *testing.T) {
 	require.NoError(t, err)
 	var before, after string
 	const snapshot = `SELECT jsonb_build_array((SELECT row_to_json(u) FROM air_video_uploads u),
-	  (SELECT row_to_json(j) FROM air_video_jobs j))::text`
+	  (SELECT to_jsonb(j) - 'provider_cost' - 'provider_cost_reason' FROM air_video_jobs j))::text`
 	require.NoError(t, pool.QueryRow(t.Context(), snapshot).Scan(&before))
 	var originalOID, migratedOID uint32
 	require.NoError(t, pool.QueryRow(t.Context(), `SELECT 'air_video_uploads'::regclass::oid`).Scan(&originalOID))

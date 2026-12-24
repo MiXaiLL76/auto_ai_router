@@ -119,13 +119,15 @@ The organization price profile must define `output_cost_per_video_per_second` fo
 The quote is fixed when the job is created.
 Later price changes do not alter an active job.
 
-The worker writes SpendLogs only after the provider result has been copied to owned storage.
-Failed and cancelled jobs have no spend, except those Runway charged for.
-Runway keeps the credits of a task whose input its moderation refused (failure code `SAFETY.INPUT.*`) or that was cancelled while running; it refunds any other failure.
-Runway answers 404 for a task cancelled while running, so the worker reads the task's charge before cancelling it.
-A task still in Runway's queue is refunded on cancel and not charged.
-A task Runway starts between that read and the cancel keeps its credits but is not charged to the client.
-Such a job is charged its quote like a completed one, in a SpendLog row with status `failure`, the Runway charge in USD in `metadata.provider_reported_cost` and the Runway failure code, or `cancelled`, in `metadata.unfinished_reason`.
+For completed jobs, the worker writes SpendLogs after copying the result to owned storage.
+For unfinished jobs, the worker saves any confirmed Runway charge and retries writing the SpendLog before releasing the hold.
+Runway retains credits for input moderation failures (`SAFETY.INPUT.*`) and for tasks it cancels while running.
+For a cancellation request, the worker reads the task, retrying transient read failures before sending the cancellation.
+If the task has already finished, the worker uses its final reported charge.
+Runway determines the refund at cancellation time and its DELETE response contains no charge.
+When the final charge cannot be confirmed, the job is cancelled with a status message and the client is not charged.
+An unfinished job with a confirmed charge is billed at its quote and recorded in a SpendLog row with status `failure`.
+The row records the final Runway charge in USD in `metadata.provider_reported_cost` and the failure code or `cancelled` in `metadata.unfinished_reason`.
 
 ## Security
 

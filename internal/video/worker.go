@@ -194,15 +194,17 @@ func (w *Worker) poll(ctx context.Context, j *Job) error {
 	case StatusCompleted:
 		_, err = w.cfg.Store.Transition(ctx, j, StateStoring, JobUpdate{ResultURL: &r.ResultURL})
 	case StatusFailed:
-		if err = w.settleUnfinished(ctx, j, r.ProviderCost, r.ProviderErrorCode); err != nil {
-			return w.retryOrFail(ctx, j, err)
-		}
 		code := first(r.ErrorCode, "provider_failed")
 		message := first(r.ErrorMessage, "video generation failed")
-		_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code, ErrorMessage: &message})
+		reason := first(r.ProviderErrorCode, code)
+		_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{
+			ErrorCode: &code, ErrorMessage: &message, ProviderCost: &r.ProviderCost, ProviderCostReason: &reason,
+		})
 	case StatusCancelled:
 		code := "cancelled"
-		_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code})
+		_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{
+			ErrorCode: &code, ProviderCost: &r.ProviderCost, ProviderCostReason: &code,
+		})
 	default:
 		err = ErrStateChanged
 	}
@@ -224,37 +226,39 @@ func (w *Worker) settle(ctx context.Context, j *Job) error {
 	return err
 }
 func (w *Worker) cancel(ctx context.Context, j *Job) error {
-	// A provider may forget a cancelled task, so its charge is read and settled
-	// before the cancel; a queued task is assumed refunded. A failed read only
-	// leaves the charge unknown: the cancel must not wait on it.
-	// shortcut: a task read as queued may start before the cancel lands; the
-	// provider then keeps its charge and the client is not charged. Goes away
-	// once a started generation cannot be cancelled.
 	r, err := w.cfg.Provider.Poll(ctx, j.ProviderJobID)
-	if err == nil && (r.Status == StatusInProgress || r.Status == StatusCompleted || r.Status == StatusFailed) {
-		reason := first(r.ProviderErrorCode, "cancelled")
-		if err = w.settleUnfinished(ctx, j, r.ProviderCost, reason); err != nil {
-			return w.retryOrFail(ctx, j, err)
-		}
-	}
-	if err = w.cfg.Provider.Cancel(ctx, j.ProviderJobID); err != nil {
+	if err != nil && !errors.Is(err, ErrNotFound) && j.Attempts+1 < min(3, w.cfg.MaxAttempts) {
 		return w.retryOrFail(ctx, j, err)
 	}
+
 	code := "cancelled"
-	_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code})
+	switch r.Status {
+	case StatusCompleted, StatusFailed, StatusCancelled:
+		// The provider has already finished. Persist its final charge before
+		// attempting billing, while the result is still available.
+		reason := first(r.ProviderErrorCode, code)
+		_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{
+			ErrorCode: &code, ProviderCost: &r.ProviderCost, ProviderCostReason: &reason,
+		})
+		return err
+	}
+
+	// Runway decides refund eligibility during DELETE, which returns no charge.
+	// An earlier status read cannot confirm whether credits were retained.
+	if err := w.cfg.Provider.Cancel(ctx, j.ProviderJobID); err != nil {
+		return w.retryOrFail(ctx, j, err)
+	}
+	message := "provider charge could not be confirmed after cancellation"
+	_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code, ErrorMessage: &message})
 	return err
 }
 
-// settleUnfinished charges the client for what the provider charged, if
-// anything, before the job leaves the state it was read in, so a retry
-// charges again (once per job) instead of losing it.
-func (w *Worker) settleUnfinished(ctx context.Context, j *Job, cost, reason string) error {
-	if cost == "" {
-		return nil
-	}
-	return w.cfg.Billing.SettleUnfinished(ctx, j, cost, reason)
-}
 func (w *Worker) release(ctx context.Context, j *Job) error {
+	if j.ProviderCost != "" {
+		if err := w.cfg.Billing.SettleUnfinished(ctx, j, j.ProviderCost, j.ProviderCostReason); err != nil {
+			return w.retryOrFail(ctx, j, err)
+		}
+	}
 	if err := w.cfg.Billing.Release(ctx, j, j.ID+":release"); err != nil {
 		return w.retryOrFail(ctx, j, err)
 	}
