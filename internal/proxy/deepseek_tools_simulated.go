@@ -34,7 +34,7 @@ func (p *Proxy) deepSeekSimulatedLoop(
 	start time.Time,
 	attemptedCreds map[string]bool,
 ) ([]byte, *converter.TokenUsage, int, int, error) {
-	if !deepSeekToolsEnabledFor(modelID, cred) || deepSeekNativeMode(modelID, cred, requestBody) {
+	if !deepSeekToolsEnabledFor(modelID, realModelID, cred) || deepSeekNativeMode(modelID, realModelID, cred, requestBody) {
 		return assembled, nil, 0, 0, nil
 	}
 	runner := p.newDeepSeekToolRunner(cred)

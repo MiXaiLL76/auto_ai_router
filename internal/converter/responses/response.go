@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/deepseeknative"
@@ -167,24 +168,7 @@ func ChatToResponse(body []byte, opts ...ChatToResponseOption) ([]byte, error) {
 			// Add message output item if there's content or refusal
 			msgContent := convertChatMessageContent(choice.Message.Content)
 			if annotations := chatAnnotationsToResponses(choice.Message.Annotations); len(annotations) > 0 {
-				// url_citation annotations belong to the output_text part. A
-				// response with citations and empty content still gets one
-				// (empty) output_text part so the citations are not lost.
-				attached := false
-				for i := range msgContent {
-					if msgContent[i].Type == "output_text" {
-						msgContent[i].Annotations = annotations
-						attached = true
-						break
-					}
-				}
-				if !attached {
-					msgContent = append(msgContent, OutputContent{
-						Type:        "output_text",
-						Text:        "",
-						Annotations: annotations,
-					})
-				}
+				msgContent = attachChatAnnotations(msgContent, annotations)
 			}
 			if choice.Message.Refusal != "" {
 				msgContent = append(msgContent, OutputContent{
@@ -408,6 +392,59 @@ func responseImageResult(b64JSON string, imageURL *struct {
 		format = "jpeg"
 	}
 	return url[comma+1:], format
+}
+
+// attachChatAnnotations maps message-level url_citation annotations onto the
+// output_text content parts they cite. Chat annotation offsets count Unicode
+// code points over the message content as a whole; each part is a slice of it,
+// so an annotation that starts in a later part is pinned to that part with
+// offsets relative to the part. A response with citations and no output_text
+// part still gets one empty part so the citations are not lost.
+func attachChatAnnotations(parts []OutputContent, annotations []Annotation) []OutputContent {
+	type textPart struct {
+		idx, start, length int
+	}
+	var textParts []textPart
+	total := 0
+	for i := range parts {
+		if parts[i].Type != "output_text" {
+			continue
+		}
+		length := utf8.RuneCountInString(parts[i].Text)
+		textParts = append(textParts, textPart{idx: i, start: total, length: length})
+		total += length
+	}
+	if len(textParts) == 0 {
+		return append(parts, OutputContent{Type: "output_text", Text: "", Annotations: annotations})
+	}
+	for _, ann := range annotations {
+		startOffset := clampInt(ann.StartIndex, 0, total)
+		endOffset := clampInt(ann.EndIndex, startOffset, total)
+		// The part whose text contains the annotation's start; at a boundary
+		// the following part wins (the offset points at its first character).
+		owner := textParts[0]
+		for _, part := range textParts {
+			if part.start > startOffset {
+				break
+			}
+			owner = part
+		}
+		local := ann
+		local.StartIndex = clampInt(startOffset-owner.start, 0, owner.length)
+		local.EndIndex = clampInt(endOffset-owner.start, local.StartIndex, owner.length)
+		parts[owner.idx].Annotations = append(parts[owner.idx].Annotations, local)
+	}
+	return parts
+}
+
+func clampInt(value, low, high int) int {
+	if value < low {
+		return low
+	}
+	if value > high {
+		return high
+	}
+	return value
 }
 
 func convertChatMessageContent(content interface{}) []OutputContent {

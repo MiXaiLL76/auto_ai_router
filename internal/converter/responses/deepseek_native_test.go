@@ -325,3 +325,35 @@ func TestTransformChatStreamToResponses_DeepSeekDoneCarriesFinalSignature(t *tes
 	doneIdx := strings.Index(out.String(), "event: response.output_item.done")
 	assert.Contains(t, out.String()[doneIdx:doneIdx+400], "SIG-FINAL")
 }
+
+func TestChatToResponse_DeepSeekCitationsPerMultipartContent(t *testing.T) {
+	body := []byte(`{"id":"x","object":"chat.completion","created":1,"model":"deepseek-flash","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":[{"type":"text","text":"First part. "},{"type":"text","text":"Second part has the citation."}],"annotations":[{"type":"url_citation","url_citation":{"url":"https://example.com/a","title":"A","start_index":0,"end_index":5}},{"type":"url_citation","url_citation":{"url":"https://example.com/b","title":"B","start_index":12,"end_index":20}}],"server_tool_calls":[{"index":0,"calls":[{"index":0,"id":"s1","type":"deepseek_web_search","kind":"search","action":{"type":"search","queries":["q"]},"status":"completed"}]}]}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2,"server_tool_use":{"tool_search":1}}}`)
+	out, err := ChatToResponse(body)
+	require.NoError(t, err)
+	var resp struct {
+		Output []struct {
+			Type    string `json:"type"`
+			Content []struct {
+				Text        string `json:"text"`
+				Annotations []struct {
+					URL        string `json:"url"`
+					StartIndex int    `json:"start_index"`
+					EndIndex   int    `json:"end_index"`
+				} `json:"annotations"`
+			} `json:"content"`
+		} `json:"output"`
+	}
+	require.NoError(t, json.Unmarshal(out, &resp))
+	require.Len(t, resp.Output, 2)
+	msg := resp.Output[1]
+	require.Equal(t, "message", msg.Type)
+	require.Len(t, msg.Content, 2)
+	require.Len(t, msg.Content[0].Annotations, 1, "first citation belongs to the first part")
+	assert.Equal(t, "https://example.com/a", msg.Content[0].Annotations[0].URL)
+	assert.Equal(t, 0, msg.Content[0].Annotations[0].StartIndex)
+	assert.Equal(t, 5, msg.Content[0].Annotations[0].EndIndex)
+	require.Len(t, msg.Content[1].Annotations, 1, "second citation belongs to the second part")
+	assert.Equal(t, "https://example.com/b", msg.Content[1].Annotations[0].URL)
+	assert.Equal(t, 0, msg.Content[1].Annotations[0].StartIndex, "offset is relative to the second part")
+	assert.Equal(t, 8, msg.Content[1].Annotations[0].EndIndex)
+}
