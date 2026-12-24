@@ -263,6 +263,18 @@ func (p *Proxy) buildKafkaSpendEvent(
 		organizationAlias = logCtx.TokenInfo.OrganizationAlias
 	}
 
+	// Mirrors addOrganizationPolicySpendMetadata's own gate: a request billed
+	// from the default price list (no custom pricing) names no tariff at all,
+	// the same as that function leaves spend_logs_metadata's billing_profile_*
+	// keys unset for it.
+	var billingPriceSource, billingProfileID, billingProfileSHA256, billingProfileVersion string
+	if logCtx.OrganizationPolicy.HasCustomPricing() {
+		billingPriceSource = logCtx.BillingPriceSource
+		billingProfileID = logCtx.BillingProfileID
+		billingProfileSHA256 = logCtx.BillingProfileSHA256
+		billingProfileVersion = logCtx.BillingProfileVersion
+	}
+
 	event := &kafkalog.SpendEvent{
 		RequestID:           logCtx.spendRequestID(),
 		AirEventID:          logCtx.EventID,
@@ -342,6 +354,11 @@ func (p *Proxy) buildKafkaSpendEvent(
 		ImageToolEdits:            usage.ImageToolEdits,
 
 		TotalCost: cost,
+
+		BillingPriceSource:    billingPriceSource,
+		BillingProfileID:      billingProfileID,
+		BillingProfileSHA256:  billingProfileSHA256,
+		BillingProfileVersion: billingProfileVersion,
 
 		APIKeyHash:        hashedToken,
 		UserID:            userID,

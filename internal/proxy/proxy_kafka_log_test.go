@@ -147,6 +147,84 @@ func TestBuildKafkaSpendEvent_BasicMapping(t *testing.T) {
 	assert.Equal(t, 0, event.BodyResponseBytes)
 }
 
+// TestBuildKafkaSpendEvent_RecordsBillingPriceSource mirrors
+// TestAddOrganizationPolicySpendMetadata_RecordsPriceSource for the Kafka
+// event: a request billed from the default price list (no organization
+// policy, or one without custom pricing) must carry none of the four
+// billing_* fields, one with custom pricing must carry the tariff it was
+// actually billed from -- file or db, with the DB payload's own
+// version/digest when the DB source won, not the file profile's.
+func TestBuildKafkaSpendEvent_RecordsBillingPriceSource(t *testing.T) {
+	prx := NewTestProxyBuilder().Build()
+
+	t.Run("no organization policy: every billing_* field empty", func(t *testing.T) {
+		logCtx := testLogCtx(t)
+		event := prx.buildKafkaSpendEvent(logCtx, "openai_primary", "openai_primary:gpt-4o-mini", "hashed-token",
+			"user-1", "team-1", "org-1", "end-user@example.com", "api.openai.com", testOutcome(logCtx, "success"),
+			0.00057, nil, 4.2, logCtx.StartTime)
+
+		assert.Empty(t, event.BillingPriceSource)
+		assert.Empty(t, event.BillingProfileID)
+		assert.Empty(t, event.BillingProfileSHA256)
+		assert.Empty(t, event.BillingProfileVersion)
+	})
+
+	t.Run("file source: profile id and SHA recorded, no version", func(t *testing.T) {
+		logCtx := testLogCtx(t)
+		logCtx.OrganizationPolicy = &pricingmodels.OrganizationPolicy{PriceProfileID: "profile-1", ProfileSHA256: "file-sha"}
+		logCtx.BillingProfileID = "profile-1"
+		logCtx.BillingProfileSHA256 = "file-sha"
+		logCtx.BillingPriceSource = "file"
+
+		event := prx.buildKafkaSpendEvent(logCtx, "openai_primary", "openai_primary:gpt-4o-mini", "hashed-token",
+			"user-1", "team-1", "org-1", "end-user@example.com", "api.openai.com", testOutcome(logCtx, "success"),
+			0.00057, nil, 4.2, logCtx.StartTime)
+
+		assert.Equal(t, "file", event.BillingPriceSource)
+		assert.Equal(t, "profile-1", event.BillingProfileID)
+		assert.Equal(t, "file-sha", event.BillingProfileSHA256)
+		assert.Empty(t, event.BillingProfileVersion)
+	})
+
+	t.Run("db source: sha256 and version reflect the DB payload actually billed", func(t *testing.T) {
+		logCtx := testLogCtx(t)
+		// policy.ProfileSHA256 is the file profile's digest; BillingProfileSHA256
+		// is overwritten by applyPriceSourceToLogCtx once the DB source wins
+		// (simulated directly here, same as that function does).
+		logCtx.OrganizationPolicy = &pricingmodels.OrganizationPolicy{PriceProfileID: "profile-1", ProfileSHA256: "file-sha"}
+		logCtx.BillingProfileID = "profile-1"
+		logCtx.BillingProfileSHA256 = "db-sha"
+		logCtx.BillingProfileVersion = "v3"
+		logCtx.BillingPriceSource = "db"
+
+		event := prx.buildKafkaSpendEvent(logCtx, "openai_primary", "openai_primary:gpt-4o-mini", "hashed-token",
+			"user-1", "team-1", "org-1", "end-user@example.com", "api.openai.com", testOutcome(logCtx, "success"),
+			0.00057, nil, 4.2, logCtx.StartTime)
+
+		assert.Equal(t, "db", event.BillingPriceSource)
+		assert.Equal(t, "profile-1", event.BillingProfileID)
+		assert.Equal(t, "db-sha", event.BillingProfileSHA256, "must be the DB payload's digest, not the file profile's")
+		assert.Equal(t, "v3", event.BillingProfileVersion)
+	})
+
+	t.Run("organization policy without custom pricing: still empty", func(t *testing.T) {
+		logCtx := testLogCtx(t)
+		// A policy that only sets, say, response_cost_in_body has no
+		// price_profile_id, so HasCustomPricing() is false: none of the
+		// billing_* fields apply even though OrganizationPolicy is non-nil.
+		logCtx.OrganizationPolicy = &pricingmodels.OrganizationPolicy{ReturnResponseCostInBody: true}
+		require.False(t, logCtx.OrganizationPolicy.HasCustomPricing())
+
+		event := prx.buildKafkaSpendEvent(logCtx, "openai_primary", "openai_primary:gpt-4o-mini", "hashed-token",
+			"user-1", "team-1", "org-1", "end-user@example.com", "api.openai.com", testOutcome(logCtx, "success"),
+			0.00057, nil, 4.2, logCtx.StartTime)
+
+		assert.Empty(t, event.BillingPriceSource)
+		assert.Empty(t, event.BillingProfileID)
+		assert.Empty(t, event.BillingProfileSHA256)
+	})
+}
+
 func TestBuildKafkaSpendEvent_UsesClientResponseID(t *testing.T) {
 	prx := NewTestProxyBuilder().Build()
 	logCtx := testLogCtx(t)
