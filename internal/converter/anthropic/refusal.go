@@ -9,21 +9,26 @@ func RefusalMessage(stopReason string, details *StopDetails) string {
 	if stopReason != "refusal" {
 		return ""
 	}
-	category := ""
-	if details != nil {
-		category = details.Category
+	return publicrefusal.Message(refusalCategory(details))
+}
+
+// refusalCategory is details' category. Details already made public (by the
+// SSE sanitizer in front of the converter, or by another AIR) carry an
+// unpublished category as no category plus the Unrecognized explanation; that
+// must not read as a null category, which Anthropic bills differently.
+func refusalCategory(details *StopDetails) string {
+	if details == nil {
+		return ""
 	}
-	return publicrefusal.Message(category)
+	return publicrefusal.CategoryFromDetails(details.Category, details.Explanation)
 }
 
 // unbilledRefusalCategories are the refusal categories Anthropic does not bill
 // when the refusal comes before any output; "" stands for a null category.
 // Source: platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/pricing
 // (bio, frontier_llm and reasoning_extraction are billed). Anthropic says the
-// billed categories can change.
-// shortcut: applies on every route that reports Anthropic's stop_reason,
-// Bedrock and Vertex included, though the page covers Anthropic's own billing;
-// check the partners' invoices before relying on it there.
+// billed categories can change; a category not listed here (including
+// publicrefusal.UnrecognizedCategory) is billed.
 var unbilledRefusalCategories = map[string]bool{
 	"cyber":         true,
 	"cryptanalysis": true,

@@ -29,6 +29,8 @@ func TestObservePayload_RelayedAnthropicRefusal(t *testing.T) {
 		{"cyber", publicrefusal.Message("cyber"), "refusal", "cyber"},
 		{"bio", publicrefusal.Message("bio"), "refusal", "bio"},
 		{"null category", publicrefusal.Unknown, "refusal", ""},
+		{"cryptanalysis", publicrefusal.Message("cryptanalysis"), "refusal", "cryptanalysis"},
+		{"unpublished category", publicrefusal.Message("chem"), "refusal", publicrefusal.UnrecognizedCategory},
 		// An OpenAI model's own refusal is not an Anthropic refusal.
 		{"foreign refusal text", "I'm sorry, I can't help with that.", "content_filter", ""},
 	} {
@@ -64,4 +66,38 @@ func mustJSON(t *testing.T, v any) string {
 	b, err := json.Marshal(v)
 	assert.NoError(t, err)
 	return string(b)
+}
+
+// AIR's Responses adapter relays a refusal as a refusal content part of an
+// incomplete response.
+func TestObservePayload_RelayedResponsesRefusal(t *testing.T) {
+	for _, tc := range []struct{ text, wantReason, wantCategory string }{
+		{publicrefusal.Message("cyber"), "refusal", "cyber"},
+		{publicrefusal.Unknown, "refusal", ""},
+		{publicrefusal.Message("chem"), "refusal", publicrefusal.UnrecognizedCategory},
+		{"I can't help with that.", "incomplete", "content_filter"},
+	} {
+		sink := New()
+		sink.ObservePayload([]byte(`{"type":"response.incomplete","response":{"id":"resp_1","status":"incomplete",` +
+			`"incomplete_details":{"reason":"content_filter"},"output":[{"type":"message","role":"assistant",` +
+			`"content":[{"type":"refusal","refusal":` + mustJSON(t, tc.text) + `}]}]}}`))
+		info := sink.Snapshot()
+		assert.Equal(t, tc.wantReason, info.ProviderStopReason, tc.text)
+		assert.Equal(t, tc.wantCategory, info.StopCategory, tc.text)
+	}
+}
+
+// AIR's Messages adapter relays an unpublished category as null details with
+// the Unrecognized explanation; it must not read as a null category.
+func TestObservePayload_RelayedMessagesUnrecognizedCategory(t *testing.T) {
+	sink := New()
+	sink.ObservePayload([]byte(`{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":` +
+		mustJSON(t, publicrefusal.Details("chem")) + `},"usage":{"output_tokens":0}}`))
+	assert.Equal(t, publicrefusal.UnrecognizedCategory, sink.Snapshot().StopCategory)
+
+	sink = New()
+	sink.ObservePayload([]byte(`{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":` +
+		mustJSON(t, publicrefusal.Details("")) + `},"usage":{"output_tokens":0}}`))
+	assert.Equal(t, "", sink.Snapshot().StopCategory)
+	assert.Equal(t, "refusal", sink.Snapshot().ProviderStopReason)
 }
