@@ -33,6 +33,11 @@ credentials:
     tpm: 50000
 ```
 
+OpenAI and Azure OpenAI answer 400 to `context_management`, which Claude Code sends, on Chat
+Completions. The router removes it there for `api.openai.com` and for resource hosts under
+`openai.azure.com`, `cognitiveservices.azure.com` and `services.ai.azure.com`. An Azure resource
+behind your own domain is not recognized: such a request still fails there.
+
 For native Responses WebSockets, configure the deployment name and enable the transport:
 
 ```yaml
@@ -71,10 +76,15 @@ models:
 Mistral rejects `thinking_blocks` and `reasoning` on an assistant message and takes earlier
 reasoning back only in `reasoning_content`. For a credential on this endpoint the router moves the
 reasoning of each assistant message there, so an Anthropic client such as Claude Code can replay
-its thinking on `/v1/messages`. The endpoint has no Responses API
-(`POST https://api.mistral.ai/openai/v1/responses` answers 404): set `passthrough_responses: false`
-for each Mistral model, since a `type: openai` credential forwards Responses requests natively by
-default, and leave `responses_only` off.
+its thinking on `/v1/messages`.
+
+Mistral also rejects `context_management` and Anthropic's `cache_control` markers, which Claude Code
+puts on its system prompt and last message. The router removes both for this endpoint. Mistral caches a
+repeated prefix without the markers and reports it in `cached_tokens`.
+
+The endpoint has no Responses API (`POST https://api.mistral.ai/openai/v1/responses` answers 404): set
+`passthrough_responses: false` for each Mistral model, since a `type: openai` credential forwards
+Responses requests natively by default, and leave `responses_only` off.
 
 ## Z.AI (Zhipu GLM)
 
