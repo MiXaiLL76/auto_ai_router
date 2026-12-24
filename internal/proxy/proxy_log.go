@@ -312,13 +312,29 @@ func isUnstartedClientAbort(logCtx *RequestLogContext) bool {
 	return usage.PromptTokens > 0
 }
 
+// refusalBillingCredentialTypes are the credential types whose refusals follow
+// Anthropic's refusal billing: the ones that reach Claude itself -- Anthropic's
+// pricing page says its rules "apply on every platform", Claude on Bedrock,
+// Google Cloud and Microsoft Foundry (an anthropic credential) included -- and
+// another AIR relaying one (air, proxy). Aggregators and OpenAI-compatible
+// providers bill on their own terms, and a finish_reason "refusal" from one of
+// them says nothing about Anthropic's billing.
+var refusalBillingCredentialTypes = map[config.ProviderType]bool{
+	config.ProviderTypeAnthropic: true,
+	config.ProviderTypeBedrock:   true,
+	config.ProviderTypeVertexAI:  true,
+	config.ProviderTypeAIR:       true,
+	config.ProviderTypeProxy:     true,
+}
+
 // isUnbilledRefusal reports whether the request ended in a refusal Anthropic
 // does not bill (anthropicconv.UnbilledRefusal). The stop reason and category
 // come from the provider's own stream, or, behind another AIR, from the public
-// refusal text it relays (see stopinfo). Output is checked as in
+// refusal text or details it relays (see stopinfo; a category it cannot name
+// is never taken for a null one). Output is checked as in
 // isUnstartedClientAbort: any output-side counter means the refusal is billed.
 func isUnbilledRefusal(logCtx *RequestLogContext, usage *converter.TokenUsage) bool {
-	if logCtx == nil || usage == nil {
+	if logCtx == nil || usage == nil || logCtx.Credential == nil || !refusalBillingCredentialTypes[logCtx.Credential.Type] {
 		return false
 	}
 	stops := logCtx.stops().Snapshot()

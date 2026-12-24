@@ -10,6 +10,7 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter"
+	"github.com/mixaill76/auto_ai_router/internal/converter/publicrefusal"
 	litellmmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,11 +23,12 @@ func refusalUsage() *converter.TokenUsage {
 }
 
 func TestIsUnbilledRefusal(t *testing.T) {
-	refused := func(category string) *RequestLogContext {
-		logCtx := &RequestLogContext{}
+	refusedOn := func(credType config.ProviderType, category string) *RequestLogContext {
+		logCtx := &RequestLogContext{Credential: &config.CredentialConfig{Name: "c", Type: credType}}
 		logCtx.stops().Observe("content_filter", "refusal", category)
 		return logCtx
 	}
+	refused := func(category string) *RequestLogContext { return refusedOn(config.ProviderTypeAnthropic, category) }
 	for _, tc := range []struct {
 		name   string
 		ctx    *RequestLogContext
@@ -42,12 +44,26 @@ func TestIsUnbilledRefusal(t *testing.T) {
 		{"frontier_llm is billed", refused("frontier_llm"), refusalUsage(), false},
 		{"mid-stream refusal is billed", refused("cyber"), &converter.TokenUsage{PromptTokens: 1000, CompletionTokens: 18}, false},
 		{"refusal after thinking is billed", refused("cyber"), &converter.TokenUsage{PromptTokens: 1000, ReasoningTokens: 64}, false},
-		{"normal answer", func() *RequestLogContext {
+		{"unrecognized category relayed by another AIR is billed", refusedOn(config.ProviderTypeAIR, publicrefusal.UnrecognizedCategory), refusalUsage(), false},
+		{"unknown future category is billed", refused("chem"), refusalUsage(), false},
+		{"null category relayed by another AIR", refusedOn(config.ProviderTypeAIR, ""), refusalUsage(), true},
+		{"cyber on a proxy credential", refusedOn(config.ProviderTypeProxy, "cyber"), refusalUsage(), true},
+		{"cyber on Bedrock", refusedOn(config.ProviderTypeBedrock, "cyber"), refusalUsage(), true},
+		{"cyber on Vertex", refusedOn(config.ProviderTypeVertexAI, "cyber"), refusalUsage(), true},
+		{"OpenAI-compatible finish_reason refusal is billed", refusedOn(config.ProviderTypeOpenAI, ""), refusalUsage(), false},
+		{"vLLM refusal is billed", refusedOn(config.ProviderTypeVLLM, ""), refusalUsage(), false},
+		{"aggregator refusal is billed", refusedOn(config.ProviderTypeCometAPI, "cyber"), refusalUsage(), false},
+		{"no credential", func() *RequestLogContext {
 			c := &RequestLogContext{}
+			c.stops().Observe("content_filter", "refusal", "cyber")
+			return c
+		}(), refusalUsage(), false},
+		{"normal answer", func() *RequestLogContext {
+			c := &RequestLogContext{Credential: &config.CredentialConfig{Type: config.ProviderTypeAnthropic}}
 			c.stops().Observe("stop", "end_turn", "")
 			return c
 		}(), &converter.TokenUsage{PromptTokens: 1000}, false},
-		{"nothing observed", &RequestLogContext{}, refusalUsage(), false},
+		{"nothing observed", &RequestLogContext{Credential: &config.CredentialConfig{Type: config.ProviderTypeAnthropic}}, refusalUsage(), false},
 		{"nil usage", refused("cyber"), nil, false},
 		{"nil context", nil, refusalUsage(), false},
 	} {
@@ -60,6 +76,7 @@ func TestIsUnbilledRefusal(t *testing.T) {
 func TestPriceUsage_UnbilledRefusalCostsNothing(t *testing.T) {
 	p := &Proxy{}
 	logCtx := testLogCtxWithFlatPrice()
+	logCtx.Credential = &config.CredentialConfig{Name: "anthropic", Type: config.ProviderTypeAnthropic}
 	logCtx.TokenInfo = &litellmmodels.TokenInfo{
 		CostMarginLayers: []litellmmodels.CostMarginLayer{
 			{Providers: litellmmodels.CostMarginConfig{"global": {FixedAmount: 0.001}}},
@@ -108,14 +125,15 @@ func TestPreOutputRefusalIsNotBilledOnEitherHop(t *testing.T) {
 	assert.True(t, isUnbilledRefusal(direct, direct.TokenUsage), "hop 2 must not bill it")
 
 	// Hop 1: the client's AIR, reading hop 2's Chat stream.
-	proxied := &RequestLogContext{RequestID: "hop1", StartTime: time.Now().UTC(), Request: request, ModelID: "claude-sonnet-5"}
+	relay := &config.CredentialConfig{Name: "next-air", Type: config.ProviderTypeAIR}
+	proxied := &RequestLogContext{RequestID: "hop1", StartTime: time.Now().UTC(), Request: request, Credential: relay, ModelID: "claude-sonnet-5"}
 	hop1 := httptest.NewRecorder()
 	usage, err := prx.writeProxyStreamingResponseWithTokens(hop1, &ProxyResponse{
 		StatusCode:  http.StatusOK,
 		Headers:     http.Header{"Content-Type": {"text/event-stream"}},
 		StreamBody:  io.NopCloser(strings.NewReader(hop2.Body.String())),
 		IsStreaming: true,
-	}, request, &config.CredentialConfig{Name: "next-air", Type: config.ProviderTypeProxy}, "claude-sonnet-5", "claude-sonnet-5", proxied)
+	}, request, relay, "claude-sonnet-5", "claude-sonnet-5", proxied)
 	require.NoError(t, err)
 	require.NotNil(t, usage)
 	assert.Equal(t, 466258, usage.CacheCreationTokens)
@@ -124,4 +142,29 @@ func TestPreOutputRefusalIsNotBilledOnEitherHop(t *testing.T) {
 	assert.Equal(t, "refusal", info.ProviderStopReason)
 	assert.Equal(t, "cyber", info.StopCategory)
 	assert.True(t, isUnbilledRefusal(proxied, usage), "hop 1 must not bill it either")
+}
+
+// An unpublished category crosses the Chat adapter as publicrefusal's
+// Unrecognized text, never as the null-category text, so the hop that bills
+// the client bills it.
+func TestUnrecognizedRefusalCategoryIsBilledOnTheRelayHop(t *testing.T) {
+	prx := NewTestProxyBuilder().Build()
+	stream := strings.Replace(anthropicPreOutputRefusal, `"category":"cyber"`, `"category":"chem"`, 1)
+	cred := &config.CredentialConfig{Name: "anthropic", Type: config.ProviderTypeAnthropic}
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	direct := &RequestLogContext{RequestID: "hop2", StartTime: time.Now().UTC(), Request: request, Credential: cred, ModelID: "claude-sonnet-5", RealModelID: "claude-sonnet-5"}
+	hop2 := httptest.NewRecorder()
+	require.NoError(t, prx.handleAnthropicCompatibleStreaming(hop2, &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(stream)), Request: request}, cred, "claude-sonnet-5", "claude-sonnet-5", config.ProviderTypeAnthropic, "anthropic", direct))
+	assert.False(t, isUnbilledRefusal(direct, direct.TokenUsage))
+	assert.NotContains(t, hop2.Body.String(), "chem", "the provider's category is never forwarded")
+
+	relay := &config.CredentialConfig{Name: "next-air", Type: config.ProviderTypeAIR}
+	proxied := &RequestLogContext{RequestID: "hop1", StartTime: time.Now().UTC(), Request: request, Credential: relay, ModelID: "claude-sonnet-5"}
+	usage, err := prx.writeProxyStreamingResponseWithTokens(httptest.NewRecorder(), &ProxyResponse{
+		StatusCode: http.StatusOK, Headers: http.Header{"Content-Type": {"text/event-stream"}},
+		StreamBody: io.NopCloser(strings.NewReader(hop2.Body.String())), IsStreaming: true,
+	}, request, relay, "claude-sonnet-5", "claude-sonnet-5", proxied)
+	require.NoError(t, err)
+	assert.Equal(t, publicrefusal.UnrecognizedCategory, proxied.stops().Snapshot().StopCategory)
+	assert.False(t, isUnbilledRefusal(proxied, usage), "an unrecognized category must not pass for a null one")
 }
