@@ -500,6 +500,37 @@ func TestAddOrganizationPolicySpendMetadata_RecordsPriceSource(t *testing.T) {
 	})
 }
 
+// TestAddOrganizationPolicySpendMetadata_RecordsVATIncluded: vat_included is
+// the organization's own tax treatment, so unlike billing_profile_* it must
+// be recorded even for a policy with no custom pricing at all -- and even
+// for a request with no organization policy whatsoever (a key/org this
+// router has no policy entry for at all), the same way the Kafka spend
+// event's VATIncluded is never omitted either (Qodo review finding on
+// #543: Postgres previously skipped the whole spend_logs_metadata write
+// for a nil OrganizationPolicy, so it silently disagreed with Kafka's
+// always-present false for the identical request).
+func TestAddOrganizationPolicySpendMetadata_RecordsVATIncluded(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy *aimodels.OrganizationPolicy
+		want   bool
+	}{
+		{"no organization policy at all", nil, false},
+		{"no custom pricing, VAT on", &aimodels.OrganizationPolicy{ReturnResponseCostInBody: true, VATIncluded: true}, true},
+		{"custom pricing, VAT on", &aimodels.OrganizationPolicy{PriceProfileID: "profile-1", VATIncluded: true}, true},
+		{"custom pricing, VAT off", &aimodels.OrganizationPolicy{PriceProfileID: "profile-1"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logCtx := &RequestLogContext{OrganizationPolicy: tc.policy}
+			result := addOrganizationPolicySpendMetadata("{}", logCtx)
+			var doc map[string]interface{}
+			require.NoError(t, json.Unmarshal([]byte(result), &doc))
+			spendMetadata := doc["spend_logs_metadata"].(map[string]interface{})
+			assert.Equal(t, tc.want, spendMetadata["vat_included"])
+		})
+	}
+}
+
 func TestAddRequestSpendMetadata(t *testing.T) {
 	t.Run("reasoning requested", func(t *testing.T) {
 		metadata := addRequestSpendMetadata(`{"spend_logs_metadata":{"air_event_id":"event-1"}}`, &RequestLogContext{

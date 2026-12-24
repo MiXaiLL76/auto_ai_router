@@ -225,6 +225,36 @@ func TestBuildKafkaSpendEvent_RecordsBillingPriceSource(t *testing.T) {
 	})
 }
 
+// TestBuildKafkaSpendEvent_RecordsVATIncluded: vat_included is the
+// organization's own tax treatment, read via OrganizationPolicy.IncludesVAT()
+// -- unlike the billing_* tariff fields, it applies regardless of
+// HasCustomPricing(), and is never omitted (always present, true or false).
+func TestBuildKafkaSpendEvent_RecordsVATIncluded(t *testing.T) {
+	prx := NewTestProxyBuilder().Build()
+
+	for _, tc := range []struct {
+		name   string
+		policy *pricingmodels.OrganizationPolicy
+		want   bool
+	}{
+		{"no organization policy", nil, false},
+		{"policy without custom pricing, VAT on", &pricingmodels.OrganizationPolicy{ReturnResponseCostInBody: true, VATIncluded: true}, true},
+		{"policy with custom pricing, VAT on", &pricingmodels.OrganizationPolicy{PriceProfileID: "profile-1", VATIncluded: true}, true},
+		{"policy with custom pricing, VAT off", &pricingmodels.OrganizationPolicy{PriceProfileID: "profile-1", VATIncluded: false}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logCtx := testLogCtx(t)
+			logCtx.OrganizationPolicy = tc.policy
+
+			event := prx.buildKafkaSpendEvent(logCtx, "openai_primary", "openai_primary:gpt-4o-mini", "hashed-token",
+				"user-1", "team-1", "org-1", "end-user@example.com", "api.openai.com", testOutcome(logCtx, "success"),
+				0.00057, nil, 4.2, logCtx.StartTime)
+
+			assert.Equal(t, tc.want, event.VATIncluded)
+		})
+	}
+}
+
 func TestBuildKafkaSpendEvent_UsesClientResponseID(t *testing.T) {
 	prx := NewTestProxyBuilder().Build()
 	logCtx := testLogCtx(t)

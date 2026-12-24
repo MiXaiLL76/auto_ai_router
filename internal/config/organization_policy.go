@@ -81,6 +81,15 @@ type OrganizationPolicyConfig struct {
 	// that global setting on for every other organization. Set via the
 	// disable_force_stream_for_ttft field.
 	DisableForceStreamForTTFT bool `yaml:"-"`
+	// VATIncluded marks every request this organization is billed for as
+	// including VAT, independently of whether it has custom pricing at all
+	// (PriceProfileID/ModelPricesLink): which upstream provider served a
+	// request says nothing about the organization's own tax treatment, so
+	// this is a property of the organization, not of a credential or model.
+	// Recorded on the request's audit trail (spend metadata, the Kafka spend
+	// event) exactly as configured here -- the router never computes or
+	// applies a VAT rate itself. Set via the vat_included field.
+	VATIncluded bool `yaml:"-"`
 }
 
 func (p *OrganizationPolicyConfig) UnmarshalYAML(value *yaml.Node) error {
@@ -100,6 +109,7 @@ func (p *OrganizationPolicyConfig) UnmarshalYAML(value *yaml.Node) error {
 		"response_cost_in_body":         {},
 		"disable_auto_cache_control":    {},
 		"disable_force_stream_for_ttft": {},
+		"vat_included":                  {},
 	}
 
 	var raw struct {
@@ -113,6 +123,7 @@ func (p *OrganizationPolicyConfig) UnmarshalYAML(value *yaml.Node) error {
 		ReturnResponseCostInBody  bool     `yaml:"response_cost_in_body,omitempty"`
 		DisableAutoCacheControl   bool     `yaml:"disable_auto_cache_control,omitempty"`
 		DisableForceStreamForTTFT bool     `yaml:"disable_force_stream_for_ttft,omitempty"`
+		VATIncluded               bool     `yaml:"vat_included,omitempty"`
 	}
 	mappings := make(map[string]string)
 
@@ -187,6 +198,7 @@ func (p *OrganizationPolicyConfig) UnmarshalYAML(value *yaml.Node) error {
 	p.ReturnResponseCostInBody = raw.ReturnResponseCostInBody
 	p.DisableAutoCacheControl = raw.DisableAutoCacheControl
 	p.DisableForceStreamForTTFT = raw.DisableForceStreamForTTFT
+	p.VATIncluded = raw.VATIncluded
 	return nil
 }
 

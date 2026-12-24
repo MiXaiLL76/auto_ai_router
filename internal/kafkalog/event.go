@@ -186,6 +186,15 @@ type SpendEvent struct {
 	BillingProfileSHA256  string `json:"billing_profile_sha256,omitempty"`
 	BillingProfileVersion string `json:"billing_profile_version,omitempty"`
 
+	// VATIncluded marks this request's billed amount as including VAT, per
+	// the organization's own vat_included setting (OrganizationPolicy.
+	// IncludesVAT) -- independent of custom pricing, so unlike the billing_*
+	// fields above this is always present, never omitted: it is a plain
+	// yes/no on every row, not an optional identity that only applies to
+	// some of them. The router never computes or applies a VAT rate itself;
+	// this only records the organization's own configured setting.
+	VATIncluded bool `json:"vat_included"`
+
 	APIKeyHash        string `json:"api_key_hash"`
 	UserID            string `json:"user_id"`
 	TeamID            string `json:"team_id"`
