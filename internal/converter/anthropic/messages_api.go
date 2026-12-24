@@ -59,11 +59,12 @@ func ValidateMessagesReasoning(body []byte, profile *config.MessagesReasoning) e
 }
 
 func MessagesToChat(body []byte) ([]byte, MessagesAdapterMetadata, error) {
-	return MessagesToChatWithReasoning(body, nil)
+	return MessagesToChatWithReasoning(body, nil, false)
 }
 
 // MessagesToChatWithReasoning uses the route's effort settings when translating thinking controls to Chat.
-func MessagesToChatWithReasoning(body []byte, profile *config.MessagesReasoning) ([]byte, MessagesAdapterMetadata, error) {
+// omitThinking leaves them out, for a model that does not reason and rejects reasoning_effort.
+func MessagesToChatWithReasoning(body []byte, profile *config.MessagesReasoning, omitThinking bool) ([]byte, MessagesAdapterMetadata, error) {
 	var request map[string]interface{}
 	if err := json.Unmarshal(body, &request); err != nil {
 		// The body isn't even valid JSON at this point (request is a generic map, so a
@@ -171,7 +172,7 @@ func MessagesToChatWithReasoning(body []byte, profile *config.MessagesReasoning)
 		// Omitting thinking runs adaptive on this model: say so, so the effort can go along.
 		thinking, hasThinking = map[string]interface{}{"type": "adaptive"}, true
 	}
-	if hasThinking {
+	if hasThinking && !omitThinking {
 		if isClaudeModel(model) {
 			chat["thinking"] = thinking
 			// The Chat form has no output_config: OpenAIToAnthropic reads the effort back from

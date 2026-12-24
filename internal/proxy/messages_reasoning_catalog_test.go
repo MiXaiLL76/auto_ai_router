@@ -75,6 +75,14 @@ func TestMessagesReasoningFromCatalog(t *testing.T) {
 		{name: "unset adaptive keeps default", thinking: `,"thinking":{"type":"adaptive"}`, wantEffort: "medium"},
 		{name: "unset tiers keep budget conversion", thinking: `,"thinking":{"type":"enabled","budget_tokens":2048}`, profile: &config.MessagesReasoning{AllowDisabled: new(false)}, wantEffort: "medium"},
 		{name: "unset disabled keeps prior behavior", thinking: `,"thinking":{"type":"disabled"}`},
+		{name: "non-reasoning model gets no client effort", model: "ministral-8b-2512", thinking: `,"thinking":{"type":"adaptive"}`, output: `,"output_config":{"effort":"high"}`},
+		{name: "non-reasoning model gets no default effort", model: "gpt-4.1-mini", thinking: `,"thinking":{"type":"adaptive"}`},
+		{name: "non-reasoning model gets no budget effort", model: "gpt-4o", thinking: `,"thinking":{"type":"enabled","budget_tokens":8192}`},
+		{name: "non-reasoning model with thinking off", model: "ministral-8b-2512", thinking: `,"thinking":{"type":"disabled"}`},
+		{name: "non-reasoning model follows the route's effort map", model: "gpt-4o", thinking: `,"thinking":{"type":"adaptive"}`, output: `,"output_config":{"effort":"high"}`, effortMap: map[string]string{"high": "low"}, wantEffort: "low"},
+		{name: "non-reasoning model follows the route's profile", model: "gpt-4o", thinking: `,"thinking":{"type":"adaptive"}`, profile: highProfile, wantEffort: "high"},
+		{name: "vLLM keeps client effort whatever the model is called", model: "ministral-8b-2512", provider: config.ProviderTypeVLLM, thinking: `,"thinking":{"type":"adaptive"}`, output: `,"output_config":{"effort":"high"}`, wantEffort: "high"},
+		{name: "reasoning model of the same provider keeps client effort", model: "mistral-large-4-0", thinking: `,"thinking":{"type":"adaptive"}`, output: `,"output_config":{"effort":"high"}`, wantEffort: "high"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -185,6 +193,30 @@ func TestMessagesReasoningFromCatalog(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Only the effort the Messages conversion would make up is left out: one the
+// client itself asks for on Chat reaches the provider, which answers for it.
+func TestChatKeepsClientEffortForNonReasoningModel(t *testing.T) {
+	sent := make(chan map[string]any, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		sent <- body
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chat_1","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}}`)
+	}))
+	defer upstream.Close()
+	prx := NewTestProxyBuilder().
+		WithSingleCredential("provider", config.ProviderTypeOpenAI, upstream.URL, "upstream-key").
+		WithMasterKey("master-key").Build()
+	rec := httptest.NewRecorder()
+	prx.ProxyRequest(rec, forcedStreamRequest("/v1/chat/completions",
+		`{"model":"ministral-8b-2512","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}`))
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Len(t, sent, 1)
+	assert.Equal(t, "high", (<-sent)["reasoning_effort"])
 }
 
 func TestMessagesReasoningUsesReserveRouteProfileOnRetry(t *testing.T) {

@@ -86,6 +86,11 @@ The endpoint has no Responses API (`POST https://api.mistral.ai/openai/v1/respon
 `passthrough_responses: false` for each Mistral model, since a `type: openai` credential forwards
 Responses requests natively by default, and leave `responses_only` off.
 
+`ministral` (other than its `reasoning` variants), `codestral`, `voxtral` and `mistral-large-2512`
+models do not reason and reject `reasoning_effort`, so by default the thinking controls of a
+`/v1/messages` request are not turned into one for them (see
+[Models that do not reason](../advanced/retry.md#models-that-do-not-reason)).
+
 ## Z.AI (Zhipu GLM)
 
 Z.AI's OpenAI-compatible endpoint (`https://api.z.ai/api/paas/v4/`) ignores `thinking_blocks` on an

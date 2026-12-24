@@ -371,6 +371,24 @@ func SupportsReasoningEffortNone(modelID string) bool {
 	return ok && minor >= 1
 }
 
+// nonReasoningModelFamilies do not reason, and their own API answers 400 to any
+// reasoning_effort, "none" included.
+var nonReasoningModelFamilies = []string{"gpt-4o", "gpt-4.1", "codestral", "voxtral", "mistral-large-2512"}
+
+// RejectsReasoningEffort reports whether modelID belongs to one of
+// nonReasoningModelFamilies or to Ministral, except its reasoning variants.
+func RejectsReasoningEffort(modelID string) bool {
+	if matchModelFamily(modelID, "ministral") {
+		return !strings.Contains(extractBaseModelName(modelID), "reasoning")
+	}
+	for _, family := range nonReasoningModelFamilies {
+		if matchModelFamily(modelID, family) {
+			return true
+		}
+	}
+	return false
+}
+
 // gpt5MinorVersion returns N for a GPT-5.N model ID ("gpt-5.4-mini" → 4).
 func gpt5MinorVersion(modelID string) (int, bool) {
 	rest, ok := strings.CutPrefix(extractBaseModelName(modelID), "gpt-5.")

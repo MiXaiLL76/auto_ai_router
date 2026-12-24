@@ -137,6 +137,7 @@ type credentialPreparedRequest struct {
 	proxyBody                  []byte
 	proxyPath                  string
 	realModelID                string
+	effortMap                  *config.ReasoningEffortMap // the route's reasoning_effort_map, nil when it has none
 	path                       string
 	convertedResp              bool
 	convertedMessages          bool
@@ -661,16 +662,14 @@ func (p *Proxy) sanitizeClientParams(r *http.Request, modelID string, cred *conf
 	// DropEmptyTools, MapReasoningEffort and the reasoning-model parameter
 	// rules, applied as one run so the body is read once for all three.
 	rules := openai.ClientParamRules{ModelID: req.realModelID, Chat: chatShaped}
-	if p.modelManager != nil {
-		if effortMap := p.modelManager.GetReasoningEffortMap(modelID, cred.Name); effortMap != nil {
-			rules.MapEffort = func(v string) (string, bool) {
-				mapped, changed := effortMap.Resolve(v)
-				if changed {
-					p.logger.DebugContext(r.Context(), "Rewrote reasoning effort via reasoning_effort_map",
-						"model", modelID, "credential", cred.Name, "from", v, "to", mapped)
-				}
-				return mapped, changed
+	if req.effortMap != nil {
+		rules.MapEffort = func(v string) (string, bool) {
+			mapped, changed := req.effortMap.Resolve(v)
+			if changed {
+				p.logger.DebugContext(r.Context(), "Rewrote reasoning effort via reasoning_effort_map",
+					"model", modelID, "credential", cred.Name, "from", v, "to", mapped)
 			}
+			return mapped, changed
 		}
 	}
 	body := rules.Apply(req.body)
@@ -1010,6 +1009,9 @@ func (p *Proxy) buildCredentialRequestInner(
 		// conversion and fills this in for that case; see its own comment.
 		cacheControlOutcome: string(cacheControlOutcome),
 	}
+	if p.modelManager != nil {
+		req.effortMap = p.modelManager.GetReasoningEffortMap(modelID, cred.Name)
+	}
 	if basePath == "/v1/messages" {
 		fields, _ := r.Context().Value(messagesToolFieldsKey{}).(anthropicconv.MessagesToolFields)
 		// A catalog refresh can change a credential's protocol between attempts.
@@ -1060,7 +1062,13 @@ func (p *Proxy) buildCredentialRequestInner(
 				messagesReasoning = nil
 			}
 		}
-		chatBody, metadata, err := anthropicconv.MessagesToChatWithReasoning(body, messagesReasoning)
+		// A Messages client such as Claude Code sends thinking controls to every
+		// model; on one that does not reason they must not become an effort it
+		// rejects. A route with its own effort settings is left to them, and so
+		// is vLLM: it takes the field and serves a model under any name.
+		omitThinking := effectiveType == config.ProviderTypeOpenAI && cred.Type != config.ProviderTypeVLLM &&
+			messagesReasoning == nil && req.effortMap == nil && openai.RejectsReasoningEffort(realModelID)
+		chatBody, metadata, err := anthropicconv.MessagesToChatWithReasoning(body, messagesReasoning, omitThinking)
 		if err != nil {
 			return req, err
 		}
