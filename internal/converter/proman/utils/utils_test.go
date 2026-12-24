@@ -275,6 +275,7 @@ func TestSanitizeUpstreamJSONBodyFastPathCompatibility(t *testing.T) {
 		{"escaped private key", `{"\u0070rovider":"private","n":9007199254740993}`, `{"n":9007199254740993}`},
 		{"escaped model", `{"model":"AWS\/private"}`, `{"model":"public"}`},
 		{"provider error", `{"error":{"message":"private"}}`, `{"error":{"message":"Request failed"}}`},
+		{"structured error message", `{"type":"error","code":"invalid_value","message":{"detail":"private"}}`, `{"code":"invalid_value","message":"Request failed","type":"error"}`},
 		{"refusal without details", `{"stop_reason":"refusal"}`, `{"stop_details":{"category":null,"explanation":"The model declined this request; no public reason was provided.","type":"refusal"},"stop_reason":"refusal"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

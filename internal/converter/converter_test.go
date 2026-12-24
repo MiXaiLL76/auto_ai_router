@@ -324,6 +324,73 @@ func TestProviderConverter_RequestFrom_MovesReasoningToReasoningContentForMistra
 	}
 }
 
+// Mistral rejects cache_control; every other destination gets the markers,
+// which some of them (Qwen, a Claude model behind another router) cache by.
+func TestProviderConverter_RequestFrom_StripsCacheControlForMistral(t *testing.T) {
+	marked := map[string]any{"type": "text", "text": "hi", "cache_control": map[string]any{"type": "ephemeral"}}
+	plain := map[string]any{"type": "text", "text": "hi"}
+	body := []byte(`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}]}`)
+
+	for _, tc := range []struct {
+		providerType config.ProviderType
+		baseURL      string
+		want         map[string]any
+	}{
+		{config.ProviderTypeOpenAI, "https://api.mistral.ai/openai", plain},
+		{config.ProviderTypeOpenAI, "https://api.mistral.ai/openai/v1", plain},
+		{config.ProviderTypeOpenAI, "https://api.mistral.ai", marked},
+		{config.ProviderTypeOpenAI, "https://api.openai.com/v1", marked},
+		{config.ProviderTypeOpenAI, "https://openrouter.ai/api/v1", marked},
+		{config.ProviderTypeOpenAI, "https://api.z.ai/api/paas/v4", marked},
+		{config.ProviderTypeOpenAI, "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", marked},
+		{config.ProviderTypeProxy, "https://api.mistral.ai/openai", marked},
+		{config.ProviderTypeAIR, "https://api.mistral.ai/openai", marked},
+	} {
+		got, err := New(tc.providerType, RequestMode{ModelID: "m", BaseURL: tc.baseURL}).RequestFrom(body)
+		if err != nil {
+			t.Fatalf("RequestFrom error: %v", err)
+		}
+		message := mustUnmarshal[map[string]any](t, got)["messages"].([]any)[0].(map[string]any)
+		if part := message["content"].([]any)[0]; !reflect.DeepEqual(part, tc.want) {
+			t.Fatalf("%s %s: content part %v, want %v", tc.providerType, tc.baseURL, part, tc.want)
+		}
+	}
+}
+
+// OpenAI, Azure OpenAI and Mistral reject context_management on Chat
+// Completions; any other destination gets it, whatever the model is called.
+func TestProviderConverter_RequestFrom_StripsContextManagementForStrictEndpoints(t *testing.T) {
+	const azure = "https://my-resource.services.ai.azure.com"
+	for _, tc := range []struct {
+		name         string
+		providerType config.ProviderType
+		mode         RequestMode
+		kept         bool
+	}{
+		{"OpenAI", config.ProviderTypeOpenAI, RequestMode{BaseURL: "https://api.openai.com/v1"}, false},
+		{"Azure OpenAI", config.ProviderTypeOpenAI, RequestMode{BaseURL: azure + "/openai/v1"}, false},
+		{"Mistral", config.ProviderTypeOpenAI, RequestMode{BaseURL: "https://api.mistral.ai/openai"}, false},
+		{"self-hosted gateway", config.ProviderTypeOpenAI, RequestMode{BaseURL: "http://litellm:4000"}, true},
+		{"native Responses", config.ProviderTypeOpenAI, RequestMode{BaseURL: "https://api.openai.com/v1", IsResponsesAPI: true}, true},
+		{"native Messages", config.ProviderTypeOpenAI, RequestMode{BaseURL: azure + "/anthropic", MessagesPassthrough: true}, true},
+		{"proxy peer", config.ProviderTypeProxy, RequestMode{BaseURL: "https://api.openai.com/v1"}, true},
+		{"AIR peer", config.ProviderTypeAIR, RequestMode{BaseURL: "https://api.openai.com/v1"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, value := range []string{`{"edits":[{"type":"clear_thinking_20251015"}]}`, `[{"type":"compaction"}]`, `null`} {
+				tc.mode.ModelID = "m"
+				got, err := New(tc.providerType, tc.mode).RequestFrom([]byte(`{"model":"m","messages":[],"context_management":` + value + `}`))
+				if err != nil {
+					t.Fatalf("RequestFrom error: %v", err)
+				}
+				if _, kept := mustUnmarshal[map[string]any](t, got)["context_management"]; kept != tc.kept {
+					t.Fatalf("context_management %s kept = %v, want %v", value, kept, tc.kept)
+				}
+			}
+		})
+	}
+}
+
 // Z.AI ignores thinking_blocks and reads the history's reasoning from
 // reasoning_content; the blocks stay for a later Claude round trip.
 func TestProviderConverter_RequestFrom_KeepsReasoningBlocksForZAI(t *testing.T) {
@@ -1774,6 +1841,16 @@ func TestExtractTokenUsage_CacheType(t *testing.T) {
 		{
 			name:     "nested streaming response.completed carries cache_type",
 			body:     `{"type":"response.completed","response":{"usage":{"input_tokens":100,"output_tokens":10,"input_tokens_details":{"cached_tokens":60,"cache_type":"ephemeral"}}}}`,
+			wantType: "ephemeral",
+		},
+		{
+			name:     "Alibaba responses API x_details carries cache_type",
+			body:     `{"usage":{"input_tokens":100,"output_tokens":10,"input_tokens_details":{"cached_tokens":60},"x_details":[{"x_billing_type":"response_api","prompt_tokens_details":{"cached_tokens":60,"cache_type":"ephemeral"}}]}}`,
+			wantType: "ephemeral",
+		},
+		{
+			name:     "Alibaba nested streaming response.completed x_details carries cache_type",
+			body:     `{"type":"response.completed","response":{"usage":{"input_tokens":100,"output_tokens":10,"input_tokens_details":{"cached_tokens":60},"x_details":[{"x_billing_type":"response_api","prompt_tokens_details":{"cached_tokens":60,"cache_type":"ephemeral"}}]}}}`,
 			wantType: "ephemeral",
 		},
 	}

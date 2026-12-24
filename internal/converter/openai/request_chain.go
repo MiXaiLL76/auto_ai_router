@@ -7,7 +7,7 @@ import (
 )
 
 // The request rules of this package are applied in runs: a destination that
-// speaks the OpenAI wire protocol gets up to five of them in a row, and the
+// speaks the OpenAI wire protocol gets up to six of them in a row, and the
 // client-parameter clean-up before it another three. Each rule, called on its
 // own, first looks for its field in the bytes of the whole body and then
 // scans the body to edit it; a run of them reads a multi-megabyte
@@ -34,6 +34,8 @@ type RequestRules struct {
 	StripOpenRouterOnlyFields bool
 	// StripVLLMOnlySamplingParams applies StripVLLMOnlySamplingParams.
 	StripVLLMOnlySamplingParams bool
+	// StripContextManagement applies StripContextManagement.
+	StripContextManagement bool
 	// StripStreamOptions applies StripStreamOptions (the field is removed
 	// altogether, for destinations that have no such concept).
 	StripStreamOptions bool
@@ -58,7 +60,7 @@ func (r RequestRules) Apply(body []byte) []byte {
 	// interface{} and encode it again as soon as the name of their field
 	// occurs anywhere in it, which replaces invalid UTF-8 in every string
 	// (see updateJSONFieldDecode). A body that has any takes that path.
-	if (r.StripCacheSalt || r.StripOpenRouterOnlyFields || r.StripVLLMOnlySamplingParams || r.StripStreamOptions) && !utf8.Valid(body) {
+	if (r.StripCacheSalt || r.StripOpenRouterOnlyFields || r.StripVLLMOnlySamplingParams || r.StripContextManagement || r.StripStreamOptions) && !utf8.Valid(body) {
 		return r.applyOneByOne(body)
 	}
 	fields := obj.Fields
@@ -87,6 +89,9 @@ func (r RequestRules) Apply(body []byte) []byte {
 		delete(fields, "chat_template_kwargs")
 		delete(fields, "repetition_penalty")
 		delete(fields, "length_penalty")
+	}
+	if r.StripContextManagement {
+		delete(fields, "context_management")
 	}
 	if r.StripStreamOptions {
 		delete(fields, "stream_options")
@@ -123,6 +128,9 @@ func (r RequestRules) applyOneByOne(body []byte) []byte {
 	}
 	if r.StripVLLMOnlySamplingParams {
 		body = StripVLLMOnlySamplingParams(body)
+	}
+	if r.StripContextManagement {
+		body = StripContextManagement(body)
 	}
 	if r.StripStreamOptions {
 		body = StripStreamOptions(body)

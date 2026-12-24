@@ -317,6 +317,14 @@ topic: air.spend_logs
 	a.True(kafkaCfg.RawBodies.RedactSensitiveFields)
 }
 
+func TestScopedRawBodyOptIn(t *testing.T) {
+	var k KafkaConfig
+	assert.NoError(t, yaml.Unmarshal([]byte("raw_bodies: {enabled: true}"), &k))
+	assert.False(t, k.RawBodies.AllowScopedCapture)
+	assert.NoError(t, yaml.Unmarshal([]byte("raw_bodies: {allow_scoped_capture: true}"), &k))
+	assert.True(t, k.RawBodies.AllowScopedCapture)
+}
+
 func TestKafkaConfig_UnmarshalYAML_RawBodiesStoreToggles(t *testing.T) {
 	yamlDoc := `
 enabled: true
@@ -379,4 +387,13 @@ topic: air.spend_logs
 	err := yaml.Unmarshal([]byte(yamlDoc), &kafkaCfg)
 	a.NoError(err)
 	a.Equal([]string{"kafka1:9092", "kafka2:9092", "kafka3:9092"}, kafkaCfg.Brokers)
+}
+
+func TestScopedCaptureRequiresBodyPublisher(t *testing.T) {
+	k := KafkaConfig{Enabled: true, RawBodies: KafkaRawBodiesConfig{AllowScopedCapture: true, Topic: "raw-bodies"}}
+	assert.ErrorContains(t, k.validateAuxiliaryTopics(), "allow_scoped_capture")
+	k.RawBodies.Enabled = true
+	assert.ErrorContains(t, k.validateAuxiliaryTopics(), "store_raw_body")
+	k.RawBodies.StoreRawBody = true
+	assert.NoError(t, k.validateAuxiliaryTopics())
 }

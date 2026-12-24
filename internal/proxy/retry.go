@@ -23,12 +23,16 @@ import (
 type RetryReason string
 
 const (
-	RetryReasonRateLimit  RetryReason = "rate_limit"
-	RetryReasonServerErr  RetryReason = "server_error"
-	RetryReasonAuthErr    RetryReason = "auth_error"
-	RetryReasonNetErr     RetryReason = "network_error"
-	RetryReasonPaymentErr RetryReason = "payment_error"
-	RetryReasonEmpty      RetryReason = "empty_stream"
+	RetryReasonRateLimit     RetryReason = "rate_limit"
+	RetryReasonServerErr     RetryReason = "server_error"
+	RetryReasonAuthErr       RetryReason = "auth_error"
+	RetryReasonNetErr        RetryReason = "network_error"
+	RetryReasonPaymentErr    RetryReason = "payment_error"
+	RetryReasonEmpty         RetryReason = "empty_stream"
+	RetryReasonImageDownload RetryReason = "image_download"
+	// RetryReasonForeignReasoning: the account refused reasoning another
+	// account encrypted; the request goes again without it.
+	RetryReasonForeignReasoning RetryReason = "foreign_reasoning"
 )
 
 // TriedCredentialsKey is the context key for tracking attempted credentials
@@ -224,6 +228,12 @@ func providerMessageRetryable(respBody []byte) (retryable bool, said bool) {
 		return false, false
 	}
 	return upstreamerror.ProviderMessageRetryable(info)
+}
+
+// terminalProviderMessage is true only for an explicit no-retry rule.
+func terminalProviderMessage(body []byte) bool {
+	retryable, specified := providerMessageRetryable(body)
+	return specified && !retryable
 }
 
 // containsAnyMarker reports whether the body carries one of the markers as text, skipping a marker that appears only
@@ -511,7 +521,7 @@ func (p *Proxy) TryFallbackProxy(
 		jitter := time.Duration(rand.IntN(50)) * time.Millisecond
 		time.Sleep(jitter)
 		httputil.AttemptsFrom(r.Context()).Next(httputil.AttemptFallback, string(attemptReason))
-		proxyResp, fwdErr := p.forwardToProxy(w, r, modelID, fallbackCred, body, start, logCtx)
+		proxyResp, fwdErr := p.forwardToProxy(w, r, modelID, fallbackCred, withoutForeignReasoning(r.Context(), fallbackCred, body, isDeepSeekModel(modelID) || (logCtx != nil && isDeepSeekModel(logCtx.RealModelID))), start, logCtx)
 		if fwdErr != nil {
 			attemptReason = RetryReasonNetErr
 			// Mid-chain failure — the next fallback is tried; the final outcome

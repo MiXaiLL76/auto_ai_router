@@ -24,6 +24,12 @@ func TestUsagePolicyRouter(t *testing.T) {
 		responses  = "/v1/responses"
 		chat       = "/v1/chat/completions"
 	)
+	// A separate policy refusal must survive a simultaneous image limit
+	// signal, whichever field the provider used for the refusal.
+	const (
+		policyWithImage = `data: {"type":"error","message":"Your prompt was flagged as potentially violating our usage policy.","error":null,"response":{"error":` + imageLimitProblem + `}}` + "\n\n"
+		imageWithPolicy = `data: {"type":"error","code":"invalid_value","message":"Image patches exceed the limit of 30000. Please resize the image.","error":` + refusal + `}` + "\n\n"
+	)
 	for _, tc := range []struct {
 		name, path, reply           string
 		stream, after429, committed bool
@@ -35,6 +41,10 @@ func TestUsagePolicyRouter(t *testing.T) {
 		{"nested-stream", responses, nested, true, false, false},
 		{"flat", responses, flat, false, false, false},
 		{"flat-stream", responses, flat, true, false, false},
+		{"policy-with-image", responses, policyWithImage, false, false, false},
+		{"policy-with-image-stream", responses, policyWithImage, true, false, false},
+		{"image-with-policy", responses, imageWithPolicy, false, false, false},
+		{"image-with-policy-stream", responses, imageWithPolicy, true, false, false},
 		{"failed", responses, failed, false, false, false},
 		{"failed-stream", responses, failed, true, false, false},
 		{"429-nested", responses, nested, true, true, false},

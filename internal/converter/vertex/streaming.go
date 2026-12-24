@@ -409,13 +409,9 @@ func convertVertexFunctionCallToStreamingOpenAI(genaiCall *genai.FunctionCall, t
 		}
 	}
 
-	callID := functionCallID(genaiCall, keepID)
-	if !keepID {
-		callID = converterutil.EncodeToolCallIDWithSignature(callID, thoughtSignature)
-	}
 	toolCall := openai.OpenAIStreamingToolCall{
 		Index: index,
-		ID:    callID,
+		ID:    converterutil.EncodeToolCallIDWithSignature(functionCallID(genaiCall, keepID), thoughtSignature),
 		Type:  "function",
 		Function: &openai.OpenAIStreamingToolFunction{
 			Name:      genaiCall.Name,

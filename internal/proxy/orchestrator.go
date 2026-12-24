@@ -107,6 +107,21 @@ func (req *orchestratedRequest) releaseBodies() {
 	req.baseProxyBody = nil
 }
 
+// fillDeepSeekReasoningContent fills every chat body of the request, whichever account ends up receiving it.
+func (req *credentialPreparedRequest) fillDeepSeekReasoningContent() {
+	const chatPath = "/chat/completions"
+	fillBody := strings.HasSuffix(req.path, chatPath)
+	fillProxyBody := strings.HasSuffix(req.proxyPath, chatPath)
+	switch {
+	case fillBody && fillProxyBody:
+		req.rewriteStreamBodies(openai.FillMissingReasoningContent)
+	case fillBody:
+		req.body = openai.FillMissingReasoningContent(req.body)
+	case fillProxyBody:
+		req.proxyBody = openai.FillMissingReasoningContent(req.proxyBody)
+	}
+}
+
 func (req *credentialPreparedRequest) rewriteStreamBodies(rewrite func([]byte) []byte) {
 	if bytes.Equal(req.body, req.proxyBody) {
 		req.body = rewrite(req.body)
@@ -122,6 +137,7 @@ type credentialPreparedRequest struct {
 	proxyBody                  []byte
 	proxyPath                  string
 	realModelID                string
+	effortMap                  *config.ReasoningEffortMap // the route's reasoning_effort_map, nil when it has none
 	path                       string
 	convertedResp              bool
 	convertedMessages          bool
@@ -412,7 +428,7 @@ func (p *Proxy) orchestrateRequest(
 	// same rule for the REST path. The base body is final at this point (history
 	// prepended, still before the credential is picked), so a refusal here takes
 	// no rate-limit slot.
-	if p.rejectModeratedRequest(w, r, logCtx, baseBody) {
+	if p.rejectModeratedRequest(w, r, logCtx, baseBody, modelID) {
 		return nil, false
 	}
 
@@ -453,6 +469,9 @@ func (p *Proxy) orchestrateRequest(
 		return nil, false
 	}
 	logCtx.mark(markRouted)
+	if isResponsesAPI {
+		r = withReasoningRoute(r, conversationOwner(preferredCredentialName, logCtx, cred.Name))
+	}
 
 	p.logger.DebugContext(r.Context(), "Responses API detection",
 		"is_responses_api", isResponsesAPI,
@@ -585,6 +604,7 @@ func (p *Proxy) prepareRequestForCredential(
 	if err != nil {
 		return req, err
 	}
+	req.dropForeignReasoning(r.Context(), cred, isDeepSeekModel(req.realModelID) || isDeepSeekModel(modelID))
 	req.body = p.sanitizeClientParams(r, modelID, cred, req)
 	// Ingress strips client-supplied tiers. Use the outgoing path: a Messages
 	// request can become Chat Completions. Leave retry and proxy bodies untouched.
@@ -642,16 +662,14 @@ func (p *Proxy) sanitizeClientParams(r *http.Request, modelID string, cred *conf
 	// DropEmptyTools, MapReasoningEffort and the reasoning-model parameter
 	// rules, applied as one run so the body is read once for all three.
 	rules := openai.ClientParamRules{ModelID: req.realModelID, Chat: chatShaped}
-	if p.modelManager != nil {
-		if effortMap := p.modelManager.GetReasoningEffortMap(modelID, cred.Name); effortMap != nil {
-			rules.MapEffort = func(v string) (string, bool) {
-				mapped, changed := effortMap.Resolve(v)
-				if changed {
-					p.logger.DebugContext(r.Context(), "Rewrote reasoning effort via reasoning_effort_map",
-						"model", modelID, "credential", cred.Name, "from", v, "to", mapped)
-				}
-				return mapped, changed
+	if req.effortMap != nil {
+		rules.MapEffort = func(v string) (string, bool) {
+			mapped, changed := req.effortMap.Resolve(v)
+			if changed {
+				p.logger.DebugContext(r.Context(), "Rewrote reasoning effort via reasoning_effort_map",
+					"model", modelID, "credential", cred.Name, "from", v, "to", mapped)
 			}
+			return mapped, changed
 		}
 	}
 	body := rules.Apply(req.body)
@@ -772,6 +790,9 @@ func (p *Proxy) buildCredentialRequest(
 		basePath, streaming, cred, isResponsesAPI, prevEntryHandled, stickyCacheEligible, autoCacheControlDisabled)
 	if err != nil {
 		return req, err
+	}
+	if isDeepSeekModel(req.realModelID) || isDeepSeekModel(modelID) {
+		req.fillDeepSeekReasoningContent()
 	}
 	return p.applyForceStream(req, streaming, cred, r, forceStreamForTTFTDisabled), nil
 }
@@ -988,6 +1009,9 @@ func (p *Proxy) buildCredentialRequestInner(
 		// conversion and fills this in for that case; see its own comment.
 		cacheControlOutcome: string(cacheControlOutcome),
 	}
+	if p.modelManager != nil {
+		req.effortMap = p.modelManager.GetReasoningEffortMap(modelID, cred.Name)
+	}
 	if basePath == "/v1/messages" {
 		fields, _ := r.Context().Value(messagesToolFieldsKey{}).(anthropicconv.MessagesToolFields)
 		// A catalog refresh can change a credential's protocol between attempts.
@@ -1038,7 +1062,13 @@ func (p *Proxy) buildCredentialRequestInner(
 				messagesReasoning = nil
 			}
 		}
-		chatBody, metadata, err := anthropicconv.MessagesToChatWithReasoning(body, messagesReasoning)
+		// A Messages client such as Claude Code sends thinking controls to every
+		// model; on one that does not reason they must not become an effort it
+		// rejects. A route with its own effort settings is left to them, and so
+		// is vLLM: it takes the field and serves a model under any name.
+		omitThinking := effectiveType == config.ProviderTypeOpenAI && cred.Type != config.ProviderTypeVLLM &&
+			messagesReasoning == nil && req.effortMap == nil && openai.RejectsReasoningEffort(realModelID)
+		chatBody, metadata, err := anthropicconv.MessagesToChatWithReasoning(body, messagesReasoning, omitThinking)
 		if err != nil {
 			return req, err
 		}
@@ -1636,6 +1666,9 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 	body = sanitized.Body
 	logCtx.bodyScan = sanitized.scan
 	logCtx.clientServiceTiers = sanitized.ServiceTiers
+	if p.rawBodyAllowScopedCapture {
+		p.captureScopedBody(logCtx, body)
+	}
 	if p.rawBodyStoreRawBody {
 		// Opt-in only (kafka.raw_bodies.store_raw_body, default false) --
 		// this is the client's own request body, e.g. the prompt, a
@@ -1885,6 +1918,7 @@ func (p *Proxy) selectCredentialForModel(
 
 	if sessionID != "" && p.sessionStore != nil {
 		if credName, ok := p.sessionStore.Get(sessionID, modelID); ok {
+			logCtx.stickyBoundCredential = credName
 			if exclude[credName] {
 				if logCtx.stickyRequestExcluded[credName] {
 					// Excluded for this request only (e.g. reasoning-only credential on a

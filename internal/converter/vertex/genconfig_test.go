@@ -1,7 +1,10 @@
 package vertex
 
 import (
+	"bytes"
 	"encoding/json"
+	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
@@ -274,6 +277,32 @@ func TestBuildGenerationConfig_UnusableThinkingConfigKeepsDefault(t *testing.T) 
 			assert.Equal(t, tt.budget, cfg.ThinkingConfig.ThinkingBudget)
 			assert.Equal(t, tt.includeThoughts, cfg.ThinkingConfig.IncludeThoughts)
 		})
+	}
+}
+
+// A Gemini model with no known thinking settings still gets the Gemini 2.5 budgets,
+// with a warning whichever parameter asked for thinking.
+func TestUnknownGeminiThinkingBudgetIsLogged(t *testing.T) {
+	previous := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	for _, tt := range []struct {
+		model, params string
+		budget        int32
+		logged        bool
+	}{
+		{"gemini-5-unknown", `"reasoning_effort": "low"`, 1024, true},
+		{"gemini-5-unknown", `"thinking": {"type": "enabled", "budget_tokens": 3000}`, 3000, true},
+		{"gemini-2.5-flash", `"reasoning_effort": "low"`, 1024, false},
+		{"other-model", `"reasoning_effort": "low"`, 1024, false},
+	} {
+		var logs bytes.Buffer
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+		var req openai.OpenAIRequest
+		require.NoError(t, json.Unmarshal([]byte("{"+tt.params+"}"), &req))
+		cfg := buildGenerationConfig(&req, tt.model)
+		require.NotNil(t, cfg.ThinkingConfig.ThinkingBudget)
+		assert.Equal(t, tt.budget, *cfg.ThinkingConfig.ThinkingBudget)
+		assert.Equal(t, tt.logged, strings.Contains(logs.String(), "model="+tt.model), "%s %s", tt.model, tt.params)
 	}
 }
 

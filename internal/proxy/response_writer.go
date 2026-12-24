@@ -323,13 +323,19 @@ func statusCodeFromProviderStreamError(payload string) int {
 		return http.StatusBadGateway
 	}
 
-	// The Responses API also sends {type:"error", code:..., message:...}.
-	// Classify the original event before masking its message. Keep unrelated
-	// errors on the existing path, including credential-scoped failures.
-	if evt.Type == "error" && (len(evt.Error) == 0 || string(evt.Error) == "null") &&
-		upstreamerror.IsContentPolicyRefusal([]byte(payload)) {
-		if info, ok := upstreamerror.ExtractProviderErrorInfo([]byte(payload)); ok {
-			return upstreamerror.ClassifyProviderErrorInfo(info)
+	// Responses events can carry the error on the event itself. Empty
+	// placeholders do not override it, but a real nested error takes precedence.
+	top, hasTop := upstreamerror.ExtractProviderErrorInfo(evt.Error)
+	response, hasResponse := upstreamerror.ExtractProviderErrorInfo(evt.Response.Error)
+	if evt.Type == "error" && !hasTop && !hasResponse {
+		raw := []byte(payload)
+		if flat, ok := upstreamerror.ExtractProviderErrorInfo(raw); ok {
+			if upstreamerror.IsContentPolicyRefusal(raw) {
+				return upstreamerror.ClassifyProviderErrorInfo(flat)
+			}
+			if rule, matched := upstreamerror.ClassifyProviderMessage(flat); matched {
+				return rule.Status
+			}
 		}
 	}
 
@@ -344,12 +350,8 @@ func statusCodeFromProviderStreamError(payload string) int {
 	if evt.Response.Status != "" {
 		info.AddSignal(evt.Response.Status)
 	}
-	if top, ok := upstreamerror.ExtractProviderErrorInfo(evt.Error); ok {
-		info.Merge(top)
-	}
-	if response, ok := upstreamerror.ExtractProviderErrorInfo(evt.Response.Error); ok {
-		info.Merge(response)
-	}
+	info.Merge(top)
+	info.Merge(response)
 	return upstreamerror.ClassifyProviderErrorInfo(info)
 }
 

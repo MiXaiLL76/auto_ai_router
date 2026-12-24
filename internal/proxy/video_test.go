@@ -3,10 +3,12 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -97,6 +99,9 @@ func TestVideoPrincipalResolverUsesOrganizationPolicyPrice(t *testing.T) {
 
 		expected := principal
 		expected.RatePerSecond = ""
+		// An existing-job lookup (model == "") returns before videoPrice is
+		// ever called, so it never sets PriceSource either.
+		expected.PriceSource = ""
 		for _, method := range []string{http.MethodGet, http.MethodDelete} {
 			request := httptest.NewRequest(method, "/v1/videos/vid-existing", nil)
 			request.Header.Set("Authorization", "Bearer video-key")
@@ -125,6 +130,70 @@ func TestVideoPrincipalResolverUsesOrganizationPolicyPrice(t *testing.T) {
 		require.Equal(t, step.want, response.Code, "idempotency key %q", step.idem)
 		require.Equal(t, step.want == http.StatusOK, err == nil)
 	}
+}
+
+// TestVideoPrincipalResolverLogsShadowComparison: a custom-priced
+// organization's video jobs must be covered by the same shadow-mode price
+// comparison as chat/vision requests (admitOrganizationModel), not only
+// bypass it because video resolves its price through a different path
+// (videoPrice).
+func TestVideoPrincipalResolverLogsShadowComparison(t *testing.T) {
+	pricePath := filepath.Join(t.TempDir(), "prices.json")
+	require.NoError(t, os.WriteFile(pricePath, []byte(`{"runway/gen4_turbo":{"output_cost_per_video_per_second":0.07}}`), 0600))
+	manager := routermodels.New(testhelpers.NewTestLogger(), 100, nil)
+	manager.SetClientModelIDs([]string{"runway/gen4_turbo"})
+	manager.SetExternalModelIDs([]string{"runway/gen4_turbo"})
+	policies, err := routermodels.LoadOrganizationPolicies([]config.OrganizationPolicyConfig{{
+		OrganizationID:  "org-1",
+		PriceProfileID:  "r8",
+		ModelPricesLink: pricePath,
+		AllowlistSet:    true,
+		ModelAllowlist:  []string{"runway/gen4_turbo"},
+	}}, manager, routermodels.OrganizationPolicyLoadOptions{
+		LiteLLMDBEnabled: true, LiteLLMDBRequired: true,
+	})
+	require.NoError(t, err)
+	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{
+		"video-key": {
+			Token: "video-key-hash", UserID: "user-1", TeamID: "team-1",
+			DirectOrganizationID: "org-1", OrganizationID: "org-1", Payer: dbmodels.PayerOrganization,
+		},
+	}}
+	userBudget := 10.0
+	db.tokens["video-key"].UserMaxBudget = &userBudget
+
+	store := routermodels.NewPriceProfileStore()
+	store.Replace(map[string]routermodels.PriceProfileVersion{
+		// Deliberately different from the file price (0.07) to force a
+		// shadow disagreement.
+		"r8": {Prices: map[string]*routermodels.ModelPrice{"runway/gen4_turbo": {OutputCostPerVideoPerSecond: 0.05}}},
+	})
+	rollout := routermodels.NewRolloutStore()
+	rollout.Replace(routermodels.Rollout{Mode: routermodels.RolloutShadow}, routermodels.Rollout{})
+
+	builder := NewTestProxyBuilder().WithMasterKey("master-key")
+	builder.config.ModelManager = manager
+	builder.config.OrganizationPolicies = policies
+	builder.config.PriceProfileStore = store
+	builder.config.RolloutStore = rollout
+	prx := builder.Build()
+	prx.LiteLLMDB = db
+	handler := &recordingHandler{}
+	prx.logger = slog.New(handler)
+
+	request := httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+	request.Header.Set("Authorization", "Bearer video-key")
+	_, err = NewVideoPrincipalResolver(prx, nil).ResolvePrincipal(httptest.NewRecorder(), request, "runway/gen4_turbo")
+	require.NoError(t, err)
+
+	var found bool
+	for _, record := range handler.records {
+		if record.Level == slog.LevelWarn && strings.Contains(record.Message, "disagree") {
+			found = true
+			break
+		}
+	}
+	require.True(t, found, "expected a price shadow disagreement warning among the logged records")
 }
 
 type videoKnownKeys map[string]bool

@@ -502,59 +502,68 @@ type Manager struct {
 	// The per-model overrides config.yaml sets, snapshotted so UpdateDBModels can rebuild them as
 	// static + DB on every sync. They are credScoped like their live counterparts, so the same alias
 	// can carry a different value per credential.
-	staticModelServiceTiers           credScoped[string]
-	staticModelReasoningEffortMaps    credScoped[*config.ReasoningEffortMap]
-	staticModelMessagesReasoning      credScoped[*config.MessagesReasoning]
-	staticModelResponseHeaderTimeouts credScoped[time.Duration]
-	staticModelAttemptTimeoutBans     credScoped[time.Duration]
-	staticModelFirstTokenTimeouts     credScoped[time.Duration]
-	staticModelDrainUpstreamOnAbort   credScoped[bool]
-	staticModelDrainTimeouts          credScoped[time.Duration]
-	staticModelCommitDeadlines        credScoped[time.Duration]
-	staticModelAttemptReserves        credScoped[time.Duration]
-	staticModelLoopGates              credScoped[*config.LoopGateOverride]
-	staticModelPassthroughResponses   credScoped[*bool]
-	staticModelPassthroughMessages    credScoped[*bool]
-	staticModelWebSocketResponses     map[string]bool
-	dynamicModelWeights               map[string]map[string]int                          // model ID -> credential -> weight learned from upstream /health
-	dynamicModelPriorities            map[string]map[string]int                          // model ID -> credential -> priority learned from upstream /health (scalar; MIN of live tiers when tiers exist)
-	dynamicModelPriorityTiers         map[string]map[string][]httputil.ModelPriorityTier // model ID -> proxy/AIR credential -> per-priority-tier breakdown learned from upstream /health
-	dynamicModelSourceCreds           map[string]map[string]string                       // model ID -> local (proxy/AIR) credential -> real upstream credential name learned from /health
-	dynamicModelScopes                map[string]map[string]ScopeMetadata
-	dbModelNames                      map[string]bool                        // model names that were loaded from LiteLLM DB (for hot-reload diffing)
-	modelAliases                      map[string]string                      // alias -> real model name (from model_alias config)
-	clientModelIDs                    map[string]struct{}                    // exact advertised canonical client IDs
-	clientModelSurfaceConfigured      bool                                   // distinguishes an omitted boundary from an explicit empty boundary
-	publicModelAliases                map[string]string                      // effective client alias -> canonical LiteLLM public deployment identity
-	staticPublicModelAliases          map[string]string                      // public_model_alias from config; wins over the DB ones
-	dbPublicModelAliases              map[string]string                      // LiteLLM router_settings.model_group_alias
-	acceptedModelAliases              map[string]string                      // accepted client alias -> canonical model, hidden from discovery
-	externalModelIDs                  map[string]struct{}                    // client-visible models handled outside the inference balancer
-	modelRealNames                    map[string]string                      // alias name -> real model name (global, no specific credential)
-	modelRealNamesPerCred             map[string]map[string]string           // credential -> alias -> real model name (for credential-specific entries)
-	modelDefaultParams                map[string]map[string]map[string]any   // credential -> alias -> request-body defaults (DB-sourced vLLM deployments only)
-	modelServiceTiers                 credScoped[string]                     // alias -> credential -> service_tier from config.yaml
-	modelReasoningEffortMaps          credScoped[*config.ReasoningEffortMap] // alias -> credential ("" = every credential) -> reasoning_effort_map
-	modelMessagesReasoning            credScoped[*config.MessagesReasoning]  // alias -> credential -> air_messages_reasoning from the catalog
-	modelLoopGates                    credScoped[*config.LoopGateOverride]   // alias -> credential ("" = every credential) -> loop_gate from config.yaml
-	modelResponseHeaderTimeouts       credScoped[time.Duration]              // alias -> credential ("" = every credential) -> response_header_timeout from config.yaml
-	modelAttemptTimeoutBans           credScoped[time.Duration]              // alias -> credential ("" = every credential) -> attempt_timeout_ban from config.yaml
-	modelFirstTokenTimeouts           credScoped[time.Duration]              // alias -> credential ("" = every credential) -> first_token_timeout from config.yaml
-	modelDrainUpstreamOnAbort         credScoped[bool]                       // alias -> credential ("" = every credential) -> drain_upstream_on_abort from config.yaml
-	modelDrainTimeouts                credScoped[time.Duration]              // alias -> credential ("" = every credential) -> drain_timeout from config.yaml
-	modelCommitDeadlines              credScoped[time.Duration]              // alias -> credential ("" = every credential) -> commit_deadline from config.yaml
-	modelAttemptReserves              credScoped[time.Duration]              // alias -> credential ("" = every credential) -> attempt_reserve from config.yaml
-	staticVisionSupport               map[string]bool                        // model name -> supports_vision from config.yaml
-	modelVisionSupport                map[string]bool                        // model name -> effective supports_vision (static + DB model_info)
-	credentialMappingsReady           bool                                   // true after static/DB credential mappings have been initialized
-	defaultModelsRPM                  int                                    // default RPM for models
-	logger                            *slog.Logger
-	credentials                       []config.CredentialConfig // credentials for fetching remote models
-	credentialsConfigured             bool
-	remoteModelsCache                 map[string]remoteModelCache        // cache for remote models per credential (credentialName -> cache)
-	cacheExpiration                   time.Duration                      // how long to cache remote models (default 5 minutes)
-	allModelsCache                    allModelsCache                     // cached result of GetAllModels (3 second TTL)
-	scopedAllModelsCache              *lru.Cache[string, allModelsCache] // cached scoped /v1/models responses
+	staticModelServiceTiers            credScoped[string]
+	staticModelReasoningEffortMaps     credScoped[*config.ReasoningEffortMap]
+	staticModelMessagesReasoning       credScoped[*config.MessagesReasoning]
+	staticModelResponseHeaderTimeouts  credScoped[time.Duration]
+	staticModelAttemptTimeoutBans      credScoped[time.Duration]
+	staticModelFirstTokenTimeouts      credScoped[time.Duration]
+	staticModelDrainUpstreamOnAbort    credScoped[bool]
+	staticModelDrainTimeouts           credScoped[time.Duration]
+	staticModelCommitDeadlines         credScoped[time.Duration]
+	staticModelAttemptReserves         credScoped[time.Duration]
+	staticModelLoopGates               credScoped[*config.LoopGateOverride]
+	staticModelPassthroughResponses    credScoped[*bool]
+	staticModelPassthroughMessages     credScoped[*bool]
+	staticModelWebSocketResponses      map[string]bool
+	dynamicModelWeights                map[string]map[string]int                          // model ID -> credential -> weight learned from upstream /health
+	dynamicModelPriorities             map[string]map[string]int                          // model ID -> credential -> priority learned from upstream /health (scalar; MIN of live tiers when tiers exist)
+	dynamicModelPriorityTiers          map[string]map[string][]httputil.ModelPriorityTier // model ID -> proxy/AIR credential -> per-priority-tier breakdown learned from upstream /health
+	dynamicModelSourceCreds            map[string]map[string]string                       // model ID -> local (proxy/AIR) credential -> real upstream credential name learned from /health
+	dynamicModelScopes                 map[string]map[string]ScopeMetadata
+	dbModelNames                       map[string]bool                        // model names that were loaded from LiteLLM DB (for hot-reload diffing)
+	modelAliases                       map[string]string                      // effective alias -> real model name: staticModelAliases, or dbModelAliases while catalogOverrideActive
+	staticModelAliases                 map[string]string                      // model_alias from config.yaml
+	clientModelIDs                     map[string]struct{}                    // effective exact advertised canonical client IDs
+	clientModelSurfaceConfigured       bool                                   // effective: distinguishes an omitted boundary from an explicit empty boundary
+	staticClientModelIDs               []string                               // client_model_ids from config.yaml
+	staticClientModelSurfaceConfigured bool                                   // true if config.yaml set client_model_ids
+	publicModelAliases                 map[string]string                      // effective client alias -> canonical LiteLLM public deployment identity
+	staticPublicModelAliases           map[string]string                      // public_model_alias from config; wins over the DB ones
+	dbPublicModelAliases               map[string]string                      // LiteLLM router_settings.model_group_alias
+	acceptedModelAliases               map[string]string                      // effective accepted client alias -> canonical model, hidden from discovery
+	staticAcceptedModelAliases         map[string]string                      // accepted_model_alias from config.yaml
+	catalogOverrideActive              bool                                   // true once air_rollout.catalog reached "full" and ApplyDBModelCatalog installed a catalog (see model_catalog_override.go)
+	dbCatalogVersion                   string                                 // air_model_catalog version currently installed by ApplyDBModelCatalog; empty when catalogOverrideActive is false
+	dbModelAliases                     map[string]string                      // model_alias from the air_model_catalog row; only in effect while catalogOverrideActive
+	dbAcceptedModelAliases             map[string]string                      // accepted_model_alias from the air_model_catalog row; only in effect while catalogOverrideActive
+	dbClientModelIDs                   []string                               // client_model_ids from the air_model_catalog row (nil = not configured); only in effect while catalogOverrideActive
+	externalModelIDs                   map[string]struct{}                    // client-visible models handled outside the inference balancer
+	modelRealNames                     map[string]string                      // alias name -> real model name (global, no specific credential)
+	modelRealNamesPerCred              map[string]map[string]string           // credential -> alias -> real model name (for credential-specific entries)
+	modelDefaultParams                 map[string]map[string]map[string]any   // credential -> alias -> request-body defaults (DB-sourced vLLM deployments only)
+	modelServiceTiers                  credScoped[string]                     // alias -> credential -> service_tier from config.yaml
+	modelReasoningEffortMaps           credScoped[*config.ReasoningEffortMap] // alias -> credential ("" = every credential) -> reasoning_effort_map
+	modelMessagesReasoning             credScoped[*config.MessagesReasoning]  // alias -> credential -> air_messages_reasoning from the catalog
+	modelLoopGates                     credScoped[*config.LoopGateOverride]   // alias -> credential ("" = every credential) -> loop_gate from config.yaml
+	modelResponseHeaderTimeouts        credScoped[time.Duration]              // alias -> credential ("" = every credential) -> response_header_timeout from config.yaml
+	modelAttemptTimeoutBans            credScoped[time.Duration]              // alias -> credential ("" = every credential) -> attempt_timeout_ban from config.yaml
+	modelFirstTokenTimeouts            credScoped[time.Duration]              // alias -> credential ("" = every credential) -> first_token_timeout from config.yaml
+	modelDrainUpstreamOnAbort          credScoped[bool]                       // alias -> credential ("" = every credential) -> drain_upstream_on_abort from config.yaml
+	modelDrainTimeouts                 credScoped[time.Duration]              // alias -> credential ("" = every credential) -> drain_timeout from config.yaml
+	modelCommitDeadlines               credScoped[time.Duration]              // alias -> credential ("" = every credential) -> commit_deadline from config.yaml
+	modelAttemptReserves               credScoped[time.Duration]              // alias -> credential ("" = every credential) -> attempt_reserve from config.yaml
+	staticVisionSupport                map[string]bool                        // model name -> supports_vision from config.yaml
+	modelVisionSupport                 map[string]bool                        // model name -> effective supports_vision (static + DB model_info)
+	credentialMappingsReady            bool                                   // true after static/DB credential mappings have been initialized
+	defaultModelsRPM                   int                                    // default RPM for models
+	logger                             *slog.Logger
+	credentials                        []config.CredentialConfig // credentials for fetching remote models
+	credentialsConfigured              bool
+	remoteModelsCache                  map[string]remoteModelCache        // cache for remote models per credential (credentialName -> cache)
+	cacheExpiration                    time.Duration                      // how long to cache remote models (default 5 minutes)
+	allModelsCache                     allModelsCache                     // cached result of GetAllModels (3 second TTL)
+	scopedAllModelsCache               *lru.Cache[string, allModelsCache] // cached scoped /v1/models responses
 }
 
 // modelOverrides is where a model's per-model settings live: the maps on the Manager that the
@@ -663,11 +672,13 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 		staticModelRealNamesPerCred:       make(map[string]map[string]string),
 		dbModelNames:                      make(map[string]bool),
 		modelAliases:                      make(map[string]string),
+		staticModelAliases:                make(map[string]string),
 		clientModelIDs:                    make(map[string]struct{}),
 		publicModelAliases:                make(map[string]string),
 		staticPublicModelAliases:          make(map[string]string),
 		dbPublicModelAliases:              make(map[string]string),
 		acceptedModelAliases:              make(map[string]string),
+		staticAcceptedModelAliases:        make(map[string]string),
 		externalModelIDs:                  make(map[string]struct{}),
 		modelRealNames:                    make(map[string]string),
 		modelRealNamesPerCred:             make(map[string]map[string]string),
@@ -1286,43 +1297,47 @@ func (m *Manager) SetCredentials(credentials []config.CredentialConfig) {
 	m.invalidateAllModelsCachesLocked()
 }
 
-// SetModelAliases sets the model alias map (alias -> real model name)
+// SetModelAliases sets the model alias map (alias -> real model name) this
+// router serves from config.yaml's model_alias. It is the effective map
+// unless a DB catalog override is active (see ApplyDBModelCatalog in
+// model_catalog_override.go), in which case it stays the fallback that
+// ClearDBModelCatalogOverride reverts to.
 func (m *Manager) SetModelAliases(aliases map[string]string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.modelAliases = make(map[string]string, len(aliases))
+	m.staticModelAliases = make(map[string]string, len(aliases))
 	for alias, target := range aliases {
 		if alias == target {
 			m.logger.Warn("Model alias points to itself, skipping", "alias", alias)
 			continue
 		}
-		m.modelAliases[alias] = target
+		m.staticModelAliases[alias] = target
 		m.logger.Info("Registered model alias", "alias", alias, "target", target)
 	}
-	// Public model discovery includes aliases, so a changed alias set invalidates
-	// both the rendered response and the accumulated discovery snapshot.
-	m.allModels = nil
-	m.invalidateAllModelsCachesLocked()
+	m.rebuildModelCatalogLocked()
 }
 
 // SetClientModelIDs installs an explicit product boundary between identifiers
-// accepted from an ordinary client and internal/provider routing names. Calling
-// this method with an empty slice intentionally creates a deny-all boundary;
-// not calling it preserves the legacy inferred model surface.
+// accepted from an ordinary client and internal/provider routing names, from
+// config.yaml's client_model_ids. Calling this method with an empty slice
+// intentionally creates a deny-all boundary; not calling it preserves the
+// legacy inferred model surface. It is the effective boundary unless a DB
+// catalog override is active (see ApplyDBModelCatalog in
+// model_catalog_override.go), in which case it stays the fallback that
+// ClearDBModelCatalogOverride reverts to.
 func (m *Manager) SetClientModelIDs(modelIDs []string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.clientModelSurfaceConfigured = true
-	m.clientModelIDs = make(map[string]struct{}, len(modelIDs))
+	m.staticClientModelSurfaceConfigured = true
+	m.staticClientModelIDs = make([]string, 0, len(modelIDs))
 	for _, modelID := range modelIDs {
 		if modelID == "" {
 			m.logger.Warn("Invalid client model ID, skipping")
 			continue
 		}
-		m.clientModelIDs[modelID] = struct{}{}
+		m.staticClientModelIDs = append(m.staticClientModelIDs, modelID)
 	}
-	m.allModels = nil
-	m.invalidateAllModelsCachesLocked()
+	m.rebuildModelCatalogLocked()
 }
 
 // SetPublicModelAliases configures client-visible aliases that share the
@@ -1396,20 +1411,24 @@ func (m *Manager) rebuildPublicModelAliasesLocked() {
 	m.invalidateAllModelsCachesLocked()
 }
 
+// SetAcceptedModelAliases sets the accepted-alias map (hidden from
+// discovery) from config.yaml's accepted_model_alias. It is the effective
+// map unless a DB catalog override is active (see ApplyDBModelCatalog in
+// model_catalog_override.go), in which case it stays the fallback that
+// ClearDBModelCatalogOverride reverts to.
 func (m *Manager) SetAcceptedModelAliases(aliases map[string]string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.acceptedModelAliases = make(map[string]string, len(aliases))
+	m.staticAcceptedModelAliases = make(map[string]string, len(aliases))
 	for alias, target := range aliases {
 		if alias == "" || target == "" || alias == target {
 			m.logger.Warn("Invalid accepted model alias, skipping", "alias", alias, "target", target)
 			continue
 		}
-		m.acceptedModelAliases[alias] = target
+		m.staticAcceptedModelAliases[alias] = target
 		m.logger.Info("Registered accepted model alias", "alias", alias, "target", target)
 	}
-	m.allModels = nil
-	m.invalidateAllModelsCachesLocked()
+	m.rebuildModelCatalogLocked()
 }
 
 // SetExternalModelIDs registers models served outside the inference balancer.

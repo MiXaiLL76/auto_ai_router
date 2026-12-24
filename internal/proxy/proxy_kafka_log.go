@@ -2,6 +2,8 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/converter"
@@ -261,6 +263,22 @@ func (p *Proxy) buildKafkaSpendEvent(
 		organizationAlias = logCtx.TokenInfo.OrganizationAlias
 	}
 
+	// Mirrors addOrganizationPolicySpendMetadata's own gate: a request billed
+	// from the default price list (no custom pricing) names no tariff at all,
+	// the same as that function leaves spend_logs_metadata's billing_profile_*
+	// keys unset for it.
+	var billingPriceSource, billingProfileID, billingProfileSHA256, billingProfileVersion string
+	if logCtx.OrganizationPolicy.HasCustomPricing() {
+		billingPriceSource = logCtx.BillingPriceSource
+		billingProfileID = logCtx.BillingProfileID
+		billingProfileSHA256 = logCtx.BillingProfileSHA256
+		billingProfileVersion = logCtx.BillingProfileVersion
+	}
+	// Unlike the tariff identity above, VAT applies independently of custom
+	// pricing -- it's the organization's own tax treatment, not a property
+	// of a price profile -- so this is not gated on HasCustomPricing().
+	vatIncluded := logCtx.OrganizationPolicy.IncludesVAT()
+
 	event := &kafkalog.SpendEvent{
 		RequestID:           logCtx.spendRequestID(),
 		AirEventID:          logCtx.EventID,
@@ -340,6 +358,12 @@ func (p *Proxy) buildKafkaSpendEvent(
 		ImageToolEdits:            usage.ImageToolEdits,
 
 		TotalCost: cost,
+
+		BillingPriceSource:    billingPriceSource,
+		BillingProfileID:      billingProfileID,
+		BillingProfileSHA256:  billingProfileSHA256,
+		BillingProfileVersion: billingProfileVersion,
+		VATIncluded:           vatIncluded,
 
 		APIKeyHash:        hashedToken,
 		UserID:            userID,
@@ -443,7 +467,7 @@ func (p *Proxy) buildKafkaSpendEvent(
 	return event
 }
 
-// logRawBodyToKafka publishes the raw request/response body for a failed
+// logRawBodyToKafka publishes the raw request/response body for an eligible
 // request to the separate raw-bodies topic (internal/kafkalog), if that
 // write-path is enabled. Best-effort, mirroring logSpendToKafka: never
 // affects request processing, failures are logged and swallowed rather than
@@ -451,7 +475,30 @@ func (p *Proxy) buildKafkaSpendEvent(
 // to flag a fallback reason on for this one, it's purely supplementary.
 func (p *Proxy) logRawBodyToKafka(logCtx *RequestLogContext, outcome spendOutcome, endTime time.Time) {
 	event := p.buildRawBodyEvent(logCtx, outcome, endTime)
-	if err := p.rawBodyLog.LogRawBody(event); err != nil {
+	if logCtx.scopedBodyActive(endTime, outcome) {
+		// Escaping JSON strings can push an otherwise acceptable body over the limit.
+		encoded, err := json.Marshal(event)
+		if err != nil || len(encoded) > maxScopedEventBytes {
+			p.logger.WarnContext(logCtx.Context(), "Scoped raw-body event exceeds Kafka budget", "request_id", logCtx.RequestID)
+			if !outcome.isFailure() && p.rawBodyStoreOnlyErrors {
+				return
+			}
+			event.RequestBody = logCtx.RequestBodyRaw
+		} else {
+			event.ScopedBytes = len(encoded)
+		}
+	}
+	err := p.rawBodyLog.LogRawBody(event)
+	if errors.Is(err, kafkalog.ErrScopedBudget) {
+		p.logger.WarnContext(logCtx.Context(), "Scoped raw-body queue budget exhausted", "request_id", logCtx.RequestID)
+		if !outcome.isFailure() && p.rawBodyStoreOnlyErrors {
+			return
+		}
+		event.ScopedBytes = 0
+		event.RequestBody = logCtx.RequestBodyRaw
+		err = p.rawBodyLog.LogRawBody(event)
+	}
+	if err != nil {
 		p.logger.WarnContext(logCtx.Context(), "Failed to queue Kafka raw-body event",
 			"error", err,
 			"request_id", logCtx.RequestID,
@@ -555,8 +602,9 @@ func (p *Proxy) buildRawBodyEvent(logCtx *RequestLogContext, outcome spendOutcom
 	// client's view of the failure without adding provider internals.
 	//
 	// The one body that CAN carry client-side content is RequestBody: the
-	// client's own request, prompt included. It stays redacted (see
-	// redactRequestBodyForLogging) and stays opt-in behind store_raw_body.
+	// client's own request, prompt included. It requires store_raw_body.
+	// Ordinary redaction can be disabled globally or bypassed during an
+	// approved scoped window. Treat the topic as containing sensitive data.
 	//
 	// A provider whose error text echoes the caller's credential (CometAPI,
 	// ProMan -- see shouldMaskUpstreamErrors) is the one exception: its
@@ -583,7 +631,9 @@ func (p *Proxy) buildRawBodyEvent(logCtx *RequestLogContext, outcome spendOutcom
 		event.ErrorClass = outcome.errorClass
 		event.ErrorOrigin = string(logCtx.ErrorOrigin)
 	}
-	if p.rawBodyStoreRawBody {
+	if logCtx.scopedBodyActive(endTime, outcome) {
+		event.RequestBody = logCtx.scopedRawRequest
+	} else if p.rawBodyStoreRawBody {
 		event.RequestBody = logCtx.RequestBodyRaw
 	}
 	return event

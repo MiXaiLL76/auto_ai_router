@@ -146,11 +146,20 @@ func TestResponsesRequestToAnthropic_ReasoningSignatureTravelsWithText(t *testin
 func TestResponsesRequestToAnthropic_ReasoningFromRawContent(t *testing.T) {
 	block := findThinkingBlock(anthropicMessages(t, `[
 		{"role": "user", "content": "q"},
-		{"type": "reasoning", "content": [{"type": "reasoning_text", "text": "raw"}]},
+		{"type": "reasoning", "content": [{"type": "reasoning_text", "text": "raw"}], "encrypted_content": "sig"},
 		{"role": "assistant", "content": "a"}
 	]`))
 	require.NotNil(t, block)
 	assert.Equal(t, "raw", block["thinking"])
+}
+
+// Anthropic refuses a thinking block without a signature, so reasoning another model wrote is left out.
+func TestResponsesRequestToAnthropic_UnsignedReasoningDropped(t *testing.T) {
+	assert.Nil(t, findThinkingBlock(anthropicMessages(t, `[
+		{"role": "user", "content": "q"},
+		{"type": "reasoning", "summary": [{"type": "summary_text", "text": "foreign"}]},
+		{"role": "assistant", "content": "a"}
+	]`)))
 }
 
 // A reasoning item with no text and no signature produces no thinking block.

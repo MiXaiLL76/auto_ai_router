@@ -504,10 +504,13 @@ type RequestLogContext struct {
 	//
 	// Never published: it lives only between the capture and the classification
 	// in the same attempt.
-	StreamErrorPayload string      // The untruncated terminal stream-error event; see above
-	ClientResponseBody string      // What the client actually received for this failure, AFTER masking (identical to ErrorBodyRaw when nothing was masked, e.g. mid-stream errors detected after the response already committed -- see markProxyProviderStreamError's clientSaw param). Feeds kafkalog.RawBodyEvent.ClientResponseBody.
-	ErrorOrigin        ErrorOrigin // Which code path produced this failure (see ErrorOrigin's doc comment) -- a fixed, filterable tag distinct from ErrorMsg's free text. Empty when the cause is already self-evident from HTTPStatus/ErrorBodyRaw alone. Feeds kafkalog SpendEvent.ErrorOrigin/RawBodyEvent.ErrorOrigin and LiteLLM_SpendLogs.metadata.error_information.error_origin.
-	RequestBodyRaw     string      // Untruncated client request body, captured only when kafka.raw_bodies.store_raw_body is enabled (see readRequestBodyAndSelectModel). Feeds kafkalog.RawBodyEvent.RequestBody. Empty whenever the toggle is off, so it never holds prompt content by default.
+	StreamErrorPayload  string      // The untruncated terminal stream-error event; see above
+	ClientResponseBody  string      // What the client actually received for this failure, AFTER masking (identical to ErrorBodyRaw when nothing was masked, e.g. mid-stream errors detected after the response already committed -- see markProxyProviderStreamError's clientSaw param). Feeds kafkalog.RawBodyEvent.ClientResponseBody.
+	ErrorOrigin         ErrorOrigin // Which code path produced this failure (see ErrorOrigin's doc comment) -- a fixed, filterable tag distinct from ErrorMsg's free text. Empty when the cause is already self-evident from HTTPStatus/ErrorBodyRaw alone. Feeds kafkalog SpendEvent.ErrorOrigin/RawBodyEvent.ErrorOrigin and LiteLLM_SpendLogs.metadata.error_information.error_origin.
+	scopedRawOnlyErrors bool
+	scopedRawUntil      time.Time
+	scopedRawRequest    string
+	RequestBodyRaw      string // Ordinary capped client request body, captured only when kafka.raw_bodies.store_raw_body is enabled (see readRequestBodyAndSelectModel). Feeds kafkalog.RawBodyEvent.RequestBody. Empty whenever the toggle is off, so it never holds prompt content by default.
 	// RouterResponseBody is the body the router sent back to the client,
 	// captured only when kafka.router_responses is enabled (see
 	// captureRouterResponseBody). It is the response AFTER the router's own
@@ -571,6 +574,7 @@ type RequestLogContext struct {
 	CacheMarkersOut           anthropicconv.CacheMarkerCounts
 	CacheControlOutcome       string
 	StickyHeldCredential      string               // Credential the session stays bound to although it could not take this request (busy or excluded for it)
+	stickyBoundCredential     string               // Credential the session was bound to when this request arrived
 	stickyExclude             map[string]bool      // Credentials excluded for this request (denylist, reasoning, tried); used to find the model's best tier
 	stickyRequestExcluded     map[string]bool      // Subset excluded only because of this request's shape (reasoning-only credentials)
 	clientServiceTiers        []string             // service_tier values the client sent, stripped from the body at ingress; checked per credential (see withClientServiceTiers)
@@ -613,6 +617,30 @@ type RequestLogContext struct {
 	BillingProfileID      string
 	BillingProfileSHA256  string
 	BillingOrganizationID string
+	// BillingPriceSource and BillingProfileVersion identify which price
+	// actually billed this request: "file" for a config.yaml-loaded
+	// organization tariff (BillingProfileVersion stays empty), or "db" for
+	// any price that traces back to an air_price_profile row -- either a
+	// DB-only organization's own baseline price (its snapshot, taken from
+	// the profile at the air_org_policy row's last successful sync) or the
+	// profile canary/full selected live from priceProfileStore -- in which
+	// case BillingProfileSHA256 above is overwritten with that version's
+	// digest. It must always match whichever rate was actually charged, not
+	// always claim the file source.
+	BillingPriceSource    string
+	BillingProfileVersion string
+	// BillingPriceLive is true only when BillingPriceSource is "db" because
+	// canary/full looked priceProfileStore up live for this request, as
+	// opposed to a DB-only organization's own baseline (its policy
+	// snapshot). billingPriceResolver (billing_price.go) uses this to decide
+	// where an ImageGenerationToolModel reference resolves: a live lookup
+	// must re-consult priceProfileStore so the reference follows the same
+	// live profile version the base price just did, while a baseline must
+	// stay on the policy's own snapshot -- querying priceProfileStore live
+	// for the reference there could land on a newer version than the base
+	// price's snapshot and bill one request from two different profile
+	// versions.
+	BillingPriceLive bool
 
 	// visionInject holds image descriptions of this request to prepend to the answer
 	// (vision fallback, describe mode); nil when there is nothing to write.
@@ -783,6 +811,7 @@ type Config struct {
 	LiteLLMDB                    litellmdb.Manager              // LiteLLM database integration (optional)
 	KafkaLog                     kafkalog.Manager               // Kafka spend-log publishing (optional, analytics write-path)
 	RawBodyLog                   kafkalog.RawBodyManager        // Kafka raw-body publishing (optional, separate topic, failure-only)
+	RawBodyAllowScopedCapture    bool                           // Permit bounded full capture via identity metadata
 	RawBodyStoreRawBody          bool                           // Mirrors KafkaRawBodiesConfig.StoreRawBody
 	RawBodyStoreOnlyErrors       bool                           // Mirrors KafkaRawBodiesConfig.StoreOnlyErrors
 	RawBodyRedactSensitiveFields bool                           // Mirrors KafkaRawBodiesConfig.RedactSensitiveFields
@@ -793,9 +822,21 @@ type Config struct {
 	// BanDecisionsExternal gates the local fail2ban counters: true only
 	// when an external ban source (the worker's reader) is actually wired,
 	// so a misconfigured publisher alone never disables local bans.
-	BanDecisionsExternal      bool
-	PriceRegistry             *models.ModelPriceRegistry // Model pricing information (optional)
-	OrganizationPolicies      *models.OrganizationPolicyRegistry
+	BanDecisionsExternal bool
+	PriceRegistry        *models.ModelPriceRegistry // Model pricing information (optional)
+	OrganizationPolicies *models.OrganizationPolicyRegistry
+	// PriceProfileStore, ModelCatalogStore and RolloutStore are optional:
+	// nil until an operator turns on litellm_db.sync_config. A custom-priced
+	// organization's billed price is shadow-compared against (while
+	// air_rollout.prices is "shadow") or served from (canary/full) the
+	// DB-sourced price profile -- see effectiveOrganizationPrice in
+	// organization_policy.go. ModelCatalogStore itself is consulted by
+	// internal/models.Manager, not read here directly; it and
+	// PriceProfileStore are only kept on Proxy so HealthCheckScoped can
+	// report their current version/SHA-256 on /health.
+	PriceProfileStore         *models.PriceProfileStore
+	ModelCatalogStore         *models.ModelCatalogStore
+	RolloutStore              *models.RolloutStore
 	MaxProviderRetries        int                        // Max same-type credential retries (default: 2)
 	ImageDownload             config.ImageDownloadConfig // Limits on the images the router fetches for a client
 	MaxFallbackAttempts       int                        // Max fallback proxy hops per request chain (default: 5)
@@ -932,6 +973,7 @@ type Proxy struct {
 	routerResponseLog            kafkalog.RouterResponseManager // Kafka router-response publishing (optional, separate topic, every request)
 	routerResponsesEnabled       bool                           // Whether the router-response write-path is on (the manager says so too; this is the cheap check on the hot path)
 	routerResponsesRedact        bool                           // Mirrors KafkaRouterResponsesConfig.RedactSensitiveFields
+	rawBodyAllowScopedCapture    bool                           // Permit bounded full capture via identity metadata
 	rawBodyStoreRawBody          bool                           // Mirrors KafkaRawBodiesConfig.StoreRawBody
 	rawBodyStoreOnlyErrors       bool                           // Mirrors KafkaRawBodiesConfig.StoreOnlyErrors
 	rawBodyRedactSensitiveFields bool                           // Mirrors KafkaRawBodiesConfig.RedactSensitiveFields
@@ -939,17 +981,26 @@ type Proxy struct {
 	events                       accountEventReporter           // Account outcome events publisher (kafka; nil when disabled)
 	banDecisionsExternal         bool                           // external ban source wired (see recordBanSignal)
 	priceRegistry                *models.ModelPriceRegistry     // Model pricing information (optional)
-	organizationPolicies         *models.OrganizationPolicyRegistry
-	maxProviderRetries           int                        // Max same-type credential retries on provider errors
-	imageDownload                config.ImageDownloadConfig // Limits on the images the router fetches for a client
-	retryPolicy                  *retryPolicy               // compiled Config.Retry
-	maxFallbackAttempts          int                        // Max fallback proxy hops per request chain
-	anthropicDefaultMaxTokens    int                        // max_tokens sent to a Claude model when the client sends none (0 = config.AnthropicDefaultMaxTokens)
-	deepSeekToolsEnabled         bool                       // the router runs DeepSeek's own Search/Fetch tools for models that cannot
-	deepSeekToolsTimeout         time.Duration              // timeout of one Search/Fetch call
-	deepSeekToolsMaxSteps        int                        // bound of the router-run tool loop
-	deepSeekToolsMaxRetries      int                        // retries of a Search/Fetch call after a 429 or 5xx
-	deepSeekToolsQuota           *deepseektools.Quota       // per-account QPS pools for Search and Fetch
+	// organizationPolicies is hot-swappable (SetOrganizationPolicies): a
+	// plain field here would need a restart to pick up a changed policy.
+	organizationPolicies atomic.Pointer[models.OrganizationPolicyRegistry]
+	// priceProfileStore, modelCatalogStore and rolloutStore are themselves
+	// already safe for concurrent hot-swap internally; the Proxy's own
+	// reference to them never changes after construction.
+	priceProfileStore         *models.PriceProfileStore
+	modelCatalogStore         *models.ModelCatalogStore
+	rolloutStore              *models.RolloutStore
+	maxProviderRetries        int // Max same-type credential retries on provider errors
+	downloadImage             anthropicconv.ImageDownloader
+	imageDownload             config.ImageDownloadConfig // Limits on the images the router fetches for a client
+	retryPolicy               *retryPolicy               // compiled Config.Retry
+	maxFallbackAttempts       int                        // Max fallback proxy hops per request chain
+	anthropicDefaultMaxTokens int                        // max_tokens sent to a Claude model when the client sends none (0 = config.AnthropicDefaultMaxTokens)
+	deepSeekToolsEnabled      bool                       // the router runs DeepSeek's own Search/Fetch tools for models that cannot
+	deepSeekToolsTimeout      time.Duration              // timeout of one Search/Fetch call
+	deepSeekToolsMaxSteps     int                        // bound of the router-run tool loop
+	deepSeekToolsMaxRetries   int                        // retries of a Search/Fetch call after a 429 or 5xx
+	deepSeekToolsQuota        *deepseektools.Quota       // per-account QPS pools for Search and Fetch
 	// deepSeekToolsClients holds one client per distinct destination, so the
 	// router's calls to DeepSeek reuse the connections between the requests
 	// instead of paying a fresh handshake each time.
@@ -1088,6 +1139,7 @@ func New(cfg *Config) *Proxy {
 		LiteLLMDB:                        cfg.LiteLLMDB,
 		kafkaLog:                         cfg.KafkaLog,
 		rawBodyLog:                       cfg.RawBodyLog,
+		rawBodyAllowScopedCapture:        cfg.RawBodyAllowScopedCapture,
 		rawBodyStoreRawBody:              cfg.RawBodyStoreRawBody,
 		rawBodyStoreOnlyErrors:           cfg.RawBodyStoreOnlyErrors,
 		rawBodyRedactSensitiveFields:     cfg.RawBodyRedactSensitiveFields,
@@ -1098,7 +1150,9 @@ func New(cfg *Config) *Proxy {
 		events:                           accountEventReporterFrom(cfg.Events),
 		banDecisionsExternal:             cfg.BanDecisionsExternal,
 		priceRegistry:                    cfg.PriceRegistry,
-		organizationPolicies:             cfg.OrganizationPolicies,
+		priceProfileStore:                cfg.PriceProfileStore,
+		modelCatalogStore:                cfg.ModelCatalogStore,
+		rolloutStore:                     cfg.RolloutStore,
 		maxProviderRetries:               cfg.MaxProviderRetries,
 		imageDownload:                    cfg.ImageDownload,
 		maxFallbackAttempts:              cfg.MaxFallbackAttempts,
@@ -1200,7 +1254,15 @@ func New(cfg *Config) *Proxy {
 		cfg.MoonshotTools.FetchQPS,
 	)
 	p.moonshotToolsClients = toolhttp.NewCache()
+	p.organizationPolicies.Store(cfg.OrganizationPolicies)
 	return p
+}
+
+// SetOrganizationPolicies hot-swaps the live organization policy registry:
+// a request already in flight keeps using whatever it already loaded, and
+// the next one sees the new registry, all without a restart.
+func (p *Proxy) SetOrganizationPolicies(registry *models.OrganizationPolicyRegistry) {
+	p.organizationPolicies.Store(registry)
 }
 
 // resolveDurationOverride implements the shared three-level chain for the
@@ -2125,7 +2187,8 @@ type credentialSendOutcome struct {
 // credential for, with retryReason and transportErr set exactly the way
 // proxyRequest's inline code set them (including its one asymmetry: a Vertex
 // token failure sets retryReason but leaves transportErr nil, same as
-// today). p.balancer.RecordResponse and p.metrics.RecordCredentialAttemptError
+// today). A local image download failure skips provider health reporting.
+// For upstream failures, p.balancer.RecordResponse and p.metrics.RecordCredentialAttemptError
 // are already called internally for every retryable case -- the caller must
 // not call them again for the same attempt. attemptedCreds is mutated here
 // exactly where the original inline code mutated it (marking cred attempted
@@ -2151,9 +2214,10 @@ func (p *Proxy) sendToCredential(
 	}
 	// A retry or model switch may replay Gemini's signed tool IDs through an
 	// unrelated provider. Keep the suffix only for Gemini and downstream AIR.
-	body = stripThoughtSignaturesForCredential(body, cred.Type)
+	body = stripThoughtSignaturesForCredential(body, cred.EffectiveProviderType())
 	body = p.applyAnthropicDefaultMaxTokens(cred, prepared, realModelID, body)
 
+	prepared.imageBudget.BeginAttempt()
 	// Create converter and build request body / target URL.
 	// nativeResponses path uses ProviderResponses (Vertex AI, Anthropic) directly.
 	// All other paths use the Chat Completions ProviderConverter.
@@ -2287,6 +2351,18 @@ func (p *Proxy) sendToCredential(
 			return credentialSendOutcome{}, true, false, false, "", nil
 		}
 		targetURL = conv.BuildURL(cred)
+	}
+	// The orchestrator and retry loop set r.URL.Path to the outgoing route
+	// (including Messages → Chat and Chat → Responses). Only rewrite this attempt.
+	if cred.Type == config.ProviderTypeOpenAI && cred.InlineImageURLs {
+		inlined, err := p.inlineImageURLs(requestBody, r.URL.Path, prepared.imageBudget)
+		if err != nil {
+			// Local preparation failed before contacting the provider. Leave its health unchanged.
+			attemptedCreds[cred.Name] = true
+			p.logger.WarnContext(r.Context(), "Could not inline image URLs for credential", "credential", cred.Name, "model", modelID, "request_id", logCtx.RequestID, "error", err)
+			return credentialSendOutcome{}, false, false, true, RetryReasonImageDownload, err
+		}
+		requestBody = inlined
 	}
 	if targetURL == "" {
 		baseURL := strings.TrimSuffix(cred.BaseURL, "/")
@@ -3047,6 +3123,10 @@ dispatch:
 
 			if !cred.IsFallback {
 				shouldRetry, retryReason = p.shouldRetry(cred, proxyResp.StatusCode, proxyResp.Body)
+			}
+			if cred.Type == config.ProviderTypeProxy && retryAfterForeignReasoning(r, cred, proxyResp.StatusCode, proxyResp.Body, triedCreds) {
+				shouldRetry, retryReason = true, RetryReasonForeignReasoning
+				delete(attemptedCreds, cred.Name)
 			}
 
 			if !shouldRetry {
@@ -3898,17 +3978,27 @@ dispatch:
 			}
 			if payload != "" {
 				status := statusCodeFromProviderStreamError(payload)
-				if retry, reason := ShouldRetryWithFallback(status, []byte(payload)); retry {
+				raw := []byte(payload)
+				retry, reason := ShouldRetryWithFallback(status, raw)
+				if retryAfterForeignReasoning(prepared.request, cred, status, raw, triedCreds) {
+					retry, reason = true, RetryReasonForeignReasoning
+				}
+				// A matched input refusal must be classified before the SSE
+				// sanitizer replaces its message with "Request failed".
+				if retry || (streaming && status == http.StatusBadRequest && terminalProviderMessage(raw)) {
 					closeBody()
 					isStreamingResp = false
 					resp.StatusCode = status
 					resp.Header.Set("Content-Type", "application/json")
 					resp.Header.Del("Content-Length")
-					responseBody = []byte(payload)
+					responseBody = raw
 					// Status was 200, so the per-attempt error check above didn't count it.
 					p.metrics.RecordCredentialAttemptError(cred.Name)
 					p.recordProviderResponse(r.Context(), attemptNumber, cred, modelID, realModelID, status, resp.Header, responseBody)
-					shouldRetry, retryReason = true, reason
+					shouldRetry, retryReason = retry, reason
+					if !shouldRetry {
+						break
+					}
 					retryLogArgs := []any{
 						"error_code", status, "credential", cred.Name,
 						"reason", retryReason, "model", modelID,
@@ -4025,6 +4115,9 @@ dispatch:
 			// embedded: the input is at fault, and every further credential
 			// would refuse it the same way.
 			shouldRetry = false
+		}
+		if retryAfterForeignReasoning(prepared.request, cred, resp.StatusCode, responseBody, triedCreds) {
+			shouldRetry, retryReason = true, RetryReasonForeignReasoning
 		}
 		if !shouldRetry {
 			break
@@ -4179,6 +4272,9 @@ dispatch:
 			statusMessage = "Rate limit exceeded"
 			errorMsg = "All credentials for this model are currently rate limited"
 			errorOrigin = ErrorOriginAllCredentialsRateLimited
+		case isClientRequestFault(transportErr):
+			writeClientRequestFault(w, logCtx, transportErr)
+			return
 		case transportErr != nil && isTimeoutError(transportErr):
 			statusCode = http.StatusRequestTimeout
 			statusMessage = "Request Timeout"

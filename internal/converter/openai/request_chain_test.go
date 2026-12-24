@@ -13,7 +13,7 @@ import (
 
 func allRequestRules() []RequestRules {
 	var out []RequestRules
-	for bits := 0; bits < 64; bits++ {
+	for bits := 0; bits < 128; bits++ {
 		out = append(out, RequestRules{
 			ChatTools:                     bits&1 != 0,
 			StripCacheSalt:                bits&2 != 0,
@@ -21,6 +21,7 @@ func allRequestRules() []RequestRules {
 			StripOpenRouterOnlyFields:     bits&8 != 0,
 			StripVLLMOnlySamplingParams:   bits&16 != 0,
 			StripStreamOptions:            bits&32 != 0,
+			StripContextManagement:        bits&64 != 0,
 		})
 	}
 	return out
@@ -73,6 +74,8 @@ var ruleRunBodies = []string{
 	`{"model":"gpt-5","messages":[],"max_tokens":9,"max_completion_tokens":7,"reasoning_effort":"high","chat_template_kwargs":{"reasoning_effort":"low","x":1},"logprobs":true}`,
 	`{"model":"glm-4","messages":[],"tools":[{"type":"web_search","web_search":{"enable":true}},{"type":"web_search","web_search":{"search_result":true}},{"type":"web_search","web_search":{"search_result":"TRUE"}},{"type":"web_search"},{"type":"function","function":{"name":"f"}}],"stream_options":{"include_usage":true,"continuous_usage_stats":true},"cache_salt":"s"}`,
 	`{"model":"gpt-4o-search-preview","messages":[],"tools":[{"type":"web_search","web_search":{"enable":true},"search_context_size":"low"}],"plugins":[{"id":"web"}],"provider":{"order":["x"]},"repetition_penalty":1.2,"length_penalty":1,"chat_template_kwargs":{}}`,
+	`{"model":"m","messages":[],"context_management":{"edits":[]},"cache_salt":"s"}`,
+	`{"model":"m","messages":[{"role":"user","content":"\"context_management\""}],"context_management":null}`,
 	`{"model":"m","messages":[{"role":"user","content":"\"tools\" \"web_search\" \"cache_salt\" \"stream_options\" effort"}]}`,
 }
 
@@ -117,7 +120,7 @@ func TestRuleRunsMatchOneByOneOnCorpus(t *testing.T) {
 // With nothing for any rule to do, the body comes back as the same slice.
 func TestRuleRunsLeaveUnaffectedBodyAlone(t *testing.T) {
 	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"line\nbreak"}],"tools":[{"type":"function","function":{"name":"f"}}],"stream":true,"stream_options":{"include_usage":true}}`)
-	everything := RequestRules{ChatTools: true, StripCacheSalt: true, StreamOptionsIncludeUsageOnly: true, StripOpenRouterOnlyFields: true, StripVLLMOnlySamplingParams: true}
+	everything := RequestRules{ChatTools: true, StripCacheSalt: true, StreamOptionsIncludeUsageOnly: true, StripOpenRouterOnlyFields: true, StripVLLMOnlySamplingParams: true, StripContextManagement: true}
 	if got := everything.Apply(body); len(got) != len(body) || &got[0] != &body[0] {
 		t.Fatalf("copied or rewrote a body no rule changes: %s", got)
 	}

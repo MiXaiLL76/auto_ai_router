@@ -23,7 +23,7 @@ func TestConvertToolCallsToGenaiParts_NestedFormat(t *testing.T) {
 		},
 	}
 
-	parts := convertToolCallsToGenaiParts(toolCalls, false)
+	parts := convertToolCallsToGenaiParts(toolCalls)
 
 	if len(parts) != 1 {
 		t.Fatalf("expected 1 part, got %d", len(parts))
@@ -52,7 +52,7 @@ func TestConvertToolCallsToGenaiParts_FlatFormat(t *testing.T) {
 		},
 	}
 
-	parts := convertToolCallsToGenaiParts(toolCalls, false)
+	parts := convertToolCallsToGenaiParts(toolCalls)
 
 	if len(parts) != 1 {
 		t.Fatalf("expected 1 part, got %d", len(parts))
@@ -88,7 +88,7 @@ func TestConvertToolCallsToGenaiParts_FlatOverridesNested(t *testing.T) {
 		},
 	}
 
-	parts := convertToolCallsToGenaiParts(toolCalls, false)
+	parts := convertToolCallsToGenaiParts(toolCalls)
 
 	if len(parts) != 1 {
 		t.Fatalf("expected 1 part, got %d", len(parts))
@@ -123,7 +123,7 @@ func TestConvertToolCallsToGenaiParts_EmptyFuncName(t *testing.T) {
 		},
 	}
 
-	parts := convertToolCallsToGenaiParts(toolCalls, false)
+	parts := convertToolCallsToGenaiParts(toolCalls)
 
 	if len(parts) != 0 {
 		t.Fatalf("expected 0 parts for empty funcName, got %d", len(parts))
@@ -132,12 +132,12 @@ func TestConvertToolCallsToGenaiParts_EmptyFuncName(t *testing.T) {
 
 // TestConvertToolCallsToGenaiParts_EmptySlice verifies nil return for empty input.
 func TestConvertToolCallsToGenaiParts_EmptySlice(t *testing.T) {
-	parts := convertToolCallsToGenaiParts(nil, false)
+	parts := convertToolCallsToGenaiParts(nil)
 	if parts != nil {
 		t.Fatalf("expected nil for nil input, got %v", parts)
 	}
 
-	parts = convertToolCallsToGenaiParts([]interface{}{}, false)
+	parts = convertToolCallsToGenaiParts([]interface{}{})
 	if parts != nil {
 		t.Fatalf("expected nil for empty input, got %v", parts)
 	}
@@ -153,7 +153,7 @@ func TestConvertToolCallsToGenaiParts_InvalidArguments(t *testing.T) {
 		},
 	}
 
-	parts := convertToolCallsToGenaiParts(toolCalls, false)
+	parts := convertToolCallsToGenaiParts(toolCalls)
 
 	if len(parts) != 1 {
 		t.Fatalf("expected 1 part, got %d", len(parts))
@@ -183,7 +183,7 @@ func TestConvertToolCallsToGenaiParts_ThoughtSignatureFallback(t *testing.T) {
 		},
 	}
 
-	parts := convertToolCallsToGenaiParts(toolCalls, false)
+	parts := convertToolCallsToGenaiParts(toolCalls)
 
 	if len(parts) != 1 {
 		t.Fatalf("expected 1 part, got %d", len(parts))
@@ -456,7 +456,7 @@ func TestConvertToolCallsToGenaiParts_ThoughtSignatureFromID(t *testing.T) {
 			"type":     "function",
 			"function": map[string]interface{}{"name": "get_weather", "arguments": "{}"},
 		},
-	}, false)
+	})
 	require.Len(t, parts, 1)
 	assert.Equal(t, signature, parts[0].ThoughtSignature)
 }
@@ -472,7 +472,7 @@ func TestConvertToolCallsToGenaiParts_ProviderFieldsWinOverID(t *testing.T) {
 				"thought_signature": converterutil.EncodeBase64([]byte("from-fields")),
 			},
 		},
-	}, false)
+	})
 	require.Len(t, parts, 1)
 	assert.Equal(t, []byte("from-fields"), parts[0].ThoughtSignature)
 }

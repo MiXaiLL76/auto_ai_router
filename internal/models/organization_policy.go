@@ -2,8 +2,6 @@ package models
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,7 +25,12 @@ type OrganizationPolicy struct {
 	PriceProfileID  string
 	ModelPricesLink string
 	ProfileSHA256   string
-	AllowlistSet    bool
+	// ProfileVersion is the air_price_profile version this policy's prices
+	// were snapshotted from -- set only for a DB-sourced policy (see
+	// BuildDBOrganizationPolicies in organization_policy_db.go), empty for
+	// a config.yaml one, which has no notion of a version at all.
+	ProfileVersion string
+	AllowlistSet   bool
 	// ResponseCostMode selects how much of the request's billed cost this
 	// organization receives in the response headers: off, total (X-Total-Cost),
 	// or breakdown (X-Total-Cost and X-Cost-Breakdown).
@@ -37,6 +40,13 @@ type OrganizationPolicy struct {
 	// comment) -- independent of ResponseCostMode, and the only one of the
 	// two that also works for streaming responses.
 	ReturnResponseCostInBody bool
+	// VATIncluded marks every request this organization is billed for as
+	// including VAT -- independent of PriceProfileID/dbSourced, since the
+	// organization's own tax treatment has nothing to do with which upstream
+	// provider served a request. Exported like ReturnResponseCostInBody
+	// (for direct construction in tests and simple call sites); prefer the
+	// nil-safe IncludesVAT() wherever the policy itself might be nil.
+	VATIncluded bool
 
 	allowlist                 map[string]struct{}
 	mappings                  map[string]string
@@ -44,6 +54,13 @@ type OrganizationPolicy struct {
 	credentialDenylist        []string
 	disableAutoCacheControl   bool
 	disableForceStreamForTTFT bool
+	// dbSourced is set only by BuildDBOrganizationPolicies, when it
+	// resolved this policy's prices from a DB-sourced air_price_profile
+	// (as opposed to ModelPricesLink's file). An explicit flag rather than
+	// inferring it from ModelPricesLink being empty: any OrganizationPolicy
+	// built directly (a hand-built test fixture, or future code) without
+	// setting ModelPricesLink would otherwise be misread as DB-sourced too.
+	dbSourced bool
 }
 
 type OrganizationModelResolution struct {
@@ -110,6 +127,7 @@ func LoadOrganizationPolicies(
 				credentialDenylist:        append([]string(nil), cfg.CredentialDenylist...),
 				disableAutoCacheControl:   cfg.DisableAutoCacheControl,
 				disableForceStreamForTTFT: cfg.DisableForceStreamForTTFT,
+				VATIncluded:               cfg.VATIncluded,
 			}
 			continue
 		}
@@ -144,6 +162,7 @@ func LoadOrganizationPolicies(
 			credentialDenylist:        append([]string(nil), cfg.CredentialDenylist...),
 			disableAutoCacheControl:   cfg.DisableAutoCacheControl,
 			disableForceStreamForTTFT: cfg.DisableForceStreamForTTFT,
+			VATIncluded:               cfg.VATIncluded,
 		}
 		for _, modelID := range cfg.ModelAllowlist {
 			policy.allowlist[modelID] = struct{}{}
@@ -171,6 +190,17 @@ func LoadOrganizationPolicies(
 
 func (p *OrganizationPolicy) HasCustomPricing() bool {
 	return p != nil && p.PriceProfileID != ""
+}
+
+// DBSourced reports whether this policy's prices came from a DB-sourced
+// air_price_profile (BuildDBOrganizationPolicies), rather than a
+// model_prices_link file (LoadOrganizationPolicies) or not being
+// custom-priced at all. Used by effectiveOrganizationPrice to label a
+// DB-only organization's billed price as "db" (with its ProfileVersion)
+// even outside canary/full's live priceProfileStore lookup, instead of
+// mislabeling it "file" with no version.
+func (p *OrganizationPolicy) DBSourced() bool {
+	return p != nil && p.dbSourced
 }
 
 // ReturnsResponseCost reports whether this organization opted into receiving the
@@ -214,6 +244,13 @@ func (p *OrganizationPolicy) DisablesAutoCacheControl() bool {
 // nil policy never disables it.
 func (p *OrganizationPolicy) DisablesForceStreamForTTFT() bool {
 	return p != nil && p.disableForceStreamForTTFT
+}
+
+// IncludesVAT reports whether this organization's billed requests include
+// VAT (vat_included), independently of whether it has custom pricing at
+// all. A nil policy never includes it.
+func (p *OrganizationPolicy) IncludesVAT() bool {
+	return p != nil && p.VATIncluded
 }
 
 func (r *OrganizationPolicyRegistry) Empty() bool {
@@ -546,73 +583,51 @@ func loadStrictOrganizationPriceProfile(profileID, link string) (map[string]*Mod
 	if err != nil {
 		return nil, profileIdentity{}, err
 	}
-	if err := rejectDuplicateJSONKeys(data); err != nil {
+	prices, sha256hex, err := DecodeStrictPriceProfile(data, "organization tariff")
+	if err != nil {
 		return nil, profileIdentity{}, err
 	}
-
-	var raw map[string]json.RawMessage
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&raw); err != nil {
-		return nil, profileIdentity{}, fmt.Errorf("failed to parse organization tariff JSON: %w", err)
-	}
-	if err := ensureJSONEOF(decoder); err != nil {
-		return nil, profileIdentity{}, err
-	}
-
-	prices := make(map[string]*ModelPrice, len(raw))
-	for modelID, row := range raw {
-		price, err := decodeStrictPriceRow(modelID, row)
-		if err != nil {
-			return nil, profileIdentity{}, err
-		}
-		prices[modelID] = price
-	}
-	if err := validateStrictPriceReferences(prices); err != nil {
-		return nil, profileIdentity{}, err
-	}
-	sum := sha256.Sum256(data)
-	return prices, profileIdentity{id: profileID, source: link, sha256: hex.EncodeToString(sum[:])}, nil
+	return prices, profileIdentity{id: profileID, source: link, sha256: sha256hex}, nil
 }
 
-func ensureJSONEOF(decoder *json.Decoder) error {
+func ensureJSONEOF(label string, decoder *json.Decoder) error {
 	if decoder == nil {
 		return nil
 	}
 	if err := decoder.Decode(&struct{}{}); err != io.EOF {
-		return fmt.Errorf("organization tariff JSON contains trailing data")
+		return fmt.Errorf("%s JSON contains trailing data", label)
 	}
 	return nil
 }
 
-func decodeStrictPriceRow(modelID string, row json.RawMessage) (*ModelPrice, error) {
+func decodeStrictPriceRow(label, modelID string, row json.RawMessage) (*ModelPrice, error) {
 	if bytes.Equal(bytes.TrimSpace(row), []byte("null")) {
-		return nil, fmt.Errorf("organization tariff %q: null price row", modelID)
+		return nil, fmt.Errorf("%s %q: null price row", label, modelID)
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(row, &fields); err != nil {
-		return nil, fmt.Errorf("organization tariff %q: price row must be an object: %w", modelID, err)
+		return nil, fmt.Errorf("%s %q: price row must be an object: %w", label, modelID, err)
 	}
 	if len(fields) == 0 {
-		return nil, fmt.Errorf("organization tariff %q: empty price row", modelID)
+		return nil, fmt.Errorf("%s %q: empty price row", label, modelID)
 	}
 	known := modelPriceJSONFields()
 	for field := range fields {
 		if _, ok := known[field]; !ok {
-			return nil, fmt.Errorf("organization tariff %q: unknown price field %q", modelID, field)
+			return nil, fmt.Errorf("%s %q: unknown price field %q", label, modelID, field)
 		}
 	}
 	var price ModelPrice
 	decoder := json.NewDecoder(bytes.NewReader(row))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&price); err != nil {
-		return nil, fmt.Errorf("organization tariff %q: %w", modelID, err)
+		return nil, fmt.Errorf("%s %q: %w", label, modelID, err)
 	}
 	if err := validateStrictImagePricing(fields, &price); err != nil {
-		return nil, fmt.Errorf("organization tariff %q: %w", modelID, err)
+		return nil, fmt.Errorf("%s %q: %w", label, modelID, err)
 	}
 	if err := validateStrictToolAndModePricing(&price); err != nil {
-		return nil, fmt.Errorf("organization tariff %q: %w", modelID, err)
+		return nil, fmt.Errorf("%s %q: %w", label, modelID, err)
 	}
 	hasPriceField := false
 	for field := range fields {
@@ -622,7 +637,7 @@ func decodeStrictPriceRow(modelID string, row json.RawMessage) (*ModelPrice, err
 		}
 	}
 	if !hasPriceField {
-		return nil, fmt.Errorf("organization tariff %q: no recognized price field", modelID)
+		return nil, fmt.Errorf("%s %q: no recognized price field", label, modelID)
 	}
 	return &price, nil
 }
@@ -679,21 +694,21 @@ func validateStrictToolAndModePricing(price *ModelPrice) error {
 	return nil
 }
 
-// validateStrictPriceReferences rejects a row naming a price row the tariff
-// does not have: an organization tariff is looked up by exact model ID, so a
+// validateStrictPriceReferences rejects a row naming a price row the profile
+// does not have: a price profile is looked up by exact model ID, so a
 // misspelled or differently cased image_generation_tool_model would leave
 // every image of that tool unbilled.
-func validateStrictPriceReferences(prices map[string]*ModelPrice) error {
+func validateStrictPriceReferences(label string, prices map[string]*ModelPrice) error {
 	for modelID, price := range prices {
 		reference := strings.TrimSpace(price.ImageGenerationToolModel)
 		if reference == "" {
 			continue
 		}
 		if reference == modelID {
-			return fmt.Errorf("organization tariff %q: image_generation_tool_model must name another price row", modelID)
+			return fmt.Errorf("%s %q: image_generation_tool_model must name another price row", label, modelID)
 		}
 		if _, ok := prices[reference]; !ok {
-			return fmt.Errorf("organization tariff %q: image_generation_tool_model %q has no price row in this tariff (model IDs match exactly)", modelID, reference)
+			return fmt.Errorf("%s %q: image_generation_tool_model %q has no price row in this profile (model IDs match exactly)", label, modelID, reference)
 		}
 	}
 	return nil

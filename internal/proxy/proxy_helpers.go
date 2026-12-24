@@ -1208,7 +1208,7 @@ func addRequestSpendMetadata(metadata string, logCtx *RequestLogContext) string 
 }
 
 func addOrganizationPolicySpendMetadata(metadata string, logCtx *RequestLogContext) string {
-	if logCtx == nil || logCtx.OrganizationPolicy == nil {
+	if logCtx == nil {
 		return metadata
 	}
 	var doc map[string]interface{}
@@ -1222,14 +1222,30 @@ func addOrganizationPolicySpendMetadata(metadata string, logCtx *RequestLogConte
 		spendMetadata = make(map[string]interface{})
 		doc["spend_logs_metadata"] = spendMetadata
 	}
-	spendMetadata["public_model_name"] = logCtx.PublicModelID
-	spendMetadata["canonical_model_name"] = logCtx.CanonicalModelID
-	if logCtx.OrganizationPolicy.HasCustomPricing() {
-		spendMetadata["billing_profile_id"] = logCtx.BillingProfileID
-		spendMetadata["billing_profile_sha256"] = logCtx.BillingProfileSHA256
+	// vat_included is the organization's own tax treatment, recorded on
+	// every request the same way the Kafka spend event does (IncludesVAT()
+	// is nil-safe for a key/org with no policy at all) -- never omitted,
+	// unlike the policy-specific fields below, which need an actual policy
+	// to mean anything and so stay conditional on one existing.
+	spendMetadata["vat_included"] = logCtx.OrganizationPolicy.IncludesVAT()
+	if logCtx.OrganizationPolicy != nil {
+		spendMetadata["public_model_name"] = logCtx.PublicModelID
+		spendMetadata["canonical_model_name"] = logCtx.CanonicalModelID
+		if logCtx.OrganizationPolicy.HasCustomPricing() {
+			spendMetadata["billing_profile_id"] = logCtx.BillingProfileID
+			// billing_profile_sha256 is overwritten in organization_policy.go's
+			// applyPriceSourceToLogCtx when billing_price_source is "db": it must
+			// always be the checksum of whatever payload was actually charged,
+			// not always the organization's file-loaded profile.
+			spendMetadata["billing_profile_sha256"] = logCtx.BillingProfileSHA256
+			spendMetadata["billing_price_source"] = logCtx.BillingPriceSource
+			if logCtx.BillingProfileVersion != "" {
+				spendMetadata["billing_profile_version"] = logCtx.BillingProfileVersion
+			}
+		}
+		spendMetadata["billing_price_model_name"] = logCtx.PriceModelID
+		spendMetadata["billing_organization_id"] = logCtx.BillingOrganizationID
 	}
-	spendMetadata["billing_price_model_name"] = logCtx.PriceModelID
-	spendMetadata["billing_organization_id"] = logCtx.BillingOrganizationID
 	encoded, err := json.Marshal(doc)
 	if err != nil {
 		return metadata

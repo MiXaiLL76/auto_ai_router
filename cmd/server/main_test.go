@@ -10,6 +10,10 @@ import (
 	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
+	modeltable "github.com/mixaill76/auto_ai_router/internal/litellmdb/model_table"
+	"github.com/mixaill76/auto_ai_router/internal/litellmdb/queries"
+	"github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/mixaill76/auto_ai_router/internal/modelupdate"
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
 	"github.com/mixaill76/auto_ai_router/internal/ratelimit"
@@ -280,4 +284,372 @@ func TestDrainHTTP_CancelsRequestsPastTimeout(t *testing.T) {
 	default:
 		t.Fatal("drainHTTP returned before the cancelled request did")
 	}
+}
+
+// fakeAirSyncManager records which of FetchModelsForAIR / FetchAirConfig a
+// sync tick actually called, so the test below can check that
+// load_db_models and sync_config gate independent work.
+type fakeAirSyncManager struct {
+	*litellmdb.NoopManager
+	fetchedModels bool
+	fetchedAir    bool
+	airRows       modeltable.AirConfigRows
+}
+
+func (m *fakeAirSyncManager) FetchModelsForAIR(_ context.Context, _ string) ([]config.CredentialConfig, []config.ModelRPMConfig, map[string]*models.ModelPrice, map[string]string, error) {
+	m.fetchedModels = true
+	return nil, nil, nil, nil, nil
+}
+
+func (m *fakeAirSyncManager) FetchAirConfig(_ context.Context) (modeltable.AirConfigRows, error) {
+	m.fetchedAir = true
+	return m.airRows, nil
+}
+
+// TestSyncDBModelTable_LoadModelsAndSyncConfigAreIndependent is the PR A
+// acceptance check from the prices-to-db migration plan: load_db_models and
+// sync_config each gate their own fetch on a sync tick, and setting one
+// does not pull in the other.
+func TestSyncDBModelTable_LoadModelsAndSyncConfigAreIndependent(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+
+	tests := []struct {
+		name           string
+		loadDBModels   bool
+		syncConfig     bool
+		wantModelsCall bool
+		wantAirCall    bool
+	}{
+		{"both off", false, false, false, false},
+		{"load_db_models only", true, false, true, false},
+		{"sync_config only", false, true, false, true},
+		{"both on", true, true, true, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			balCfg := &config.Config{Server: config.ServerConfig{DefaultModelsRPM: -1}}
+			_, limiter, bal, _ := initializeBalancer(balCfg, logger, nil, nil)
+			modelManager := initializeModelManager(logger, balCfg, limiter, bal)
+			priceRegistry := models.NewModelPriceRegistry()
+			priceProfileStore := models.NewPriceProfileStore()
+			modelCatalogStore := models.NewModelCatalogStore()
+			rolloutStore := models.NewRolloutStore()
+			orgPolicyStore := models.NewOrganizationPolicyStore()
+			staticOrgPolicies := models.NewOrganizationPolicyRegistry()
+
+			fake := &fakeAirSyncManager{NoopManager: litellmdb.NewNoopManager()}
+			cfg := &config.Config{
+				LiteLLMDB: config.LiteLLMDBConfig{
+					LoadLitellmDBModels: tt.loadDBModels,
+					SyncConfig:          tt.syncConfig,
+				},
+			}
+
+			syncDBModelTable(t.Context(), logger, fake, nil, bal, modelManager, limiter,
+				priceRegistry, priceProfileStore, modelCatalogStore, rolloutStore,
+				orgPolicyStore, staticOrgPolicies, func(*models.OrganizationPolicyRegistry) {}, cfg)
+
+			assert.Equal(t, tt.wantModelsCall, fake.fetchedModels, "FetchModelsForAIR")
+			assert.Equal(t, tt.wantAirCall, fake.fetchedAir, "FetchAirConfig")
+		})
+	}
+}
+
+// TestSyncAirConfig_AppliesPriceProfilesAndCatalogToStores is PR B's
+// noopOrganizationPolicySync returns a fresh, empty OrganizationPolicyStore
+// and OrganizationPolicyRegistry plus a setOrganizationPolicies callback
+// that discards what it's given, for syncAirConfig tests that exercise
+// something other than the organization-policy DB feed.
+func noopOrganizationPolicySync() (*models.OrganizationPolicyStore, *models.OrganizationPolicyRegistry, func(*models.OrganizationPolicyRegistry)) {
+	return models.NewOrganizationPolicyStore(), models.NewOrganizationPolicyRegistry(), func(*models.OrganizationPolicyRegistry) {}
+}
+
+// metOrgPolicyOptsForTest is the litellm_db prerequisite set
+// BuildDBOrganizationPolicies requires before building anything; every
+// syncAirConfig test below wants that path exercised, not the
+// prerequisite gate itself (that's models.TestBuildDBOrganizationPolicies_SkipsEverythingWhenPrerequisitesUnmet).
+func metOrgPolicyOptsForTest() models.OrganizationPolicyLoadOptions {
+	return models.OrganizationPolicyLoadOptions{LiteLLMDBEnabled: true, LiteLLMDBRequired: true}
+}
+
+// acceptance check: syncAirConfig must not just read and log air_* rows (PR
+// A's scope) -- it must apply the ones that resolved cleanly to
+// priceProfileStore and modelCatalogStore.
+func TestSyncAirConfig_AppliesPriceProfilesAndCatalogToStores(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	price := &models.ModelPrice{InputCostPerToken: 0.00000125}
+	fake := &fakeAirSyncManager{
+		NoopManager: litellmdb.NewNoopManager(),
+		airRows: modeltable.AirConfigRows{
+			PriceProfiles: map[string]modeltable.AirPriceProfile{
+				"default": {
+					CurrentVersion: "v1",
+					Versions: map[string]modeltable.AirPriceVersion{
+						"v1": {SHA256: "abc", Prices: map[string]*models.ModelPrice{"openai/gpt-5.2": price}},
+					},
+				},
+				// No usable current version: must not appear in the store,
+				// and must not stop "default" from being applied.
+				"broken": {Versions: map[string]modeltable.AirPriceVersion{}},
+			},
+			CatalogVersion: "v1",
+			ModelCatalog: map[string]modeltable.AirModelCatalogVersion{
+				"v1": {
+					SHA256:                 "catalog-sha",
+					AirModelCatalogPayload: queries.AirModelCatalogPayload{ModelAlias: map[string]string{"gpt-4": "openai/gpt-4"}, ClientModelIDs: []string{"gpt-4"}},
+				},
+			},
+			Rollout: queries.AirRollout{
+				Prices:  queries.AirRolloutMode{Mode: "shadow"},
+				Catalog: queries.AirRolloutMode{Mode: "canary", DBPercentBP: 500},
+			},
+		},
+	}
+
+	modelManager := models.New(logger, 0, nil)
+	priceProfileStore := models.NewPriceProfileStore()
+	modelCatalogStore := models.NewModelCatalogStore()
+	rolloutStore := models.NewRolloutStore()
+	orgPolicyStore, staticOrgPolicies, setOrgPolicies := noopOrganizationPolicySync()
+	syncAirConfig(t.Context(), logger, fake, modelManager, priceProfileStore, modelCatalogStore, rolloutStore,
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+
+	got, ok := priceProfileStore.Price("default", "openai/gpt-5.2")
+	require.True(t, ok)
+	assert.Same(t, price, got)
+	_, ok = priceProfileStore.Profile("broken")
+	assert.False(t, ok, "a profile with no usable current version must not be applied")
+
+	catalog := modelCatalogStore.Current()
+	assert.Equal(t, "v1", catalog.Version)
+	assert.Equal(t, "catalog-sha", catalog.SHA256)
+	assert.Equal(t, "openai/gpt-4", catalog.ModelAlias["gpt-4"])
+
+	assert.True(t, rolloutStore.Prices().Shadow(), "expected the prices rollout stage to be applied")
+	assert.Equal(t, models.RolloutCanary, rolloutStore.Catalog().Mode)
+}
+
+// TestSyncAirConfig_NoUsableCatalogVersionKeepsPrevious: a sync cycle that
+// finds no usable catalog version (CatalogVersion unset, or it names a
+// version this cycle couldn't decode) must leave modelCatalogStore exactly
+// as it was, not reset it to empty.
+func TestSyncAirConfig_NoUsableCatalogVersionKeepsPrevious(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	modelCatalogStore := models.NewModelCatalogStore()
+	modelCatalogStore.Replace(models.ModelCatalog{Version: "v1", ModelAlias: map[string]string{"gpt-4": "openai/gpt-4"}})
+
+	fake := &fakeAirSyncManager{NoopManager: litellmdb.NewNoopManager()} // airRows zero value: no catalog version
+	modelManager := models.New(logger, 0, nil)
+	orgPolicyStore, staticOrgPolicies, setOrgPolicies := noopOrganizationPolicySync()
+	syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, models.NewRolloutStore(),
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+
+	catalog := modelCatalogStore.Current()
+	assert.Equal(t, "v1", catalog.Version, "the previous catalog version must still be in effect")
+}
+
+// TestSyncAirConfig_InvalidRolloutRowKeepsPreviousStage: a malformed
+// air_rollout row (RolloutInvalid) must not revert an already-active
+// rollout stage to off for the cycle -- that would silently interrupt a
+// running shadow/canary/full window over one bad sync.
+func TestSyncAirConfig_InvalidRolloutRowKeepsPreviousStage(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	rolloutStore := models.NewRolloutStore()
+	rolloutStore.Replace(models.Rollout{Mode: models.RolloutShadow}, models.Rollout{})
+
+	fake := &fakeAirSyncManager{
+		NoopManager: litellmdb.NewNoopManager(),
+		airRows:     modeltable.AirConfigRows{RolloutInvalid: true},
+	}
+	modelManager := models.New(logger, 0, nil)
+	orgPolicyStore, staticOrgPolicies, setOrgPolicies := noopOrganizationPolicySync()
+	syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), models.NewModelCatalogStore(), rolloutStore,
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+
+	assert.True(t, rolloutStore.Prices().Shadow(), "the previous rollout stage must still be in effect")
+}
+
+// TestSyncAirConfig_CatalogRolloutModeDrivesModelManager is the catalog
+// counterpart of the price rollout tests above: syncAirConfig must consult
+// rolloutStore.Catalog() and act on modelManager accordingly -- "full"
+// installs the DB catalog as an override, "shadow" leaves config.yaml in
+// effect, and leaving full clears any override that was installed.
+func TestSyncAirConfig_CatalogRolloutModeDrivesModelManager(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	modelManager := models.New(logger, 0, nil)
+	modelManager.SetModelAliases(map[string]string{"gpt-4": "openai/gpt-4"})
+
+	airRows := modeltable.AirConfigRows{
+		CatalogVersion: "v1",
+		ModelCatalog: map[string]modeltable.AirModelCatalogVersion{
+			"v1": {AirModelCatalogPayload: queries.AirModelCatalogPayload{ModelAlias: map[string]string{"gpt-5": "openai/gpt-5"}}},
+		},
+		Rollout: queries.AirRollout{Catalog: queries.AirRolloutMode{Mode: "full"}},
+	}
+	fake := &fakeAirSyncManager{NoopManager: litellmdb.NewNoopManager(), airRows: airRows}
+	modelCatalogStore := models.NewModelCatalogStore()
+	rolloutStore := models.NewRolloutStore()
+	orgPolicyStore, staticOrgPolicies, setOrgPolicies := noopOrganizationPolicySync()
+
+	syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, rolloutStore,
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+
+	resolved, aliased := modelManager.ResolveAlias("gpt-5")
+	assert.True(t, aliased, "full mode must install the DB catalog as an override")
+	assert.Equal(t, "openai/gpt-5", resolved)
+	_, aliased = modelManager.ResolveAlias("gpt-4")
+	assert.False(t, aliased, "full mode replaces config.yaml's model_alias, it does not merge with it")
+
+	// Switching to shadow must clear the override and go back to config.yaml.
+	fake.airRows.Rollout.Catalog.Mode = "shadow"
+	syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, rolloutStore,
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+
+	resolved, aliased = modelManager.ResolveAlias("gpt-4")
+	assert.True(t, aliased, "shadow mode must leave config.yaml's model_alias in effect")
+	assert.Equal(t, "openai/gpt-4", resolved)
+	_, aliased = modelManager.ResolveAlias("gpt-5")
+	assert.False(t, aliased, "shadow mode must never install the DB-sourced alias")
+}
+
+// TestSyncAirConfig_CatalogFullWithNoUsableCatalogKeepsStaticBoundary is a
+// Qodo-flagged regression: catalog rollout can reach "full" before any
+// air_model_catalog row has ever synced successfully (a fresh process, or
+// every attempt so far failed to decode). modelCatalogStore.Current() is
+// then its zero value, whose nil ClientModelIDs ApplyDBModelCatalog would
+// read as "not configured" -- lifting a configured client_model_ids
+// deny-all boundary and exposing a routable backend model ID to ordinary
+// keys. syncAirConfig must keep config.yaml's boundary in effect until a
+// real catalog version is available.
+func TestSyncAirConfig_CatalogFullWithNoUsableCatalogKeepsStaticBoundary(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	modelManager := models.New(logger, 0, nil)
+	creds := []config.CredentialConfig{{Name: "c1"}}
+	modelManager.UpdateDBModels([]config.ModelRPMConfig{{Name: "backend-model", Credential: "c1"}}, creds, creds)
+	modelManager.SetCredentials(creds)
+	modelManager.SetClientModelIDs([]string{"gpt-4"}) // explicit boundary; "backend-model" is not in it
+
+	require.False(t, modelManager.IsClientModelIDRoutable("backend-model"), "sanity: the static boundary must already exclude it")
+
+	fake := &fakeAirSyncManager{
+		NoopManager: litellmdb.NewNoopManager(),
+		airRows:     modeltable.AirConfigRows{Rollout: queries.AirRollout{Catalog: queries.AirRolloutMode{Mode: "full"}}}, // no CatalogVersion
+	}
+	modelCatalogStore := models.NewModelCatalogStore() // never Replace()'d: zero value
+	rolloutStore := models.NewRolloutStore()
+	orgPolicyStore, staticOrgPolicies, setOrgPolicies := noopOrganizationPolicySync()
+
+	syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, rolloutStore,
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+
+	assert.False(t, modelManager.IsClientModelIDRoutable("backend-model"),
+		"full mode with no usable DB catalog must not lift the config.yaml client_model_ids boundary")
+}
+
+// TestSyncAirConfig_OrganizationPolicyDBFeed is item 2 of the router-side
+// migration plan: an air_org_policy row must reach the live registry
+// through setOrganizationPolicies without a client.ts entry, config.yaml
+// must keep winning for an organization id it already defines, and a row
+// that stops resolving must not make a DB-only organization disappear
+// (fail-open) on one bad sync -- it must keep being served, fail-closed,
+// from its last successfully-built policy.
+func TestSyncAirConfig_OrganizationPolicyDBFeed(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	modelManager := models.New(logger, 0, nil)
+	priceProfileStore := models.NewPriceProfileStore()
+	orgPolicyStore := models.NewOrganizationPolicyStore()
+	// A simple (no price_profile_id) config.yaml policy for "org-static",
+	// distinguishable from the DB row of the same id by response_cost_mode.
+	staticOrgPolicies, err := models.LoadOrganizationPolicies(
+		[]config.OrganizationPolicyConfig{{OrganizationID: "org-static", ResponseCostMode: config.ResponseCostModeTotal}},
+		modelManager,
+		models.OrganizationPolicyLoadOptions{LiteLLMDBEnabled: true, LiteLLMDBRequired: true},
+	)
+	require.NoError(t, err)
+
+	var installed *models.OrganizationPolicyRegistry
+	setOrgPolicies := func(r *models.OrganizationPolicyRegistry) { installed = r }
+
+	// The air_price_profile row itself is part of every sync cycle's
+	// fetched rows (not pre-seeded on the store out of band): syncAirConfig
+	// replaces priceProfileStore from rows.PriceProfiles on every call, so
+	// a fixture that omits it here would go Stale immediately, which is a
+	// different scenario (see models.TestBuildDBOrganizationPolicies_RejectsStalePriceProfile).
+	priceProfiles := map[string]modeltable.AirPriceProfile{
+		"profile-1": {
+			CurrentVersion: "v1",
+			Versions: map[string]modeltable.AirPriceVersion{
+				"v1": {SHA256: "abc", Prices: map[string]*models.ModelPrice{"gpt-5": {InputCostPerToken: 1}}},
+			},
+		},
+	}
+	fake := &fakeAirSyncManager{
+		NoopManager: litellmdb.NewNoopManager(),
+		airRows: modeltable.AirConfigRows{
+			PriceProfiles: priceProfiles,
+			OrgPolicies: map[string]queries.AirOrgPolicy{
+				"org-db-only": {PriceProfileID: "profile-1"},
+				// Same id as the static policy: must not override it.
+				"org-static": {PriceProfileID: "profile-1"},
+			},
+		},
+	}
+
+	syncAirConfig(t.Context(), logger, fake, modelManager, priceProfileStore, models.NewModelCatalogStore(), models.NewRolloutStore(),
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+
+	require.NotNil(t, installed, "setOrganizationPolicies must be called")
+	dbOnly, ok := installed.Policy("org-db-only")
+	require.True(t, ok, "a DB-only organization must reach the live registry with no client.ts entry")
+	assert.Equal(t, "profile-1", dbOnly.PriceProfileID)
+	assert.True(t, dbOnly.DBSourced())
+
+	static, ok := installed.Policy("org-static")
+	require.True(t, ok)
+	assert.True(t, static.ReturnsResponseCost(), "config.yaml must keep winning for an organization id it already defines")
+	assert.False(t, static.HasCustomPricing(), "the config.yaml policy has no price_profile_id; the DB row's must not have leaked through")
+
+	// A sync that no longer reports org-db-only's row (deleted, or this
+	// cycle's fetch failed to decode it) must not make it vanish outright
+	// (fail-open) -- it must keep being served from its last successfully
+	// built policy (fail-closed), same per-organization stickiness as price
+	// profiles. The price profile row itself keeps resolving cleanly here;
+	// only the organization's own row is gone, isolating the scenario this
+	// test is about.
+	fake.airRows.OrgPolicies = map[string]queries.AirOrgPolicy{"org-static": {PriceProfileID: "profile-1"}}
+	syncAirConfig(t.Context(), logger, fake, modelManager, priceProfileStore, models.NewModelCatalogStore(), models.NewRolloutStore(),
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+
+	stillThere, ok := installed.Policy("org-db-only")
+	require.True(t, ok, "a DB-only organization must keep being served across a transient sync failure, not fail open")
+	assert.Equal(t, "profile-1", stillThere.PriceProfileID)
+}
+
+// TestAirConfigProxyStores is a Qodo-flagged regression: main wired
+// priceProfileStore/modelCatalogStore/rolloutStore into the Proxy
+// unconditionally, so with litellm_db.sync_config off (the default, and
+// every deployment today) /health's air_config appeared present-but-empty
+// instead of absent, even though nothing ever populates these stores
+// without sync_config on.
+func TestAirConfigProxyStores(t *testing.T) {
+	priceProfileStore := models.NewPriceProfileStore()
+	modelCatalogStore := models.NewModelCatalogStore()
+	rolloutStore := models.NewRolloutStore()
+
+	t.Run("sync_config off: production-equivalent wiring yields nil stores", func(t *testing.T) {
+		cfg := &config.Config{LiteLLMDB: config.LiteLLMDBConfig{SyncConfig: false}}
+		gotPrices, gotCatalog, gotRollout := airConfigProxyStores(cfg, priceProfileStore, modelCatalogStore, rolloutStore)
+		assert.Nil(t, gotPrices)
+		assert.Nil(t, gotCatalog)
+		assert.Nil(t, gotRollout)
+	})
+
+	t.Run("sync_config on: the real stores are wired through", func(t *testing.T) {
+		cfg := &config.Config{LiteLLMDB: config.LiteLLMDBConfig{SyncConfig: true}}
+		gotPrices, gotCatalog, gotRollout := airConfigProxyStores(cfg, priceProfileStore, modelCatalogStore, rolloutStore)
+		assert.Same(t, priceProfileStore, gotPrices)
+		assert.Same(t, modelCatalogStore, gotCatalog)
+		assert.Same(t, rolloutStore, gotRollout)
+	})
 }

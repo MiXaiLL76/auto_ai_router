@@ -197,6 +197,13 @@ func main() {
 	// UpdateDBModels so that the sync loop can correctly add/remove DB-sourced entries.
 
 	priceRegistry := models.NewModelPriceRegistry()
+	// air_price_profile / air_model_catalog / air_org_policy, read
+	// independently of the above (see litellm_db.sync_config): populated and
+	// consulted by syncAirConfig every sync cycle, gated by air_rollout.
+	priceProfileStore := models.NewPriceProfileStore()
+	modelCatalogStore := models.NewModelCatalogStore()
+	rolloutStore := models.NewRolloutStore()
+	orgPolicyStore := models.NewOrganizationPolicyStore()
 
 	// The tool price document: the price of the tools the ROUTER runs on
 	// the model's behalf (the provider's own Search/Fetch APIs), apart from
@@ -355,6 +362,9 @@ func main() {
 		log.Info("Provider message rules loaded", "count", len(rules))
 	}
 
+	proxyPriceProfileStore, proxyModelCatalogStore, proxyRolloutStore := airConfigProxyStores(
+		cfg, priceProfileStore, modelCatalogStore, rolloutStore)
+
 	prx := proxy.New(&proxy.Config{
 		Balancer:                     bal,
 		Moderation:                   moderator,
@@ -384,6 +394,7 @@ func main() {
 		LiteLLMDB:                    litellmDBManager,
 		KafkaLog:                     kafkaLogManager,
 		RawBodyLog:                   rawBodyLogManager,
+		RawBodyAllowScopedCapture:    cfg.Kafka.RawBodies.AllowScopedCapture,
 		RawBodyStoreRawBody:          cfg.Kafka.RawBodies.StoreRawBody,
 		RawBodyStoreOnlyErrors:       cfg.Kafka.RawBodies.StoreOnlyErrors,
 		RawBodyRedactSensitiveFields: cfg.Kafka.RawBodies.RedactSensitiveFields,
@@ -394,6 +405,9 @@ func main() {
 		BanDecisionsExternal:         banDecisionsExternal,
 		PriceRegistry:                priceRegistry,
 		OrganizationPolicies:         organizationPolicies,
+		PriceProfileStore:            proxyPriceProfileStore,
+		ModelCatalogStore:            proxyModelCatalogStore,
+		RolloutStore:                 proxyRolloutStore,
 		MaxProviderRetries:           cfg.Server.MaxProviderRetries,
 		Retry:                        cfg.Retry,
 		MaxFallbackAttempts:          cfg.Server.MaxFallbackAttempts,
@@ -469,9 +483,11 @@ func main() {
 		if err := litellmDBManager.FetchMasterKey(bgCtx, cfg.Server.MasterKey); err != nil {
 			log.Warn("Failed to fetch master key from LiteLLM DB.", "error", err)
 		}
-		if cfg.LiteLLMDB.LoadLitellmDBModels {
+		if cfg.LiteLLMDB.LoadLitellmDBModels || cfg.LiteLLMDB.SyncConfig {
 			startDBModelTableSyncLoop(bgCtx, log, litellmDBManager, staticCreds,
-				bal, modelManager, rateLimiter, priceRegistry, cfg, cfg.LiteLLMDB.LitellmDBSyncInterval, &wg)
+				bal, modelManager, rateLimiter, priceRegistry, priceProfileStore, modelCatalogStore, rolloutStore,
+				orgPolicyStore, organizationPolicies, prx.SetOrganizationPolicies,
+				cfg, cfg.LiteLLMDB.LitellmDBSyncInterval, &wg)
 		}
 	}
 
@@ -724,6 +740,26 @@ func moderationOrExit(log *slog.Logger, cfg config.ModerationConfig) *moderation
 		os.Exit(1)
 	}
 	return moderator
+}
+
+// airConfigProxyStores decides which of priceProfileStore, modelCatalogStore
+// and rolloutStore the Proxy is actually given: all three, or all nil. They
+// are only ever populated by syncAirConfig, which itself only runs while
+// litellm_db.sync_config is on, so wiring the real ones into the Proxy
+// regardless would leave /health's air_config (see health.go's
+// airConfigHealth) present-but-empty for the common case of sync_config
+// off, instead of absent -- the response shape every caller not using this
+// feature already asserts on.
+func airConfigProxyStores(
+	cfg *config.Config,
+	priceProfileStore *models.PriceProfileStore,
+	modelCatalogStore *models.ModelCatalogStore,
+	rolloutStore *models.RolloutStore,
+) (*models.PriceProfileStore, *models.ModelCatalogStore, *models.RolloutStore) {
+	if !cfg.LiteLLMDB.SyncConfig {
+		return nil, nil, nil
+	}
+	return priceProfileStore, modelCatalogStore, rolloutStore
 }
 
 // loadOrganizationPoliciesOrExit is its own defer-free function for the same
@@ -1045,6 +1081,12 @@ func startDBModelTableSyncLoop(
 	modelManager *models.Manager,
 	rateLimiter *ratelimit.RPMLimiter,
 	priceRegistry *models.ModelPriceRegistry,
+	priceProfileStore *models.PriceProfileStore,
+	modelCatalogStore *models.ModelCatalogStore,
+	rolloutStore *models.RolloutStore,
+	orgPolicyStore *models.OrganizationPolicyStore,
+	staticOrgPolicies *models.OrganizationPolicyRegistry,
+	setOrganizationPolicies func(*models.OrganizationPolicyRegistry),
 	cfg *config.Config,
 	interval time.Duration,
 	wg *sync.WaitGroup,
@@ -1062,7 +1104,9 @@ func startDBModelTableSyncLoop(
 				log.Debug("DB model table sync loop stopped")
 				return
 			case <-ticker.C:
-				syncDBModelTable(bgCtx, log, dbManager, staticCreds, bal, modelManager, rateLimiter, priceRegistry, cfg)
+				syncDBModelTable(bgCtx, log, dbManager, staticCreds, bal, modelManager, rateLimiter,
+					priceRegistry, priceProfileStore, modelCatalogStore, rolloutStore,
+					orgPolicyStore, staticOrgPolicies, setOrganizationPolicies, cfg)
 			}
 		}
 	}()
@@ -1070,8 +1114,44 @@ func startDBModelTableSyncLoop(
 	log.Info("DB model table sync loop started", "interval", interval)
 }
 
-// syncDBModelTable performs a single sync cycle: fetches fresh DB data and applies diffs.
+// syncDBModelTable performs a single sync cycle. load_db_models and sync_config
+// are independent: either, both, or (since the loop itself only starts when at
+// least one is set) exactly one of them runs on a given tick, and a panic or
+// fetch failure in one must not prevent the other from running.
 func syncDBModelTable(
+	ctx context.Context,
+	log *slog.Logger,
+	dbManager litellmdb.Manager,
+	staticCreds []config.CredentialConfig,
+	bal *balancer.RoundRobin,
+	modelManager *models.Manager,
+	rateLimiter *ratelimit.RPMLimiter,
+	priceRegistry *models.ModelPriceRegistry,
+	priceProfileStore *models.PriceProfileStore,
+	modelCatalogStore *models.ModelCatalogStore,
+	rolloutStore *models.RolloutStore,
+	orgPolicyStore *models.OrganizationPolicyStore,
+	staticOrgPolicies *models.OrganizationPolicyRegistry,
+	setOrganizationPolicies func(*models.OrganizationPolicyRegistry),
+	cfg *config.Config,
+) {
+	if cfg.LiteLLMDB.LoadLitellmDBModels {
+		syncDBModels(ctx, log, dbManager, staticCreds, bal, modelManager, rateLimiter, priceRegistry, cfg)
+	}
+	if cfg.LiteLLMDB.SyncConfig {
+		syncAirConfig(ctx, log, dbManager, modelManager, priceProfileStore, modelCatalogStore, rolloutStore,
+			orgPolicyStore, staticOrgPolicies, setOrganizationPolicies, models.OrganizationPolicyLoadOptions{
+				LiteLLMDBEnabled:      cfg.LiteLLMDB.Enabled,
+				LiteLLMDBRequired:     cfg.LiteLLMDB.IsRequired,
+				DisableSpendLogsWrite: cfg.LiteLLMDB.DisableSpendLogsWrite,
+			})
+	}
+}
+
+// syncDBModels fetches fresh model/credential/price DB data and applies diffs.
+// This is the load_db_models sync step, unchanged since before it was split
+// out of syncDBModelTable so it could run independently of syncAirConfig.
+func syncDBModels(
 	ctx context.Context,
 	log *slog.Logger,
 	dbManager litellmdb.Manager,
@@ -1084,7 +1164,7 @@ func syncDBModelTable(
 ) {
 	defer func() {
 		if r := recover(); r != nil {
-			log.Error("Panic in sync loop", "panic", r)
+			log.Error("Panic in DB model sync", "panic", r)
 		}
 	}()
 
@@ -1145,6 +1225,161 @@ func syncDBModelTable(
 		"credentials", len(dbCreds),
 		"models", len(dbModelCfgs),
 		"prices", len(dbPrices),
+	)
+}
+
+// syncAirConfig reads this router's air_* rows from LiteLLM_Config and
+// applies the price profiles, the model catalog and the rollout stages to
+// priceProfileStore, modelCatalogStore and rolloutStore, then consults
+// rolloutStore.Catalog() to decide what modelManager does with the
+// catalog: "full" installs it as a DB override (ApplyDBModelCatalog) that
+// replaces model_alias/accepted_model_alias/client_model_ids wholesale;
+// "shadow" leaves config.yaml in effect and only logs the diff
+// (LogModelCatalogShadowDiff); anything else (including "off" or an
+// unrecognised value) clears any previously-installed override
+// (ClearDBModelCatalogOverride). The prices rollout stage, once applied,
+// only ever gates a shadow-mode price comparison and canary/full DB
+// billing on the request path (see internal/proxy's
+// effectiveOrganizationPrice).
+//
+// Price profiles are merged into priceProfileStore one at a time (see
+// PriceProfileStore.Replace): a profile this sync found no usable current
+// version for simply isn't in the map passed here, so it keeps whatever it
+// last resolved to. The catalog has only one current version, so the
+// analogous case -- no usable catalog version this cycle -- is handled by
+// not calling modelCatalogStore.Replace at all, leaving the previous
+// version (and whatever modelManager did with it) in place. Organization
+// policies follow the same per-organization stickiness via
+// OrganizationPolicyStore.Replace, then setOrganizationPolicies (the live
+// Proxy's SetOrganizationPolicies) installs the merge of staticOrgPolicies
+// (config.yaml, always wins) with the DB-sourced ones (see
+// models.MergeOrganizationPolicies) -- unconditionally, with no rollout
+// gate: an air_org_policy row is understood to define a brand-new
+// organization client.ts never had, not to shadow-compare against one it
+// already defines. orgPolicyOpts gates BuildDBOrganizationPolicies exactly
+// like LoadOrganizationPolicies gates config.yaml's organization_policies
+// (custom pricing requires spend logs to actually be written): unmet, no
+// DB organization is ever installed, same as config.yaml's would fail to
+// load at startup.
+func syncAirConfig(
+	ctx context.Context,
+	log *slog.Logger,
+	dbManager litellmdb.Manager,
+	modelManager *models.Manager,
+	priceProfileStore *models.PriceProfileStore,
+	modelCatalogStore *models.ModelCatalogStore,
+	rolloutStore *models.RolloutStore,
+	orgPolicyStore *models.OrganizationPolicyStore,
+	staticOrgPolicies *models.OrganizationPolicyRegistry,
+	setOrganizationPolicies func(*models.OrganizationPolicyRegistry),
+	orgPolicyOpts models.OrganizationPolicyLoadOptions,
+) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Error("Panic in air config sync", "panic", r)
+		}
+	}()
+
+	fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	rows, err := dbManager.FetchAirConfig(fetchCtx)
+	if err != nil {
+		log.Warn("Air config sync: fetch failed", "error", err)
+		return
+	}
+	for _, rowErr := range rows.Errors {
+		log.Warn("Air config sync: ignoring a row", "error", rowErr)
+	}
+
+	priceProfiles := make(map[string]models.PriceProfileVersion, len(rows.PriceProfiles))
+	for profileID, profile := range rows.PriceProfiles {
+		if profile.CurrentVersion == "" {
+			continue
+		}
+		version, ok := profile.Versions[profile.CurrentVersion]
+		if !ok {
+			// buildAirConfig only sets CurrentVersion when that version
+			// decoded successfully; this is defensive, not expected.
+			continue
+		}
+		priceProfiles[profileID] = models.PriceProfileVersion{
+			Version: profile.CurrentVersion,
+			SHA256:  version.SHA256,
+			Prices:  version.Prices,
+		}
+	}
+	priceProfileStore.Replace(priceProfiles)
+
+	catalogApplied := false
+	if rows.CatalogVersion != "" {
+		if payload, ok := rows.ModelCatalog[rows.CatalogVersion]; ok {
+			modelCatalogStore.Replace(models.ModelCatalog{
+				Version:            rows.CatalogVersion,
+				SHA256:             payload.SHA256,
+				ModelAlias:         payload.ModelAlias,
+				AcceptedModelAlias: payload.AcceptedModelAlias,
+				ClientModelIDs:     payload.ClientModelIDs,
+			})
+			catalogApplied = true
+		}
+	}
+
+	// A malformed air_rollout row must not silently revert an already-active
+	// shadow/canary/full stage to off: rows.Rollout is the zero value in
+	// that case, same as "never configured" -- only RolloutInvalid tells
+	// them apart. Skipping the replace leaves the rollout store's last
+	// valid stage in effect until a later sync decodes the row cleanly.
+	if rows.RolloutInvalid {
+		log.Warn("Air config sync: air_rollout row invalid, keeping the previous rollout stage")
+	} else {
+		rolloutStore.Replace(
+			models.Rollout{Mode: models.RolloutMode(rows.Rollout.Prices.Mode), DBPercentBP: rows.Rollout.Prices.DBPercentBP},
+			models.Rollout{Mode: models.RolloutMode(rows.Rollout.Catalog.Mode), DBPercentBP: rows.Rollout.Catalog.DBPercentBP},
+		)
+	}
+
+	// air_rollout.catalog only ever recognises off/shadow/full (section 3 of
+	// the migration plan has no catalog canary stage, unlike prices) -- an
+	// unrecognised value, same as off, clears any override so a typo in the
+	// row can never leave a stale DB catalog silently in effect.
+	currentCatalog := modelCatalogStore.Current()
+	switch rolloutStore.Catalog().Mode {
+	case models.RolloutFull:
+		if currentCatalog.Version == "" {
+			// No catalog has ever synced successfully (fresh process, or
+			// every attempt so far failed to decode): modelCatalogStore's
+			// zero value has nil ClientModelIDs, which ApplyDBModelCatalog
+			// would read as "not configured" and lift a configured
+			// client_model_ids deny-all boundary, exposing backend model
+			// IDs to ordinary keys. Keep config.yaml in effect until a
+			// real version is available.
+			log.Warn("Air config sync: catalog rollout is full but no usable DB catalog has loaded yet, keeping config.yaml in effect")
+			modelManager.ClearDBModelCatalogOverride()
+		} else {
+			modelManager.ApplyDBModelCatalog(currentCatalog)
+		}
+	case models.RolloutShadow:
+		modelManager.ClearDBModelCatalogOverride()
+		modelManager.LogModelCatalogShadowDiff(currentCatalog)
+	default:
+		modelManager.ClearDBModelCatalogOverride()
+	}
+
+	dbOrgPolicies := models.BuildDBOrganizationPolicies(rows.OrgPolicies, modelManager, priceProfileStore, orgPolicyOpts, log)
+	orgPolicyStore.Replace(dbOrgPolicies)
+	setOrganizationPolicies(models.MergeOrganizationPolicies(staticOrgPolicies, orgPolicyStore))
+
+	log.Debug("Air config sync completed",
+		"price_profiles_applied", len(priceProfiles),
+		"price_profiles_seen", len(rows.PriceProfiles),
+		"catalog_applied", catalogApplied,
+		"catalog_version", rows.CatalogVersion,
+		"org_policies_seen", len(rows.OrgPolicies),
+		"org_policies_applied", len(dbOrgPolicies),
+		"prices_rollout_mode", rows.Rollout.Prices.Mode,
+		"catalog_rollout_mode", rows.Rollout.Catalog.Mode,
+		"errors", len(rows.Errors),
 	)
 }
 
