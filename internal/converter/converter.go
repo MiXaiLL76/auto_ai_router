@@ -39,10 +39,10 @@ type RequestMode struct {
 	// provider's model id in it) and the reply comes back unconverted: no
 	// chat/messages/responses conversion and no chat-only field cleanup.
 	IsSystemOne bool
-	// DeepSeekNative is true when the request goes to a credential that can run
-	// DeepSeek's own server tools (deepseek_tools + a DeepSeek model): their
+	// AllowDeepSeekNative is true when the request goes to a credential that can
+	// run DeepSeek's own server tools (deepseek_tools + a DeepSeek model): their
 	// native tool names are passed through instead of dropped.
-	DeepSeekNative bool
+	AllowDeepSeekNative bool
 	// MessagesPassthrough marks a native Messages request. Bedrock still needs
 	// its InvokeModel envelope and binary stream decoding.
 	MessagesPassthrough bool
@@ -401,7 +401,7 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 		body = openaiconv.RequestRules{
 			// ConvertWebSearchTools, then ForceWebSearchResults.
 			ChatTools:           !c.mode.IsResponsesAPI,
-			AllowDeepSeekNative: c.mode.DeepSeekNative,
+			AllowDeepSeekNative: c.mode.AllowDeepSeekNative,
 
 			// See shouldStripCacheSalt: strip for everyone in this default bucket
 			// (aggregators, strict OpenAI-shaped deployments, genuine

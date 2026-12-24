@@ -126,6 +126,65 @@ type aggStreamChunk struct {
 	} `json:"choices"`
 }
 
+// mergeJSONArrayByIndex merges two JSON arrays whose elements carry an
+// "index" field (DeepSeek's server_tool_calls steps): an element with an index
+// already seen replaces the earlier one (the latest report of that step wins),
+// a new index is appended in order. An unparsable side wins whole, so nothing
+// is silently dropped.
+func mergeJSONArrayByIndex(existing, incoming json.RawMessage) json.RawMessage {
+	if len(existing) == 0 || isJSONNull(existing) {
+		return append(json.RawMessage(nil), incoming...)
+	}
+	var oldItems, newItems []json.RawMessage
+	if json.Unmarshal(existing, &oldItems) != nil || json.Unmarshal(incoming, &newItems) != nil {
+		return append(json.RawMessage(nil), incoming...)
+	}
+	type entry struct {
+		index int
+		raw   json.RawMessage
+	}
+	indexed := make(map[int]json.RawMessage, len(oldItems)+len(newItems))
+	order := make([]int, 0, len(oldItems)+len(newItems))
+	add := func(raw json.RawMessage) {
+		var head struct {
+			Index *int `json:"index"`
+		}
+		_ = json.Unmarshal(raw, &head)
+		if head.Index == nil {
+			// No index: keep as its own element.
+			order = append(order, -len(order)-1)
+			indexed[-len(order)] = raw
+			return
+		}
+		if _, seen := indexed[*head.Index]; !seen {
+			order = append(order, *head.Index)
+		}
+		indexed[*head.Index] = raw
+	}
+	for _, raw := range oldItems {
+		add(raw)
+	}
+	for _, raw := range newItems {
+		add(raw)
+	}
+	merged := make([]json.RawMessage, 0, len(order))
+	for _, idx := range order {
+		merged = append(merged, indexed[idx])
+	}
+	if merged == nil {
+		merged = []json.RawMessage{}
+	}
+	return append(json.RawMessage(nil), mustMarshalRaw(merged)...)
+}
+
+func mustMarshalRaw(items []json.RawMessage) []byte {
+	encoded, err := json.Marshal(items)
+	if err != nil {
+		return []byte("[]")
+	}
+	return encoded
+}
+
 func newChatStreamAggregator() *chatStreamAggregator {
 	return &chatStreamAggregator{choices: make(map[int]*aggChoice)}
 }
@@ -273,14 +332,16 @@ func (a *chatStreamAggregator) addChunk(chunk *aggStreamChunk, payload []byte) {
 			c.annotations = append(c.annotations, append(json.RawMessage(nil), ann...))
 		}
 		if !isJSONNull(d.ServerToolCalls) {
-			c.serverToolCalls = append(json.RawMessage(nil), d.ServerToolCalls...)
+			// Steps are keyed by their index: merge across chunks so a stream
+			// that sends incremental or repeated steps never drops earlier ones.
+			c.serverToolCalls = mergeJSONArrayByIndex(c.serverToolCalls, d.ServerToolCalls)
 		}
 		if in.Message != nil {
 			for _, ann := range in.Message.Annotations {
 				c.annotations = append(c.annotations, append(json.RawMessage(nil), ann...))
 			}
 			if !isJSONNull(in.Message.ServerToolCalls) {
-				c.serverToolCalls = append(json.RawMessage(nil), in.Message.ServerToolCalls...)
+				c.serverToolCalls = mergeJSONArrayByIndex(c.serverToolCalls, in.Message.ServerToolCalls)
 			}
 		}
 		for _, tc := range d.ToolCalls {

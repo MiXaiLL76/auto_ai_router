@@ -209,31 +209,50 @@ func TestRequestToChatForModel_DeepSeekHistoryOnlyKeptOnCapableRoute(t *testing.
 	}
 }
 
-func TestTransformChatStreamToResponses_DeepSeekOrderCallsBeforeMessage(t *testing.T) {
-	stream := "data: " + `{"id":"chatcmpl-ds-1","object":"chat.completion.chunk","created":1766000000,"model":"deepseek-flash","choices":[{"index":0,"delta":{"role":"assistant","content":"Iceland has about 394,000 people."}}]}` + "\n\n" +
-		"data: " + `{"id":"chatcmpl-ds-1","object":"chat.completion.chunk","created":1766000000,"model":"deepseek-flash","choices":[{"index":0,"delta":{"server_tool_calls":[{"index":0,"calls":[{"index":0,"id":"srvtoolu_s_00_test","type":"deepseek_web_search","kind":"search","action":{"type":"search","queries":["q"]},"status":"completed"}]}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"server_tool_use":{"tool_search":1}}}` + "\n\n" +
+func TestTransformChatStreamToResponses_DeepSeekEventDrivenOrder(t *testing.T) {
+	// DeepSeek's documented stream: server_tool_event call_started arrives
+	// before the answer text, the final chunk carries server_tool_calls and
+	// annotations. The call item is opened and indexed before the message.
+	stream := "data: " + `{"id":"c1","object":"chat.completion.chunk","created":1766000000,"model":"deepseek-flash","choices":[{"index":0,"server_tool_event":{"type":"call_started","step":0,"call":{"index":0,"id":"srvtoolu_s_00_test","type":"deepseek_web_search","kind":"search","action":{"type":"search","queries":["q"]},"status":"completed"}},"delta":{"role":"assistant"}}]}` + "\n\n" +
+		"data: " + `{"id":"c1","object":"chat.completion.chunk","created":1766000000,"model":"deepseek-flash","choices":[{"index":0,"server_tool_event":{"type":"call_completed","step":0,"call":{"index":0,"id":"srvtoolu_s_00_test","type":"deepseek_web_search","kind":"search","action":{"type":"search","queries":["q"]},"status":"completed","sources":[{"type":"url","url":"https://example.com"}]}},"delta":{"role":"assistant"}}]}` + "\n\n" +
+		"data: " + `{"id":"c1","object":"chat.completion.chunk","created":1766000000,"model":"deepseek-flash","choices":[{"index":0,"delta":{"content":"Iceland has about 394,000 people."}}]}` + "\n\n" +
+		"data: " + `{"id":"c1","object":"chat.completion.chunk","created":1766000000,"model":"deepseek-flash","choices":[{"index":0,"delta":{"server_tool_calls":[{"index":0,"reasoning_content":"","calls":[{"index":0,"id":"srvtoolu_s_00_test","type":"deepseek_web_search","kind":"search","action":{"type":"search","queries":["q"]},"status":"completed","sources":[{"type":"url","url":"https://example.com"}]}]}],"annotations":[{"type":"url_citation","url_citation":{"url":"https://example.com","title":"Example","start_index":0,"end_index":5}}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"server_tool_use":{"tool_search":1}}}` + "\n\n" +
 		"data: [DONE]\n\n"
 	var out strings.Builder
 	var completed *Response
-	meta := &ResponsesMetadata{DeepSeekNative: true}
-	err := TransformChatStreamToResponsesWithMeta(strings.NewReader(stream), &out, "deepseek-flash", meta, func(r *Response) { completed = r })
+	err := TransformChatStreamToResponses(strings.NewReader(stream), &out, "deepseek-flash", func(r *Response) { completed = r })
 	require.NoError(t, err)
 	require.NotNil(t, completed)
 	require.Len(t, completed.Output, 2)
 	assert.Equal(t, "web_search_call", completed.Output[0].Type)
 	assert.Equal(t, "message", completed.Output[1].Type)
-	// SSE order: the added event of the call comes before the message.
 	addedCall := strings.Index(out.String(), `"type":"web_search_call"`)
 	addedMsg := strings.Index(out.String(), `"type":"message"`)
 	assert.Greater(t, addedMsg, addedCall, "the web_search_call item must be announced before the message")
+	assert.Contains(t, out.String(), "response.web_search_call.completed")
+}
+
+func TestTransformChatStreamToResponses_DeepSeekTextStreamsIncrementallyWhenToolDeclaredButUnused(t *testing.T) {
+	// A declared-but-unused native tool must not buffer the answer: each
+	// content delta is written as its own output_text.delta as it arrives.
+	stream := "data: " + `{"id":"c1","object":"chat.completion.chunk","created":1766000000,"model":"deepseek-flash","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello "}}]}` + "\n\n" +
+		"data: " + `{"id":"c1","object":"chat.completion.chunk","created":1766000000,"model":"deepseek-flash","choices":[{"index":0,"delta":{"content":"world"}}]}` + "\n\n" +
+		"data: " + `{"id":"c1","object":"chat.completion.chunk","created":1766000000,"model":"deepseek-flash","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}` + "\n\n" +
+		"data: [DONE]\n\n"
+	var out strings.Builder
+	err := TransformChatStreamToResponses(strings.NewReader(stream), &out, "deepseek-flash")
+	require.NoError(t, err)
+	assert.Equal(t, 2, strings.Count(out.String(), "event: response.output_text.delta"), "each content delta must stream immediately")
+	assert.Contains(t, out.String(), `"delta":"Hello "`)
+	assert.Contains(t, out.String(), `"delta":"world"`)
 }
 
 func TestTransformChatStreamToResponses_DeepSeekFailedCallNotCompleted(t *testing.T) {
-	stream := "data: " + `{"id":"chatcmpl-ds-1","object":"chat.completion.chunk","created":1766000000,"model":"deepseek-flash","choices":[{"index":0,"delta":{"server_tool_calls":[{"index":0,"calls":[{"index":0,"id":"srvtoolu_rl_00_fail","type":"deepseek_read_url","kind":"read_link","action":{"type":"read_link","url":"https://bad.example"},"status":"failed","error":{"code":"url_not_accessible"}}]}],"content":"Could not read the link."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"server_tool_use":{"tool_fetch":1}}}` + "\n\n" + "data: [DONE]\n\n"
+	stream := "data: " + `{"id":"c1","object":"chat.completion.chunk","created":1766000000,"model":"deepseek-flash","choices":[{"index":0,"server_tool_event":{"type":"call_started","step":0,"call":{"index":0,"id":"srvtoolu_rl_00_fail","type":"deepseek_read_url","kind":"read_link","action":{"type":"read_link","url":"https://bad.example"},"status":"failed"}},"delta":{"role":"assistant"}}]}` + "\n\n" +
+		"data: " + `{"id":"c1","object":"chat.completion.chunk","created":1766000000,"model":"deepseek-flash","choices":[{"index":0,"delta":{"server_tool_calls":[{"index":0,"calls":[{"index":0,"id":"srvtoolu_rl_00_fail","type":"deepseek_read_url","kind":"read_link","action":{"type":"read_link","url":"https://bad.example"},"status":"failed","error":{"code":"url_not_accessible"}}]}],"content":"Could not read."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"server_tool_use":{"tool_fetch":1}}}` + "\n\n" + "data: [DONE]\n\n"
 	var out strings.Builder
 	var completed *Response
-	meta := &ResponsesMetadata{DeepSeekNative: true}
-	err := TransformChatStreamToResponsesWithMeta(strings.NewReader(stream), &out, "deepseek-flash", meta, func(r *Response) { completed = r })
+	err := TransformChatStreamToResponses(strings.NewReader(stream), &out, "deepseek-flash", func(r *Response) { completed = r })
 	require.NoError(t, err)
 	assert.NotContains(t, out.String(), "response.web_search_call.completed")
 	assert.Contains(t, out.String(), `"status":"failed"`)
@@ -241,4 +260,68 @@ func TestTransformChatStreamToResponses_DeepSeekFailedCallNotCompleted(t *testin
 	require.NotEmpty(t, completed.Output)
 	assert.Equal(t, "web_search_call", completed.Output[0].Type)
 	assert.Equal(t, "failed", completed.Output[0].Status)
+}
+
+func TestChatToResponse_DeepSeekReadURLAbsentAction(t *testing.T) {
+	body := []byte(`{"id":"x","object":"chat.completion","created":1,"model":"deepseek-flash","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Read.","server_tool_calls":[{"index":0,"calls":[{"index":0,"id":"srvtoolu_rl_x","type":"deepseek_read_url","kind":"read_link","status":"completed"}]}]}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2,"server_tool_use":{"tool_fetch":1}}}`)
+	out, err := ChatToResponse(body)
+	require.NoError(t, err)
+	var resp struct {
+		Output []struct {
+			Type   string `json:"type"`
+			Action map[string]any
+		} `json:"output"`
+	}
+	require.NoError(t, json.Unmarshal(out, &resp))
+	require.Len(t, resp.Output, 2)
+	assert.Equal(t, "web_search_call", resp.Output[0].Type)
+	action := resp.Output[0].Action
+	require.NotNil(t, action)
+	assert.Equal(t, "open_page", action["type"], "absent action must still fall back to open_page for read_link")
+}
+
+func TestChatToResponse_DeepSeekCitationsWithoutContent(t *testing.T) {
+	body := []byte(`{"id":"x","object":"chat.completion","created":1,"model":"deepseek-flash","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"","annotations":[{"type":"url_citation","url_citation":{"url":"https://example.com","title":"Ex","start_index":0,"end_index":0}}],"server_tool_calls":[{"index":0,"calls":[{"index":0,"id":"s1","type":"deepseek_web_search","kind":"search","action":{"type":"search","queries":["q"]},"status":"completed"}]}]}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2,"server_tool_use":{"tool_search":1}}}`)
+	out, err := ChatToResponse(body)
+	require.NoError(t, err)
+	var resp struct {
+		Output []struct {
+			Type    string `json:"type"`
+			Content []struct {
+				Type        string `json:"type"`
+				Annotations []struct {
+					URL string `json:"url"`
+				} `json:"annotations"`
+			} `json:"content"`
+		} `json:"output"`
+	}
+	require.NoError(t, json.Unmarshal(out, &resp))
+	require.Len(t, resp.Output, 2)
+	assert.Equal(t, "message", resp.Output[1].Type)
+	require.Len(t, resp.Output[1].Content, 1)
+	assert.Equal(t, "output_text", resp.Output[1].Content[0].Type)
+	require.Len(t, resp.Output[1].Content[0].Annotations, 1)
+	assert.Equal(t, "https://example.com", resp.Output[1].Content[0].Annotations[0].URL)
+}
+
+func TestTransformChatStreamToResponses_DeepSeekDoneCarriesFinalSignature(t *testing.T) {
+	// call_completed has no signature (DeepSeek sends it only in the final
+	// chunk's server_tool_calls): the output_item.done must carry it.
+	stream := "data: " + `{"id":"c1","object":"chat.completion.chunk","created":1766000000,"model":"deepseek-flash","choices":[{"index":0,"server_tool_event":{"type":"call_started","step":0,"call":{"index":0,"id":"srvtoolu_rl_1","type":"deepseek_read_url","kind":"read_link","action":{"type":"read_link","url":"https://example.com"},"status":"completed"}},"delta":{"role":"assistant"}}]}` + "\n\n" +
+		"data: " + `{"id":"c1","object":"chat.completion.chunk","created":1766000000,"model":"deepseek-flash","choices":[{"index":0,"server_tool_event":{"type":"call_completed","step":0,"call":{"index":0,"id":"srvtoolu_rl_1","type":"deepseek_read_url","kind":"read_link","action":{"type":"read_link","url":"https://example.com"},"status":"completed","page":{"url":"https://example.com","title":"Example Domain"}}},"delta":{"role":"assistant"}}]}` + "\n\n" +
+		"data: " + `{"id":"c1","object":"chat.completion.chunk","created":1766000000,"model":"deepseek-flash","choices":[{"index":0,"delta":{"content":"Reserved."}}]}` + "\n\n" +
+		"data: " + `{"id":"c1","object":"chat.completion.chunk","created":1766000000,"model":"deepseek-flash","choices":[{"index":0,"delta":{"server_tool_calls":[{"index":0,"reasoning_content":"","calls":[{"index":0,"id":"srvtoolu_rl_1","type":"deepseek_read_url","kind":"read_link","action":{"type":"read_link","url":"https://example.com"},"status":"completed","page":{"url":"https://example.com","title":"Example Domain"},"signature":"SIG-FINAL"}]}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"server_tool_use":{"tool_fetch":1}}}` + "\n\n" +
+		"data: [DONE]\n\n"
+	var out strings.Builder
+	var completed *Response
+	require.NoError(t, TransformChatStreamToResponses(strings.NewReader(stream), &out, "deepseek-flash", func(r *Response) { completed = r }))
+	require.NotNil(t, completed)
+	require.NotEmpty(t, completed.Output)
+	assert.Equal(t, "web_search_call", completed.Output[0].Type)
+	assert.Equal(t, "SIG-FINAL", completed.Output[0].Signature)
+	assert.Equal(t, "open_page", completed.Output[0].Action.(map[string]any)["type"])
+	assert.Equal(t, 2, strings.Count(out.String(), `event: response.output_item.done`), "one done event for the call and one for the message")
+	// The call's done event carries the signature.
+	doneIdx := strings.Index(out.String(), "event: response.output_item.done")
+	assert.Contains(t, out.String()[doneIdx:doneIdx+400], "SIG-FINAL")
 }

@@ -59,7 +59,7 @@ func (p *Proxy) runDeepSeekToolLoop(
 	start time.Time,
 	attemptedCreds map[string]bool,
 ) (*deepSeekToolRun, error) {
-	if !deepSeekToolsEnabledFor(modelID, cred) {
+	if !deepSeekToolsEnabledFor(modelID, cred) || deepSeekNativeMode(modelID, cred, firstBody) {
 		return nil, nil
 	}
 	runner := p.newDeepSeekToolRunner(cred)

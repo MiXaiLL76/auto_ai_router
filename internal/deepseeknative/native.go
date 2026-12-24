@@ -50,6 +50,21 @@ type ChatServerToolCallStep struct {
 	Calls            []ChatServerToolCall `json:"calls,omitempty"`
 }
 
+// ChatServerToolCallFromMap converts a decoded call map (from
+// server_tool_event.call or a parsed server_tool_calls step) back to the typed
+// ChatServerToolCall.
+func ChatServerToolCallFromMap(fields map[string]any) ChatServerToolCall {
+	encoded, err := json.Marshal(fields)
+	if err != nil {
+		return ChatServerToolCall{}
+	}
+	var call ChatServerToolCall
+	if json.Unmarshal(encoded, &call) != nil {
+		return ChatServerToolCall{}
+	}
+	return call
+}
+
 // ParseChatServerToolCalls decodes a raw message.server_tool_calls value. An
 // absent, null or malformed value yields nil.
 func ParseChatServerToolCalls(raw json.RawMessage) []ChatServerToolCallStep {
@@ -95,7 +110,7 @@ func ChatCallToResponseItem(call ChatServerToolCall) map[string]any {
 	if call.Kind != "" {
 		item["kind"] = call.Kind
 	}
-	action := map[string]any{}
+	var action map[string]any
 	if len(call.Action) > 0 && string(call.Action) != "null" {
 		_ = json.Unmarshal(call.Action, &action)
 		if len(action) == 0 {
@@ -103,10 +118,10 @@ func ChatCallToResponseItem(call ChatServerToolCall) map[string]any {
 		}
 	}
 	if call.Kind == "read_link" {
-		if action != nil && action["type"] == "read_link" {
-			action["type"] = "open_page"
-		} else if action == nil {
+		if action == nil {
 			action = map[string]any{"type": "open_page"}
+		} else if action["type"] == "read_link" {
+			action["type"] = "open_page"
 		}
 	}
 	if action != nil {

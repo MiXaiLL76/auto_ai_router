@@ -166,13 +166,24 @@ func ChatToResponse(body []byte, opts ...ChatToResponseOption) ([]byte, error) {
 
 			// Add message output item if there's content or refusal
 			msgContent := convertChatMessageContent(choice.Message.Content)
-			if annotations := chatAnnotationsToResponses(choice.Message.Annotations); len(annotations) > 0 && len(msgContent) > 0 {
-				// url_citation annotations belong to the output_text part.
+			if annotations := chatAnnotationsToResponses(choice.Message.Annotations); len(annotations) > 0 {
+				// url_citation annotations belong to the output_text part. A
+				// response with citations and empty content still gets one
+				// (empty) output_text part so the citations are not lost.
+				attached := false
 				for i := range msgContent {
 					if msgContent[i].Type == "output_text" {
 						msgContent[i].Annotations = annotations
+						attached = true
 						break
 					}
+				}
+				if !attached {
+					msgContent = append(msgContent, OutputContent{
+						Type:        "output_text",
+						Text:        "",
+						Annotations: annotations,
+					})
 				}
 			}
 			if choice.Message.Refusal != "" {

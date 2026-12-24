@@ -44,18 +44,14 @@ type streamAccumulator struct {
 	// so a sparse or huge upstream index never allocates the gap before it.
 	toolSlots map[int]int
 
-	// DeepSeek native server tool calls: the final chunk's server_tool_calls
-	// (step entries with calls), converted to web_search_call items, and the
-	// url_citation annotations attached to the output_text message.
-	serverToolCalls       json.RawMessage
-	annotations           []json.RawMessage
-	deepSeekItems         []OutputItem
-	deepSeekItemIndexes   []int
-	deepSeekItemsResolved bool
-	// deferMessage holds the answer text until the stream's final chunk so
-	// DeepSeek native web_search_call items can be indexed before the
-	// message (the non-streamed order).
-	deferMessage bool
+	// DeepSeek native server tool calls and the url_citation annotations of
+	// the answer. The calls are opened as soon as the provider's
+	// server_tool_event call_started arrives (before the answer text), and
+	// completed from the final chunk's server_tool_calls; a stream that never
+	// uses a tool has no events and no calls, so its text streams live.
+	serverToolCalls json.RawMessage
+	annotations     []json.RawMessage
+	pendingCalls    []*pendingDeepSeekCall
 
 	// Reasoning output items, one per contiguous run of reasoning deltas.
 	// Usually a single item at output_index 0: DeepSeek-style providers
@@ -235,7 +231,10 @@ type chatStreamChoice struct {
 			} `json:"function,omitempty"`
 		} `json:"tool_calls,omitempty"`
 	} `json:"delta"`
-	FinishReason *string `json:"finish_reason"`
+	// server_tool_event is DeepSeek's streaming progress: call_started and
+	// call_completed carry the call, step_reasoning_done only the step.
+	ServerToolEvent json.RawMessage `json:"server_tool_event,omitempty"`
+	FinishReason    *string         `json:"finish_reason"`
 }
 
 type chatStreamUsage struct {
@@ -323,7 +322,6 @@ func transformChatStreamToResponsesInner(
 		acc.previousResponseID = meta.PreviousResponseID
 		acc.requestMetadata = meta.Metadata
 		acc.requestText = meta.Text
-		acc.deferMessage = meta.DeepSeekNative
 	}
 
 	callOnComplete := func() {
@@ -504,7 +502,227 @@ func usageFromChatStreamChunk(raw *chatStreamUsage, audioInputIncludesCachedAudi
 	return usage
 }
 
+// pendingDeepSeekCall is one DeepSeek native web_search_call item being
+// streamed: its item is opened at call_started and completed when the final
+// chunk carries the whole server_tool_calls list.
+type pendingDeepSeekCall struct {
+	item         OutputItem
+	outputIndex  int
+	progressSent bool
+	done         bool
+}
+
+type deepSeekServerToolEvent struct {
+	Type string          `json:"type"`
+	Step int             `json:"step"`
+	Call json.RawMessage `json:"call"`
+}
+
+// deepSeekCallFromRaw decodes a raw DeepSeek server tool call (the call
+// object of server_tool_event or of a server_tool_calls step) into a
+// Responses web_search_call OutputItem.
+func deepSeekCallFromRaw(raw json.RawMessage) (OutputItem, bool) {
+	if len(raw) == 0 || string(bytes.TrimSpace(raw)) == "null" {
+		return OutputItem{}, false
+	}
+	var fields map[string]any
+	if json.Unmarshal(raw, &fields) != nil {
+		return OutputItem{}, false
+	}
+	return chatCallToOutputItem(deepseeknative.ChatServerToolCallFromMap(fields)), true
+}
+
+// applyDeepSeekServerToolEvent handles one streaming progress event before the
+// answer: call_started opens the web_search_call item and reserves its
+// output_index, so it precedes the message as in the non-streamed response.
+func (acc *streamAccumulator) applyDeepSeekServerToolEvent(w io.Writer, raw json.RawMessage) error {
+	var event deepSeekServerToolEvent
+	if json.Unmarshal(raw, &event) != nil {
+		return nil
+	}
+	switch event.Type {
+	case "call_started":
+		item, ok := deepSeekCallFromRaw(event.Call)
+		if !ok {
+			return nil
+		}
+		if item.ID == "" {
+			item.ID = GenerateItemID("ws_")
+		}
+		item.Status = "in_progress"
+		for _, existing := range acc.pendingCalls {
+			if existing.item.ID == item.ID {
+				return nil
+			}
+		}
+		if err := ensureChatResponseHeader(w, acc); err != nil {
+			return err
+		}
+		if err := closeReasoningItem(w, acc); err != nil {
+			return err
+		}
+		outputIndex := acc.allocOutputIndex()
+		pending := &pendingDeepSeekCall{item: item, outputIndex: outputIndex}
+		acc.pendingCalls = append(acc.pendingCalls, pending)
+		if err := writeSSEWithSeq(w, "response.output_item.added", deepSeekItemEvent("response.output_item.added", outputIndex, item), acc); err != nil {
+			return err
+		}
+		return writeSSEWithSeq(w, "response.web_search_call.in_progress", map[string]interface{}{
+			"type": "response.web_search_call.in_progress", "item_id": item.ID, "output_index": outputIndex,
+		}, acc)
+	case "call_completed":
+		item, ok := deepSeekCallFromRaw(event.Call)
+		if !ok {
+			return nil
+		}
+		for _, pending := range acc.pendingCalls {
+			if pending.item.ID != item.ID {
+				continue
+			}
+			mergeDeepSeekItem(&pending.item, item)
+			if !pending.progressSent {
+				if err := emitDeepSeekItemProgress(acc, pending, w); err != nil {
+					return err
+				}
+				pending.progressSent = true
+			}
+			// The output_item.done waits for the final chunk's complete
+			// server_tool_calls: a read_link's signature arrives only there.
+			return nil
+		}
+	}
+	return nil
+}
+
+func deepSeekItemEvent(eventType string, outputIndex int, item OutputItem) map[string]interface{} {
+	encoded, _ := json.Marshal(item)
+	var itemMap map[string]interface{}
+	_ = json.Unmarshal(encoded, &itemMap)
+	if itemMap == nil {
+		itemMap = map[string]interface{}{"type": "web_search_call", "id": item.ID, "status": item.Status}
+	}
+	return map[string]interface{}{
+		"type":         eventType,
+		"output_index": outputIndex,
+		"item":         itemMap,
+	}
+}
+
+func emitDeepSeekItemProgress(acc *streamAccumulator, pending *pendingDeepSeekCall, w io.Writer) error {
+	events := []string{"response.web_search_call.searching"}
+	if pending.item.Status != "failed" {
+		events = append(events, "response.web_search_call.completed")
+	}
+	for _, eventType := range events {
+		event := map[string]interface{}{
+			"type":         eventType,
+			"item_id":      pending.item.ID,
+			"output_index": pending.outputIndex,
+		}
+		if err := writeSSEWithSeq(w, eventType, event, acc); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// mergeDeepSeekItem fills item with the fields a later, more complete call
+// report carries (sources, page, signature, status, error, action).
+func mergeDeepSeekItem(dst *OutputItem, src OutputItem) {
+	if src.Status != "" {
+		dst.Status = src.Status
+	}
+	if src.Kind != "" {
+		dst.Kind = src.Kind
+	}
+	if src.Action != nil {
+		dst.Action = src.Action
+	}
+	if src.Page != nil {
+		dst.Page = src.Page
+	}
+	if src.Signature != "" {
+		dst.Signature = src.Signature
+	}
+	if src.Error != nil {
+		dst.Error = src.Error
+	}
+	if src.ID != "" {
+		dst.ID = src.ID
+	}
+}
+
+// applyDeepSeekServerToolCalls reconciles the final chunk's complete
+// server_tool_calls with the pending items: calls opened earlier are completed
+// with their full fields, calls not opened yet get their item here. Every
+// output_item.done and progress event is emitted exactly once.
+func (acc *streamAccumulator) applyDeepSeekServerToolCalls(w io.Writer, raw json.RawMessage) error {
+	if len(raw) == 0 || string(bytes.TrimSpace(raw)) == "null" {
+		return nil
+	}
+	acc.serverToolCalls = append(json.RawMessage(nil), raw...)
+	for _, step := range deepseeknative.ParseChatServerToolCalls(raw) {
+		for _, call := range step.Calls {
+			encoded, _ := json.Marshal(call)
+			item, ok := deepSeekCallFromRaw(encoded)
+			if !ok {
+				continue
+			}
+			if item.ID == "" {
+				item.ID = GenerateItemID("ws_")
+			}
+			var pending *pendingDeepSeekCall
+			for _, candidate := range acc.pendingCalls {
+				if candidate.item.ID == item.ID {
+					pending = candidate
+					break
+				}
+			}
+			if pending == nil {
+				if err := ensureChatResponseHeader(w, acc); err != nil {
+					return err
+				}
+				if err := closeReasoningItem(w, acc); err != nil {
+					return err
+				}
+				outputIndex := acc.allocOutputIndex()
+				pending = &pendingDeepSeekCall{item: item, outputIndex: outputIndex}
+				acc.pendingCalls = append(acc.pendingCalls, pending)
+				if err := writeSSEWithSeq(w, "response.output_item.added", deepSeekItemEvent("response.output_item.added", outputIndex, item), acc); err != nil {
+					return err
+				}
+				if err := writeSSEWithSeq(w, "response.web_search_call.in_progress", map[string]interface{}{
+					"type": "response.web_search_call.in_progress", "item_id": item.ID, "output_index": outputIndex,
+				}, acc); err != nil {
+					return err
+				}
+			} else {
+				mergeDeepSeekItem(&pending.item, item)
+			}
+			if !pending.progressSent {
+				if err := emitDeepSeekItemProgress(acc, pending, w); err != nil {
+					return err
+				}
+				pending.progressSent = true
+			}
+			if pending.done {
+				continue
+			}
+			pending.done = true
+			if err := writeSSEWithSeq(w, "response.output_item.done", deepSeekItemEvent("response.output_item.done", pending.outputIndex, pending.item), acc); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func processChatStreamChoice(writer io.Writer, acc *streamAccumulator, choice *chatStreamChoice) error {
+	if len(choice.ServerToolEvent) > 0 {
+		if err := acc.applyDeepSeekServerToolEvent(writer, choice.ServerToolEvent); err != nil {
+			return err
+		}
+	}
 	// Handle reasoning delta BEFORE text/tool_calls: DeepSeek-style
 	// providers stream reasoning ahead of the visible content, and the
 	// reasoning output item must be announced (and later closed) before
@@ -519,9 +737,7 @@ func processChatStreamChoice(writer io.Writer, acc *streamAccumulator, choice *c
 	}
 
 	if choice.Delta.Content != "" {
-		if acc.deferMessage {
-			acc.fullText += choice.Delta.Content
-		} else if err := emitChatTextDelta(writer, acc, choice.Delta.Content); err != nil {
+		if err := emitChatTextDelta(writer, acc, choice.Delta.Content); err != nil {
 			return err
 		}
 	}
@@ -531,7 +747,9 @@ func processChatStreamChoice(writer io.Writer, acc *streamAccumulator, choice *c
 		}
 	}
 	if len(choice.Delta.ServerToolCalls) > 0 && string(bytes.TrimSpace(choice.Delta.ServerToolCalls)) != "null" {
-		acc.serverToolCalls = append(json.RawMessage(nil), choice.Delta.ServerToolCalls...)
+		if err := acc.applyDeepSeekServerToolCalls(writer, choice.Delta.ServerToolCalls); err != nil {
+			return err
+		}
 	}
 	for _, ann := range choice.Delta.Annotations {
 		acc.annotations = append(acc.annotations, append(json.RawMessage(nil), ann...))
@@ -576,16 +794,6 @@ func processChatStreamChoice(writer io.Writer, acc *streamAccumulator, choice *c
 				return err
 			}
 		}
-	}
-
-	// DeepSeek native server tool calls arrive once, in the final chunk with
-	// finish_reason: emit each as its own web_search_call item before the
-	// message item that is already open? They come before the message in the
-	// non-streamed shape; in a stream the output_item.done for them is emitted
-	// at completion (see emitCompletionEvents and completedOutputItems),
-	// where their output_index is allocated.
-	if choice.FinishReason != nil && len(choice.Delta.ServerToolCalls) > 0 {
-		acc.serverToolCalls = append(json.RawMessage(nil), choice.Delta.ServerToolCalls...)
 	}
 
 	// Handle finish_reason AFTER content and tool_calls so that chunks
@@ -681,8 +889,6 @@ func completedOutputItems(acc *streamAccumulator) []OutputItem {
 	// stable sort keeps for items without an assigned index.
 	var items []indexedItem
 
-	acc.resolveDeepSeekItems()
-	deepSeekCalls := acc.deepSeekItems
 	for _, r := range acc.reasoningItems {
 		if r.text == "" {
 			continue
@@ -697,8 +903,8 @@ func completedOutputItems(acc *streamAccumulator) []OutputItem {
 		}})
 	}
 
-	for i, call := range deepSeekCalls {
-		items = append(items, indexedItem{acc.deepSeekItemIndexes[i], call})
+	for _, pending := range acc.pendingCalls {
+		items = append(items, indexedItem{pending.outputIndex, pending.item})
 	}
 	if acc.messageStarted && acc.fullText != "" {
 		items = append(items, indexedItem{acc.messageOutputIndex, OutputItem{
@@ -918,8 +1124,6 @@ func emitMessageStartEvents(w io.Writer, acc *streamAccumulator) error {
 
 // emitCompletionEvents emits all closing events and the final response.completed.
 func emitCompletionEvents(w io.Writer, acc *streamAccumulator) error {
-	// A deferred (DeepSeek native) stream may emit its first events only here
-	// (calls precede the message), so the response header has to be there.
 	if err := ensureChatResponseHeader(w, acc); err != nil {
 		return err
 	}
@@ -930,83 +1134,22 @@ func emitCompletionEvents(w io.Writer, acc *streamAccumulator) error {
 		return err
 	}
 
-	// DeepSeek native server tool calls: the final chunk carried them whole;
-	// announce and close each as a web_search_call item before the message.
-	acc.resolveDeepSeekItems()
-	for i, call := range acc.deepSeekItems {
-		outputIndex := acc.deepSeekItemIndexes[i]
-		item := map[string]interface{}{
-			"type":   call.Type,
-			"id":     call.ID,
-			"status": call.Status,
+	// DeepSeek native server tool calls that never got their completion
+	// (a stream that ended without a final chunk): close them now so every
+	// opened item gets its output_item.done and progress events.
+	for _, pending := range acc.pendingCalls {
+		if pending.done {
+			continue
 		}
-		if call.Kind != "" {
-			item["kind"] = call.Kind
-		}
-		if call.Action != nil {
-			item["action"] = call.Action
-		}
-		if call.Page != nil {
-			item["page"] = call.Page
-		}
-		if call.Signature != "" {
-			item["signature"] = call.Signature
-		}
-		if call.Error != nil {
-			item["error"] = call.Error
-		}
-		added := map[string]interface{}{
-			"type":         "response.output_item.added",
-			"output_index": outputIndex,
-			"item":         item,
-		}
-		if err := writeSSEWithSeq(w, "response.output_item.added", added, acc); err != nil {
+		if err := emitDeepSeekItemProgress(acc, pending, w); err != nil {
 			return err
 		}
-		// A failed call keeps its item status "failed": it must not be
-		// announced as completed. DeepSeek's own streaming progress events
-		// are in_progress -> searching -> completed, so a failed call gets
-		// the opening events only, then its output_item.done with status
-		// failed and error.
-		events := []string{"response.web_search_call.in_progress", "response.web_search_call.searching"}
-		if call.Status != "failed" {
-			events = append(events, "response.web_search_call.completed")
-		}
-		for _, eventType := range events {
-			event := map[string]interface{}{
-				"type":         eventType,
-				"item_id":      call.ID,
-				"output_index": outputIndex,
-			}
-			if err := writeSSEWithSeq(w, eventType, event, acc); err != nil {
-				return err
-			}
-		}
-		done := map[string]interface{}{
-			"type":         "response.output_item.done",
-			"output_index": outputIndex,
-			"item":         item,
-		}
-		if err := writeSSEWithSeq(w, "response.output_item.done", done, acc); err != nil {
+		pending.done = true
+		if err := writeSSEWithSeq(w, "response.output_item.done", deepSeekItemEvent("response.output_item.done", pending.outputIndex, pending.item), acc); err != nil {
 			return err
 		}
 	}
 
-	if acc.deferMessage && !acc.messageStarted && acc.fullText != "" {
-		if err := emitMessageStartEvents(w, acc); err != nil {
-			return err
-		}
-		deltaEvent := map[string]interface{}{
-			"type":          "response.output_text.delta",
-			"item_id":       acc.messageItemID,
-			"output_index":  acc.messageOutputIndex,
-			"content_index": 0,
-			"delta":         acc.fullText,
-		}
-		if err := writeSSEWithSeq(w, "response.output_text.delta", deltaEvent, acc); err != nil {
-			return err
-		}
-	}
 	msgOutputIndex := acc.messageOutputIndex
 
 	// only emit text closing events if there's actual text content.
@@ -1228,25 +1371,6 @@ func (acc *streamAccumulator) deepSeekAnnotations() []Annotation {
 		out = []Annotation{}
 	}
 	return out
-}
-
-// resolveDeepSeekItems converts the final chunk's server_tool_calls into
-// web_search_call output items once and reserves their output_index values, so
-// the completion event and the final response object carry the same indexes.
-func (acc *streamAccumulator) resolveDeepSeekItems() {
-	if acc.deepSeekItemsResolved {
-		return
-	}
-	acc.deepSeekItemsResolved = true
-	if len(acc.serverToolCalls) == 0 || string(bytes.TrimSpace(acc.serverToolCalls)) == "null" {
-		return
-	}
-	for _, step := range deepseeknative.ParseChatServerToolCalls(acc.serverToolCalls) {
-		for _, call := range step.Calls {
-			acc.deepSeekItems = append(acc.deepSeekItems, chatCallToOutputItem(call))
-			acc.deepSeekItemIndexes = append(acc.deepSeekItemIndexes, acc.allocOutputIndex())
-		}
-	}
 }
 
 // writeSSEWithSeq writes a single SSE event to the writer, injecting the

@@ -452,9 +452,6 @@ func (p *Proxy) orchestrateRequest(
 	if !ok {
 		return nil, false
 	}
-	if responsesMetadata != nil && deepSeekNativeMode(modelID, cred, body) {
-		responsesMetadata.DeepSeekNative = true
-	}
 	logCtx.mark(markRouted)
 
 	p.logger.DebugContext(r.Context(), "Responses API detection",

@@ -23,10 +23,6 @@ type ResponsesMetadata struct {
 	TTL                int             // seconds; 0 = no expiry
 	AccumulatedInput   json.RawMessage // full input array after history prepending; used for multi-turn storage
 	Text               interface{}     // {"format": <request text.format>} echoed in responses the router builds; nil = no format
-	// DeepSeekNative marks a request to a DeepSeek credential that can run its
-	// native server tools: the streamed conversion defers the message item
-	// so web_search_call items precede it, as in the non-streamed response.
-	DeepSeekNative bool
 }
 
 // ExtractResponsesMetadata extracts store / previous_response_id / metadata / ttl

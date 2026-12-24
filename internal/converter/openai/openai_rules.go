@@ -582,12 +582,6 @@ func IsDeepSeekNativeTool(toolType string) bool {
 	return toolType == DeepSeekNativeWebSearchTool || toolType == DeepSeekNativeReadURLTool
 }
 
-// IsDeepSeekModelID reports whether a model id names a DeepSeek model
-// (deepseek-chat, deepseek-flash, deepseek/deepseek-v4.1-flash-1214, ...).
-func IsDeepSeekModelID(modelID string) bool {
-	return strings.Contains(strings.ToLower(modelID), "deepseek")
-}
-
 // IsDeepSeekFlashModelID reports whether a model id names DeepSeek's flash
 // model (deepseek-flash, deepseek-flash-1214, deepseek/deepseek-v4.1-flash-1214):
 // the only family whose own web tools and reasoning_effort "none" the router
