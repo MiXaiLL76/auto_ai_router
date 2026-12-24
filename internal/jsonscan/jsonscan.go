@@ -166,6 +166,14 @@ func decodeName(quoted []byte, escaped bool) (string, bool) {
 	return name, true
 }
 
+// String decodes a raw JSON string value; ok is false for any other value.
+func String(raw []byte) (value string, ok bool) {
+	if len(raw) < 2 || raw[0] != '"' {
+		return "", false
+	}
+	return decodeName(raw, bytes.IndexByte(raw, '\\') >= 0)
+}
+
 // Has reports whether the document has a top-level key name (even when its
 // value is null).
 func (t *Top) Has(name string) bool {
