@@ -7,6 +7,8 @@ import (
 	"testing"
 	"testing/iotest"
 
+	json "github.com/goccy/go-json"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -155,4 +157,38 @@ func TestReassembleChatCompletion_ErrorEventIsNotReassembled(t *testing.T) {
 	stream := `data: {"id":"c1","choices":[{"index":0,"delta":{"content":"partial"}}]}` + "\n\n" +
 		`data: {"error":{"message":"engine dead","code":500}}` + "\n\ndata: [DONE]\n\n"
 	assert.Nil(t, reassembleChatCompletion([]byte(stream)), "an error event fails the simulated response instead of a partial 200")
+}
+
+func TestMergeJSONArrayByIndex(t *testing.T) {
+	tests := []struct {
+		name     string
+		existing string
+		incoming string
+		want     string
+	}{
+		{
+			name:     "repeated negative index replaces instead of piling up",
+			existing: `[{"index":-1,"status":"in_progress"}]`,
+			incoming: `[{"index":-1,"status":"completed"}]`,
+			want:     `[{"index":-1,"status":"completed"}]`,
+		},
+		{
+			name:     "same non-negative index replaced in place",
+			existing: `[{"index":0,"status":"in_progress"},{"index":1,"status":"in_progress"}]`,
+			incoming: `[{"index":0,"status":"completed"}]`,
+			want:     `[{"index":0,"status":"completed"},{"index":1,"status":"in_progress"}]`,
+		},
+		{
+			name:     "missing index distinct from negative index and from each other",
+			existing: `[{"index":-1,"v":"neg"},{"v":"unindexed"}]`,
+			incoming: `[{"index":-1,"v":"neg2"},{"v":"unindexed2"}]`,
+			want:     `[{"index":-1,"v":"neg2"},{"v":"unindexed"},{"v":"unindexed2"}]`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := mergeJSONArrayByIndex(json.RawMessage(tt.existing), json.RawMessage(tt.incoming))
+			assert.JSONEq(t, tt.want, string(got))
+		})
+	}
 }

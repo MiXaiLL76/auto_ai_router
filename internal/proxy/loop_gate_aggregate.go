@@ -129,8 +129,9 @@ type aggStreamChunk struct {
 // mergeJSONArrayByIndex merges two JSON arrays whose elements carry an
 // "index" field (DeepSeek's server_tool_calls steps): an element with an index
 // already seen replaces the earlier one (the latest report of that step wins),
-// a new index is appended in order. An unparsable side wins whole, so nothing
-// is silently dropped.
+// a new index is appended in order. Elements without an "index" are appended
+// distinct from every indexed element and from each other. An unparsable side
+// wins whole, so nothing is silently dropped.
 func mergeJSONArrayByIndex(existing, incoming json.RawMessage) json.RawMessage {
 	if len(existing) == 0 || isJSONNull(existing) {
 		return append(json.RawMessage(nil), incoming...)
@@ -139,26 +140,29 @@ func mergeJSONArrayByIndex(existing, incoming json.RawMessage) json.RawMessage {
 	if json.Unmarshal(existing, &oldItems) != nil || json.Unmarshal(incoming, &newItems) != nil {
 		return append(json.RawMessage(nil), incoming...)
 	}
-	indexed := make(map[int]json.RawMessage, len(oldItems)+len(newItems))
-	order := make([]int, 0, len(oldItems)+len(newItems))
-	// Unindexed elements get a synthetic negative key of their own, never
-	// colliding with an element's index (which is >= 0).
-	nextSynthetic := -1
+	type aggIndexKey struct {
+		value     int
+		synthetic bool
+	}
+	indexed := make(map[aggIndexKey]json.RawMessage, len(oldItems)+len(newItems))
+	order := make([]aggIndexKey, 0, len(oldItems)+len(newItems))
+	nextSynthetic := 0
 	add := func(raw json.RawMessage) {
 		var head struct {
 			Index *int `json:"index"`
 		}
 		_ = json.Unmarshal(raw, &head)
-		if head.Index == nil || *head.Index < 0 {
-			order = append(order, nextSynthetic)
-			indexed[nextSynthetic] = raw
-			nextSynthetic--
-			return
+		var key aggIndexKey
+		if head.Index == nil {
+			key = aggIndexKey{value: nextSynthetic, synthetic: true}
+			nextSynthetic++
+		} else {
+			key = aggIndexKey{value: *head.Index}
 		}
-		if _, seen := indexed[*head.Index]; !seen {
-			order = append(order, *head.Index)
+		if _, seen := indexed[key]; !seen {
+			order = append(order, key)
 		}
-		indexed[*head.Index] = raw
+		indexed[key] = raw
 	}
 	for _, raw := range oldItems {
 		add(raw)
@@ -167,8 +171,8 @@ func mergeJSONArrayByIndex(existing, incoming json.RawMessage) json.RawMessage {
 		add(raw)
 	}
 	merged := make([]json.RawMessage, 0, len(order))
-	for _, idx := range order {
-		merged = append(merged, indexed[idx])
+	for _, key := range order {
+		merged = append(merged, indexed[key])
 	}
 	if merged == nil {
 		merged = []json.RawMessage{}
