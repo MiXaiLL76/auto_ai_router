@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 type RunwayConfig struct {
@@ -119,6 +121,35 @@ func runwayRatioFromSize(value string) string {
 	default:
 		return ""
 	}
+}
+
+// runwaySupports: Runway takes one ratio (size or aspect_ratio), renders only 1280x720 or 720x1280 from size,
+// at one quality, without a negative prompt,
+// and rejects a prompt over 1000 UTF-16 units or a seed outside uint32 after we have billed.
+func runwaySupports(r CreateRequest) error {
+	if len(utf16.Encode([]rune(r.Prompt))) > 1000 {
+		return fmt.Errorf("%w: prompt is longer than 1000 characters supported by Runway", ErrInvalid)
+	}
+	if r.Seed != nil && (*r.Seed < 0 || *r.Seed > math.MaxUint32) {
+		return fmt.Errorf("%w: seed %d is out of range 0..4294967295 supported by Runway", ErrInvalid, *r.Seed)
+	}
+	if r.Size != "" && r.AspectRatio != "" {
+		return fmt.Errorf("%w: pass either size or aspect_ratio for Runway, not both", ErrInvalid)
+	}
+	switch r.Size {
+	case "", "720p", "1280x720", "720x1280":
+	default:
+		return fmt.Errorf("%w: size %q is not supported by Runway, use 720p, 1280x720 or 720x1280", ErrInvalid, r.Size)
+	}
+	switch r.Quality {
+	case "", "standard", "auto":
+	default:
+		return fmt.Errorf("%w: quality %q is not supported by Runway, use standard or auto", ErrInvalid, r.Quality)
+	}
+	if r.NegativePrompt != "" {
+		return fmt.Errorf("%w: negative_prompt is not supported by Runway", ErrInvalid)
+	}
+	return nil
 }
 
 func (c *RunwayClient) Poll(ctx context.Context, id string) (ProviderResult, error) {
