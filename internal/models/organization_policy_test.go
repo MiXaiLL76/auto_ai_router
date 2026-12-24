@@ -287,6 +287,47 @@ func TestOrganizationPolicy_DisableAutoCacheControl(t *testing.T) {
 	assert.False(t, nilPolicy.DisablesAutoCacheControl())
 }
 
+// TestOrganizationPolicy_VATIncluded: vat_included is the organization's own
+// tax treatment, not a property of a price profile, so it must work through
+// both LoadOrganizationPolicies construction branches (no price profile and
+// a priced one) the same way DisableAutoCacheControl does above.
+func TestOrganizationPolicy_VATIncluded(t *testing.T) {
+	manager := testPolicyManager()
+	registry, err := LoadOrganizationPolicies([]config.OrganizationPolicyConfig{
+		{
+			// No price profile: the "default catalog" construction branch.
+			OrganizationID: "org-no-pricing",
+			VATIncluded:    true,
+		},
+		{
+			// A price profile: the other construction branch.
+			OrganizationID:  "org-priced",
+			PriceProfileID:  "profile-priced-vat",
+			ModelPricesLink: writePolicyPrices(t, `{"public/a":{"input_cost_per_token":0.001}}`),
+			VATIncluded:     true,
+		},
+		{
+			OrganizationID: "org-default",
+		},
+	}, manager, validPolicyOptions())
+	require.NoError(t, err)
+
+	noPricing, ok := registry.Policy("org-no-pricing")
+	require.True(t, ok)
+	assert.True(t, noPricing.IncludesVAT())
+
+	priced, ok := registry.Policy("org-priced")
+	require.True(t, ok)
+	assert.True(t, priced.IncludesVAT())
+
+	defaultPolicy, ok := registry.Policy("org-default")
+	require.True(t, ok)
+	assert.False(t, defaultPolicy.IncludesVAT())
+
+	var nilPolicy *OrganizationPolicy
+	assert.False(t, nilPolicy.IncludesVAT())
+}
+
 func TestOrganizationPolicy_DisableForceStreamForTTFT(t *testing.T) {
 	manager := testPolicyManager()
 	registry, err := LoadOrganizationPolicies([]config.OrganizationPolicyConfig{

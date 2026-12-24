@@ -600,7 +600,7 @@ func (p *Proxy) logSpendToLiteLLMDB(logCtx *RequestLogContext) error {
 	// which only makes sense once StoreRawBody is also on (see
 	// buildRawBodyEvent) -- otherwise a success row would carry nothing
 	// but identifying fields.
-	if rawBodyLogEnabled && !logCtx.IsProxyRequest && (status == "failure" || !p.rawBodyStoreOnlyErrors) {
+	if rawBodyLogEnabled && !logCtx.IsProxyRequest && (status == "failure" || !p.rawBodyStoreOnlyErrors || logCtx.scopedBodyActive(endTime, outcome)) {
 		p.logRawBodyToKafka(logCtx, outcome, endTime)
 	}
 

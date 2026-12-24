@@ -293,7 +293,7 @@ outerLoop:
 			}
 		}
 		prevRespID, _ := reqMap["previous_response_id"].(string)
-		ctx := r.Context()
+		ctx := p.withScopedInput(r.Context(), msg)
 
 		// Handle connection-local cache for store:false continuations.
 		// Only when store:false was explicit — for store:true the orchestrator

@@ -46,18 +46,33 @@ var missingPriceReferenceWarnings sync.Map
 
 // billingPriceResolver looks up price rows that the billed row refers to by
 // name (ModelPrice.ImageGenerationToolModel) in the same price source the
-// request is billed from: the organization tariff when one applies, the
-// default price list otherwise, so one request never mixes two tariffs.
+// request is billed from, so one request never mixes two tariffs: a live
+// priceProfileStore lookup only when the base price itself came from one
+// this request (logCtx.BillingPriceLive -- canary/full actually selected
+// the DB profile live; see RequestLogContext.BillingPriceLive's doc
+// comment), the organization's own price snapshot otherwise -- which for a
+// DB-only organization (logCtx.BillingPriceSource == priceSourceDB but not
+// Live) is itself DB-derived, just not re-queried live -- or the default
+// price list for everyone else. Looking the reference up live while the
+// base price came from a snapshot (or vice versa) could land the two on
+// different profile versions and silently undercharge or mischarge a
+// referenced row that only exists, or exists at a different rate, on the
+// other side.
 func (p *Proxy) billingPriceResolver(logCtx *RequestLogContext) models.PriceResolver {
 	return func(modelID string) *models.ModelPrice {
 		var price *models.ModelPrice
 		snapshot := p.requestBillingPrices(logCtx)
 		priceSource := "default"
-		if logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing() {
+		switch {
+		case logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing() && logCtx.BillingPriceSource == priceSourceDB && logCtx.BillingPriceLive && p.priceProfileStore != nil:
+			price, _ = p.priceProfileStore.Price(logCtx.OrganizationPolicy.PriceProfileID, modelID)
+			price = snapshot.Apply(modelID, price)
+			priceSource = logCtx.OrganizationPolicy.PriceProfileID + "@" + logCtx.BillingProfileVersion
+		case logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing():
 			price, _ = logCtx.OrganizationPolicy.Price(modelID)
 			price = snapshot.Apply(modelID, price)
 			priceSource = logCtx.OrganizationPolicy.CacheKey()
-		} else if p.priceRegistry != nil {
+		case p.priceRegistry != nil:
 			_, price = snapshot.Lookup(modelID)
 		}
 		if price != nil || p.logger == nil {

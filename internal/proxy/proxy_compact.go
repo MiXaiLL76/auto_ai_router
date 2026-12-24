@@ -70,7 +70,7 @@ func (p *Proxy) handleCompactResponse(w http.ResponseWriter, r *http.Request) {
 		Token: rawToken, TokenInfo: tokenInfo, RequestID: requestid.FromContext(r.Context()), EventID: requestid.New(),
 		StartTime: time.Now(), Request: r, ModelID: model, Status: "unknown",
 	}
-	if p.rejectModeratedRequest(w, r, logCtx, body) {
+	if p.rejectModeratedRequest(w, r, logCtx, body, model) {
 		return
 	}
 
@@ -85,7 +85,7 @@ func (p *Proxy) handleCompactResponse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx := context.WithValue(r.Context(), moderationInputKey{}, moderationInput{
+	ctx := context.WithValue(p.withScopedInput(r.Context(), body), moderationInputKey{}, moderationInput{
 		checked: true, observation: logCtx.moderationObservation, eventID: logCtx.EventID,
 	})
 	internalReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://internal/v1/chat/completions", bytes.NewReader(chatBody))

@@ -58,6 +58,69 @@ func TestOrganizationTariff_ImageToolPricedFromSameTariff(t *testing.T) {
 	assert.InDelta(t, 10*0.001+5*0.002+0.5, db.logs[0].Spend, 1e-12)
 }
 
+// TestOrganizationTariff_ImageToolReferenceFollowsTheWinningPriceSource is
+// the regression test for the "generated images can go unbilled" finding:
+// once effectiveOrganizationPrice selects the DB-sourced price profile for
+// the base price, billingPriceResolver must resolve
+// ModelPrice.ImageGenerationToolModel against that same DB profile, not the
+// organization's file-loaded tariff -- even though both happen to define a
+// row for it, at different rates, which the old behavior would have
+// charged instead of the DB rate the request actually billed from.
+func TestOrganizationTariff_ImageToolReferenceFollowsTheWinningPriceSource(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/v1/responses", r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_1","object":"response","status":"completed","model":"route-a",
+			"output":[{"type":"image_generation_call","id":"ig_1","status":"completed","result":"AAAA"},
+				{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[]}],
+			"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15,
+				"server_side_tool_usage_details":{"image_generation_calls":1}}}`))
+	}))
+	defer upstream.Close()
+
+	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{
+		"token": {Token: "token-hash", UserID: "user-1", DirectOrganizationID: "org-1", OrganizationID: "org-1"},
+	}}
+	prx := newOrganizationPolicyProxy(t, upstream.URL, db, []config.OrganizationPolicyConfig{{
+		OrganizationID: "org-1",
+		PriceProfileID: "profile-1",
+		ModelPricesLink: writeProxyPolicyPrices(t, `{
+			"public/shared": {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002,
+				"image_generation_tool_model": "org-image"},
+			"org-image": {"output_cost_per_image": 0.5}
+		}`),
+	}})
+
+	// The DB-sourced profile has the same base row, but its own org-image
+	// rate -- deliberately different from the file tariff's, so the test
+	// can tell which one the request actually billed from.
+	store := routermodels.NewPriceProfileStore()
+	store.Replace(map[string]routermodels.PriceProfileVersion{
+		"profile-1": {
+			Version: "v1",
+			Prices: map[string]*routermodels.ModelPrice{
+				"public/shared": {InputCostPerToken: 0.001, OutputCostPerToken: 0.002, ImageGenerationToolModel: "org-image"},
+				"org-image":     {OutputCostPerImage: 10},
+			},
+		},
+	})
+	rollout := routermodels.NewRolloutStore()
+	rollout.Replace(routermodels.Rollout{Mode: routermodels.RolloutFull}, routermodels.Rollout{})
+	prx.priceProfileStore = store
+	prx.rolloutStore = rollout
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", stringsReader(`{"model":"public/shared","input":"draw","tools":[{"type":"image_generation"}]}`))
+	req.Header.Set("Authorization", "Bearer token")
+	w := httptest.NewRecorder()
+
+	prx.ProxyRequest(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Len(t, db.logs, 1)
+	assert.InDelta(t, 10*0.001+5*0.002+10, db.logs[0].Spend, 1e-12,
+		"the image reference must resolve against the DB profile (rate 10), not the file tariff (rate 0.5)")
+}
+
 func TestSanitizeJSONRequestBody_StripsClientControlledBillingParams(t *testing.T) {
 	body := []byte(`{"model":"grok-4.7","deferred":true,"service_tier":"priority",
 		"search_parameters":{"mode":"on","sources":[{"type":"x"}]},

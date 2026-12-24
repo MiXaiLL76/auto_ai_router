@@ -1421,6 +1421,8 @@ type CredentialConfig struct {
 	AuthType string       `yaml:"auth_type,omitempty"`
 	// RoutingID is the provider-neutral reference used in LiteLLM metadata.
 	RoutingID string `yaml:"routing_id,omitempty" json:"-"`
+	// InlineImageURLs embeds remote images for OpenAI endpoints that require data URLs.
+	InlineImageURLs bool `yaml:"inline_image_urls,omitempty"`
 	// OpenAIProtocol switches a cometapi credential from CometAPI's
 	// Anthropic-compatible wire protocol (/v1/messages) to its
 	// OpenAI-compatible one (/v1/chat/completions). Only valid when
@@ -1688,6 +1690,7 @@ func (c *CredentialConfig) UnmarshalYAML(value *yaml.Node) error {
 		Type                  string           `yaml:"type"`
 		APIKey                string           `yaml:"api_key"`
 		BaseURL               string           `yaml:"base_url"`
+		InlineImageURLs       string           `yaml:"inline_image_urls,omitempty"`
 		ProxyURL              string           `yaml:"proxy_url,omitempty"`
 		AuthType              string           `yaml:"auth_type,omitempty"`
 		OpenAIProtocol        string           `yaml:"openai_proto,omitempty"`
@@ -1801,6 +1804,9 @@ func (c *CredentialConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if c.SystemOne, err = parseField(temp.SystemOne, false, strconv.ParseBool, "system_one for credential '"+c.Name+"'"); err != nil {
+		return err
+	}
+	if c.InlineImageURLs, err = parseField(temp.InlineImageURLs, false, strconv.ParseBool, "inline_image_urls for credential '"+c.Name+"'"); err != nil {
 		return err
 	}
 	if c.OpenAIProtocol, err = parseField(temp.OpenAIProtocol, false, strconv.ParseBool, "openai_proto for credential '"+c.Name+"'"); err != nil {
@@ -1969,7 +1975,12 @@ type LiteLLMDBConfig struct {
 	IsRequired bool `yaml:"is_required"` // default: false
 	// LoadLitellmDBModels serves deployments from LiteLLM_ProxyModelTable,
 	// reloaded every LitellmDBSyncInterval.
-	LoadLitellmDBModels   bool          `yaml:"load_db_models"`         // default: false
+	LoadLitellmDBModels bool `yaml:"load_db_models"` // default: false
+	// SyncConfig reads this router's air_* rows (price profiles, model
+	// catalog, organization policies, rollout) from LiteLLM_Config on the
+	// same LitellmDBSyncInterval, independently of LoadLitellmDBModels: a
+	// deployment can sync one without the other.
+	SyncConfig            bool          `yaml:"sync_config"`            // default: false
 	LitellmDBSyncInterval time.Duration `yaml:"db_model_sync_interval"` // default: 1m
 
 	// Database connection postgresql://[user[:password]@][netloc][:port][/dbname][?param1=value1&...]
@@ -2122,6 +2133,9 @@ type KafkaRawBodiesConfig struct {
 	// needs an explicit, separate opt-in rather than riding along with
 	// Enabled.
 	StoreRawBody bool `yaml:"store_raw_body"` // default: false
+
+	// AllowScopedCapture permits temporary full request logging from trusted identity metadata.
+	AllowScopedCapture bool `yaml:"allow_scoped_capture,omitempty"`
 
 	// StoreOnlyErrors restricts publishing to failed requests (status ==
 	// "failure"), matching the feature's original scope. Set to false to
@@ -2377,6 +2391,7 @@ func (l *LiteLLMDBConfig) UnmarshalYAML(value *yaml.Node) error {
 		Enabled                     string `yaml:"enabled"`
 		IsRequired                  string `yaml:"is_required"`
 		LoadLitellmDBModels         string `yaml:"load_db_models"`
+		SyncConfig                  string `yaml:"sync_config"`
 		LitellmDBSyncInterval       string `yaml:"db_model_sync_interval"`
 		DatabaseURL                 string `yaml:"database_url"`
 		MaxConns                    string `yaml:"max_conns"`
@@ -2428,6 +2443,9 @@ func (l *LiteLLMDBConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if l.LoadLitellmDBModels, err = parseField(temp.LoadLitellmDBModels, false, strconv.ParseBool, "litellm_db.load_db_models"); err != nil {
+		return err
+	}
+	if l.SyncConfig, err = parseField(temp.SyncConfig, false, strconv.ParseBool, "litellm_db.sync_config"); err != nil {
 		return err
 	}
 	if l.DisableSpendLogsWrite, err = parseField(temp.DisableSpendLogsWrite, false, strconv.ParseBool, "litellm_db.disable_spend_logs_write"); err != nil {
@@ -2515,6 +2533,7 @@ func (l *LiteLLMDBConfig) UnmarshalYAML(value *yaml.Node) error {
 type tempKafkaRawBodiesConfig struct {
 	Enabled               string `yaml:"enabled"`
 	Topic                 string `yaml:"topic"`
+	AllowScopedCapture    string `yaml:"allow_scoped_capture"`
 	StoreRawBody          string `yaml:"store_raw_body"`
 	StoreOnlyErrors       string `yaml:"store_only_errors"`
 	RedactSensitiveFields string `yaml:"redact_sensitive_fields"`
@@ -2611,6 +2630,9 @@ func (k *KafkaConfig) UnmarshalYAML(value *yaml.Node) error {
 	k.RawBodies.Topic = resolveEnvString(temp.RawBodies.Topic)
 	if k.RawBodies.Topic == "" {
 		k.RawBodies.Topic = "raw-bodies"
+	}
+	if k.RawBodies.AllowScopedCapture, err = parseField(temp.RawBodies.AllowScopedCapture, false, strconv.ParseBool, "kafka.raw_bodies.allow_scoped_capture"); err != nil {
+		return err
 	}
 	if k.RawBodies.StoreRawBody, err = parseField(temp.RawBodies.StoreRawBody, false, strconv.ParseBool, "kafka.raw_bodies.store_raw_body"); err != nil {
 		return err

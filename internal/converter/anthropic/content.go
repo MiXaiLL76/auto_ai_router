@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -289,20 +290,50 @@ var allowedImageMediaTypes = map[string]bool{
 //
 // The returned error is always a converterutil.ImageError, whose client-facing
 // message is fixed per failure kind and never mentions the URL, the host, or
-// the upstream status. The detailed reason (and the URL) goes to the router's
-// internal log only.
+// the upstream status. Only the host and failure details go to the router's
+// internal log.
 //
 // param names the request field the client must fix (e.g.
 // "messages.content.image_url.url"); it is echoed to the client as the
 // "param" field of the error and must not contain the image URL itself.
 func DownloadAndEncodeImage(imgURL, param string, budget *converterutil.ImageFetchBudget) (*ContentBlock, error) {
+	return ImageDownloader(downloadAndEncodeImage).Fetch(imgURL, param, budget)
+}
+
+// ImageDownloader fetches and validates one uncached image. A nil downloader
+// uses the guarded HTTP client.
+type ImageDownloader func(string, string, *converterutil.ImageFetchBudget) (*ContentBlock, error)
+
+// Fetch shares successful downloads across OpenAI, Claude and Bedrock attempts.
+func (download ImageDownloader) Fetch(imgURL, param string, budget *converterutil.ImageFetchBudget) (*ContentBlock, error) {
+	if img, ok := budget.NextImage(imgURL); ok {
+		return &ContentBlock{Type: "image", Source: &MediaSource{Type: "base64", MediaType: img.MediaType, Data: img.Data}}, nil
+	}
+	if download == nil {
+		download = downloadAndEncodeImage
+	}
+	block, err := download(imgURL, param, budget)
+	if err != nil {
+		return nil, err
+	}
+	budget.RememberImage(imgURL, converterutil.EncodedImage{MediaType: block.Source.MediaType, Data: block.Source.Data})
+	return block, nil
+}
+
+func downloadAndEncodeImage(imgURL, param string, budget *converterutil.ImageFetchBudget) (*ContentBlock, error) {
+	// A signed URL may contain credentials in userinfo, path or query.
+	// HTTP errors may also repeat the entire URL. Log only host and error type.
+	host := ""
+	if u, err := url.Parse(imgURL); err == nil {
+		host = u.Hostname()
+	}
 	// Reject URLs pointing at private/internal address space before making
 	// any request: the router fetches this URL itself, so an unvetted URL
 	// would let a client reach the pod network, the cluster API, or a cloud
 	// metadata endpoint.
 	if imageURLGuard(imgURL) {
 		slog.Warn("Refusing to download image from a non-public address",
-			"url", imgURL, "reason", "private_address")
+			"host", host, "reason", "private_address")
 		return nil, converterutil.NewImageError(converterutil.ImageErrorURLNotAllowed, param)
 	}
 
@@ -312,7 +343,7 @@ func DownloadAndEncodeImage(imgURL, param string, budget *converterutil.ImageFet
 	// downloading long after the client gave up.
 	if !budget.Reserve() {
 		slog.Warn("Refusing to download image: the request's image budget is exhausted",
-			"url", imgURL, "reason", "image_budget_exhausted")
+			"host", host, "reason", "image_budget_exhausted")
 		return nil, converterutil.NewImageError(converterutil.ImageErrorTooManyImages, param)
 	}
 
@@ -323,7 +354,7 @@ func DownloadAndEncodeImage(imgURL, param string, budget *converterutil.ImageFet
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, imgURL, nil)
 	if err != nil {
-		slog.Warn("Failed to create image download request", "url", imgURL, "error", err)
+		slog.Warn("Failed to create image download request", "host", host, "error_type", fmt.Sprintf("%T", err))
 		return nil, converterutil.NewImageError(converterutil.ImageErrorFetchFailed, param)
 	}
 	// A browser-like User-Agent: some CDNs reject unknown clients outright.
@@ -335,17 +366,17 @@ func DownloadAndEncodeImage(imgURL, param string, budget *converterutil.ImageFet
 
 	resp, err := imageHTTPClient.Do(req)
 	if err != nil {
-		slog.Warn("Failed to download image", "url", imgURL, "error", err)
+		slog.Warn("Failed to download image", "host", host, "error_type", fmt.Sprintf("%T", err))
 		return nil, converterutil.NewImageError(converterutil.ImageErrorFetchFailed, param)
 	}
 	defer func() {
 		if err := resp.Body.Close(); err != nil {
-			slog.Warn("Failed to close image body", "error", err)
+			slog.Warn("Failed to close image body", "error_type", fmt.Sprintf("%T", err))
 		}
 	}()
 	if resp.StatusCode != http.StatusOK {
 		slog.Warn("Image download returned non-200 status",
-			"url", imgURL, "status", resp.StatusCode)
+			"host", host, "status", resp.StatusCode)
 		return nil, converterutil.NewImageError(converterutil.ImageErrorFetchFailed, param)
 	}
 
@@ -354,66 +385,40 @@ func DownloadAndEncodeImage(imgURL, param string, budget *converterutil.ImageFet
 		limit = config.DefaultImageMaxBytes
 	}
 
+	limit = budget.ReadLimit(limit)
 	// The size the server announced is checked before the body is read, so
 	// an oversized image is refused without pulling it in.
-	if announced := resp.ContentLength; announced > 0 && !budget.CheckImageSize(announced) {
+	if announced := resp.ContentLength; announced > limit {
 		slog.Warn("Image exceeds the configured limit",
-			"url", imgURL, "size_bytes", announced, "limit_bytes", limit)
+			"host", host, "size_bytes", announced, "limit_bytes", limit)
 		return nil, converterutil.NewImageError(converterutil.ImageErrorTooLarge, param)
 	}
 
-	// The size the server announced is checked before the body is read: an
-	// oversized image is then refused without pulling it in at all.
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		slog.Warn("Failed to read image body", "url", imgURL, "error", err)
+		slog.Warn("Failed to read image body", "host", host, "error_type", fmt.Sprintf("%T", err))
 		return nil, converterutil.NewImageError(converterutil.ImageErrorFetchFailed, param)
 	}
 	if int64(len(data)) > limit {
 		slog.Warn("Image exceeds the download limit",
-			"url", imgURL, "limit_bytes", limit)
+			"host", host, "limit_bytes", limit)
 		return nil, converterutil.NewImageError(converterutil.ImageErrorTooLarge, param)
 	}
 	budget.AccountDownload(int64(len(data)))
 	if len(data) == 0 {
-		slog.Warn("Image response body is empty", "url", imgURL)
+		slog.Warn("Image response body is empty", "host", host)
 		return nil, converterutil.NewImageError(converterutil.ImageErrorInvalidData, param)
 	}
 
-	mediaType := resp.Header.Get("Content-Type")
-	if idx := strings.Index(mediaType, ";"); idx != -1 {
-		mediaType = strings.TrimSpace(mediaType[:idx])
-	}
-	mediaType = strings.ToLower(mediaType)
-
-	// A content type the provider accepts is authoritative — the bytes may
-	// still be junk, but the server claims to be sending an image.
-	if allowedImageMediaTypes[mediaType] {
-		return &ContentBlock{
-			Type: "image",
-			Source: &MediaSource{
-				Type:      "base64",
-				MediaType: mediaType,
-				Data:      base64.StdEncoding.EncodeToString(data),
-			},
-		}, nil
-	}
-
-	// The content type is missing or not an image type. Sniff the actual
-	// format from the bytes: plenty of hosts serve images as
-	// application/octet-stream or with no type at all.
-	//
-	// The bytes decide. The URL extension does not: an expired-link or
-	// login page served at a presigned URL like photo.jpg?token=... is HTML
-	// whose URL mentions .jpg, and accepting it would forward the page to
-	// the provider as if it were a picture.
+	// An expired link can return HTML even with an image Content-Type.
+	// Identify the format from the bytes before encoding it.
 	detected, known := detectImageFormat(data)
 	switch {
 	case known && allowedImageMediaTypes[detected]:
 		// A format we recognize and the provider accepts.
 	case known:
 		// A format we recognize but the provider rejects (SVG, BMP, ...).
-		slog.Warn("Unsupported image media type", "url", imgURL, "media_type", detected)
+		slog.Warn("Unsupported image media type", "host", host, "media_type", detected)
 		return nil, converterutil.NewImageError(converterutil.ImageErrorUnsupportedMediaType, param)
 	default:
 		// The bytes match no known image format. The URL extension tells us
@@ -428,11 +433,11 @@ func DownloadAndEncodeImage(imgURL, param string, budget *converterutil.ImageFet
 		ext := imageMediaTypeFromExtension(imgURL)
 		if ext != "" && !allowedImageMediaTypes[ext] {
 			slog.Warn("Unsupported image media type",
-				"url", imgURL, "content_type", mediaType, "extension_media_type", ext)
+				"host", host, "extension_media_type", ext)
 			return nil, converterutil.NewImageError(converterutil.ImageErrorUnsupportedMediaType, param)
 		}
 		slog.Warn("Image URL did not return a recognizable image",
-			"url", imgURL, "content_type", mediaType)
+			"host", host)
 		return nil, converterutil.NewImageError(converterutil.ImageErrorInvalidData, param)
 	}
 
