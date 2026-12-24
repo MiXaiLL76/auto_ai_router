@@ -1452,17 +1452,6 @@ func isJSONFieldPresent(raw json.RawMessage) bool {
 	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
-func webSearchRequestsFromExtractedResponse(
-	usageRequests reportedCount,
-	nestedUsageRequests reportedCount,
-	choices []extractedChoiceWithAnnotations,
-	output []extractedOutputItem,
-	nestedOutput []extractedOutputItem,
-	searchResults json.RawMessage,
-) int {
-	return webSearchRequestsFromExtractedResponseWithNative(usageRequests, nestedUsageRequests, choices, output, nestedOutput, searchResults, false)
-}
-
 // webSearchRequestsFromExtractedResponseWithNative is the same with a flag
 // that says DeepSeek's native tools produced the citations: then url_citation
 // annotations are not counted as a paid web search (the native search is free

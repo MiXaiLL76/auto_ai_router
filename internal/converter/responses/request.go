@@ -1586,10 +1586,6 @@ func convertInstructions(instructions interface{}) ([]interface{}, error) {
 }
 
 // convertTools converts Responses API flat tools to Chat Completions nested format.
-func convertTools(raw map[string]interface{}) error {
-	return convertToolsForModel(raw, false)
-}
-
 func convertToolsForModel(raw map[string]interface{}, allowDeepSeekNative bool) error {
 	toolsRaw, ok := raw["tools"]
 	if !ok {
@@ -1705,10 +1701,6 @@ func responsesToolsWithoutBuiltinWebSearch(tools interface{}, keepNative bool) (
 }
 
 // convertToolChoice converts Responses API tool_choice to Chat Completions format.
-func convertToolChoice(raw map[string]interface{}) error {
-	return convertToolChoiceForModel(raw, false)
-}
-
 func convertToolChoiceForModel(raw map[string]interface{}, allowDeepSeekNative bool) error {
 	tc, ok := raw["tool_choice"]
 	if !ok {

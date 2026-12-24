@@ -685,10 +685,6 @@ func ConvertWebSearchToolsForModel(body []byte, allowDeepSeekNative bool) []byte
 // convertWebSearchToolsFields is ConvertWebSearchTools on a request's
 // top-level members. It reports whether it changed them; when it does not,
 // they are left exactly as they were.
-func convertWebSearchToolsFields(fields map[string]json.RawMessage) bool {
-	return convertWebSearchToolsFieldsForModel(fields, false)
-}
-
 func convertWebSearchToolsFieldsForModel(fields map[string]json.RawMessage, allowDeepSeekNative bool) bool {
 	// The four fields the rules read, decoded as a whole-body decode would
 	// have decoded them.
@@ -756,10 +752,6 @@ func convertWebSearchToolsDecodeForModel(body []byte, allowDeepSeekNative bool) 
 // convertWebSearchToolsIn applies ConvertWebSearchTools' rules to a decoded
 // request (or to just the four fields the rules read) and reports whether
 // they changed anything.
-func convertWebSearchToolsIn(data map[string]any) bool {
-	return convertWebSearchToolsInForModel(data, false)
-}
-
 func convertWebSearchToolsInForModel(data map[string]any, allowDeepSeekNative bool) bool {
 	modelID, _ := data["model"].(string)
 	preserveWebSearch := !isOpenAIModel(modelID) || !isWebSearchModel(modelID)
