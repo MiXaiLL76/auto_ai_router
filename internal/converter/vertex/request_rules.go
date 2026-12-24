@@ -60,17 +60,18 @@ func validateChatRequest(req *openai.OpenAIRequest, model string) error {
 }
 
 // validateNativeThinking refuses the Gemini-native thinking parameters a
-// thinking-levels-only model rejects: any thinking_budget and the MINIMAL level.
-// The OpenAI- and Anthropic-style ways to ask for little or no thinking
-// (reasoning_effort minimal/none, thinking disabled) stay accepted and get the
-// lowest level, see geminiModelProfile.thinkingLevel.
+// thinking-levels-only model rejects: any thinking_budget, and the MINIMAL level
+// unless the model has it. The OpenAI- and Anthropic-style ways to ask for little or
+// no thinking (reasoning_effort minimal/none, thinking disabled) stay accepted and
+// get the lowest level, see geminiModelProfile.thinkingLevel.
 func validateNativeThinking(req *openai.OpenAIRequest, profile *geminiModelProfile) error {
+	takesMinimal := profile.thinkingLevels[0] == genai.ThinkingLevelMinimal
 	for _, tcMap := range nativeThinkingConfigs(req) {
 		if thinkingConfigField(tcMap, "thinking_budget", "thinkingBudget") != nil {
 			return thinkingBudgetError(profile)
 		}
 		level, _ := thinkingConfigField(tcMap, "thinking_level", "thinkingLevel").(string)
-		if thinkingName(level) == "minimal" {
+		if !takesMinimal && thinkingName(level) == "minimal" {
 			return minimalThinkingError(profile)
 		}
 	}
@@ -81,7 +82,7 @@ func validateNativeThinking(req *openai.OpenAIRequest, profile *geminiModelProfi
 	}
 	for _, level := range []string{req.ThinkingLevel, req.ThinkingLevelCamel,
 		extraBodyString(req.ExtraBody, "thinking_level"), extraBodyString(req.ExtraBody, "thinkingLevel")} {
-		if thinkingName(level) == "minimal" {
+		if !takesMinimal && thinkingName(level) == "minimal" {
 			return minimalThinkingError(profile)
 		}
 	}

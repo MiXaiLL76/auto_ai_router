@@ -1,6 +1,7 @@
 package vertex
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -164,8 +165,8 @@ func TestArgonRejectsAssistantPrefill(t *testing.T) {
 
 // A full tool loop with two functions: Gemini's call IDs reach the client and come
 // back on the calls and their results, the results go in the order of the calls
-// whatever order the client sends them in, and the thought signature goes back on
-// the call that carried it.
+// whatever order the client sends them in, and the thought signature travels in the
+// call's ID and goes back on the call that carried it.
 func TestArgonToolLoopKeepsCallIDsOrderAndSignature(t *testing.T) {
 	// Turn 1: the model calls two functions.
 	turn1, err := json.Marshal(genai.GenerateContentResponse{
@@ -188,7 +189,7 @@ func TestArgonToolLoopKeepsCallIDsOrderAndSignature(t *testing.T) {
 	assert.Equal(t, "tool_calls", resp1.Choices[0].FinishReason)
 	calls := resp1.Choices[0].Message.ToolCalls
 	require.Len(t, calls, 2)
-	assert.Equal(t, "fc-weather", calls[0].ID)
+	assert.Equal(t, "fc-weather__thought__"+base64.RawURLEncoding.EncodeToString([]byte("signature-1")), calls[0].ID)
 	assert.Equal(t, "fc-time", calls[1].ID)
 
 	// Turn 2: the client sends the calls back with their results, the second first.
@@ -198,8 +199,8 @@ func TestArgonToolLoopKeepsCallIDsOrderAndSignature(t *testing.T) {
 		`{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}},` +
 		`{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}], ` +
 		`"messages": [{"role": "user", "content": "Weather and time in Moscow?"}, ` + string(assistant) + `, ` +
-		`{"role": "tool", "tool_call_id": "fc-time", "content": "{\"time\": \"15:00\"}"}, ` +
-		`{"role": "tool", "tool_call_id": "fc-weather", "content": "{\"temp\": 20}"}]}`
+		`{"role": "tool", "tool_call_id": "` + calls[1].ID + `", "content": "{\"time\": \"15:00\"}"}, ` +
+		`{"role": "tool", "tool_call_id": "` + calls[0].ID + `", "content": "{\"temp\": 20}"}]}`
 	out, err := OpenAIToVertex([]byte(body), false, false, argon, "application/json")
 	require.NoError(t, err)
 	var req2 VertexRequest
