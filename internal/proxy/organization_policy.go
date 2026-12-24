@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
@@ -142,7 +143,7 @@ func (p *Proxy) admitOrganizationModel(
 	logCtx.RealModelID = resolution.RealModelID
 	logCtx.PriceModelID = resolution.PriceModelID
 	effectivePrice, source := p.effectiveOrganizationPrice(r.Context(), policy, keyHashForPricing(logCtx.TokenInfo), resolution.PriceModelID, resolution.ModelPrice)
-	logCtx.ModelPrice = p.requestBillingPrices(logCtx).Apply(resolution.PriceModelID, effectivePrice)
+	logCtx.ModelPrice, logCtx.PriceWindow = p.requestBillingPrices(logCtx).ApplyAt(logCtx.priceInstant(), resolution.PriceModelID, effectivePrice)
 	logCtx.billingPriceResolved = true
 	logCtx.billingPriceModelID = resolution.PriceModelID
 	logCtx.billingPrice = logCtx.ModelPrice
@@ -338,7 +339,48 @@ func (p *Proxy) warnPriceEventOnce(ctx context.Context, store *sync.Map, outcome
 // tag that already folds nil and empty collections into the same omitted
 // output, so marshaling both sides and comparing the bytes normalizes this
 // for every such field at once, present or future, without listing them.
+//
+// A pricing_schedule needs its own comparison first: comparing the raw
+// schedules byte-for-byte would false-positive on two numerically identical
+// windows written differently (1e-6 vs 0.000001), and comparing the base
+// rows alone would ignore the schedule entirely. Instead, when either side
+// has one, both are resolved at every hour of the week and the *resolved*
+// rows are compared slot by slot - safe to recurse into modelPriceBytesEqual
+// since a resolved row has its own PricingSchedule cleared.
 func modelPricesEqual(a, b *routermodels.ModelPrice) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if len(a.PricingSchedule) == 0 && len(b.PricingSchedule) == 0 {
+		return modelPriceBytesEqual(a, b)
+	}
+	for slot := range scheduleWeekHours {
+		at := scheduleWeekAnchor.Add(time.Duration(slot) * time.Hour)
+		ra, _ := a.PriceAt(at)
+		rb, _ := b.PriceAt(at)
+		if !modelPriceBytesEqual(ra, rb) {
+			return false
+		}
+	}
+	return true
+}
+
+// scheduleWeekHours is the number of hour-slots a full week has, the same
+// week-shape pricing_schedule itself requires every window to cover exactly
+// once (see internal/models/price_schedule.go's weekHours).
+const scheduleWeekHours = 7 * 24
+
+// scheduleWeekAnchor is Monday 00:00 UTC of an arbitrary reference week, used
+// only to generate the week's 168 hour instants for modelPricesEqual's
+// slot-by-slot comparison - the calendar date is irrelevant, PriceAt only
+// reads the weekday and hour off it.
+var scheduleWeekAnchor = func() time.Time {
+	ref := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	sinceMonday := (int(ref.Weekday()) + 6) % 7
+	return ref.AddDate(0, 0, -sinceMonday)
+}()
+
+func modelPriceBytesEqual(a, b *routermodels.ModelPrice) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
@@ -377,7 +419,7 @@ func (p *Proxy) resolveRetryBillingPrice(
 	if logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing() {
 		return logCtx.PriceModelID, logCtx.ModelPrice
 	}
-	id, price := p.requestBillingPrices(logCtx).Lookup(publicModelID, modelID, realModelID)
+	id, price, _ := p.requestBillingPrices(logCtx).LookupAt(logCtx.priceInstant(), publicModelID, modelID, realModelID)
 	if price == nil {
 		return modelID, nil
 	}

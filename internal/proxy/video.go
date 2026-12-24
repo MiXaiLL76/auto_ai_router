@@ -131,7 +131,9 @@ func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *ht
 // organization policy when there is one, from model_prices_link otherwise.
 // The price overrides of the key's team and key apply in both cases.
 func (r *VideoPrincipalResolver) videoPrice(ctx context.Context, w http.ResponseWriter, info *dbmodels.TokenInfo, policy *routermodels.OrganizationPolicy, visibility scope.Context, model string) (*routermodels.ModelPrice, priceSourceInfo, error) {
-	prices := r.proxy.requestBillingPrices(&RequestLogContext{TokenInfo: info})
+	logCtx := &RequestLogContext{TokenInfo: info}
+	prices := r.proxy.requestBillingPrices(logCtx)
+	at := logCtx.priceInstant()
 	if policy != nil {
 		resolution, err := r.proxy.modelManager.ResolveOrganizationModelScoped(policy, model, visibility)
 		if err != nil {
@@ -147,7 +149,8 @@ func (r *VideoPrincipalResolver) videoPrice(ctx context.Context, w http.Response
 		// are covered by shadow comparison and the DB source during
 		// canary/full too, not just its chat traffic.
 		effectivePrice, source := r.proxy.effectiveOrganizationPrice(ctx, policy, keyHashForPricing(info), resolution.PriceModelID, resolution.ModelPrice)
-		return prices.Apply(resolution.PriceModelID, effectivePrice), source, nil
+		resolved, _ := prices.ApplyAt(at, resolution.PriceModelID, effectivePrice)
+		return resolved, source, nil
 	}
 	if !r.proxy.modelManager.IsClientModelIDRoutable(model) {
 		WriteErrorNotFound(w, "Model "+model+" not found")
@@ -157,7 +160,7 @@ func (r *VideoPrincipalResolver) videoPrice(ctx context.Context, w http.Response
 		WriteErrorForbidden(w, "Model not allowed")
 		return nil, priceSourceInfo{Source: priceSourceFile}, errors.New("video model not allowed")
 	}
-	_, price := prices.Lookup(model)
+	_, price, _ := prices.LookupAt(at, model)
 	return price, priceSourceInfo{Source: priceSourceFile}, nil
 }
 

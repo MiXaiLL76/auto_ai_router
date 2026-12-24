@@ -526,13 +526,20 @@ type RequestLogContext struct {
 	// this flag says so, so nobody reads the row as a byte-exact transcript
 	// of what the client got.
 	RouterResponseIsStreaming bool
-	TokenUsage                *converter.TokenUsage    // Token usage with detailed breakdown
-	ModelPrice                *models.ModelPrice       // Price resolved before the provider request
-	PriceModelID              string                   // Model identifier used for price lookup
-	UsageSource               string                   // provider, estimated, request_parameters, or missing
-	StreamOutcome             string                   // completed, client_aborted, or stream_error
-	Credential                *config.CredentialConfig // Credential used
-	SessionID                 string                   // Session ID
+	TokenUsage                *converter.TokenUsage // Token usage with detailed breakdown
+	ModelPrice                *models.ModelPrice    // Price resolved before the provider request
+	PriceModelID              string                // Model identifier used for price lookup
+	// PriceWindow is the pricing_schedule window that applied to the resolved
+	// price ("" when the row had no schedule). Recorded for the spend event.
+	PriceWindow string
+	// priceAt freezes the instant pricing_schedule windows are resolved at for
+	// this request, so estimate, retry and final billing agree even at an hour
+	// boundary. Zero means "use StartTime" (or now when StartTime is zero).
+	priceAt       time.Time
+	UsageSource   string                   // provider, estimated, request_parameters, or missing
+	StreamOutcome string                   // completed, client_aborted, or stream_error
+	Credential    *config.CredentialConfig // Credential used
+	SessionID     string                   // Session ID
 	// CacheEligibilitySource records which client-supplied signal, if any,
 	// made this request eligible for automatic Anthropic cache_control
 	// injection (see anthropicconv.InjectCacheControl / stickyCacheEligible
