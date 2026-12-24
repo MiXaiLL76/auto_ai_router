@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -167,4 +168,27 @@ func TestUnrecognizedRefusalCategoryIsBilledOnTheRelayHop(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, publicrefusal.UnrecognizedCategory, proxied.stops().Snapshot().StopCategory)
 	assert.False(t, isUnbilledRefusal(proxied, usage), "an unrecognized category must not pass for a null one")
+}
+
+// The spend row says why a request has no output and no cost.
+func TestBuildMetadata_StopInfo(t *testing.T) {
+	read := func(raw string) map[string]any {
+		var m map[string]any
+		require.NoError(t, json.Unmarshal([]byte(raw), &m))
+		return m
+	}
+	m := read(buildMetadata("h", nil, "", 200, refusalUsage(), "", nil, "claude-sonnet-5", 0, 0, "", "",
+		spendStopInfo{reason: "refusal", category: "cyber", unbilledRefusal: true}))
+	assert.Equal(t, "refusal", m["stop_reason"])
+	assert.Equal(t, "cyber", m["stop_category"])
+	assert.Equal(t, "refusal_before_output", m["unbilled_reason"])
+
+	m = read(buildMetadata("h", nil, "", 200, refusalUsage(), "", nil, "claude-sonnet-5", 0, 0, "", "",
+		spendStopInfo{reason: "end_turn"}))
+	assert.Equal(t, "end_turn", m["stop_reason"])
+	assert.NotContains(t, m, "stop_category")
+	assert.NotContains(t, m, "unbilled_reason")
+
+	m = read(buildMetadata("h", nil, "", 200, refusalUsage(), "", nil, "claude-sonnet-5", 0, 0, "", ""))
+	assert.NotContains(t, m, "stop_reason")
 }
