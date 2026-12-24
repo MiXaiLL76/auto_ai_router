@@ -24,10 +24,11 @@ func deepSeekToolsEnabledFor(modelID string, cred *config.CredentialConfig) bool
 // deepSeekNativeToolsAllowedFor reports whether the request carries DeepSeek's
 // native server tools (deepseek_web_search, deepseek_read_url) toward a
 // credential that can run them: the same opt-in as the adapter (deepseek_tools
-// and a DeepSeek model), and the request must actually declare one of the
-// native tools. On every other credential the native tools stay dropped.
+// and a DeepSeek model), the DeepSeek flash model (the only family whose
+// native web tools are documented), and the request must actually declare one
+// of the native tools. On every other credential the native tools stay dropped.
 func deepSeekNativeToolsAllowedFor(modelID string, cred *config.CredentialConfig, body []byte) bool {
-	if !deepSeekToolsEnabledFor(modelID, cred) {
+	if !deepSeekNativeCapableFor(modelID, cred) {
 		return false
 	}
 	return openai.HasDeepSeekNativeTool(body)
@@ -42,12 +43,13 @@ func deepSeekNativeMode(modelID string, cred *config.CredentialConfig, body []by
 }
 
 // deepSeekNativeCapableFor reports whether a credential can run DeepSeek's
-// native server tools at all (deepseek_tools + a DeepSeek model), regardless of
-// what the current request declares: a continuation that only carries tool
-// history still needs its web_search_call items passed back as
-// server_tool_calls.
+// native server tools at all (deepseek_tools + the DeepSeek flash model),
+// regardless of what the current request declares: a continuation that only
+// carries tool history still needs its web_search_call items passed back as
+// server_tool_calls. Other DeepSeek models (deepseek-chat, deepseek-reasoner)
+// do not document these tools and would answer 400 for the request shape.
 func deepSeekNativeCapableFor(modelID string, cred *config.CredentialConfig) bool {
-	return deepSeekToolsEnabledFor(modelID, cred)
+	return deepSeekToolsEnabledFor(modelID, cred) && openai.IsDeepSeekFlashModelID(modelID)
 }
 
 // deepSeekAccountKey names the DeepSeek account the calls belong to, for the

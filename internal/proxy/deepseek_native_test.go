@@ -334,3 +334,38 @@ func TestDeepSeekNativeResponsesStreamingEmitsItemsAndAnnotations(t *testing.T) 
 	assert.Equal(t, 2, searchCalls)
 	assert.Zero(t, webSearches)
 }
+
+func TestDeepSeekNativeToolsDroppedOnNonFlashDeepSeekModel(t *testing.T) {
+	responseBody, err := os.ReadFile("testdata/deepseek_native/chat_search.json")
+	require.NoError(t, err)
+	fake := &deepSeekNativeFake{responseBody: responseBody}
+	server := httptest.NewServer(fake.handler())
+	defer server.Close()
+	fake.baseURL = server.URL
+
+	prx, _ := deepSeekNativeTestProxy(t, fake, config.CredentialConfig{DeepSeekTools: true})
+	prx.modelManager = models.New(prx.logger, 50, []config.ModelRPMConfig{{
+		Name: "deepseek-chat", Model: "deepseek-chat", Credential: "deepseek",
+	}})
+	prx.modelManager.LoadModelsFromConfig([]config.CredentialConfig{{Name: "deepseek", Type: config.ProviderTypeOpenAI, APIKey: "ds-key"}})
+	prx.priceRegistry.Update(map[string]*models.ModelPrice{"deepseek-chat": {InputCostPerToken: 1e-6, OutputCostPerToken: 2e-6}})
+	body := `{
+		"model":"deepseek-chat",
+		"messages":[{"role":"user","content":"hi"}],
+		"tools":[{"type":"deepseek_web_search"},{"type":"function","function":{"name":"f"}}],
+		"tool_choice":{"type":"deepseek_web_search"}
+	}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer master-key")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	prx.ProxyRequest(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	sent := fake.lastRequest()
+	require.NotNil(t, sent)
+	tools, _ := sent["tools"].([]any)
+	require.Len(t, tools, 1)
+	assert.Equal(t, "function", tools[0].(map[string]any)["type"])
+	_, hasChoice := sent["tool_choice"]
+	assert.False(t, hasChoice)
+}
