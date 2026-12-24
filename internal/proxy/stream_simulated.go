@@ -101,10 +101,11 @@ func (p *Proxy) attemptSimulatedNonStream(
 		converterModelID = logCtx.RealModelID
 	}
 	conv := converter.New(cred.EffectiveProviderType(), converter.RequestMode{
-		ModelID:        converterModelID,
-		DisplayModelID: publicModel,
-		IsStreaming:    true,
-		Stops:          logCtx.stops(),
+		ModelID:             converterModelID,
+		DisplayModelID:      publicModel,
+		IsStreaming:         true,
+		AllowDeepSeekNative: deepSeekNativeCapableFor(modelID, converterModelID, cred),
+		Stops:               logCtx.stops(),
 	})
 	providerLabel := streamingProviderLabel(cred, prepared.convertedMessages)
 	tokenUsageOptions := tokenUsageExtractionOptionsForResponse(cred, resp.Header)

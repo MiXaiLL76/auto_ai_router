@@ -159,6 +159,11 @@ type StreamUsageInfo struct {
 	CacheType         string
 	CacheReadTokens   int // Tokens read from cache (billed at cheaper rate)
 	WebSearchRequests int // Confirmed built-in web search executions
+	// DeepSeek native server tool counters (free: tokens only).
+	DeepSeekSearchCalls       int
+	DeepSeekFetchCalls        int
+	DeepSeekImageSearchCalls  int
+	DeepSeekToolUsageReported bool
 }
 
 // StreamUsageExtractor provides a provider-agnostic interface for extracting
@@ -249,6 +254,9 @@ type chatCompletionStreamUsage struct {
 	} `json:"completion_tokens_details,omitempty"`
 	ServerToolUse struct {
 		WebSearchRequests int `json:"web_search_requests,omitempty"`
+		ToolSearch        int `json:"tool_search,omitempty"`
+		ToolFetch         int `json:"tool_fetch,omitempty"`
+		ToolImageSearch   int `json:"tool_image_search,omitempty"`
 	} `json:"server_tool_use,omitempty"`
 	WebSearchRequests int `json:"web_search_requests,omitempty"`
 	converterutil.ToolUsageExtensions
@@ -329,21 +337,38 @@ func (o *openAIStreamUsageExtractor) chatCompletionUsageInfo(usage *chatCompleti
 			cachedAudioTokens,
 			o.audioInputAlreadyExcludesCachedAudio,
 		),
-		AudioOutputTokens:        usage.CompletionTokensDetails.AudioTokens,
-		ImageTokens:              usage.PromptTokensDetails.ImageTokens,
-		VideoInputTokens:         usage.PromptTokensDetails.VideoTokens,
-		OutputImageTokens:        usage.CompletionTokensDetails.ImageTokens,
-		ReasoningTokens:          usage.CompletionTokensDetails.ReasoningTokens,
-		AcceptedPredictionTokens: usage.CompletionTokensDetails.AcceptedPredictionTokens,
-		RejectedPredictionTokens: usage.CompletionTokensDetails.RejectedPredictionTokens,
-		CachedOutputTokens:       usage.CompletionTokensDetails.CachedTokens,
-		WebSearchRequests: webSearchRequestsFromUsage(
-			usage.ServerToolUse.WebSearchRequests,
-			usage.WebSearchRequests,
-			usage.ToolUsageExtensions.WebSearchRequests(),
-			toolUsage.WebSearchCalls,
-		),
+		AudioOutputTokens:         usage.CompletionTokensDetails.AudioTokens,
+		ImageTokens:               usage.PromptTokensDetails.ImageTokens,
+		VideoInputTokens:          usage.PromptTokensDetails.VideoTokens,
+		OutputImageTokens:         usage.CompletionTokensDetails.ImageTokens,
+		ReasoningTokens:           usage.CompletionTokensDetails.ReasoningTokens,
+		AcceptedPredictionTokens:  usage.CompletionTokensDetails.AcceptedPredictionTokens,
+		RejectedPredictionTokens:  usage.CompletionTokensDetails.RejectedPredictionTokens,
+		CachedOutputTokens:        usage.CompletionTokensDetails.CachedTokens,
+		WebSearchRequests:         deepSeekWebSearchRequests(usage.ServerToolUse.WebSearchRequests, usage.WebSearchRequests, usage.ToolUsageExtensions.WebSearchRequests(), toolUsage.WebSearchCalls, deepSeekStreamNative(usage.ServerToolUse.ToolSearch, usage.ServerToolUse.ToolFetch, usage.ServerToolUse.ToolImageSearch)),
+		DeepSeekSearchCalls:       usage.ServerToolUse.ToolSearch,
+		DeepSeekFetchCalls:        usage.ServerToolUse.ToolFetch,
+		DeepSeekImageSearchCalls:  usage.ServerToolUse.ToolImageSearch,
+		DeepSeekToolUsageReported: deepSeekStreamNative(usage.ServerToolUse.ToolSearch, usage.ServerToolUse.ToolFetch, usage.ServerToolUse.ToolImageSearch),
 	}
+}
+
+// deepSeekStreamNative reports whether a usage object carries DeepSeek's native
+// server tool counters (tool_search, tool_fetch, tool_image_search). Those
+// tools are free; the provider's own web_search_requests/citations must not
+// become a paid search.
+func deepSeekStreamNative(toolSearch, toolFetch, toolImageSearch int) bool {
+	return toolSearch > 0 || toolFetch > 0 || toolImageSearch > 0
+}
+
+// deepSeekWebSearchRequests picks the paid web search count of a usage: zero
+// when the DeepSeek native tools produced the answer, the provider's counters
+// otherwise.
+func deepSeekWebSearchRequests(serverToolUseWebSearch, webSearch int, ext int, xaiCalls int, deepSeekNative bool) int {
+	if deepSeekNative {
+		return 0
+	}
+	return webSearchRequestsFromUsage(serverToolUseWebSearch, webSearch, ext, xaiCalls)
 }
 
 // extractResponsesAPIUsage parses usage from Responses API streaming format.
@@ -424,7 +449,11 @@ func (o *openAIStreamUsageExtractor) responsesAPIUsageInfo(
 	// authoritative (xAI bills successful executions only): output items of
 	// failed attempts must not replace it. Only an object without the
 	// web_search_calls counter leaves the items to count.
-	if webSearchRequests == 0 && !toolUsage.WebSearchCallsReported {
+	deepSeekNativeUsage := deepSeekStreamNative(usage.ServerToolUse.ToolSearch, usage.ServerToolUse.ToolFetch, usage.ServerToolUse.ToolImageSearch)
+	if deepSeekNativeUsage {
+		webSearchRequests = 0
+	}
+	if webSearchRequests == 0 && !toolUsage.WebSearchCallsReported && !deepSeekNativeUsage {
 		webSearchRequests = countCompletedStreamingWebSearchItems(nestedOutput)
 		if webSearchRequests == 0 {
 			webSearchRequests = countCompletedStreamingWebSearchItems(topOutput)
@@ -449,15 +478,19 @@ func (o *openAIStreamUsageExtractor) responsesAPIUsageInfo(
 			cachedAudioTokens,
 			o.audioInputAlreadyExcludesCachedAudio,
 		),
-		AudioOutputTokens:        usage.OutputTokensDetails.AudioTokens,
-		ImageTokens:              usage.InputTokensDetails.ImageTokens,
-		VideoInputTokens:         usage.InputTokensDetails.VideoTokens,
-		OutputImageTokens:        usage.OutputTokensDetails.ImageTokens,
-		ReasoningTokens:          usage.OutputTokensDetails.ReasoningTokens,
-		AcceptedPredictionTokens: usage.OutputTokensDetails.AcceptedPredictionTokens,
-		RejectedPredictionTokens: usage.OutputTokensDetails.RejectedPredictionTokens,
-		CachedOutputTokens:       usage.OutputTokensDetails.CachedTokens,
-		WebSearchRequests:        webSearchRequests,
+		AudioOutputTokens:         usage.OutputTokensDetails.AudioTokens,
+		ImageTokens:               usage.InputTokensDetails.ImageTokens,
+		VideoInputTokens:          usage.InputTokensDetails.VideoTokens,
+		OutputImageTokens:         usage.OutputTokensDetails.ImageTokens,
+		ReasoningTokens:           usage.OutputTokensDetails.ReasoningTokens,
+		AcceptedPredictionTokens:  usage.OutputTokensDetails.AcceptedPredictionTokens,
+		RejectedPredictionTokens:  usage.OutputTokensDetails.RejectedPredictionTokens,
+		CachedOutputTokens:        usage.OutputTokensDetails.CachedTokens,
+		WebSearchRequests:         webSearchRequests,
+		DeepSeekSearchCalls:       usage.ServerToolUse.ToolSearch,
+		DeepSeekFetchCalls:        usage.ServerToolUse.ToolFetch,
+		DeepSeekImageSearchCalls:  usage.ServerToolUse.ToolImageSearch,
+		DeepSeekToolUsageReported: deepSeekStreamNative(usage.ServerToolUse.ToolSearch, usage.ServerToolUse.ToolFetch, usage.ServerToolUse.ToolImageSearch),
 	}
 }
 
@@ -512,6 +545,9 @@ type responsesAPIUsage struct {
 	} `json:"output_tokens_details,omitempty"`
 	ServerToolUse struct {
 		WebSearchRequests int `json:"web_search_requests,omitempty"`
+		ToolSearch        int `json:"tool_search,omitempty"`
+		ToolFetch         int `json:"tool_fetch,omitempty"`
+		ToolImageSearch   int `json:"tool_image_search,omitempty"`
 	} `json:"server_tool_use,omitempty"`
 	WebSearchRequests int `json:"web_search_requests,omitempty"`
 	converterutil.ToolUsageExtensions
@@ -1391,6 +1427,16 @@ func (p *Proxy) finalizeStreamingLogParsed(logCtx *RequestLogContext, fallbackCo
 		}
 		if usageInfo.CacheCreation12hTokens > 0 {
 			logCtx.TokenUsage.CacheCreation12hTokens = usageInfo.CacheCreation12hTokens
+		}
+		if usageInfo.DeepSeekToolUsageReported || usageInfo.DeepSeekSearchCalls > 0 || usageInfo.DeepSeekFetchCalls > 0 || usageInfo.DeepSeekImageSearchCalls > 0 {
+			logCtx.TokenUsage.DeepSeekSearchCalls = usageInfo.DeepSeekSearchCalls
+			logCtx.TokenUsage.DeepSeekFetchCalls = usageInfo.DeepSeekFetchCalls
+			logCtx.TokenUsage.DeepSeekImageSearchCalls = usageInfo.DeepSeekImageSearchCalls
+			logCtx.TokenUsage.DeepSeekToolUsageReported = true
+			// Native tools are free: a provider-reported web_search_requests
+			// beside them is not a paid search.
+			logCtx.TokenUsage.WebSearchRequests = 0
+			logCtx.TokenUsage.WebSearchRequestsReported = true
 		}
 		if usageInfo.WebSearchRequests > 0 && !logCtx.TokenUsage.WebSearchRequestsReported {
 			logCtx.TokenUsage.WebSearchRequests = usageInfo.WebSearchRequests

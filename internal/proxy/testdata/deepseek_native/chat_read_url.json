@@ -1,0 +1,43 @@
+{
+  "id": "chatcmpl-ds-2",
+  "object": "chat.completion",
+  "created": 1766000001,
+  "model": "deepseek-flash",
+  "choices": [
+    {
+      "index": 0,
+      "finish_reason": "stop",
+      "message": {
+        "role": "assistant",
+        "content": "The example.com domain is reserved for documentation.",
+        "annotations": [
+          {"type": "url_citation", "url_citation": {"url": "https://example.com", "title": "Example Domain", "start_index": 0, "end_index": 16}}
+        ],
+        "server_tool_calls": [
+          {
+            "index": 0,
+            "reasoning_content": "",
+            "calls": [
+              {
+                "index": 0,
+                "id": "srvtoolu_rl_00_test",
+                "type": "deepseek_read_url",
+                "kind": "read_link",
+                "action": {"type": "read_link", "url": "https://example.com"},
+                "status": "completed",
+                "page": {"url": "https://example.com", "title": "Example Domain", "published_at": null},
+                "signature": "tQU8k-redacted"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 500,
+    "completion_tokens": 30,
+    "total_tokens": 530,
+    "server_tool_use": {"tool_search": 0, "tool_fetch": 1, "tool_image_search": 0}
+  }
+}

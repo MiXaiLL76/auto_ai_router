@@ -1,0 +1,70 @@
+{
+  "id": "chatcmpl-ds-1",
+  "object": "chat.completion",
+  "created": 1766000000,
+  "model": "deepseek-flash",
+  "choices": [
+    {
+      "index": 0,
+      "finish_reason": "stop",
+      "message": {
+        "role": "assistant",
+        "reasoning_content": "",
+        "content": "Iceland has about 394,000 people.",
+        "annotations": [
+          {
+            "type": "url_citation",
+            "url_citation": {
+              "url": "https://example.com/iceland",
+              "title": "Iceland",
+              "start_index": 0,
+              "end_index": 10
+            }
+          }
+        ],
+        "server_tool_calls": [
+          {
+            "index": 0,
+            "reasoning_content": "",
+            "calls": [
+              {
+                "index": 0,
+                "id": "srvtoolu_s_00_test",
+                "type": "deepseek_web_search",
+                "kind": "search",
+                "action": {
+                  "type": "search",
+                  "queries": [
+                    "Iceland population"
+                  ]
+                },
+                "status": "completed",
+                "sources": [
+                  {
+                    "type": "url",
+                    "url": "https://example.com/iceland",
+                    "title": "Iceland",
+                    "snippet": "",
+                    "site_name": null,
+                    "site_icon": null,
+                    "published_at": null
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 1905,
+    "completion_tokens": 72,
+    "total_tokens": 1977,
+    "server_tool_use": {
+      "tool_search": 2,
+      "tool_fetch": 0,
+      "tool_image_search": 0
+    }
+  }
+}
