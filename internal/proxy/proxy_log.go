@@ -311,6 +311,46 @@ func isUnstartedClientAbort(logCtx *RequestLogContext) bool {
 	return usage.PromptTokens > 0
 }
 
+// unbilledRefusalCategories are the Anthropic refusal categories that are not
+// billed when the refusal comes before any output; "" stands for a null
+// category. Source: platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/pricing
+// (bio, frontier_llm and reasoning_extraction are billed). Anthropic says the
+// billed categories can change.
+// shortcut: applies on every route that reports Anthropic's stop_reason,
+// Bedrock and Vertex included, though the page covers Anthropic's own billing;
+// check the partners' invoices before relying on it there.
+var unbilledRefusalCategories = map[string]bool{
+	"cyber":         true,
+	"cryptanalysis": true,
+	"general_harms": true,
+	"":              true,
+}
+
+// isUnbilledRefusal reports whether the request ended in an Anthropic refusal
+// that Anthropic does not bill: declined before any output, in an unbilled
+// category. Such a refusal still reports its whole input -- including a cache
+// write that never happened -- in usage, and no usage field says it is free.
+// The stop reason and category come from the provider's own stream, or, behind
+// another AIR, from the public refusal text it relays (see stopinfo).
+//
+// A refusal that came after output (mid-stream) is billed in full: the output
+// check is the same as isUnstartedClientAbort's.
+func isUnbilledRefusal(logCtx *RequestLogContext, usage *converter.TokenUsage) bool {
+	if logCtx == nil || usage == nil {
+		return false
+	}
+	stops := logCtx.stops().Snapshot()
+	if stops.ProviderStopReason != "refusal" || !unbilledRefusalCategories[stops.StopCategory] {
+		return false
+	}
+	return usage.CompletionTokens == 0 &&
+		usage.AudioOutputTokens == 0 &&
+		usage.OutputImageTokens == 0 &&
+		usage.ReasoningTokens == 0 &&
+		usage.WebSearchRequests == 0 &&
+		usage.ImageCount == 0
+}
+
 // prepareBillableUsage applies to usage the corrections the spend log makes
 // before pricing a request: the image count and per-image pricing inputs, the
 // request's web search context size, and normalization.
@@ -327,6 +367,11 @@ func (logCtx *RequestLogContext) prepareBillableUsage(usage *converter.TokenUsag
 // error otherwise.
 func (p *Proxy) priceUsage(logCtx *RequestLogContext, usage *converter.TokenUsage, status string) (string, *converter.TokenCosts, error) {
 	priceModelID, modelPrice := p.billingModelPrice(logCtx)
+	if isUnbilledRefusal(logCtx, usage) {
+		// Anthropic reports a refusal's full usage but does not bill it; neither
+		// does the router (no cost, no margin). The tokens stay in the row.
+		return priceModelID, &converter.TokenCosts{}, nil
+	}
 	var tokenCosts *converter.TokenCosts
 	if modelPrice == nil {
 		// No price and nothing was ever billable (e.g. rejected before any
