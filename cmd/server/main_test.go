@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -294,6 +295,10 @@ type fakeAirSyncManager struct {
 	fetchedModels bool
 	fetchedAir    bool
 	airRows       modeltable.AirConfigRows
+	// airErr, when set, makes FetchAirConfig fail; airCalls counts every call
+	// so a retry-budget test can assert how many attempts actually ran.
+	airErr   error
+	airCalls int
 }
 
 func (m *fakeAirSyncManager) FetchModelsForAIR(_ context.Context, _ string) ([]config.CredentialConfig, []config.ModelRPMConfig, map[string]*models.ModelPrice, map[string]string, error) {
@@ -303,6 +308,10 @@ func (m *fakeAirSyncManager) FetchModelsForAIR(_ context.Context, _ string) ([]c
 
 func (m *fakeAirSyncManager) FetchAirConfig(_ context.Context) (modeltable.AirConfigRows, error) {
 	m.fetchedAir = true
+	m.airCalls++
+	if m.airErr != nil {
+		return modeltable.AirConfigRows{}, m.airErr
+	}
 	return m.airRows, nil
 }
 
@@ -689,6 +698,90 @@ func TestApplyInitialAirConfig_SyncsBeforeFirstTick(t *testing.T) {
 		assert.False(t, fake.fetchedAir, "sync_config off must not touch air_* rows")
 		assert.False(t, installed)
 	})
+}
+
+// TestApplyInitialAirConfig_RetriesFetchFailure: when the DB is briefly
+// unreachable at startup (cold-start race), the startup sync retries with
+// backoff instead of leaving the router on config.yaml policies for a full
+// sync interval. A persistent failure gives up after the bounded attempt
+// budget, never blocks indefinitely, and keeps the file policies in effect.
+func TestApplyInitialAirConfig_RetriesFetchFailure(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	modelManager := models.New(logger, 0, nil)
+	staticOrgPolicies, err := models.LoadOrganizationPolicies(nil, modelManager,
+		models.OrganizationPolicyLoadOptions{LiteLLMDBEnabled: true, LiteLLMDBRequired: true})
+	require.NoError(t, err)
+
+	// Keep the retry budget test instant: swap the sleep for a no-op.
+	origSleep := airConfigInitialSyncSleep
+	airConfigInitialSyncSleep = func(time.Duration) {}
+	t.Cleanup(func() { airConfigInitialSyncSleep = origSleep })
+
+	airRows := modeltable.AirConfigRows{
+		PriceProfiles: map[string]modeltable.AirPriceProfile{
+			"profile-1": {
+				CurrentVersion: "v1",
+				Versions: map[string]modeltable.AirPriceVersion{
+					"v1": {SHA256: "abc", Prices: map[string]*models.ModelPrice{"gpt-5": {InputCostPerToken: 1}}},
+				},
+			},
+		},
+		OrgPolicies: map[string]queries.AirOrgPolicy{"org-db-only": {PriceProfileID: "profile-1"}},
+	}
+
+	t.Run("transient failure is retried and then succeeds", func(t *testing.T) {
+		// First attempt fails, the retry sees the DB come up.
+		fake := &flakyFetchAirManager{failFirst: 1}
+		fake.airRows = airRows
+		fake.NoopManager = litellmdb.NewNoopManager()
+		var installed *models.OrganizationPolicyRegistry
+		setOrgPolicies := func(r *models.OrganizationPolicyRegistry) { installed = r }
+		cfg := &config.Config{LiteLLMDB: config.LiteLLMDBConfig{Enabled: true, IsRequired: true, SyncConfig: true}}
+
+		applyInitialAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(),
+			models.NewModelCatalogStore(), models.NewRolloutStore(), models.NewOrganizationPolicyStore(),
+			staticOrgPolicies, setOrgPolicies, cfg)
+
+		assert.Equal(t, 2, fake.airCalls, "a transient failure must be retried once more")
+		require.NotNil(t, installed)
+		_, ok := installed.Policy("org-db-only")
+		assert.True(t, ok, "the retried sync must install the DB organization")
+	})
+
+	t.Run("persistent failure gives up after the attempt budget", func(t *testing.T) {
+		fake := &fakeAirSyncManager{
+			NoopManager: litellmdb.NewNoopManager(),
+			airRows:     airRows,
+			airErr:      errors.New("connection refused"),
+		}
+		installed := false
+		setOrgPolicies := func(*models.OrganizationPolicyRegistry) { installed = true }
+		cfg := &config.Config{LiteLLMDB: config.LiteLLMDBConfig{Enabled: true, IsRequired: true, SyncConfig: true}}
+
+		applyInitialAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(),
+			models.NewModelCatalogStore(), models.NewRolloutStore(), models.NewOrganizationPolicyStore(),
+			staticOrgPolicies, setOrgPolicies, cfg)
+
+		assert.Equal(t, airConfigInitialSyncAttempts, fake.airCalls,
+			"a persistent failure must use the whole bounded attempt budget, not loop forever")
+		assert.False(t, installed, "no DB policy may be installed while the fetch keeps failing")
+	})
+}
+
+// flakyFetchAirManager fails the first failFirst FetchAirConfig calls and then
+// succeeds, to exercise the startup retry path against a transient outage.
+type flakyFetchAirManager struct {
+	fakeAirSyncManager
+	failFirst int
+}
+
+func (m *flakyFetchAirManager) FetchAirConfig(ctx context.Context) (modeltable.AirConfigRows, error) {
+	if m.airCalls < m.failFirst {
+		m.airCalls++
+		m.fetchedAir = true
+		return modeltable.AirConfigRows{}, errors.New("connection refused")
+	}
+	return m.fakeAirSyncManager.FetchAirConfig(ctx)
 }
 
 // TestAirConfigProxyStores is a Qodo-flagged regression: main wired
