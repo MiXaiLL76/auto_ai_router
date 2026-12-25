@@ -1031,7 +1031,7 @@ type Proxy struct {
 	// instead of paying a fresh handshake each time.
 	moonshotToolsClients             *toolhttp.Cache
 	responseStore                    responsestore.Store // Optional: Responses API store (bbolt or Redis)
-	imagePolicyCache                 *imagepolicycache.RedisCache
+	imagePolicyCache                 imagePolicyCacheStore
 	sessionStore                     sessionBindingStore // Optional: session-sticky credential routing
 	stickyAutoCacheCtrl              bool                // Auto-inject Anthropic cache_control when session is active
 	stickyPromptHash                 bool                // Bind cache_control requests without a session marker by prompt prefix hash
@@ -1135,6 +1135,11 @@ func New(cfg *Config) *Proxy {
 		responseCompat = compatlitellm.New()
 	}
 
+	var imagePolicyCache imagePolicyCacheStore
+	if cfg.ImagePolicyCache != nil {
+		imagePolicyCache = cfg.ImagePolicyCache
+	}
+
 	p := &Proxy{
 		routerID:                         routerID,
 		balancer:                         cfg.Balancer,
@@ -1177,7 +1182,7 @@ func New(cfg *Config) *Proxy {
 		deepSeekToolsMaxRetries:          cfg.DeepSeekTools.MaxRetries,
 		retryPolicy:                      newRetryPolicy(cfg.Retry),
 		responseStore:                    cfg.ResponseStore,
-		imagePolicyCache:                 cfg.ImagePolicyCache,
+		imagePolicyCache:                 imagePolicyCache,
 		sessionStore:                     sessionStore,
 		stickyAutoCacheCtrl:              cfg.SessionStickyAutoCacheCtrl,
 		stickyPromptHash:                 cfg.SessionStickyPromptHash,
