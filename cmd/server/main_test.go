@@ -421,8 +421,8 @@ func TestSyncAirConfig_AppliesPriceProfilesAndCatalogToStores(t *testing.T) {
 	modelCatalogStore := models.NewModelCatalogStore()
 	rolloutStore := models.NewRolloutStore()
 	orgPolicyStore, staticOrgPolicies, setOrgPolicies := noopOrganizationPolicySync()
-	syncAirConfig(t.Context(), logger, fake, modelManager, priceProfileStore, modelCatalogStore, rolloutStore,
-		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+	require.NoError(t, syncAirConfig(t.Context(), logger, fake, modelManager, priceProfileStore, modelCatalogStore, rolloutStore,
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest()))
 
 	got, ok := priceProfileStore.Price("default", "openai/gpt-5.2")
 	require.True(t, ok)
@@ -451,8 +451,8 @@ func TestSyncAirConfig_NoUsableCatalogVersionKeepsPrevious(t *testing.T) {
 	fake := &fakeAirSyncManager{NoopManager: litellmdb.NewNoopManager()} // airRows zero value: no catalog version
 	modelManager := models.New(logger, 0, nil)
 	orgPolicyStore, staticOrgPolicies, setOrgPolicies := noopOrganizationPolicySync()
-	syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, models.NewRolloutStore(),
-		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+	require.NoError(t, syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, models.NewRolloutStore(),
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest()))
 
 	catalog := modelCatalogStore.Current()
 	assert.Equal(t, "v1", catalog.Version, "the previous catalog version must still be in effect")
@@ -473,8 +473,8 @@ func TestSyncAirConfig_InvalidRolloutRowKeepsPreviousStage(t *testing.T) {
 	}
 	modelManager := models.New(logger, 0, nil)
 	orgPolicyStore, staticOrgPolicies, setOrgPolicies := noopOrganizationPolicySync()
-	syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), models.NewModelCatalogStore(), rolloutStore,
-		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+	require.NoError(t, syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), models.NewModelCatalogStore(), rolloutStore,
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest()))
 
 	assert.True(t, rolloutStore.Prices().Shadow(), "the previous rollout stage must still be in effect")
 }
@@ -504,8 +504,8 @@ func TestSyncAirConfig_CatalogRolloutModeDrivesModelManager(t *testing.T) {
 	rolloutStore := models.NewRolloutStore()
 	orgPolicyStore, staticOrgPolicies, setOrgPolicies := noopOrganizationPolicySync()
 
-	syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, rolloutStore,
-		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+	require.NoError(t, syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, rolloutStore,
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest()))
 
 	resolved, aliased := modelManager.ResolveAlias("gpt-5")
 	assert.True(t, aliased, "full mode must install the DB catalog as an override")
@@ -515,8 +515,8 @@ func TestSyncAirConfig_CatalogRolloutModeDrivesModelManager(t *testing.T) {
 
 	// Switching to shadow must clear the override and go back to config.yaml.
 	fake.airRows.Rollout.Catalog.Mode = "shadow"
-	syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, rolloutStore,
-		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+	require.NoError(t, syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, rolloutStore,
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest()))
 
 	resolved, aliased = modelManager.ResolveAlias("gpt-4")
 	assert.True(t, aliased, "shadow mode must leave config.yaml's model_alias in effect")
@@ -552,8 +552,8 @@ func TestSyncAirConfig_CatalogFullWithNoUsableCatalogKeepsStaticBoundary(t *test
 	rolloutStore := models.NewRolloutStore()
 	orgPolicyStore, staticOrgPolicies, setOrgPolicies := noopOrganizationPolicySync()
 
-	syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, rolloutStore,
-		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+	require.NoError(t, syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, rolloutStore,
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest()))
 
 	assert.False(t, modelManager.IsClientModelIDRoutable("backend-model"),
 		"full mode with no usable DB catalog must not lift the config.yaml client_model_ids boundary")
@@ -584,8 +584,8 @@ func TestSyncAirConfig_CatalogFullWithNilClientModelIDsKeepsStaticBoundary(t *te
 	rolloutStore := models.NewRolloutStore()
 	orgPolicyStore, staticOrgPolicies, setOrgPolicies := noopOrganizationPolicySync()
 
-	syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, rolloutStore,
-		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+	require.NoError(t, syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, rolloutStore,
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest()))
 
 	assert.False(t, modelManager.IsClientModelIDRoutable("backend-model"),
 		"full mode with a nil client_model_ids catalog must not lift the config.yaml boundary")
@@ -642,8 +642,8 @@ func TestSyncAirConfig_OrganizationPolicyDBFeed(t *testing.T) {
 		},
 	}
 
-	syncAirConfig(t.Context(), logger, fake, modelManager, priceProfileStore, models.NewModelCatalogStore(), models.NewRolloutStore(),
-		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+	require.NoError(t, syncAirConfig(t.Context(), logger, fake, modelManager, priceProfileStore, models.NewModelCatalogStore(), models.NewRolloutStore(),
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest()))
 
 	require.NotNil(t, installed, "setOrganizationPolicies must be called")
 	dbOnly, ok := installed.Policy("org-db-only")
@@ -664,8 +664,8 @@ func TestSyncAirConfig_OrganizationPolicyDBFeed(t *testing.T) {
 	// only the organization's own row is gone, isolating the scenario this
 	// test is about.
 	fake.airRows.OrgPolicies = map[string]queries.AirOrgPolicy{"org-static": {PriceProfileID: "profile-1"}}
-	syncAirConfig(t.Context(), logger, fake, modelManager, priceProfileStore, models.NewModelCatalogStore(), models.NewRolloutStore(),
-		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+	require.NoError(t, syncAirConfig(t.Context(), logger, fake, modelManager, priceProfileStore, models.NewModelCatalogStore(), models.NewRolloutStore(),
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest()))
 
 	stillThere, ok := installed.Policy("org-db-only")
 	require.True(t, ok, "a DB-only organization must keep being served across a transient sync failure, not fail open")
