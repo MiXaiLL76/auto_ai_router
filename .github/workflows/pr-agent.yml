@@ -1,0 +1,78 @@
+name: PR Agent
+
+on:
+  pull_request:
+    branches: [main, develop]
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: pr-agent-pull_request-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    # Only same-repository PRs can run with a write token.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    runs-on: baremetal-mixaill
+    timeout-minutes: 20
+    env:
+      PR_AGENT_IMAGE: ghcr.io/mixaill76/open-pr-agent:latest
+    steps:
+      - name: Review pull request
+        shell: bash
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GITHUB__USER_TOKEN: ${{ github.token }}
+          PR_AGENT_LLM_BASE_URL: ${{ secrets.PR_AGENT_API_BASE }}
+          PR_AGENT_LLM_API_KEY: ${{ secrets.PR_AGENT_LLM_KEY }}
+          PR_AGENT_MODEL: ${{ secrets.PR_AGENT_MODEL }}
+          PR_AGENT_USE_CODE_REVIEW_SKILL: ${{ vars.PR_AGENT_USE_CODE_REVIEW_SKILL }}
+          PR_REVIEWER__INLINE_KEY_ISSUES: 'true'
+          PR_REVIEWER__EXTRA_INSTRUCTIONS: >-
+            Trace changed behavior through its callers and relevant tests.
+            Prioritize regressions in access control, data isolation, and API compatibility.
+            Check provider routing, streaming cancellation, retry and fallback behavior.
+            For usage and billing changes, check accounting for retries and partial responses.
+            For database changes, check migrations and compatibility with existing data.
+            For background work, check cancellation, retries, and partial failures.
+            For each finding, identify the affected scenario and its consequence.
+            Skip style-only findings.
+        run: |
+          if [[ -z "${PR_AGENT_LLM_BASE_URL//[[:space:]]/}" ||
+                -z "${PR_AGENT_LLM_API_KEY//[[:space:]]/}" ||
+                -z "${PR_AGENT_MODEL//[[:space:]]/}" ]]; then
+            echo '::error::Set PR_AGENT_API_BASE, PR_AGENT_LLM_KEY and PR_AGENT_MODEL as GitHub Secrets.'
+            exit 1
+          fi
+
+          docker pull "$PR_AGENT_IMAGE"
+          image_id=$(docker image inspect --format '{{.Id}}' "$PR_AGENT_IMAGE")
+          docker_args=(
+            --rm
+            --mount type=bind,source=/etc/ssl/certs,target=/etc/ssl/certs,readonly
+            -e PR_AGENT_LLM_BASE_URL -e PR_AGENT_LLM_API_KEY -e PR_AGENT_MODEL
+            -e PR_AGENT_USE_CODE_REVIEW_SKILL
+            -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+            -e NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
+            -e HTTP_PROXY -e HTTPS_PROXY -e NO_PROXY -e ALL_PROXY
+            -e http_proxy -e https_proxy -e no_proxy -e all_proxy
+          )
+
+          docker run "${docker_args[@]}" --entrypoint pr_agent "$image_id" doctor
+
+          log_file="$RUNNER_TEMP/pr-agent.log"
+          docker run "${docker_args[@]}" \
+            -e PR_URL -e GITHUB_ACTIONS -e GITHUB__USER_TOKEN \
+            -e PR_REVIEWER__INLINE_KEY_ISSUES -e PR_REVIEWER__EXTRA_INSTRUCTIONS \
+            "$image_id" 2>&1 | tee "$log_file"
+          if grep -Eq 'Failed to (review|process)' "$log_file"; then
+            echo '::error::open-pr-agent could not complete the review; see the log above.'
+            exit 1
+          fi
