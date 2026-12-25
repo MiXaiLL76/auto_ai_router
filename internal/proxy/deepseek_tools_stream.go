@@ -56,7 +56,7 @@ func (p *Proxy) runDeepSeekStreamToolLoop(
 	start time.Time,
 	attemptedCreds map[string]bool,
 ) (*deepSeekStreamCycleResult, error) {
-	if !deepSeekToolsEnabledFor(modelID, cred) {
+	if !deepSeekToolsEnabledFor(modelID, realModelID, cred) {
 		return nil, nil
 	}
 	result, err := p.runDeepSeekStreamToolLoopBuffered(r, w, logCtx, prepared, cred, modelID, realModelID, body, resp, start, attemptedCreds)

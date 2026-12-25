@@ -412,7 +412,7 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 		if publicModelID == "" {
 			publicModelID = modelID
 		}
-		retryPriceModelID, retryPrice := p.resolveRetryBillingPrice(
+		retryPriceModelID, retryPrice, retryWindow := p.resolveRetryBillingPrice(
 			logCtx, publicModelID, modelID, preparedRetry.realModelID,
 		)
 		if retryPrice == nil && p.spendTrackingEnabled() {
@@ -423,11 +423,7 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 				"request_id", logCtx.RequestID)
 			continue
 		}
-		logCtx.ModelPrice = retryPrice
-		logCtx.PriceModelID = retryPriceModelID
-		logCtx.billingPriceResolved = true
-		logCtx.billingPriceModelID = retryPriceModelID
-		logCtx.billingPrice = retryPrice
+		logCtx.setBillingPrice(retryPriceModelID, retryPrice, retryWindow)
 		return candidate, preparedRetry, true, false, nil
 	}
 }
@@ -526,13 +522,29 @@ type RequestLogContext struct {
 	// this flag says so, so nobody reads the row as a byte-exact transcript
 	// of what the client got.
 	RouterResponseIsStreaming bool
-	TokenUsage                *converter.TokenUsage    // Token usage with detailed breakdown
-	ModelPrice                *models.ModelPrice       // Price resolved before the provider request
-	PriceModelID              string                   // Model identifier used for price lookup
-	UsageSource               string                   // provider, estimated, request_parameters, or missing
-	StreamOutcome             string                   // completed, client_aborted, or stream_error
-	Credential                *config.CredentialConfig // Credential used
-	SessionID                 string                   // Session ID
+	TokenUsage                *converter.TokenUsage // Token usage with detailed breakdown
+	ModelPrice                *models.ModelPrice    // Price resolved before the provider request
+	PriceModelID              string                // Model identifier used for price lookup
+	// PriceWindow is the pricing_schedule window that applied to the resolved
+	// price ("" when the row had no schedule). Recorded for the spend event.
+	PriceWindow string
+	// ToolPriceWindow is the pricing_schedule window that applied when
+	// billingPriceResolver resolved an ImageGenerationToolModel reference's
+	// own price ("" when that referenced row had no schedule, or none was
+	// referenced). Kept separate from PriceWindow, which is the PRIMARY
+	// model's window: the two can legitimately differ (a scheduled tool
+	// model referenced by an unscheduled primary model, or vice versa), and
+	// overwriting PriceWindow with the tool model's window would misreport
+	// which window actually applied to the primary charge.
+	ToolPriceWindow string
+	// priceAt freezes the instant pricing_schedule windows are resolved at for
+	// this request, so estimate, retry and final billing agree even at an hour
+	// boundary. Zero means "use StartTime" (or now when StartTime is zero).
+	priceAt       time.Time
+	UsageSource   string                   // provider, estimated, request_parameters, or missing
+	StreamOutcome string                   // completed, client_aborted, or stream_error
+	Credential    *config.CredentialConfig // Credential used
+	SessionID     string                   // Session ID
 	// CacheEligibilitySource records which client-supplied signal, if any,
 	// made this request eligible for automatic Anthropic cache_control
 	// injection (see anthropicconv.InjectCacheControl / stickyCacheEligible
@@ -2119,7 +2131,7 @@ func (p *Proxy) nextRetryCredential(
 			if publicModelID == "" {
 				publicModelID = modelID
 			}
-			retryPriceModelID, retryPrice := p.resolveRetryBillingPrice(
+			retryPriceModelID, retryPrice, retryWindow := p.resolveRetryBillingPrice(
 				logCtx, publicModelID, modelID, preparedRetry.realModelID,
 			)
 			if retryPrice == nil && p.spendTrackingEnabled() {
@@ -2132,11 +2144,7 @@ func (p *Proxy) nextRetryCredential(
 					"request_id", logCtx.RequestID)
 				continue
 			}
-			logCtx.ModelPrice = retryPrice
-			logCtx.PriceModelID = retryPriceModelID
-			logCtx.billingPriceResolved = true
-			logCtx.billingPriceModelID = retryPriceModelID
-			logCtx.billingPrice = retryPrice
+			logCtx.setBillingPrice(retryPriceModelID, retryPrice, retryWindow)
 			return candidate, preparedRetry, true, false, nil
 		}
 		triedCreds[candidate.Name] = true
@@ -2311,6 +2319,7 @@ func (p *Proxy) sendToCredential(
 			// (unlike Chat Completions) actually supports.
 			IsResponsesAPI:      prepared.passthroughResponses || prepared.convertedToResponses,
 			IsSystemOne:         logCtx.IsSystemOne,
+			AllowDeepSeekNative: deepSeekNativeCapableFor(modelID, realModelID, cred),
 			MessagesPassthrough: prepared.convertedMessages && r.URL.Path == "/v1/messages",
 			ModelID:             realModelID,
 			DisplayModelID:      modelID,
@@ -2992,6 +3001,7 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 	var priorRetryRealModelID string
 	var priorRetryPriceModelID string
 	var priorRetryPrice *models.ModelPrice
+	var priorRetryPriceWindow string
 	rememberRetryResponse := func(resp *ProxyResponse) {
 		// 401/402/403 describe the upstream credential, not the client's key.
 		// Request-scoped 400/404 already have dedicated classification below.
@@ -3003,6 +3013,7 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		priorRetryRealModelID = realModelID
 		priorRetryPriceModelID = logCtx.PriceModelID
 		priorRetryPrice = logCtx.ModelPrice
+		priorRetryPriceWindow = logCtx.PriceWindow
 	}
 	restoreRetryResponse := func() {
 		cred = priorRetryCred
@@ -3010,10 +3021,11 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		realModelID = priorRetryRealModelID
 		logCtx.RealModelID = realModelID
 		logCtx.ActualCredentialName = priorRetryResp.ActualCredentialName
-		logCtx.PriceModelID = priorRetryPriceModelID
-		logCtx.ModelPrice = priorRetryPrice
-		logCtx.billingPriceModelID = priorRetryPriceModelID
-		logCtx.billingPrice = priorRetryPrice
+		// setBillingPrice keeps PriceWindow in lockstep with the restored
+		// price - a later retry attempt that overwrote PriceWindow before
+		// this response was chosen as the better one to keep must not leave
+		// that newer window attached to the older, now-restored price.
+		logCtx.setBillingPrice(priorRetryPriceModelID, priorRetryPrice, priorRetryPriceWindow)
 	}
 	useRetryCredential := func(next *config.CredentialConfig, nextReq credentialPreparedRequest) {
 		cred = next
@@ -4586,7 +4598,7 @@ func (p *Proxy) writeDirectStreamingResponse(
 			// As on the Chat path, only a request that offers one of the
 			// router's tools needs the buffered loop; without them the
 			// stream is relayed as it is.
-			if (p.deepSeekToolsEnabled && deepSeekToolsEnabledFor(modelID, cred) && deepseektools.ExposesTool(body)) ||
+			if (p.deepSeekToolsEnabled && deepSeekToolsEnabledFor(modelID, realModelID, cred) && !deepSeekNativeMode(modelID, realModelID, cred, body) && deepseektools.ExposesTool(body)) ||
 				(p.moonshotToolsEnabled && moonshotToolsEnabledFor(modelID, cred) && moonshottools.ExposesTool(body)) {
 				var buffered []byte
 				var loopUsage *converter.TokenUsage
@@ -4701,7 +4713,7 @@ func (p *Proxy) writeDirectStreamingResponse(
 		// client cannot be shown a tool call for a tool it never declared.
 		// The stream is buffered, the tool run, and the model asked again.
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 &&
-			((p.deepSeekToolsEnabled && deepSeekToolsEnabledFor(modelID, cred) && deepseektools.ExposesTool(body)) ||
+			((p.deepSeekToolsEnabled && deepSeekToolsEnabledFor(modelID, realModelID, cred) && !deepSeekNativeMode(modelID, realModelID, cred, body) && deepseektools.ExposesTool(body)) ||
 				(p.moonshotToolsEnabled && moonshotToolsEnabledFor(modelID, cred) && moonshottools.ExposesTool(body))) {
 			// The two adapters never overlap: each engages only for its
 			// own provider's credential, so exactly one of them runs.

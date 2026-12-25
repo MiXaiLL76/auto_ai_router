@@ -697,7 +697,12 @@ func (p *Proxy) sanitizeClientParams(r *http.Request, modelID string, cred *conf
 				"model", modelID, "credential", cred.Name, "plan", describeMoonshotToolPlan(plan))
 		}
 	}
-	return p.applyDeepSeekToolTools(r, modelID, cred, body)
+	if deepSeekNativeMode(modelID, req.realModelID, cred, body) {
+		// DeepSeek runs these itself; its own tool type would collide with
+		// the adapter's function of the same name.
+		return body
+	}
+	return p.applyDeepSeekToolTools(r, modelID, req.realModelID, cred, body)
 }
 
 // routerRunsBuiltInTools reports whether the router would run one of the
@@ -707,13 +712,13 @@ func (p *Proxy) sanitizeClientParams(r *http.Request, modelID string, cred *conf
 // tool the router runs must be diverted to the conversion path (where the
 // adapter takes the tool over), because the provider would refuse the
 // built-in tool as it is.
-func (p *Proxy) routerRunsBuiltInTools(modelID string, cred *config.CredentialConfig, body []byte) bool {
+func (p *Proxy) routerRunsBuiltInTools(modelID, realModelID string, cred *config.CredentialConfig, body []byte) bool {
 	if p.moonshotToolsEnabled && moonshotToolsEnabledFor(modelID, cred) &&
 		moonshottools.HasBuiltInTool(body) {
 		return true
 	}
-	if p.deepSeekToolsEnabled && deepSeekToolsEnabledFor(modelID, cred) &&
-		deepseektools.HasBuiltInTool(body) {
+	if p.deepSeekToolsEnabled && deepSeekToolsEnabledFor(modelID, realModelID, cred) &&
+		deepseektools.HasBuiltInTool(body) && !deepSeekNativeMode(modelID, realModelID, cred, body) {
 		return true
 	}
 	return false
@@ -725,8 +730,11 @@ func (p *Proxy) routerRunsBuiltInTools(modelID string, cred *config.CredentialCo
 // It returns the body unchanged for every other request: a model that can
 // run the tools itself, a request without them, or a credential that is not
 // DeepSeek's.
-func (p *Proxy) applyDeepSeekToolTools(r *http.Request, modelID string, cred *config.CredentialConfig, body []byte) []byte {
-	if !p.deepSeekToolsEnabled || !deepSeekToolsEnabledFor(modelID, cred) {
+func (p *Proxy) applyDeepSeekToolTools(r *http.Request, modelID, realModelID string, cred *config.CredentialConfig, body []byte) []byte {
+	if !p.deepSeekToolsEnabled || !deepSeekToolsEnabledFor(modelID, realModelID, cred) {
+		return body
+	}
+	if deepSeekNativeMode(modelID, realModelID, cred, body) {
 		return body
 	}
 	plan := deepseektools.PlanTools(body)
@@ -1169,7 +1177,7 @@ func (p *Proxy) buildCredentialRequestInner(
 
 	switch {
 	case p.modelManager != nil && p.modelManager.IsPassthroughResponsesForProvider(modelID, cred.Name, cred.Type) &&
-		!p.routerRunsBuiltInTools(modelID, cred, body):
+		!p.routerRunsBuiltInTools(modelID, realModelID, cred, body):
 		// A request that asks for one of the router's own tools must not be
 		// forwarded as it is: the provider refuses a built-in search it does
 		// not have, and the adapter has to run the tool instead. Such a
@@ -1255,7 +1263,7 @@ func (p *Proxy) buildCredentialRequestInner(
 					"model", modelID, "credential", cred.Name, "plan", describeMoonshotToolPlan(plan))
 			}
 		}
-		if p.deepSeekToolsEnabled && deepSeekToolsEnabledFor(modelID, cred) {
+		if p.deepSeekToolsEnabled && deepSeekToolsEnabledFor(modelID, realModelID, cred) && !deepSeekNativeMode(modelID, realModelID, cred, body) {
 			rewritten, plan, rewriteErr := deepseektools.RewriteResponsesRequest(body)
 			switch {
 			case rewriteErr != nil:
@@ -1269,7 +1277,7 @@ func (p *Proxy) buildCredentialRequestInner(
 					"model", modelID, "credential", cred.Name, "plan", describeToolPlan(plan))
 			}
 		}
-		chatBody, err := responses.RequestToChat(body)
+		chatBody, err := responses.RequestToChatForModel(body, deepSeekNativeCapableFor(modelID, realModelID, cred))
 		if err != nil {
 			return req, err
 		}

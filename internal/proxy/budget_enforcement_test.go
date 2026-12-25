@@ -581,7 +581,7 @@ func TestBillingPriceOverridesAcrossRetry(t *testing.T) {
 		reserve, ok := proxy.estimateRequestCost(ctx, "alias", "model", "deployment", []byte(`{"max_completion_tokens":10}`))
 		require.True(t, ok)
 		require.Equal(t, 10*tc.output, reserve)
-		id, price := proxy.resolveRetryBillingPrice(ctx, "alias", "model", "other-deployment")
+		id, price, _ := proxy.resolveRetryBillingPrice(ctx, "alias", "model", "other-deployment")
 		require.Equal(t, "alias", id)
 		require.Equal(t, tc.input, price.InputCostPerToken)
 		require.Equal(t, tc.output, price.OutputCostPerToken)

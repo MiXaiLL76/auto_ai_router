@@ -361,7 +361,7 @@ func TestOrganizationPolicy_FrozenPriceSurvivesDefaultRegistryChange(t *testing.
 	registry.Update(map[string]*routermodels.ModelPrice{"route-b": {InputCostPerToken: 9}})
 	prx.priceRegistry = registry
 
-	resolvedID, resolved := prx.resolveRetryBillingPrice(logCtx, "public/shared", "route-b", "route-b")
+	resolvedID, resolved, _ := prx.resolveRetryBillingPrice(logCtx, "public/shared", "route-b", "route-b")
 
 	assert.Equal(t, "public/shared", resolvedID)
 	assert.Same(t, price, resolved)
@@ -403,7 +403,7 @@ func TestOrganizationPolicy_DefaultPriceUsesGlobalAliasAndRefresh(t *testing.T) 
 	require.Len(t, db.logs, 2)
 	policy, _ := prx.organizationPolicies.Load().Policy("org-1")
 	logCtx := &RequestLogContext{OrganizationPolicy: policy}
-	_, retryPrice := prx.resolveRetryBillingPrice(logCtx, "public/shared", "route-a", "route-a")
+	_, retryPrice, _ := prx.resolveRetryBillingPrice(logCtx, "public/shared", "route-a", "route-a")
 	require.NotNil(t, retryPrice)
 	assert.Equal(t, 0.002, retryPrice.InputCostPerToken)
 
@@ -561,8 +561,10 @@ func TestEffectiveOrganizationPrice(t *testing.T) {
 	t.Run("warns when file and DB prices disagree", func(t *testing.T) {
 		handler := &recordingHandler{}
 		store := routermodels.NewPriceProfileStore()
+		// Version distinguishes this scenario's cachedModelPricesEqual key from the
+		// other subtests sharing policy/profile-1/model "public/a" below.
 		store.Replace(map[string]routermodels.PriceProfileVersion{
-			"profile-1": {Prices: map[string]*routermodels.ModelPrice{"public/a": {InputCostPerToken: 2}}},
+			"profile-1": {Version: "v-disagree", Prices: map[string]*routermodels.ModelPrice{"public/a": {InputCostPerToken: 2}}},
 		})
 		rollout := routermodels.NewRolloutStore()
 		rollout.Replace(routermodels.Rollout{Mode: routermodels.RolloutShadow}, routermodels.Rollout{})
@@ -583,7 +585,7 @@ func TestEffectiveOrganizationPrice(t *testing.T) {
 		handler := &recordingHandler{}
 		store := routermodels.NewPriceProfileStore()
 		store.Replace(map[string]routermodels.PriceProfileVersion{
-			"profile-1": {Prices: map[string]*routermodels.ModelPrice{"public/a": filePrice}},
+			"profile-1": {Version: "v-agree", Prices: map[string]*routermodels.ModelPrice{"public/a": filePrice}},
 		})
 		rollout := routermodels.NewRolloutStore()
 		rollout.Replace(routermodels.Rollout{Mode: routermodels.RolloutShadow}, routermodels.Rollout{})
@@ -606,7 +608,7 @@ func TestEffectiveOrganizationPrice(t *testing.T) {
 		dbPriceEmptyMap := &routermodels.ModelPrice{InputCostPerToken: 1, ToolCostPerCall: map[string]float64{}}
 		store := routermodels.NewPriceProfileStore()
 		store.Replace(map[string]routermodels.PriceProfileVersion{
-			"profile-1": {Prices: map[string]*routermodels.ModelPrice{"public/a": dbPriceEmptyMap}},
+			"profile-1": {Version: "v-nil-empty", Prices: map[string]*routermodels.ModelPrice{"public/a": dbPriceEmptyMap}},
 		})
 		rollout := routermodels.NewRolloutStore()
 		rollout.Replace(routermodels.Rollout{Mode: routermodels.RolloutShadow}, routermodels.Rollout{})

@@ -389,7 +389,11 @@ type Principal struct {
 	// version when PriceSource is "db", empty otherwise.
 	PriceSource         string `json:"price_source,omitempty"`
 	PriceProfileVersion string `json:"price_profile_version,omitempty"`
-	RatePerSecond       string `json:"rate_per_second"`
+	// PriceWindow is the pricing_schedule window that applied to RatePerSecond
+	// at admission ("" when the row had no schedule). Recorded in settlement
+	// metadata the same way a text/vision request's spend event does.
+	PriceWindow   string `json:"price_window,omitempty"`
+	RatePerSecond string `json:"rate_per_second"`
 	// The key hierarchy's cost margin: a fraction of the base amount and a fixed USD amount per job.
 	MarginPercent     string `json:"margin_percent,omitempty"`
 	MarginFixedAmount string `json:"margin_fixed_amount,omitempty"`

@@ -994,6 +994,15 @@ func buildMetadata(hashedToken string, tokenInfo *litellmdb.TokenInfo, errorMsg 
 		if usage.MoonshotFetchRequests > 0 {
 			serverToolUse["moonshot_fetch_requests"] = usage.MoonshotFetchRequests
 		}
+		if usage.DeepSeekSearchCalls > 0 {
+			serverToolUse["deepseek_search_calls"] = usage.DeepSeekSearchCalls
+		}
+		if usage.DeepSeekFetchCalls > 0 {
+			serverToolUse["deepseek_fetch_calls"] = usage.DeepSeekFetchCalls
+		}
+		if usage.DeepSeekImageSearchCalls > 0 {
+			serverToolUse["deepseek_image_search_calls"] = usage.DeepSeekImageSearchCalls
+		}
 		if usage.HasServerToolUsage() {
 			serverToolUse["x_search_calls"] = usage.XSearchCalls
 			serverToolUse["x_posts_fetched"] = usage.XSearchPosts
@@ -1233,6 +1242,22 @@ func addOrganizationPolicySpendMetadata(metadata string, logCtx *RequestLogConte
 	// unlike the policy-specific fields below, which need an actual policy
 	// to mean anything and so stay conditional on one existing.
 	spendMetadata["vat_included"] = logCtx.OrganizationPolicy.IncludesVAT()
+	// billing_price_window likewise is not policy-specific: resolveBillingPrice
+	// sets it for every request billed from the default/static registry too
+	// (a DeepSeek-style scheduled row with no organization policy at all), so
+	// it must not be guarded by the policy check below or that traffic's spend
+	// records would never say which window applied.
+	if logCtx.PriceWindow != "" {
+		spendMetadata["billing_price_window"] = logCtx.PriceWindow
+	}
+	// billing_tool_price_window is a referenced image_generation_tool_model's
+	// own window, set by billingPriceResolver when it resolves that row --
+	// deliberately independent of billing_price_window (the PRIMARY model's
+	// window), since a scheduled tool model referenced by an unscheduled
+	// primary model (or vice versa) can land on a different window, or none.
+	if logCtx.ToolPriceWindow != "" {
+		spendMetadata["billing_tool_price_window"] = logCtx.ToolPriceWindow
+	}
 	if logCtx.OrganizationPolicy != nil {
 		spendMetadata["public_model_name"] = logCtx.PublicModelID
 		spendMetadata["canonical_model_name"] = logCtx.CanonicalModelID

@@ -63,6 +63,7 @@ type aggChoice struct {
 	refusal         strings.Builder
 	images          []json.RawMessage
 	annotations     []json.RawMessage
+	serverToolCalls json.RawMessage
 	toolCalls       map[int]*aggToolCall
 	callByIndex     map[int]int
 	finishReason    *string
@@ -101,6 +102,7 @@ type aggStreamChunk struct {
 			Refusal          *string           `json:"refusal"`
 			Images           []json.RawMessage `json:"images"`
 			Annotations      []json.RawMessage `json:"annotations"`
+			ServerToolCalls  json.RawMessage   `json:"server_tool_calls"`
 			ToolCalls        []struct {
 				Index    int    `json:"index"`
 				ID       string `json:"id"`
@@ -112,7 +114,8 @@ type aggStreamChunk struct {
 			} `json:"tool_calls"`
 		} `json:"delta"`
 		Message *struct {
-			Annotations []json.RawMessage `json:"annotations"`
+			Annotations     []json.RawMessage `json:"annotations"`
+			ServerToolCalls json.RawMessage   `json:"server_tool_calls"`
 		} `json:"message"`
 		FinishReason *string         `json:"finish_reason"`
 		StopReason   json.RawMessage `json:"stop_reason"`
@@ -121,6 +124,68 @@ type aggStreamChunk struct {
 			Refusal json.RawMessage   `json:"refusal"`
 		} `json:"logprobs"`
 	} `json:"choices"`
+}
+
+// mergeJSONArrayByIndex merges two JSON arrays whose elements carry an
+// "index" field (DeepSeek's server_tool_calls steps): an element with an index
+// already seen replaces the earlier one (the latest report of that step wins),
+// a new index is appended in order. Elements without an "index" are appended
+// distinct from every indexed element and from each other. An unparsable side
+// wins whole, so nothing is silently dropped.
+func mergeJSONArrayByIndex(existing, incoming json.RawMessage) json.RawMessage {
+	if len(existing) == 0 || isJSONNull(existing) {
+		return append(json.RawMessage(nil), incoming...)
+	}
+	var oldItems, newItems []json.RawMessage
+	if json.Unmarshal(existing, &oldItems) != nil || json.Unmarshal(incoming, &newItems) != nil {
+		return append(json.RawMessage(nil), incoming...)
+	}
+	type aggIndexKey struct {
+		value     int
+		synthetic bool
+	}
+	indexed := make(map[aggIndexKey]json.RawMessage, len(oldItems)+len(newItems))
+	order := make([]aggIndexKey, 0, len(oldItems)+len(newItems))
+	nextSynthetic := 0
+	add := func(raw json.RawMessage) {
+		var head struct {
+			Index *int `json:"index"`
+		}
+		_ = json.Unmarshal(raw, &head)
+		var key aggIndexKey
+		if head.Index == nil {
+			key = aggIndexKey{value: nextSynthetic, synthetic: true}
+			nextSynthetic++
+		} else {
+			key = aggIndexKey{value: *head.Index}
+		}
+		if _, seen := indexed[key]; !seen {
+			order = append(order, key)
+		}
+		indexed[key] = raw
+	}
+	for _, raw := range oldItems {
+		add(raw)
+	}
+	for _, raw := range newItems {
+		add(raw)
+	}
+	merged := make([]json.RawMessage, 0, len(order))
+	for _, key := range order {
+		merged = append(merged, indexed[key])
+	}
+	if merged == nil {
+		merged = []json.RawMessage{}
+	}
+	return append(json.RawMessage(nil), mustMarshalRaw(merged)...)
+}
+
+func mustMarshalRaw(items []json.RawMessage) []byte {
+	encoded, err := json.Marshal(items)
+	if err != nil {
+		return []byte("[]")
+	}
+	return encoded
 }
 
 func newChatStreamAggregator() *chatStreamAggregator {
@@ -269,9 +334,17 @@ func (a *chatStreamAggregator) addChunk(chunk *aggStreamChunk, payload []byte) {
 		for _, ann := range d.Annotations {
 			c.annotations = append(c.annotations, append(json.RawMessage(nil), ann...))
 		}
+		if !isJSONNull(d.ServerToolCalls) {
+			// Steps are keyed by their index: merge across chunks so a stream
+			// that sends incremental or repeated steps never drops earlier ones.
+			c.serverToolCalls = mergeJSONArrayByIndex(c.serverToolCalls, d.ServerToolCalls)
+		}
 		if in.Message != nil {
 			for _, ann := range in.Message.Annotations {
 				c.annotations = append(c.annotations, append(json.RawMessage(nil), ann...))
+			}
+			if !isJSONNull(in.Message.ServerToolCalls) {
+				c.serverToolCalls = mergeJSONArrayByIndex(c.serverToolCalls, in.Message.ServerToolCalls)
 			}
 		}
 		for _, tc := range d.ToolCalls {
@@ -388,6 +461,7 @@ type aggMessage struct {
 	Images           []json.RawMessage `json:"images,omitempty"`
 	ToolCalls        []aggToolCallOut  `json:"tool_calls,omitempty"`
 	Annotations      []json.RawMessage `json:"annotations,omitempty"`
+	ServerToolCalls  json.RawMessage   `json:"server_tool_calls,omitempty"`
 }
 
 type aggToolCallOut struct {
@@ -447,6 +521,7 @@ func (c *aggChoice) out() aggChoiceOut {
 	}
 	msg.Images = c.images
 	msg.Annotations = c.annotations
+	msg.ServerToolCalls = c.serverToolCalls
 	if len(c.toolCalls) > 0 {
 		indexes := make([]int, 0, len(c.toolCalls))
 		for i := range c.toolCalls {

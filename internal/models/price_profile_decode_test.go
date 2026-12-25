@@ -3,7 +3,9 @@ package models
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -69,4 +71,147 @@ func TestDecodeStrictPriceProfile_ErrorsUseTheCallersLabel(t *testing.T) {
 				"a database price-profile row's error must not claim to be an organization tariff file")
 		})
 	}
+}
+
+// A Qodo-flagged regression: a row carrying only pricing_schedule (no other
+// price field) used to pass the "no recognized price field" check, because
+// pricing_schedule was counted as if it were itself a price, the way rate
+// and litellm_provider deliberately are not.
+func TestDecodeStrictPriceProfile_ScheduleOnlyRowIsRejected(t *testing.T) {
+	data := []byte(`{"public/a":{"pricing_schedule":[
+		{"name":"all-day","start_utc":"00:00","end_utc":"00:00","input_cost_per_token":1}
+	]}}`)
+	_, _, err := DecodeStrictPriceProfile(data, "price profile")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no recognized price field")
+}
+
+// A Qodo-flagged regression: decodeStrictPriceRow never called
+// preparePricingSchedule, so an org-tariff/DB-profile row with an invalid
+// schedule (a gap, an overlap, or a malformed override) reached PriceAt
+// through its unprepared, best-effort fallback instead of being rejected at
+// publish/sync time the way the registry's own strict decode otherwise
+// promises.
+func TestDecodeStrictPriceProfile_InvalidScheduleIsRejectedNotSilentlyAccepted(t *testing.T) {
+	tests := []struct {
+		name string
+		data string
+		want string
+	}{
+		{
+			"gap in coverage",
+			`{"public/a":{"input_cost_per_token":1,"pricing_schedule":[
+				{"name":"day","start_utc":"06:00","end_utc":"18:00","input_cost_per_token":1}
+			]}}`,
+			"is not covered",
+		},
+		{
+			"overlap",
+			`{"public/a":{"input_cost_per_token":1,"pricing_schedule":[
+				{"name":"day","start_utc":"00:00","end_utc":"00:00","input_cost_per_token":1},
+				{"name":"also-day","start_utc":"06:00","end_utc":"18:00","input_cost_per_token":2}
+			]}}`,
+			"covered by both",
+		},
+		{
+			"window override targets an unknown field",
+			`{"public/a":{"input_cost_per_token":1,"pricing_schedule":[
+				{"name":"all-day","start_utc":"00:00","end_utc":"00:00","made_up_field":1}
+			]}}`,
+			`pricing_schedule window "all-day"`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, err := DecodeStrictPriceProfile([]byte(tt.data), "price profile")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.want)
+		})
+	}
+}
+
+// A valid, fully-covered schedule still decodes and prepares cleanly (the
+// companion positive case to the rejection tests above).
+func TestDecodeStrictPriceProfile_ValidScheduleIsAccepted(t *testing.T) {
+	data := []byte(`{"public/a":{"input_cost_per_token":1,"pricing_schedule":[
+		{"name":"day","start_utc":"06:00","end_utc":"18:00","input_cost_per_token":1},
+		{"name":"night","start_utc":"18:00","end_utc":"06:00","input_cost_per_token":0.5}
+	]}}`)
+	prices, _, err := DecodeStrictPriceProfile(data, "price profile")
+	require.NoError(t, err)
+	resolved, window := prices["public/a"].PriceAt(time.Date(2026, 1, 5, 20, 0, 0, 0, time.UTC)) // a Monday, 20:00 UTC -> night
+	assert.Equal(t, "night", window)
+	assert.InDelta(t, 0.5, resolved.InputCostPerToken, 1e-12)
+}
+
+// A Qodo-flagged High finding: resolveScheduleWindow checked override field
+// names and JSON types but not the semantic rules a strict row is held to -
+// a window could carry a negative tool charge or an unsupported tool key
+// and still reach billing.
+func TestDecodeStrictPriceProfile_WindowOverrideCannotBypassSemanticValidation(t *testing.T) {
+	tests := []struct {
+		name string
+		data string
+		want string
+	}{
+		{
+			"negative tool charge",
+			`{"public/a":{"input_cost_per_token":1,"tool_cost_per_call":{"fetch":0.01},"pricing_schedule":[
+				{"name":"all-day","start_utc":"00:00","end_utc":"00:00","tool_cost_per_call":{"fetch":-0.01}}
+			]}}`,
+			`pricing_schedule window "all-day"`,
+		},
+		{
+			"unsupported tool key",
+			`{"public/a":{"input_cost_per_token":1,"pricing_schedule":[
+				{"name":"all-day","start_utc":"00:00","end_utc":"00:00","tool_cost_per_call":{"made_up_tool":0.01}}
+			]}}`,
+			`pricing_schedule window "all-day"`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, err := DecodeStrictPriceProfile([]byte(tt.data), "price profile")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.want)
+		})
+	}
+}
+
+// A Qodo-flagged High finding: a schedule window's own override can change
+// image_generation_tool_model, but only the base row's reference was ever
+// checked against the profile - a window naming a bad reference reached
+// billing unrejected.
+func TestDecodeStrictPriceProfile_WindowImageToolReferenceIsValidated(t *testing.T) {
+	data := []byte(`{
+		"public/a":{"input_cost_per_token":1,"image_generation_tool_model":"public/b","pricing_schedule":[
+			{"name":"all-day","start_utc":"00:00","end_utc":"00:00","image_generation_tool_model":"public/does-not-exist"}
+		]},
+		"public/b":{"input_cost_per_token":1}
+	}`)
+	_, _, err := DecodeStrictPriceProfile(data, "price profile")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `pricing_schedule window "all-day"`)
+	assert.Contains(t, err.Error(), `image_generation_tool_model "public/does-not-exist" has no price row`)
+}
+
+// A Qodo-flagged High finding: when an unprepared row's ad-hoc PriceAt
+// fallback cannot resolve a window (a malformed override that only this
+// best-effort path - not the strict decoder - encounters), it must bill the
+// undiscounted base row without naming a window whose rates were never
+// actually applied. Built by hand, bypassing the decoder, since the decoder
+// itself now rejects this row before it could ever reach PriceAt unprepared.
+func TestPriceAt_UnresolvableWindowReportsNoWindow(t *testing.T) {
+	price := &ModelPrice{
+		InputCostPerToken: 1,
+		PricingSchedule: []PriceScheduleWindow{{
+			Name:     "all-day",
+			StartUTC: "00:00",
+			EndUTC:   "00:00",
+			Override: map[string]json.RawMessage{"made_up_field": json.RawMessage("1")},
+		}},
+	}
+	resolved, window := price.PriceAt(time.Date(2026, 1, 5, 12, 0, 0, 0, time.UTC))
+	assert.Equal(t, "", window, "a window whose rates could not be resolved must not be reported as having applied")
+	assert.Same(t, price, resolved, "billing falls back to the undiscounted base row")
 }
