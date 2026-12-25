@@ -107,6 +107,29 @@ func TestBillingPriceResolver_AppliesScheduleForReferencedToolModel(t *testing.T
 	resolved := resolver("img-model")
 	require.NotNil(t, resolved)
 	assert.Equal(t, 2e-5, resolved.InputCostPerToken, "the referenced model's schedule window is resolved too")
+	// A Qodo-flagged Confirmed finding: the tool model's own resolved window
+	// must be recorded somewhere auditable, kept apart from the primary
+	// model's PriceWindow (which this resolver call must not touch).
+	assert.Equal(t, "night", logCtx.ToolPriceWindow)
+	assert.Empty(t, logCtx.PriceWindow, "resolving the referenced tool model's price must not overwrite the primary model's window")
+}
+
+// The companion case: a referenced tool model with no schedule of its own
+// must clear any stale window from a previous resolution on the same
+// logCtx, not report whatever ToolPriceWindow happened to be set before.
+func TestBillingPriceResolver_ClearsToolPriceWindowWhenReferencedModelHasNoSchedule(t *testing.T) {
+	prx := NewTestProxyBuilder().Build()
+	prx.priceRegistry = scheduleRegistry(t, `{
+		"gpt-4o-mini": {"input_cost_per_token":1e-6, "image_generation_tool_model":"img-model"},
+		"img-model": {"input_cost_per_token":1e-5}
+	}`)
+
+	logCtx := testLogCtx(t)
+	logCtx.ToolPriceWindow = "stale-window"
+	resolver := prx.billingPriceResolver(logCtx)
+	resolved := resolver("img-model")
+	require.NotNil(t, resolved)
+	assert.Empty(t, logCtx.ToolPriceWindow)
 }
 
 func TestOrganizationTariffScheduleApplies(t *testing.T) {
@@ -202,6 +225,38 @@ func TestResolveRetryBillingPrice_UsesFrozenInstant(t *testing.T) {
 	assert.Equal(t, 1e-6, price.InputCostPerToken)
 }
 
+// A Qodo-flagged Altitude finding: two independent call sites hand-copied
+// the same six-field "set the resolved billing price" block, and both had
+// to be fixed by hand when PriceWindow was added - exactly the kind of edit
+// a future third copy is liable to miss. setBillingPrice is the shared
+// setter now; this locks in that every field moves together, including the
+// two internal cache fields (billingPriceResolved/billingPriceModelID/
+// billingPrice) that resolveBillingPrice's short-circuit reads back.
+func TestSetBillingPrice_UpdatesEveryField(t *testing.T) {
+	logCtx := &RequestLogContext{}
+	price := &routermodels.ModelPrice{InputCostPerToken: 1}
+
+	logCtx.setBillingPrice("public/a", price, "night")
+
+	assert.Equal(t, "public/a", logCtx.PriceModelID)
+	assert.Same(t, price, logCtx.ModelPrice)
+	assert.Equal(t, "night", logCtx.PriceWindow)
+	assert.True(t, logCtx.billingPriceResolved)
+	assert.Equal(t, "public/a", logCtx.billingPriceModelID)
+	assert.Same(t, price, logCtx.billingPrice)
+
+	// A later call with a different window (e.g. a worse attempt's response
+	// discarded in favor of an earlier remembered one) must overwrite every
+	// field, not leave a stale value from the first call on any of them.
+	otherPrice := &routermodels.ModelPrice{InputCostPerToken: 2}
+	logCtx.setBillingPrice("public/b", otherPrice, "")
+	assert.Equal(t, "public/b", logCtx.PriceModelID)
+	assert.Same(t, otherPrice, logCtx.ModelPrice)
+	assert.Empty(t, logCtx.PriceWindow)
+	assert.Equal(t, "public/b", logCtx.billingPriceModelID)
+	assert.Same(t, otherPrice, logCtx.billingPrice)
+}
+
 // The context without a request (nil logCtx) resolves schedule windows at now.
 func TestPriceInstant_NilAndZeroStartTime(t *testing.T) {
 	var nilCtx *RequestLogContext
@@ -214,10 +269,14 @@ func TestPriceInstant_NilAndZeroStartTime(t *testing.T) {
 	assert.Equal(t, got, logCtx.priceInstant())
 }
 
-func TestGetPriceAnyAt_FindsSchedule(t *testing.T) {
+// ModelPriceRegistry.GetPriceAt/GetPriceAnyAt (a Qodo-flagged dead API that
+// bypassed org/team/key overrides) were removed - this test now exercises
+// the same "any candidate, schedule resolved" behavior through the actual
+// production path, lookupBillingModelPriceWindowAt.
+func TestLookupBillingModelPriceWindowAt_FindsSchedule(t *testing.T) {
 	registry := scheduleRegistry(t, schedulePricesJSON)
 	at := time.Date(2026, 12, 18, 22, 0, 0, 0, time.UTC)
-	matched, price, window := registry.GetPriceAnyAt(at, "openai/gpt-4o-mini")
+	matched, price, window := lookupBillingModelPriceWindowAt(registry, at, "openai/gpt-4o-mini", "", "")
 	assert.Equal(t, "openai/gpt-4o-mini", matched)
 	require.NotNil(t, price)
 	assert.Equal(t, "night", window)
@@ -424,4 +483,41 @@ func TestCachedModelPricesEqual_CachesResultByKey(t *testing.T) {
 	// correctly report the real disagreement.
 	third := prx.cachedModelPricesEqual(policy, "v2", "public/a", filePrice, dbPriceDifferent)
 	assert.False(t, third, "a new cache key must not inherit another key's cached result")
+}
+
+// A Qodo-flagged Confirmed finding: priceShadowComparisonResults is a
+// package-level, process-lifetime sync.Map with nothing anywhere evicting a
+// stale (profile, SHA, version, model) key once that version is no longer
+// live - every profile sync just adds more entries forever. This locks in
+// the fix: once the map's approximate entry count passes
+// priceShadowComparisonResultsMaxEntries, it resets wholesale (cheap: a
+// reset only costs a round of cache misses, never a wrong result).
+func TestCachedModelPricesEqual_ResetsOnceMaxEntriesExceeded(t *testing.T) {
+	prx := NewTestProxyBuilder().Build()
+
+	previousMax := priceShadowComparisonResultsMaxEntries
+	priceShadowComparisonResultsMaxEntries = 2
+	t.Cleanup(func() {
+		priceShadowComparisonResultsMaxEntries = previousMax
+		priceShadowComparisonResults.Range(func(k, _ any) bool {
+			priceShadowComparisonResults.Delete(k)
+			return true
+		})
+		priceShadowComparisonResultsCount.Store(0)
+	})
+
+	policy := &routermodels.OrganizationPolicy{PriceProfileID: "profile-evict", ProfileSHA256: "sha-evict"}
+	equal := &routermodels.ModelPrice{InputCostPerToken: 1}
+
+	// Fill past the (lowered) cap with distinct keys.
+	prx.cachedModelPricesEqual(policy, "v1", "model-a", equal, equal)
+	prx.cachedModelPricesEqual(policy, "v1", "model-b", equal, equal)
+	prx.cachedModelPricesEqual(policy, "v1", "model-c", equal, equal)
+
+	// The very first key must have been evicted by the reset - prove it by
+	// swapping in a genuinely different result under the same key and
+	// confirming the cache reports the NEW value instead of a stale hit.
+	different := &routermodels.ModelPrice{InputCostPerToken: 2}
+	got := prx.cachedModelPricesEqual(policy, "v1", "model-a", equal, different)
+	assert.False(t, got, "a reset cache must recompute instead of returning the pre-reset cached value")
 }

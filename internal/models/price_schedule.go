@@ -105,7 +105,24 @@ func (w PriceScheduleWindow) MarshalJSON() ([]byte, error) {
 
 var weekDays = []string{"mon", "tue", "wed", "thu", "fri", "sat", "sun"}
 
-const weekHours = 7 * 24
+// WeekHours is the number of hour-slots a full week has - the same
+// week-shape pricing_schedule itself requires every window to cover
+// exactly once. Exported so other packages that need to iterate a full
+// week of a schedule (e.g. the proxy's shadow-mode price comparison) share
+// this instead of restating it.
+const WeekHours = 7 * 24
+
+// weekHours is kept as an unexported alias for this file's own use.
+const weekHours = WeekHours
+
+// MondayIndex returns a weekday as an index with Monday=0..Sunday=6 (ISO
+// week order), the same convention weekDays and pricing_schedule's `days`
+// field use. Exported so every place that needs "days since Monday" off a
+// time.Weekday (this file's own scheduleWindowFor included) shares one
+// definition of the +6 %7 idiom instead of each inlining it separately.
+func MondayIndex(w time.Weekday) int {
+	return (int(w) + 6) % 7
+}
 
 // parseScheduleHour parses "HH:00" (or "HH:00:00") into an hour 0..24. Every
 // boundary must be a full hour, as in infra's renderer.
@@ -157,6 +174,41 @@ func scheduleWindowHours(w PriceScheduleWindow, where string) ([]int, error) {
 		}
 	}
 	return hours, nil
+}
+
+// scheduleWindowSlots returns the absolute week-slots (day*24+hour, Monday=0)
+// a window covers. A window whose hours wrap past midnight (start >= end,
+// e.g. 22:00->06:00) has its hours after midnight fall on the day *following*
+// each of the window's declared days, not on the same declared day - a
+// Monday-only 22:00->06:00 window covers Monday 22:00..23:59 and Tuesday
+// 00:00..05:59, never Monday's own 00:00..05:59 (that half belongs to
+// whichever window covers the night before, e.g. a Sunday-night window).
+func scheduleWindowSlots(w PriceScheduleWindow, where string) ([]int, error) {
+	hours, err := scheduleWindowHours(w, where)
+	if err != nil {
+		return nil, err
+	}
+	days, err := scheduleWindowDays(w, where)
+	if err != nil {
+		return nil, err
+	}
+	start, err := parseScheduleHour(w.StartUTC, where+".start_utc")
+	if err != nil {
+		return nil, err
+	}
+	start %= 24
+	wraps := len(hours) > 0 && hours[0] == start && hours[len(hours)-1] < start
+	slots := make([]int, 0, len(days)*len(hours))
+	for _, day := range days {
+		for _, hour := range hours {
+			d := day
+			if wraps && hour < start {
+				d = (day + 1) % 7
+			}
+			slots = append(slots, d*24+hour)
+		}
+	}
+	return slots, nil
 }
 
 func scheduleWindowDays(w PriceScheduleWindow, where string) ([]int, error) {
@@ -213,22 +265,15 @@ func preparePricingSchedule(p *ModelPrice) error {
 			return fmt.Errorf("%s: window %q declared more than once", where, win.Name)
 		}
 		seenNames[win.Name] = true
-		hours, err := scheduleWindowHours(win, where)
+		slots, err := scheduleWindowSlots(win, where)
 		if err != nil {
 			return err
 		}
-		days, err := scheduleWindowDays(win, where)
-		if err != nil {
-			return err
-		}
-		for _, day := range days {
-			for _, hour := range hours {
-				slot := day*24 + hour
-				if bySlot[slot] != "" {
-					return fmt.Errorf("pricing_schedule: %s %02d:00 covered by both %q and %q", weekDays[day], hour, bySlot[slot], win.Name)
-				}
-				bySlot[slot] = win.Name
+		for _, slot := range slots {
+			if bySlot[slot] != "" {
+				return fmt.Errorf("pricing_schedule: %s %02d:00 covered by both %q and %q", weekDays[slot/24], slot%24, bySlot[slot], win.Name)
 			}
+			bySlot[slot] = win.Name
 		}
 	}
 	for slot, name := range bySlot {
@@ -307,35 +352,21 @@ func scheduleWindowFor(p *ModelPrice, at time.Time) string {
 		return ""
 	}
 	utc := at.UTC()
-	day := (int(utc.Weekday()) + 6) % 7 // Monday=0 .. Sunday=6
+	day := MondayIndex(utc.Weekday())
 	hour := utc.Hour()
 	if len(p.scheduleSlots) == weekHours {
 		return p.scheduleSlots[day*24+hour]
 	}
+	slot := day*24 + hour
 	for _, win := range p.PricingSchedule {
-		hours, err := scheduleWindowHours(win, win.Name)
+		slots, err := scheduleWindowSlots(win, win.Name)
 		if err != nil {
 			continue
 		}
-		days, err := scheduleWindowDays(win, win.Name)
-		if err != nil {
-			continue
-		}
-		dayMatch, hourMatch := false, false
-		for _, d := range days {
-			if d == day {
-				dayMatch = true
-				break
+		for _, s := range slots {
+			if s == slot {
+				return win.Name
 			}
-		}
-		for _, h := range hours {
-			if h == hour {
-				hourMatch = true
-				break
-			}
-		}
-		if dayMatch && hourMatch {
-			return win.Name
 		}
 	}
 	return ""
@@ -393,25 +424,3 @@ func prepareLoadedPrice(modelName string, price *ModelPrice) *ModelPrice {
 	return price
 }
 
-// ResolveAt returns the price row in effect at `at` (UTC) and the name of the
-// pricing_schedule window that applied ("" when the row has no schedule).
-// Rows without a schedule return themselves unchanged.
-func (r *ModelPriceRegistry) GetPriceAt(modelName string, at time.Time) (*ModelPrice, string) {
-	p := r.GetPrice(modelName)
-	if p == nil {
-		return nil, ""
-	}
-	return p.PriceAt(at)
-}
-
-// GetPriceAnyAt is GetPriceAny with the pricing_schedule window resolved at
-// `at` (UTC). It returns the matched candidate name, the effective price row
-// and the window name that applied ("" without a schedule).
-func (r *ModelPriceRegistry) GetPriceAnyAt(at time.Time, modelNames ...string) (string, *ModelPrice, string) {
-	matched, price := r.GetPriceAny(modelNames...)
-	if price == nil {
-		return matched, nil, ""
-	}
-	resolved, window := price.PriceAt(at)
-	return matched, resolved, window
-}

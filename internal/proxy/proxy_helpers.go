@@ -1245,6 +1245,14 @@ func addOrganizationPolicySpendMetadata(metadata string, logCtx *RequestLogConte
 	if logCtx.PriceWindow != "" {
 		spendMetadata["billing_price_window"] = logCtx.PriceWindow
 	}
+	// billing_tool_price_window is a referenced image_generation_tool_model's
+	// own window, set by billingPriceResolver when it resolves that row --
+	// deliberately independent of billing_price_window (the PRIMARY model's
+	// window), since a scheduled tool model referenced by an unscheduled
+	// primary model (or vice versa) can land on a different window, or none.
+	if logCtx.ToolPriceWindow != "" {
+		spendMetadata["billing_tool_price_window"] = logCtx.ToolPriceWindow
+	}
 	if logCtx.OrganizationPolicy != nil {
 		spendMetadata["public_model_name"] = logCtx.PublicModelID
 		spendMetadata["canonical_model_name"] = logCtx.CanonicalModelID

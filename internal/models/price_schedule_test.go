@@ -13,6 +13,21 @@ import (
 // every hour of the week covered by exactly one window. Window override fields
 // replace the base row's fields while the window applies.
 
+// MondayIndex is exported so internal/proxy's shadow-mode price comparison
+// can share this package's "days since Monday" convention instead of
+// independently inlining the same +6 %7 idiom (a Qodo-flagged Reuse
+// finding) - locking in Go's time.Weekday ordering (Sunday=0) mapped onto
+// pricing_schedule's own Monday=0..Sunday=6.
+func TestMondayIndex(t *testing.T) {
+	assert.Equal(t, 0, MondayIndex(time.Monday))
+	assert.Equal(t, 1, MondayIndex(time.Tuesday))
+	assert.Equal(t, 2, MondayIndex(time.Wednesday))
+	assert.Equal(t, 3, MondayIndex(time.Thursday))
+	assert.Equal(t, 4, MondayIndex(time.Friday))
+	assert.Equal(t, 5, MondayIndex(time.Saturday))
+	assert.Equal(t, 6, MondayIndex(time.Sunday))
+}
+
 func TestPriceAt_ScheduleWindowOverridesRates(t *testing.T) {
 	raw := `{"deepseek/deepseek-v4-flash-0731":{
 		"input_cost_per_token":7.5152e-07,
@@ -80,6 +95,66 @@ func TestPriceAt_WeekdayWindows(t *testing.T) {
 	// Monday 00:00 is weekday-day again.
 	_, window = price.PriceAt(time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC))
 	assert.Equal(t, "weekday-day", window)
+}
+
+// A Qodo-flagged Confirmed finding: a day-restricted window whose hours wrap
+// past midnight (start >= end, e.g. 22:00->06:00) had its post-midnight
+// hours filled into the week-slot table under the window's OWN declared day
+// instead of the day after - so a per-weekday overnight window silently
+// bled into the wrong calendar day's early hours. The bug was internally
+// self-consistent (full-week coverage still validated with no error), so it
+// had to be caught by checking the actual resolved window, not just that
+// preparePricingSchedule accepted the schedule.
+func TestPriceAt_OvernightWindowAttributedToTheDayItStartedOn(t *testing.T) {
+	raw := `{"model":{
+		"input_cost_per_token":1,
+		"pricing_schedule":[
+			{"name":"mon-day","start_utc":"06:00","end_utc":"22:00","days":["mon"],"input_cost_per_token":1},
+			{"name":"mon-night","start_utc":"22:00","end_utc":"06:00","days":["mon"],"input_cost_per_token":0.001},
+			{"name":"tue-day","start_utc":"06:00","end_utc":"22:00","days":["tue"],"input_cost_per_token":1},
+			{"name":"tue-night","start_utc":"22:00","end_utc":"06:00","days":["tue"],"input_cost_per_token":0.002},
+			{"name":"wed-day","start_utc":"06:00","end_utc":"22:00","days":["wed"],"input_cost_per_token":1},
+			{"name":"wed-night","start_utc":"22:00","end_utc":"06:00","days":["wed"],"input_cost_per_token":0.003},
+			{"name":"thu-day","start_utc":"06:00","end_utc":"22:00","days":["thu"],"input_cost_per_token":1},
+			{"name":"thu-night","start_utc":"22:00","end_utc":"06:00","days":["thu"],"input_cost_per_token":0.004},
+			{"name":"fri-day","start_utc":"06:00","end_utc":"22:00","days":["fri"],"input_cost_per_token":1},
+			{"name":"fri-night","start_utc":"22:00","end_utc":"06:00","days":["fri"],"input_cost_per_token":0.005},
+			{"name":"sat-day","start_utc":"06:00","end_utc":"22:00","days":["sat"],"input_cost_per_token":1},
+			{"name":"sat-night","start_utc":"22:00","end_utc":"06:00","days":["sat"],"input_cost_per_token":0.006},
+			{"name":"sun-day","start_utc":"06:00","end_utc":"22:00","days":["sun"],"input_cost_per_token":1},
+			{"name":"sun-night","start_utc":"22:00","end_utc":"06:00","days":["sun"],"input_cost_per_token":0.007}
+		]
+	}}`
+	var prices map[string]*ModelPrice
+	require.NoError(t, json.Unmarshal([]byte(raw), &prices))
+	require.NoError(t, preparePricingSchedule(prices["model"]))
+	price := prices["model"]
+
+	// 2026-12-21 is a Monday. Monday 23:00 is still "mon-night" (started
+	// 22:00 Monday); Tuesday 02:00 is the *continuation* of that same
+	// Monday-night window, not "tue-night" (which only starts Tuesday 22:00).
+	resolved, window := price.PriceAt(time.Date(2026, 12, 21, 23, 0, 0, 0, time.UTC))
+	assert.Equal(t, "mon-night", window)
+	assert.Equal(t, 0.001, resolved.InputCostPerToken)
+
+	resolved, window = price.PriceAt(time.Date(2026, 12, 22, 2, 0, 0, 0, time.UTC))
+	assert.Equal(t, "mon-night", window, "Tuesday's early hours still belong to Monday night's overnight window")
+	assert.Equal(t, 0.001, resolved.InputCostPerToken)
+
+	// Tuesday 22:00 onward is genuinely "tue-night".
+	resolved, window = price.PriceAt(time.Date(2026, 12, 22, 23, 0, 0, 0, time.UTC))
+	assert.Equal(t, "tue-night", window)
+	assert.Equal(t, 0.002, resolved.InputCostPerToken)
+
+	// Wednesday's early hours belong to Tuesday night's overnight window.
+	resolved, window = price.PriceAt(time.Date(2026, 12, 23, 2, 0, 0, 0, time.UTC))
+	assert.Equal(t, "tue-night", window)
+	assert.Equal(t, 0.002, resolved.InputCostPerToken)
+
+	// Sunday night wraps into Monday's early hours, closing the week's loop.
+	resolved, window = price.PriceAt(time.Date(2026, 12, 28, 2, 0, 0, 0, time.UTC)) // a Monday
+	assert.Equal(t, "sun-night", window)
+	assert.Equal(t, 0.007, resolved.InputCostPerToken)
 }
 
 func TestPriceAt_NoScheduleReturnsRow(t *testing.T) {
@@ -195,44 +270,60 @@ func TestLoadModelPrices_InvalidScheduleIsDroppedNotFatal(t *testing.T) {
 	require.NotNil(t, broken)
 	assert.Equal(t, 1e-6, broken.InputCostPerToken)
 	assert.Empty(t, broken.PricingSchedule, "the invalid schedule is dropped")
-	got, window := registry.GetPriceAt("m-broken", time.Now())
+	got, window := broken.PriceAt(time.Now())
 	assert.Same(t, broken, got)
 	assert.Empty(t, window)
 	assert.Equal(t, 2e-6, registry.GetPrice("m-ok").InputCostPerToken)
 }
 
-func TestModelPriceRegistry_GetPriceAtAndAnyAt(t *testing.T) {
-	registry := NewModelPriceRegistry()
-	registry.Update(map[string]*ModelPrice{
+// A Qodo-flagged Confirmed finding: ModelPriceRegistry.GetPriceAt/
+// GetPriceAnyAt (removed) resolved pricing_schedule correctly but went
+// straight through GetPrice/GetPriceAny, skipping the org/team/key override
+// layer entirely - a schedule-aware lookup more discoverable than the
+// correct BillingPrices.LookupAt path, with no caller and no guard against
+// reaching for it. The only production-shaped way to resolve a scheduled
+// price at a given instant is BillingPrices.LookupAt (via
+// ModelPriceRegistry.BillingPrices), so that is what this test exercises -
+// including an organization override layer, to prove the override still
+// applies on top of whichever window the schedule resolved.
+func TestModelPriceRegistry_LookupAtAppliesScheduleAndOverrides(t *testing.T) {
+	filePath := writePolicyPrices(t, `{
 		"public/a": {
-			InputCostPerToken: 1e-6,
-			PricingSchedule: []PriceScheduleWindow{
-				{Name: "day", StartUTC: "00:00", EndUTC: "12:00", Override: map[string]json.RawMessage{"input_cost_per_token": json.RawMessage("2e-6")}},
-				{Name: "night", StartUTC: "12:00", EndUTC: "00:00", Override: map[string]json.RawMessage{"input_cost_per_token": json.RawMessage("3e-6")}},
-			},
+			"input_cost_per_token":1e-6,
+			"pricing_schedule":[
+				{"name":"day","start_utc":"00:00","end_utc":"12:00","input_cost_per_token":2e-6},
+				{"name":"night","start_utc":"12:00","end_utc":"00:00","input_cost_per_token":3e-6}
+			]
 		},
-	})
+		"$overrides": {"organizations": {"org-a": {"public/a": {"input_cost_per_token": 9e-6}}}}
+	}`)
+	registry := NewModelPriceRegistry()
+	_, err := registry.LoadPriceDocument(filePath)
+	require.NoError(t, err)
 
 	day := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
 	night := time.Date(2026, 12, 18, 21, 0, 0, 0, time.UTC)
 
-	got, window := registry.GetPriceAt("public/a", day)
+	// No org/team/key: the schedule's own rate applies unmodified.
+	_, got, window := registry.BillingPrices("", "", "").LookupAt(day, "public/a")
 	require.NotNil(t, got)
 	assert.Equal(t, "day", window)
 	assert.Equal(t, 2e-6, got.InputCostPerToken)
 
-	got, window = registry.GetPriceAt("public/a", night)
+	_, got, window = registry.BillingPrices("", "", "").LookupAt(night, "public/a")
 	require.NotNil(t, got)
 	assert.Equal(t, "night", window)
 	assert.Equal(t, 3e-6, got.InputCostPerToken)
 
-	matched, got, window := registry.GetPriceAnyAt(day, "PUBLIC/A")
+	// org-a's override replaces the resolved window's own rate, not the base
+	// row's - the override is still correctly applied on top of the schedule.
+	matched, got, window := registry.BillingPrices("org-a", "", "").LookupAt(day, "PUBLIC/A")
 	assert.Equal(t, "PUBLIC/A", matched)
 	require.NotNil(t, got)
 	assert.Equal(t, "day", window)
-	assert.Equal(t, 2e-6, got.InputCostPerToken)
+	assert.Equal(t, 9e-6, got.InputCostPerToken)
 
-	_, got, window = registry.GetPriceAnyAt(day, "missing")
+	_, got, window = registry.BillingPrices("", "", "").LookupAt(day, "missing")
 	assert.Nil(t, got)
 	assert.Empty(t, window)
 }
@@ -310,4 +401,43 @@ func TestScheduleWithBillingPricesOverrides(t *testing.T) {
 	assert.Equal(t, "day", window)
 	assert.Equal(t, 3e-6, applied.InputCostPerToken)
 	assert.Equal(t, 9e-6, applied.OutputCostPerToken)
+}
+
+// A Qodo-flagged Confirmed finding: LookupAt/ApplyAt passed `at` straight
+// into PriceAt with no zero-check, unlike the sibling
+// lookupBillingModelPriceWindowAt (internal/proxy/billing_price.go), which
+// already treats a zero `at` as "now". A zero time.Time{} resolves to year
+// 1, a Monday - this schedule gives that exact hour a sentinel rate no
+// other hour of the week has, so landing on it would prove the bug.
+func TestLookupAtAndApplyAt_ZeroTimeMeansNow(t *testing.T) {
+	registry := NewModelPriceRegistry()
+	doc := writePolicyPrices(t, `{
+		"m": {
+			"input_cost_per_token": 1e-6,
+			"pricing_schedule": [
+				{"name": "year1-monday-anchor", "start_utc": "00:00", "end_utc": "01:00", "days": ["mon"], "input_cost_per_token": 999},
+				{"name": "mon-rest", "start_utc": "01:00", "end_utc": "00:00", "days": ["mon"], "input_cost_per_token": 1e-6},
+				{"name": "rest-of-week", "start_utc": "00:00", "end_utc": "00:00", "days": ["tue", "wed", "thu", "fri", "sat", "sun"], "input_cost_per_token": 1e-6}
+			]
+		}
+	}`)
+	_, err := registry.LoadPriceDocument(doc)
+	require.NoError(t, err)
+	price := registry.GetPrice("m")
+	require.NotNil(t, price)
+
+	wantResolved, wantWindow := price.PriceAt(time.Now().UTC())
+	require.NotEqual(t, "year1-monday-anchor", wantWindow, "sanity: the real current instant must not be the sentinel hour")
+
+	prices := registry.BillingPrices("", "", "")
+	_, got, window := prices.LookupAt(time.Time{}, "m")
+	require.NotNil(t, got)
+	assert.Equal(t, wantWindow, window, "a zero `at` must resolve against now, not time.Time{}'s year 1")
+	assert.Equal(t, wantResolved.InputCostPerToken, got.InputCostPerToken)
+	assert.NotEqual(t, 999.0, got.InputCostPerToken, "must not land on the sentinel window only year 1's Monday 00:00 covers")
+
+	appliedGot, appliedWindow := prices.ApplyAt(time.Time{}, "m", price)
+	require.NotNil(t, appliedGot)
+	assert.Equal(t, wantWindow, appliedWindow)
+	assert.NotEqual(t, 999.0, appliedGot.InputCostPerToken)
 }

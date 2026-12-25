@@ -79,20 +79,24 @@ var missingPriceReferenceWarnings sync.Map
 func (p *Proxy) billingPriceResolver(logCtx *RequestLogContext) models.PriceResolver {
 	return func(modelID string) *models.ModelPrice {
 		var price *models.ModelPrice
+		var window string
 		snapshot := p.requestBillingPrices(logCtx)
 		at := logCtx.priceInstant()
 		priceSource := "default"
 		switch {
 		case logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing() && logCtx.BillingPriceSource == priceSourceDB && logCtx.BillingPriceLive && p.priceProfileStore != nil:
 			price, _ = p.priceProfileStore.Price(logCtx.OrganizationPolicy.PriceProfileID, modelID)
-			price, _ = snapshot.ApplyAt(at, modelID, price)
+			price, window = snapshot.ApplyAt(at, modelID, price)
 			priceSource = logCtx.OrganizationPolicy.PriceProfileID + "@" + logCtx.BillingProfileVersion
 		case logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing():
 			price, _ = logCtx.OrganizationPolicy.Price(modelID)
-			price, _ = snapshot.ApplyAt(at, modelID, price)
+			price, window = snapshot.ApplyAt(at, modelID, price)
 			priceSource = logCtx.OrganizationPolicy.CacheKey()
 		case p.priceRegistry != nil:
-			_, price, _ = snapshot.LookupAt(at, modelID)
+			_, price, window = snapshot.LookupAt(at, modelID)
+		}
+		if logCtx != nil {
+			logCtx.ToolPriceWindow = window
 		}
 		if price != nil || p.logger == nil {
 			return price
@@ -162,6 +166,23 @@ func (p *Proxy) requestBillingPrices(ctx *RequestLogContext) *models.BillingPric
 	}
 	ctx.billingPrices = p.priceRegistry.BillingPrices(org, team, key)
 	return ctx.billingPrices
+}
+
+// setBillingPrice sets every field a resolved billing price touches -
+// ModelPrice, PriceModelID, PriceWindow, and the billingPrice* cache fields
+// resolveBillingPrice populates - as one call. A retry credential switch (or
+// a later restore of an earlier attempt's remembered price) needs all six
+// fields to move together; two independent call sites once hand-copied this
+// same six-field block and both had to be fixed by hand when PriceWindow was
+// added (see PR #546 review), which is exactly the kind of edit a third
+// copy is liable to get wrong again.
+func (l *RequestLogContext) setBillingPrice(modelID string, price *models.ModelPrice, window string) {
+	l.PriceModelID = modelID
+	l.ModelPrice = price
+	l.PriceWindow = window
+	l.billingPriceResolved = true
+	l.billingPriceModelID = modelID
+	l.billingPrice = price
 }
 
 // priceInstant returns the UTC instant pricing_schedule windows are resolved

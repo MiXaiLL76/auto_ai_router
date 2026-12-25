@@ -86,7 +86,19 @@ func (r *ModelPriceRegistry) BillingPrices(org, team, key string) *BillingPrices
 	}
 }
 
+// Apply patches base's cost fields with the caller's org/team/key override
+// layers, in that priority order. It does not resolve a pricing_schedule -
+// every production caller that needs one uses ApplyAt instead; Apply stays
+// for the handful of callers (GetPriceAny's raw name-matching lookup, and
+// Lookup below) with no instant to resolve one against at all.
 func (b *BillingPrices) Apply(id string, base *ModelPrice) *ModelPrice {
+	return b.applyOverrideLayers(id, base)
+}
+
+// applyOverrideLayers is the actual override-patching logic shared by Apply
+// and ApplyAt, so a future fix to the matching order or the copy-on-write
+// behavior only has to be made once.
+func (b *BillingPrices) applyOverrideLayers(id string, base *ModelPrice) *ModelPrice {
 	if base == nil {
 		return nil
 	}
@@ -106,31 +118,24 @@ func (b *BillingPrices) Apply(id string, base *ModelPrice) *ModelPrice {
 	return price
 }
 
+// Lookup matches the first of ids with a price row (raw key, then the
+// normalised/prefix-stripped key) and applies the caller's override layers.
+// It does not resolve a pricing_schedule; see LookupAt.
 func (b *BillingPrices) Lookup(ids ...string) (string, *ModelPrice) {
-	for _, id := range ids {
-		if id == "" {
-			continue
-		}
-		key := strings.ToLower(strings.TrimSpace(id))
-		price := b.prices[key]
-		if price == nil {
-			key = NormalizeModelName(id)
-			price = b.prices[key]
-		}
-		if price != nil {
-			if price.sourceRow != "" {
-				key = price.sourceRow
-			}
-			return id, b.Apply(key, price)
-		}
-	}
-	return "", nil
+	id, price, _ := b.lookup(time.Time{}, false, ids...)
+	return id, price
 }
 
-// LookupAt is Lookup with the row's pricing_schedule resolved at `at` (UTC)
-// before the caller's override layers apply. The third result is the name of
-// the schedule window that applied ("" without a schedule).
+// LookupAt is Lookup with the row's pricing_schedule resolved at `at` (UTC,
+// "now" when zero - the same "zero means now" convention this package's
+// other *At entry points already use) before the caller's override layers
+// apply. The third result is the name of the schedule window that applied
+// ("" without a schedule).
 func (b *BillingPrices) LookupAt(at time.Time, ids ...string) (string, *ModelPrice, string) {
+	return b.lookup(at, true, ids...)
+}
+
+func (b *BillingPrices) lookup(at time.Time, resolveSchedule bool, ids ...string) (string, *ModelPrice, string) {
 	for _, id := range ids {
 		if id == "" {
 			continue
@@ -141,23 +146,41 @@ func (b *BillingPrices) LookupAt(at time.Time, ids ...string) (string, *ModelPri
 			key = NormalizeModelName(id)
 			price = b.prices[key]
 		}
-		if price != nil {
-			if price.sourceRow != "" {
-				key = price.sourceRow
-			}
-			resolved, window := price.PriceAt(at)
-			return id, b.Apply(key, resolved), window
+		if price == nil {
+			continue
 		}
+		if price.sourceRow != "" {
+			key = price.sourceRow
+		}
+		if !resolveSchedule {
+			return id, b.applyOverrideLayers(key, price), ""
+		}
+		resolved, window := price.PriceAt(resolveAtOrNow(at))
+		return id, b.applyOverrideLayers(key, resolved), window
 	}
 	return "", nil, ""
 }
 
-// ApplyAt is Apply with the row's pricing_schedule resolved at `at` (UTC)
-// before the override layers apply.
+// ApplyAt is Apply with the row's pricing_schedule resolved at `at` (UTC,
+// "now" when zero) before the override layers apply.
 func (b *BillingPrices) ApplyAt(at time.Time, id string, base *ModelPrice) (*ModelPrice, string) {
 	if base == nil {
 		return nil, ""
 	}
-	resolved, window := base.PriceAt(at)
-	return b.Apply(id, resolved), window
+	resolved, window := base.PriceAt(resolveAtOrNow(at))
+	return b.applyOverrideLayers(id, resolved), window
+}
+
+// resolveAtOrNow is the "zero means now" convention every *At entry point in
+// this package shares (see RequestLogContext.priceInstant and
+// lookupBillingModelPriceWindowAt in internal/proxy/billing_price.go): a
+// caller with no instant of its own (a test helper, or a future caller that
+// forgets to set one) must resolve against the current time, not against
+// time.Time{}'s zero value (year 1, which PriceAt would otherwise read as a
+// literal, very early Monday 00:00).
+func resolveAtOrNow(at time.Time) time.Time {
+	if at.IsZero() {
+		return time.Now().UTC()
+	}
+	return at
 }

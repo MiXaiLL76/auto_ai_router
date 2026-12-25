@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
@@ -331,7 +332,23 @@ func (p *Proxy) logPriceShadowComparison(ctx context.Context, policy *routermode
 // already uses, so repeated requests for an unchanged profile/file pair do
 // not re-resolve and re-marshal a scheduled model's rows at every hour of
 // the week for no new information.
-var priceShadowComparisonResults sync.Map
+//
+// Every price-profile sync (a new DB version, or a changed file SHA) adds a
+// fresh set of keys that the old ones can never be looked up under again -
+// a long-running router accumulates them forever otherwise, with nothing in
+// this map ever evicted. Rather than track per-key staleness (the key
+// carries no timestamp, and nothing else here observes a sync completing),
+// cap the map at a generous size and reset it wholesale once that's
+// exceeded: a reset only costs a round of cache misses - modelPricesEqual
+// is re-run, not a wrong result - so an approximate, racy count is fine.
+var (
+	priceShadowComparisonResults      sync.Map
+	priceShadowComparisonResultsCount atomic.Int64
+	// priceShadowComparisonResultsMaxEntries is a var, not a const, only so a
+	// test can shrink it to force the reset path without manufacturing
+	// thousands of distinct keys.
+	priceShadowComparisonResultsMaxEntries int64 = 10_000
+)
 
 func (p *Proxy) cachedModelPricesEqual(policy *routermodels.OrganizationPolicy, dbVersion, modelID string, filePrice, dbPrice *routermodels.ModelPrice) bool {
 	key := strings.Join([]string{policy.PriceProfileID, policy.ProfileSHA256, dbVersion, modelID}, "\x00")
@@ -339,7 +356,15 @@ func (p *Proxy) cachedModelPricesEqual(policy *routermodels.OrganizationPolicy, 
 		return cached.(bool)
 	}
 	equal := modelPricesEqual(filePrice, dbPrice)
-	priceShadowComparisonResults.Store(key, equal)
+	if _, loaded := priceShadowComparisonResults.LoadOrStore(key, equal); !loaded {
+		if priceShadowComparisonResultsCount.Add(1) > priceShadowComparisonResultsMaxEntries {
+			priceShadowComparisonResults.Range(func(k, _ any) bool {
+				priceShadowComparisonResults.Delete(k)
+				return true
+			})
+			priceShadowComparisonResultsCount.Store(0)
+		}
+	}
 	return equal
 }
 
@@ -379,7 +404,7 @@ func modelPricesEqual(a, b *routermodels.ModelPrice) bool {
 	if len(a.PricingSchedule) == 0 && len(b.PricingSchedule) == 0 {
 		return modelPriceBytesEqual(a, b)
 	}
-	for slot := range scheduleWeekHours {
+	for slot := range routermodels.WeekHours {
 		at := scheduleWeekAnchor.Add(time.Duration(slot) * time.Hour)
 		ra, _ := a.PriceAt(at)
 		rb, _ := b.PriceAt(at)
@@ -390,19 +415,13 @@ func modelPricesEqual(a, b *routermodels.ModelPrice) bool {
 	return true
 }
 
-// scheduleWeekHours is the number of hour-slots a full week has, the same
-// week-shape pricing_schedule itself requires every window to cover exactly
-// once (see internal/models/price_schedule.go's weekHours).
-const scheduleWeekHours = 7 * 24
-
 // scheduleWeekAnchor is Monday 00:00 UTC of an arbitrary reference week, used
-// only to generate the week's 168 hour instants for modelPricesEqual's
-// slot-by-slot comparison - the calendar date is irrelevant, PriceAt only
-// reads the weekday and hour off it.
+// only to generate the week's routermodels.WeekHours instants for
+// modelPricesEqual's slot-by-slot comparison - the calendar date is
+// irrelevant, PriceAt only reads the weekday and hour off it.
 var scheduleWeekAnchor = func() time.Time {
 	ref := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
-	sinceMonday := (int(ref.Weekday()) + 6) % 7
-	return ref.AddDate(0, 0, -sinceMonday)
+	return ref.AddDate(0, 0, -routermodels.MondayIndex(ref.Weekday()))
 }()
 
 func modelPriceBytesEqual(a, b *routermodels.ModelPrice) bool {

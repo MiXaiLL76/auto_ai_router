@@ -565,6 +565,46 @@ func TestAddOrganizationPolicySpendMetadata_RecordsPriceWindow(t *testing.T) {
 	}
 }
 
+// TestAddOrganizationPolicySpendMetadata_RecordsToolPriceWindow: a
+// Qodo-flagged Confirmed finding - billingPriceResolver resolves a
+// referenced image_generation_tool_model's own pricing_schedule window, but
+// nothing ever recorded it for audit, and PriceResolver's signature (used
+// throughout internal/models' cost calculation) has no channel to return it
+// through. logCtx.ToolPriceWindow is a separate field from PriceWindow (the
+// primary model's window) specifically so the tool model's window survives
+// into spend metadata without clobbering or being clobbered by the primary
+// model's own window value.
+func TestAddOrganizationPolicySpendMetadata_RecordsToolPriceWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		window     string
+		toolWindow string
+	}{
+		{"both windows set and distinct", "day", "night"},
+		{"only the tool model is scheduled", "", "night"},
+		{"only the primary model is scheduled", "day", ""},
+		{"neither scheduled", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logCtx := &RequestLogContext{PriceWindow: tc.window, ToolPriceWindow: tc.toolWindow}
+			result := addOrganizationPolicySpendMetadata("{}", logCtx)
+			var doc map[string]interface{}
+			require.NoError(t, json.Unmarshal([]byte(result), &doc))
+			spendMetadata := doc["spend_logs_metadata"].(map[string]interface{})
+			if tc.window == "" {
+				assert.NotContains(t, spendMetadata, "billing_price_window")
+			} else {
+				assert.Equal(t, tc.window, spendMetadata["billing_price_window"])
+			}
+			if tc.toolWindow == "" {
+				assert.NotContains(t, spendMetadata, "billing_tool_price_window")
+			} else {
+				assert.Equal(t, tc.toolWindow, spendMetadata["billing_tool_price_window"])
+			}
+		})
+	}
+}
+
 func TestAddRequestSpendMetadata(t *testing.T) {
 	t.Run("reasoning requested", func(t *testing.T) {
 		metadata := addRequestSpendMetadata(`{"spend_logs_metadata":{"air_event_id":"event-1"}}`, &RequestLogContext{
