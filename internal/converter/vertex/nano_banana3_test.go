@@ -500,7 +500,7 @@ func TestGeminiNativeMediaResolution(t *testing.T) {
 			require.NoError(t, err)
 			assert.NotContains(t, generationConfigOf(t, decodeVertexRequest(t, out)), "mediaResolution")
 			// An unknown value is not refused for a model the field was never documented for.
-			bad := fmt.Sprintf(`{"messages":[{"role":"user","content":"Describe"}],"media_resolution":"bogus"}`)
+			bad := `{"messages":[{"role":"user","content":"Describe"}],"media_resolution":"bogus"}`
 			_, err = OpenAIToVertex([]byte(bad), false, false, tc.model, "application/json")
 			require.NoError(t, err)
 		})
