@@ -898,13 +898,13 @@ func costBreakdownMap(costs *converter.TokenCosts) map[string]interface{} {
 	}
 }
 
-// buildMetadata builds metadata JSON with user/team alias, usage, cost, and optional error info
 // spendStopInfo is the stop reason the spend row records next to its usage.
 type spendStopInfo struct {
 	reason, category string
 	unbilledRefusal  bool
 }
 
+// buildMetadata builds metadata JSON with user/team alias, usage, cost, and optional error info
 func buildMetadata(hashedToken string, tokenInfo *litellmdb.TokenInfo, errorMsg string, httpStatus int, usage *converter.TokenUsage, requesterIP string, costs *converter.TokenCosts, modelID string, overheadMs float64, upstreamSendDelayMs float64, kafkaFallbackReason string, errorClass string, stop ...spendStopInfo) string {
 	var userID, teamID, organizationID string
 	if tokenInfo != nil {
