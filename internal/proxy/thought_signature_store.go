@@ -23,6 +23,10 @@ const defaultThoughtSignatureTTL = 24 * time.Hour
 type thoughtSignatureStore interface {
 	Get(signatureKey string) (string, bool)
 	Set(signatureKey, credentialName string)
+	// SetMany records a batch of signature keys for one credential: one
+	// batched round trip on Redis instead of one per signature, and a single
+	// local write. Keys may be empty.
+	SetMany(signatureKeys []string, credentialName string)
 	Len() int
 	StartCleanup(ctx context.Context, interval time.Duration)
 }
@@ -75,6 +79,21 @@ func (s *localThoughtSignatureStore) Set(signatureKey, credentialName string) {
 	s.entries[signatureKey] = &thoughtSignatureEntry{
 		credentialName: credentialName,
 		lastAccess:     s.now(),
+	}
+}
+
+func (s *localThoughtSignatureStore) SetMany(signatureKeys []string, credentialName string) {
+	if credentialName == "" || len(signatureKeys) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	for _, key := range signatureKeys {
+		if key == "" {
+			continue
+		}
+		s.entries[key] = &thoughtSignatureEntry{credentialName: credentialName, lastAccess: now}
 	}
 }
 
@@ -182,20 +201,38 @@ func (s *redisThoughtSignatureStore) Get(signatureKey string) (string, bool) {
 }
 
 func (s *redisThoughtSignatureStore) Set(signatureKey, credentialName string) {
-	if signatureKey == "" || credentialName == "" {
+	s.SetMany([]string{signatureKey}, credentialName)
+}
+
+// SetMany mirrors the keys locally and writes them to Redis in one pipeline
+// (a single round trip, one bounded timeout), so a response with many signed
+// parts does not hold the request goroutine through one command per signature.
+func (s *redisThoughtSignatureStore) SetMany(signatureKeys []string, credentialName string) {
+	if credentialName == "" || len(signatureKeys) == 0 {
 		return
 	}
-	s.local.Set(signatureKey, credentialName)
+	s.local.SetMany(signatureKeys, credentialName)
 	if !s.redisAvailable() {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), redisSessionCommandTimeout)
 	defer cancel()
-	if err := s.kv.Set(ctx, s.key(signatureKey), credentialName, s.ttl); err != nil {
+	if err := s.kv.SetMany(ctx, s.redisKeys(signatureKeys), credentialName, s.ttl); err != nil {
 		s.fail("set", err)
 		return
 	}
 	s.succeed()
+}
+
+// redisKeys maps signature keys to their Redis keys, dropping empty ones.
+func (s *redisThoughtSignatureStore) redisKeys(signatureKeys []string) []string {
+	keys := make([]string, 0, len(signatureKeys))
+	for _, key := range signatureKeys {
+		if key != "" {
+			keys = append(keys, s.key(key))
+		}
+	}
+	return keys
 }
 
 // Len reports the replica-local mirror only; the shared keyspace is not scanned.

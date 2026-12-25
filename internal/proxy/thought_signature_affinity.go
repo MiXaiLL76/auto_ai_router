@@ -2,11 +2,13 @@ package proxy
 
 import (
 	"errors"
+	"maps"
 	"net/http"
 	"strings"
 
 	"github.com/mixaill76/auto_ai_router/internal/balancer"
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/scope"
 	"github.com/mixaill76/auto_ai_router/internal/thoughtsig"
 )
 
@@ -127,6 +129,12 @@ func routePlatformLabel(platform config.ProviderType) string {
 // conversation, an expired record): such a turn is routed as before. A
 // signature issued by a non-Gemini credential (a peer router, a proxy) is
 // likewise unknown here.
+//
+// It is also nil when the issuing platform does not serve the requested model
+// at all: a client that carries Gemini history into a conversation with
+// another model (Claude, GPT, a model only a proxy serves) must keep the
+// ordinary selection instead of being pinned to a platform that has no
+// credential for it.
 func (p *Proxy) geminiThoughtSignatureRoute(r *http.Request, logCtx *RequestLogContext, body []byte) *geminiSignatureRoute {
 	if p.thoughtSignatureStore == nil {
 		return nil
@@ -143,9 +151,21 @@ func (p *Proxy) geminiThoughtSignatureRoute(r *http.Request, logCtx *RequestLogC
 	if !isGeminiSignatureCredential(owner) {
 		return nil
 	}
+	platform := geminiThoughtSignaturePlatform(owner)
+	if !p.platformServesModel(modelIDForThoughtSignature(logCtx), platform, logCtx) {
+		if logCtx != nil {
+			p.logger.DebugContext(r.Context(), "Gemini thought signature ignored: the issuing platform does not serve the model",
+				"credential", owner.Name,
+				"platform", routePlatformLabel(platform),
+				"model", logCtx.ModelID,
+				"request_id", logCtx.RequestID,
+			)
+		}
+		return nil
+	}
 	route := &geminiSignatureRoute{
 		owner:    owner.Name,
-		platform: geminiThoughtSignaturePlatform(owner),
+		platform: platform,
 		project:  geminiThoughtSignatureProject(owner),
 	}
 	if logCtx != nil {
@@ -157,6 +177,45 @@ func (p *Proxy) geminiThoughtSignatureRoute(r *http.Request, logCtx *RequestLogC
 		)
 	}
 	return route
+}
+
+// modelIDForThoughtSignature returns the model the request is routed for: the
+// resolved alias when the log context has one, else the request's own model.
+func modelIDForThoughtSignature(logCtx *RequestLogContext) string {
+	if logCtx == nil {
+		return ""
+	}
+	if logCtx.ModelID != "" {
+		return logCtx.ModelID
+	}
+	return logCtx.PublicModelID
+}
+
+// platformServesModel reports whether the platform has at least one credential
+// configured and visible for modelID. Without one, a signature on that
+// platform cannot be honoured: the turn is routed by the ordinary selection.
+func (p *Proxy) platformServesModel(modelID string, platform config.ProviderType, logCtx *RequestLogContext) bool {
+	if modelID == "" || p.balancer == nil {
+		return true
+	}
+	visibility := scope.AdminContext()
+	if logCtx != nil {
+		visibility = logCtx.Scope
+	}
+	checkModels := p.modelManager != nil && p.modelManager.IsEnabled()
+	for _, cred := range p.balancer.GetCredentialsSnapshot() {
+		if geminiThoughtSignaturePlatform(&cred) != platform {
+			continue
+		}
+		if !cred.VisibleTo(visibility) {
+			continue
+		}
+		if checkModels && !p.modelManager.HasModelScoped(cred.Name, modelID, visibility) {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // pickMatching chooses the next credential within accept, primary pool first
@@ -272,17 +331,23 @@ func (r geminiSignatureRoute) reasonFor(cred *config.CredentialConfig) string {
 // (it would refuse the signature with a 400). With no route set it is the
 // ordinary retry selection.
 func (r geminiSignatureRoute) nextRetry(p *Proxy, modelID string, current *config.CredentialConfig, exclude map[string]bool, logCtx *RequestLogContext) (*config.CredentialConfig, error) {
-	// The retry history (attempted) is deliberately not narrowed here: the
-	// platform filter already bounds the candidates, and a credential whose
-	// rate window cleared may serve the next attempt.
+	// The credential that just failed is excluded for this retry selection:
+	// it may not be in exclude yet (the first attempt is marked tried only
+	// after preparation), and retrying it would burn an attempt while a
+	// same-project or same-platform credential is still available.
+	retryExclude := exclude
+	if current != nil && !exclude[current.Name] {
+		retryExclude = maps.Clone(exclude)
+		retryExclude[current.Name] = true
+	}
 	if current != nil && r.project != "" &&
 		geminiThoughtSignaturePlatform(current) == r.platform &&
 		geminiThoughtSignatureProject(current) == r.project {
-		if cred, err := p.pickMatching(modelID, exclude, logCtx, r.acceptProject()); err == nil {
+		if cred, err := p.pickMatching(modelID, retryExclude, logCtx, r.acceptProject()); err == nil {
 			return cred, nil
 		}
 	}
-	return p.pickMatching(modelID, exclude, logCtx, r.acceptPlatform())
+	return p.pickMatching(modelID, retryExclude, logCtx, r.acceptPlatform())
 }
 
 // selectCredentialByThoughtSignature picks the credential for a turn that

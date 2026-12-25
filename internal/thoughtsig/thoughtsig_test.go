@@ -98,3 +98,32 @@ func TestKeyIsStable(t *testing.T) {
 	assert.NotEqual(t, Key([]byte("abc")), Key([]byte("abd")))
 	assert.Len(t, Key([]byte("abc")), 64)
 }
+
+// A later duplicate member replaces the earlier one during JSON decoding: a
+// signature inside the discarded earlier value must not pin the request.
+func TestLatestIgnoresSignatureInDiscardedDuplicateMember(t *testing.T) {
+	body := []byte(`{"messages":[{"provider_specific_fields":{"thought_signature":"c2lnLWE="},"provider_specific_fields":{}}]}`)
+	assert.Nil(t, Latest(body), "the later empty member replaces the earlier signature-bearing one")
+}
+
+// A signature spelled with JSON escapes is still recognized: the raw-byte
+// pre-check must not skip a body that decodes to a signature field.
+func TestLatestRecognizesEscapedSignatureFieldName(t *testing.T) {
+	sig := []byte("sig-a")
+	encoded := base64.StdEncoding.EncodeToString(sig)
+	// "thought\u005fsignature" decodes to "thought_signature".
+	body := []byte(`{"messages":[{"provider_specific_fields":{"thought\u005fsignature":"` + encoded + `"}}]}`)
+	latest := Latest(body)
+	require.NotNil(t, latest)
+	assert.Equal(t, sig, latest.Value)
+}
+
+func TestLatestRecognizesEscapedIDSeparator(t *testing.T) {
+	sig := []byte("sig-a")
+	// "__thought__" with an escaped underscore in the id.
+	id := "call_1\\u005f_thought__" + base64.RawURLEncoding.EncodeToString(sig)
+	body := []byte(`{"messages":[{"tool_calls":[{"id":"` + id + `","type":"function"}]}]}`)
+	latest := Latest(body)
+	require.NotNil(t, latest)
+	assert.Equal(t, sig, latest.Value)
+}

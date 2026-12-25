@@ -306,6 +306,11 @@ type memberWalker struct {
 	syntaxScanner
 	match func(name string) bool
 	found []KeyValue
+	// names holds the decoded names of the members of every object currently
+	// open, innermost last: a duplicate name inside one object makes the walk
+	// report ok=false, because a decode keeps only the last member and the
+	// earlier one must not answer for it.
+	names []string
 }
 
 func (w *memberWalker) walk(depth int) bool {
@@ -323,6 +328,7 @@ func (w *memberWalker) walk(depth int) bool {
 			w.i++
 			return true
 		}
+		frame := len(w.names)
 		for {
 			if w.i >= len(w.b) || w.b[w.i] != '"' {
 				return false
@@ -336,6 +342,15 @@ func (w *memberWalker) walk(depth int) bool {
 			if !ok {
 				return false
 			}
+			if len(w.names)-frame >= maxWalkObjectKeys {
+				return false
+			}
+			for _, earlier := range w.names[frame:] {
+				if earlier == name {
+					return false
+				}
+			}
+			w.names = append(w.names, name)
 			w.skipSpace()
 			if w.i >= len(w.b) || w.b[w.i] != ':' {
 				return false
@@ -343,19 +358,19 @@ func (w *memberWalker) walk(depth int) bool {
 			w.i++
 			w.skipSpace()
 			start := w.i
-			if !w.skipValue(depth + 1) {
-				return false
-			}
-			matched := w.match(name)
-			if matched {
+			if w.match(name) {
+				if !w.skipValue(depth + 1) {
+					return false
+				}
 				w.found = append(w.found, KeyValue{Name: name, Value: w.b[start:w.i:w.i]})
-			} else if w.b[start] == '{' || w.b[start] == '[' {
-				// Descend into the value, now that its span is known, from the
-				// same walker so the nesting limit stays cumulative.
-				w.i = start
+			} else if w.i < len(w.b) && (w.b[w.i] == '{' || w.b[w.i] == '[') {
+				// Descend into the value directly: no prior skipValue, so each
+				// byte is visited once instead of once per enclosing object.
 				if !w.walk(depth + 1) {
 					return false
 				}
+			} else if !w.skipValue(depth + 1) {
+				return false
 			}
 			w.skipSpace()
 			if w.i >= len(w.b) {
@@ -367,6 +382,7 @@ func (w *memberWalker) walk(depth int) bool {
 				w.skipSpace()
 			case '}':
 				w.i++
+				w.names = w.names[:frame]
 				return true
 			default:
 				return false

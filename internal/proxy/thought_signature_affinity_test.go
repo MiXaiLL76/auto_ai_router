@@ -167,3 +167,75 @@ func TestLatestThoughtSignatureExtractsBase64ProviderFields(t *testing.T) {
 	require.NotNil(t, latest)
 	assert.Equal(t, sig, latest.Value)
 }
+
+// A failed owner must not be picked again for the next attempt: the retry goes
+// to another eligible credential of the same project, even when the owner is
+// not yet in the caller's exclusion map.
+func TestGeminiThoughtSignature_RetryExcludesFailedCredential(t *testing.T) {
+	prx := NewTestProxyBuilder().
+		WithCredentials(geminiThoughtSignatureCreds("http://vertex.invalid", "http://gemini.invalid")...).
+		Build()
+	for _, name := range []string{"vertex-p1-a", "vertex-p1-b", "vertex-p2", "gemini-1"} {
+		registerTestModel(prx, name, "gemini-3.6-flash")
+	}
+	owner := prx.balancer.CredentialByName("vertex-p1-a")
+	route := &geminiSignatureRoute{owner: owner.Name, platform: owner.Type, project: owner.ProjectID}
+	logCtx := &RequestLogContext{Request: httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil), Scope: scope.AdminContext()}
+
+	cred, err := route.nextRetry(prx, "gemini-3.6-flash", owner, map[string]bool{}, logCtx)
+	require.NoError(t, err)
+	assert.Equal(t, "vertex-p1-b", cred.Name, "the failed owner must be excluded from its own retry")
+}
+
+// A conversation that carries Gemini signatures but switches to a model the
+// Gemini platform does not serve is routed normally (200), not pinned to the
+// signature's platform.
+func TestGeminiThoughtSignature_ModelServedOnlyByOtherPlatform(t *testing.T) {
+	prx := NewTestProxyBuilder().
+		WithCredentials(
+			config.CredentialConfig{Name: "gem", Type: config.ProviderTypeGemini, BaseURL: "http://gemini.invalid", APIKey: "key-a", RPM: -1, TPM: -1},
+			config.CredentialConfig{Name: "claude", Type: config.ProviderTypeAnthropic, BaseURL: "http://anthropic.invalid", APIKey: "key-b", RPM: -1, TPM: -1},
+		).
+		Build()
+	registerTestModel(prx, "gem", "gemini-3.6-flash")
+	registerTestModel(prx, "claude", "claude-sonnet-5")
+	prx.thoughtSignatureStore.Set(thoughtsig.Key([]byte("sig-a")), "gem")
+
+	logCtx := &RequestLogContext{
+		Request: httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
+		ModelID: "claude-sonnet-5",
+		Scope:   scope.AdminContext(),
+	}
+	assert.Nil(t, prx.geminiThoughtSignatureRoute(logCtx.Request, logCtx, []byte(geminiFunctionCallRequest("claude-sonnet-5", "sig-a"))),
+		"a model the Gemini platform does not serve keeps ordinary selection")
+
+	logCtx.ModelID = "gemini-3.6-flash"
+	assert.NotNil(t, prx.geminiThoughtSignatureRoute(logCtx.Request, logCtx, []byte(geminiFunctionCallRequest("gemini-3.6-flash", "sig-a"))),
+		"a model the Gemini platform serves is pinned to the signature's platform")
+}
+
+// Signatures are deduplicated and written in one batch, not one Redis round
+// trip per signature.
+func TestRedisThoughtSignatureStore_SetManyIsOneCall(t *testing.T) {
+	kv := newFakeSessionKV()
+	store := newRedisThoughtSignatureStoreWithKV(kv, "ru02:", time.Hour, nil)
+	store.SetMany([]string{"k1", "k2", "k3"}, "cred-a")
+	assert.Equal(t, 1, kv.callCount(), "one batched write, not one per signature")
+	for _, key := range []string{"k1", "k2", "k3"} {
+		cred, ok := store.Get(key)
+		require.True(t, ok, key)
+		assert.Equal(t, "cred-a", cred)
+	}
+}
+
+func TestRecordThoughtSignatures_Deduplicates(t *testing.T) {
+	prx := NewTestProxyBuilder().Build()
+	logCtx := &RequestLogContext{}
+	sink := thoughtsig.NewSink("cred-a")
+	sink.Add([]byte("sig-a"))
+	sink.Add([]byte("sig-a"))
+	sink.Add([]byte("sig-b"))
+	logCtx.thoughtSignatureSink = sink
+	prx.recordThoughtSignatures(logCtx, "cred-a")
+	assert.Equal(t, 2, prx.thoughtSignatureStore.Len())
+}

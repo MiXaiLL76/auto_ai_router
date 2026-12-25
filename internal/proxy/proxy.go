@@ -1779,9 +1779,18 @@ func (p *Proxy) recordThoughtSignatures(logCtx *RequestLogContext, credentialNam
 	if sink == nil || sink.Credential() != credentialName {
 		return
 	}
-	for _, signature := range sink.Signatures() {
-		p.thoughtSignatureStore.Set(thoughtsig.Key(signature), credentialName)
+	signatures := sink.Signatures()
+	keys := make([]string, 0, len(signatures))
+	seen := make(map[string]struct{}, len(signatures))
+	for _, signature := range signatures {
+		key := thoughtsig.Key(signature)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
 	}
+	p.thoughtSignatureStore.SetMany(keys, credentialName)
 }
 
 // shouldClearSessionBindingOnFailure decides whether an incomplete request may

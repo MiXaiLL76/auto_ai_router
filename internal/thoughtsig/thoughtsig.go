@@ -63,8 +63,13 @@ func Latest(body []byte) *Signature {
 
 // mayCarrySignature is the cheap pre-check that keeps the scan off ordinary
 // requests: a body that spells neither the id separator nor a signature member
-// in any recognized spelling carries no signature.
+// in any recognized spelling carries no signature. A body with a backslash may
+// spell them with JSON escapes (\u005f for "_", \u002f ...), so such a body
+// always goes on to the scanner, which decodes names and values.
 func mayCarrySignature(body []byte) bool {
+	if bytes.IndexByte(body, '\\') >= 0 {
+		return true
+	}
 	for _, marker := range [...]string{
 		converterutil.ThoughtSignatureSeparator,
 		"thought_signature",
