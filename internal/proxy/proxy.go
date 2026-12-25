@@ -885,6 +885,7 @@ type Config struct {
 	ResponseCompatibility      string
 	TiktokenEnabled            bool // Local tiktoken-based prompt/completion token fallback estimation (default: true)
 	StrictAllTeamModelsACL     bool
+	StrictBudgetRetryDecline   bool // When true, decline the whole request (402) on the first retry candidate whose extra budget reservation fails, instead of trying the rest of the pool first (legacy pre-#515-fix behavior; default: false)
 	ResponseHeaderMode         config.ResponseHeaderMode
 	CredentialNameAsTeamID     bool
 
@@ -1041,6 +1042,7 @@ type Proxy struct {
 	responseCostInBody               bool                // Add usage.cost to every client response of the text endpoints
 	tiktokenEnabled                  bool                // Local tiktoken-based prompt/completion token fallback estimation
 	strictAllTeamModelsACL           bool
+	strictBudgetRetryDecline         bool // legacy pre-#515-fix behavior: decline on the first retry candidate's budget failure instead of trying the rest of the pool
 	responseHeaderMode               config.ResponseHeaderMode
 	credentialNameAsTeamID           bool
 	bedrockDailyQuota                *bedrockDailyQuotaTracker
@@ -1191,6 +1193,7 @@ func New(cfg *Config) *Proxy {
 		responseCostInBody:               cfg.ResponseCostInBody,
 		tiktokenEnabled:                  cfg.TiktokenEnabled,
 		strictAllTeamModelsACL:           cfg.StrictAllTeamModelsACL,
+		strictBudgetRetryDecline:         cfg.StrictBudgetRetryDecline,
 		responseHeaderMode:               cfg.ResponseHeaderMode,
 		credentialNameAsTeamID:           cfg.CredentialNameAsTeamID,
 		bedrockDailyQuota:                newBedrockDailyQuotaTracker(),
@@ -3062,6 +3065,14 @@ dispatch:
 		var lastProxyErr error
 		var shouldRetry bool
 		var retryReason RetryReason
+		// lastBudgetDecline is non-nil only right after budgetCoversRetry refused
+		// a candidate and the pool was not yet known to be exhausted. If the very
+		// next nextCrossTypeRetryCredential call then reports no candidate left
+		// at all, the cascade ran out *because of* that decline, not some other
+		// reason - the audit's second acceptance scenario (every remaining route
+		// budget-insufficient) answers 402, not the generic cascade-exhausted
+		// fallback below.
+		var lastBudgetDecline *budgetRetryDecline
 
 		for attempt := retryStart; attempt <= p.maxProviderRetries; attempt++ {
 			if attempt > retryStart {
@@ -3093,11 +3104,38 @@ dispatch:
 					return
 				}
 				if !ok {
+					if !p.strictBudgetRetryDecline && lastBudgetDecline != nil {
+						p.declineRetryForBudget(w, r, logCtx, *lastBudgetDecline)
+						return
+					}
 					break
 				}
-				useRetryCredential(nextCred, nextReq)
-				if !p.adjustReservationForRetry(w, r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body) {
-					return
+				if p.strictBudgetRetryDecline {
+					useRetryCredential(nextCred, nextReq)
+					if !p.adjustReservationForRetry(w, r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body) {
+						return
+					}
+				} else {
+					budgetOK, decline := p.budgetCoversRetry(r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body)
+					if !budgetOK {
+						// This candidate's own top-up failed; the pool may still
+						// have a cheaper one. Exclude it and let the next
+						// iteration's nextCrossTypeRetryCredential offer another
+						// -- unless this was already the last iteration the loop
+						// allows, in which case there is no "next" to discover
+						// the pool is exhausted; decline right here instead of
+						// continuing into a silent, response-less loop exit.
+						triedCreds[nextCred.Name] = true
+						attemptedCreds[nextCred.Name] = true
+						if attempt >= p.maxProviderRetries {
+							p.declineRetryForBudget(w, r, logCtx, decline)
+							return
+						}
+						lastBudgetDecline = &decline
+						continue
+					}
+					lastBudgetDecline = nil
+					useRetryCredential(nextCred, nextReq)
 				}
 				httputil.AttemptsFrom(r.Context()).Next(httputil.AttemptRetry, string(retryReason))
 				p.logger.WarnContext(r.Context(), "Retrying with next credential",
@@ -3662,6 +3700,10 @@ dispatch:
 		// attempt the response came on. Every report of that attempt is made
 		// for it, and the 429's kind is put on it by this number.
 		attemptNumber int
+		// lastBudgetDecline is non-nil only right after budgetCoversRetry
+		// refused a candidate and the pool was not yet known to be exhausted;
+		// see its sibling declaration in the proxy-like dispatch branch above.
+		lastBudgetDecline *budgetRetryDecline
 	)
 	// A failure that ends the request anywhere below still bills the replies
 	// a fan-out kept (the final error response bills them itself before it
@@ -3732,6 +3774,10 @@ dispatch:
 				if retryRateLimited {
 					rateLimitExhausted = true
 				}
+				if !p.strictBudgetRetryDecline && lastBudgetDecline != nil {
+					p.declineRetryForBudget(w, r, logCtx, *lastBudgetDecline)
+					return
+				}
 				break
 			}
 
@@ -3743,9 +3789,32 @@ dispatch:
 			resp = nil
 			responseBody = nil
 
-			useRetryCredential(nextCred, nextReq)
-			if !p.adjustReservationForRetry(w, r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body) {
-				return
+			if p.strictBudgetRetryDecline {
+				useRetryCredential(nextCred, nextReq)
+				if !p.adjustReservationForRetry(w, r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body) {
+					return
+				}
+			} else {
+				budgetOK, decline := p.budgetCoversRetry(r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body)
+				if !budgetOK {
+					// This candidate's own top-up failed; the pool may still
+					// have a cheaper one. Exclude it and let the next
+					// iteration's nextCrossTypeRetryCredential offer another
+					// -- unless this was already the last iteration the loop
+					// allows, in which case there is no "next" to discover the
+					// pool is exhausted; decline right here instead of
+					// continuing into a silent, response-less loop exit.
+					triedCreds[nextCred.Name] = true
+					attemptedCreds[nextCred.Name] = true
+					if attempt >= p.maxProviderRetries {
+						p.declineRetryForBudget(w, r, logCtx, decline)
+						return
+					}
+					lastBudgetDecline = &decline
+					continue
+				}
+				lastBudgetDecline = nil
+				useRetryCredential(nextCred, nextReq)
 			}
 			httputil.AttemptsFrom(r.Context()).Next(httputil.AttemptRetry, string(retryReason))
 
@@ -4578,7 +4647,7 @@ func (p *Proxy) writeDirectStreamingResponse(
 			}
 		} else {
 			// Error response: stream as-is
-			err := p.handleStreamingWithTokens(w, resp, cred.Name, modelID, logCtx)
+			err := p.handleStreamingWithTokens(w, resp, cred.Name, modelID, logCtx, deepSeekNativeCapableFor(modelID, realModelID, cred))
 			if err != nil {
 				p.logStreamHandlerError(r.Context(), "Failed to handle streaming response", err,
 					"credential", cred.Name, "model", modelID, "request_id", logCtx.RequestID)
@@ -4688,7 +4757,7 @@ func (p *Proxy) writeDirectStreamingResponse(
 			}
 		} else {
 			// Error response: stream as-is
-			err := p.handleStreamingWithTokens(w, resp, cred.Name, modelID, logCtx)
+			err := p.handleStreamingWithTokens(w, resp, cred.Name, modelID, logCtx, deepSeekNativeCapableFor(modelID, realModelID, cred))
 			if err != nil {
 				p.logStreamHandlerError(r.Context(), "Failed to handle streaming response", err,
 					"credential", cred.Name, "model", modelID, "request_id", logCtx.RequestID)

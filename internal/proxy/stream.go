@@ -180,6 +180,18 @@ type StreamUsageExtractor interface {
 // openAIStreamUsageExtractor implements StreamUsageExtractor for OpenAI format
 type openAIStreamUsageExtractor struct {
 	audioInputAlreadyExcludesCachedAudio bool
+	// trustDeepSeekNativeUsage gates deepSeekStreamNative's effect: without
+	// it, a usage object merely shaped like DeepSeek's native tool counters
+	// (tool_search/tool_fetch/tool_image_search > 0) is never enough on its
+	// own to zero out a paid WebSearchRequests count. A Qodo-flagged Confirmed
+	// finding on #544: that shape check ran unconditionally, so any upstream
+	// whose response JSON happened to carry same-named fields (a different
+	// provider, a proxy relaying one) could silently zero a real, paid search
+	// counter. Set only when the request's own credential and resolved model
+	// are DeepSeek-native-capable (deepSeekNativeCapableFor) - the same gate
+	// deepseek_tools already applies to the request-side tool injection, now
+	// applied to trusting the response-side counters too.
+	trustDeepSeekNativeUsage bool
 }
 
 func (o *openAIStreamUsageExtractor) ExtractUsage(chunk []byte) *StreamUsageInfo {
@@ -337,19 +349,20 @@ func (o *openAIStreamUsageExtractor) chatCompletionUsageInfo(usage *chatCompleti
 			cachedAudioTokens,
 			o.audioInputAlreadyExcludesCachedAudio,
 		),
-		AudioOutputTokens:         usage.CompletionTokensDetails.AudioTokens,
-		ImageTokens:               usage.PromptTokensDetails.ImageTokens,
-		VideoInputTokens:          usage.PromptTokensDetails.VideoTokens,
-		OutputImageTokens:         usage.CompletionTokensDetails.ImageTokens,
-		ReasoningTokens:           usage.CompletionTokensDetails.ReasoningTokens,
-		AcceptedPredictionTokens:  usage.CompletionTokensDetails.AcceptedPredictionTokens,
-		RejectedPredictionTokens:  usage.CompletionTokensDetails.RejectedPredictionTokens,
-		CachedOutputTokens:        usage.CompletionTokensDetails.CachedTokens,
-		WebSearchRequests:         deepSeekWebSearchRequests(usage.ServerToolUse.WebSearchRequests, usage.WebSearchRequests, usage.ToolUsageExtensions.WebSearchRequests(), toolUsage.WebSearchCalls, deepSeekStreamNative(usage.ServerToolUse.ToolSearch, usage.ServerToolUse.ToolFetch, usage.ServerToolUse.ToolImageSearch)),
+		AudioOutputTokens:        usage.CompletionTokensDetails.AudioTokens,
+		ImageTokens:              usage.PromptTokensDetails.ImageTokens,
+		VideoInputTokens:         usage.PromptTokensDetails.VideoTokens,
+		OutputImageTokens:        usage.CompletionTokensDetails.ImageTokens,
+		ReasoningTokens:          usage.CompletionTokensDetails.ReasoningTokens,
+		AcceptedPredictionTokens: usage.CompletionTokensDetails.AcceptedPredictionTokens,
+		RejectedPredictionTokens: usage.CompletionTokensDetails.RejectedPredictionTokens,
+		CachedOutputTokens:       usage.CompletionTokensDetails.CachedTokens,
+		WebSearchRequests: deepSeekWebSearchRequests(usage.ServerToolUse.WebSearchRequests, usage.WebSearchRequests, usage.ToolUsageExtensions.WebSearchRequests(), toolUsage.WebSearchCalls,
+			o.trustDeepSeekNativeUsage && deepSeekStreamNative(usage.ServerToolUse.ToolSearch, usage.ServerToolUse.ToolFetch, usage.ServerToolUse.ToolImageSearch)),
 		DeepSeekSearchCalls:       usage.ServerToolUse.ToolSearch,
 		DeepSeekFetchCalls:        usage.ServerToolUse.ToolFetch,
 		DeepSeekImageSearchCalls:  usage.ServerToolUse.ToolImageSearch,
-		DeepSeekToolUsageReported: deepSeekStreamNative(usage.ServerToolUse.ToolSearch, usage.ServerToolUse.ToolFetch, usage.ServerToolUse.ToolImageSearch),
+		DeepSeekToolUsageReported: o.trustDeepSeekNativeUsage && deepSeekStreamNative(usage.ServerToolUse.ToolSearch, usage.ServerToolUse.ToolFetch, usage.ServerToolUse.ToolImageSearch),
 	}
 }
 
@@ -449,7 +462,7 @@ func (o *openAIStreamUsageExtractor) responsesAPIUsageInfo(
 	// authoritative (xAI bills successful executions only): output items of
 	// failed attempts must not replace it. Only an object without the
 	// web_search_calls counter leaves the items to count.
-	deepSeekNativeUsage := deepSeekStreamNative(usage.ServerToolUse.ToolSearch, usage.ServerToolUse.ToolFetch, usage.ServerToolUse.ToolImageSearch)
+	deepSeekNativeUsage := o.trustDeepSeekNativeUsage && deepSeekStreamNative(usage.ServerToolUse.ToolSearch, usage.ServerToolUse.ToolFetch, usage.ServerToolUse.ToolImageSearch)
 	if deepSeekNativeUsage {
 		webSearchRequests = 0
 	}
@@ -815,7 +828,7 @@ func (p *Proxy) handleProviderStreaming(
 		if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
 			resp.Body, _ = modelutils.NewUsageNormalizingReadCloser(resp.Body, publicModel)
 		}
-		return p.handleStreamingWithTokens(w, resp, cred.Name, displayModelID, logCtx)
+		return p.handleStreamingWithTokens(w, resp, cred.Name, displayModelID, logCtx, deepSeekNativeCapableFor(displayModelID, realModelID, cred))
 	}
 }
 
@@ -1132,7 +1145,7 @@ func (p *Proxy) handleTransformedStreaming(
 	return streamErr
 }
 
-func (p *Proxy) handleStreamingWithTokens(w http.ResponseWriter, resp *http.Response, credName, modelID string, logCtx *RequestLogContext) error {
+func (p *Proxy) handleStreamingWithTokens(w http.ResponseWriter, resp *http.Response, credName, modelID string, logCtx *RequestLogContext, trustDeepSeekNativeUsage bool) error {
 	p.logger.DebugContext(respCtx(resp), "Starting streaming response with token tracking (passthrough)",
 		"credential", credName, "model", modelID,
 		"content_type", resp.Header.Get("Content-Type"))
@@ -1142,7 +1155,10 @@ func (p *Proxy) handleStreamingWithTokens(w http.ResponseWriter, resp *http.Resp
 	chunkCount := 0
 	// Raw OpenAI-compatible passthrough: the stream is the provider's own Chat
 	// Completions SSE, so the OpenAI extractor reads its usage frames.
-	usageExtractor := getStreamUsageExtractor("openai")
+	// trustDeepSeekNativeUsage narrows deepSeekStreamNative's effect to the
+	// one credential/model combination it can actually be true for - see the
+	// extractor field's own doc comment.
+	usageExtractor := &openAIStreamUsageExtractor{trustDeepSeekNativeUsage: trustDeepSeekNativeUsage}
 
 	// Kimi/Moonshot never puts its cache-write TTL split in the SSE body
 	// (cache_creation_token_details stays null) — it arrives once, on the

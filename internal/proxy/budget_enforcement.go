@@ -433,9 +433,12 @@ func (p *Proxy) enforceBudgetAndRateLimits(
 // reconciliation. RPM is not touched: the retry candidate already took its own
 // rate-limit slot at selection time.
 //
-// Returns false, having written the 402 and dropped the reservation of this
-// request, when the remaining budget cannot cover the more expensive route --
-// the request is not sent there.
+// This is the legacy, request-terminating shape: on a budget decline it writes
+// the 402 and drops the reservation of this request immediately, the same way
+// it always has. It is used in two places now: when StrictBudgetRetryDecline
+// opts back into that legacy behavior wholesale, and as the final step when
+// the retry pool is genuinely exhausted (see budgetCoversRetry's doc comment
+// for why skipping over a decline, not declining on it, is the default).
 func (p *Proxy) adjustReservationForRetry(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -444,11 +447,55 @@ func (p *Proxy) adjustReservationForRetry(
 	modelID, realModelID string,
 	body []byte,
 ) bool {
-	if logCtx == nil || logCtx.TokenInfo == nil || logCtx.Scope.Admin {
+	ok, decline := p.budgetCoversRetry(r, logCtx, cred, modelID, realModelID, body)
+	if ok {
 		return true
 	}
+	p.declineRetryForBudget(w, r, logCtx, decline)
+	return false
+}
+
+// budgetRetryDecline carries what adjustReservationForRetry/declineRetryForBudget
+// need to report a budget-caused retry decline, once the caller has decided this
+// really is the end of the road (see budgetCoversRetry).
+type budgetRetryDecline struct {
+	entityKey string
+	level     dbmodels.BudgetLevel
+	window    string
+	reserved  float64
+	needed    float64
+}
+
+// budgetCoversRetry is adjustReservationForRetry's pure check: it reserves the
+// top-up exactly the same way, but never writes a response or releases this
+// request's reservation on its own. A Qodo-flagged Confirmed finding on #515:
+// the original adjustReservationForRetry wrote the 402 and ended the request
+// on the FIRST candidate whose extra reservation failed, even when a cheaper
+// candidate remained in the retry pool and had never been tried -- a retryable
+// failure (this account couldn't take it) was treated as a terminal one. The
+// call sites now use this pure check to skip such a candidate and keep trying
+// the pool, falling through to adjustReservationForRetry's legacy
+// decline-immediately behavior only once the pool is genuinely exhausted (no
+// more candidates at all) or when StrictBudgetRetryDecline opts back into the
+// old behavior for an instant rollback.
+//
+// Returns (true, zero value) when the retry may proceed (including every
+// early-return case that was always a no-op: no logCtx/admin/reservations
+// disabled/no price/no cost). Returns (false, decline) when this candidate's
+// top-up was refused; decline carries what the caller needs to report it, if
+// it chooses to.
+func (p *Proxy) budgetCoversRetry(
+	r *http.Request,
+	logCtx *RequestLogContext,
+	cred *config.CredentialConfig,
+	modelID, realModelID string,
+	body []byte,
+) (bool, budgetRetryDecline) {
+	if logCtx == nil || logCtx.TokenInfo == nil || logCtx.Scope.Admin {
+		return true, budgetRetryDecline{}
+	}
 	if !p.budgetReservationEnabled || p.budgetReserver == nil || len(logCtx.reservedEntities) == 0 {
-		return true
+		return true, budgetRetryDecline{}
 	}
 	publicModelID := logCtx.PublicModelID
 	if publicModelID == "" {
@@ -458,7 +505,7 @@ func (p *Proxy) adjustReservationForRetry(
 	// already cached on logCtx by nextCrossTypeRetryCredential.
 	_, modelPrice := p.resolveBillingPrice(logCtx, publicModelID, modelID, realModelID)
 	if modelPrice == nil {
-		return true
+		return true, budgetRetryDecline{}
 	}
 	promptTokens, completionTokens := p.estimateRequestTokens(logCtx, cred, realModelID, body)
 	costs := modelPrice.CalculateCosts(&converter.TokenUsage{
@@ -466,7 +513,7 @@ func (p *Proxy) adjustReservationForRetry(
 		CompletionTokens: completionTokens,
 	})
 	if costs == nil {
-		return true
+		return true, budgetRetryDecline{}
 	}
 	logCtx.applyCostMargin(costs)
 	needed := costs.TotalCost
@@ -509,17 +556,36 @@ func (p *Proxy) adjustReservationForRetry(
 				"credential", cred.Name, "model", modelID,
 				"reserved", entity.amount, "needed", needed,
 				"entity_kind", entityKind(entity.key), "request_id", logCtx.RequestID)
-			p.releaseBudgetReservations(r.Context(), logCtx)
-			logCtx.Status = "failure"
-			logCtx.HTTPStatus = http.StatusPaymentRequired
-			logCtx.ErrorMsg = "budget exceeded (" + entity.key + ")"
-			WriteErrorPaymentRequired(w, budgetExceededMessage(level.level, level.window))
-			return false
+			return false, budgetRetryDecline{
+				entityKey: entity.key,
+				level:     level.level,
+				window:    level.window,
+				reserved:  entity.amount,
+				needed:    needed,
+			}
 		}
 		entity.amount += delta
 		reserved[entity.key] = needed
 	}
-	return true
+	return true, budgetRetryDecline{}
+}
+
+// declineRetryForBudget is budgetCoversRetry's failure side effects, applied
+// once a caller has decided a decline really does end the request (the retry
+// pool is exhausted, or StrictBudgetRetryDecline asked for the legacy
+// immediate-decline behavior): release this request's whole reservation and
+// write the 402, the same way adjustReservationForRetry always has.
+func (p *Proxy) declineRetryForBudget(
+	w http.ResponseWriter,
+	r *http.Request,
+	logCtx *RequestLogContext,
+	decline budgetRetryDecline,
+) {
+	p.releaseBudgetReservations(r.Context(), logCtx)
+	logCtx.Status = "failure"
+	logCtx.HTTPStatus = http.StatusPaymentRequired
+	logCtx.ErrorMsg = "budget exceeded (" + decline.entityKey + ")"
+	WriteErrorPaymentRequired(w, budgetExceededMessage(decline.level, decline.window))
 }
 
 // reservationLevel finds the budget level behind a reserved entity key, for the

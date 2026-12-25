@@ -361,7 +361,7 @@ func TestStreamCostIsIndependentOfReadBoundaries(t *testing.T) {
 				Request:    logCtx.Request,
 			}
 			w := httptest.NewRecorder()
-			require.NoError(t, p.handleStreamingWithTokens(w, resp, "openai", "test-model", logCtx))
+			require.NoError(t, p.handleStreamingWithTokens(w, resp, "openai", "test-model", logCtx, false))
 			costs := regexp.MustCompile(`"cost":[0-9.]+`).FindAllString(w.Body.String(), -1)
 			assert.Equal(t, []string{`"cost":0.000001`, `"cost":0.000002`}, costs)
 		})

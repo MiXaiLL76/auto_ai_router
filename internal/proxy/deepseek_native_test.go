@@ -16,6 +16,43 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// A Qodo-flagged Confirmed finding (#544): the generic usage extractor
+// recognized DeepSeek's native server-tool counters (server_tool_use.
+// tool_search/tool_fetch/tool_image_search) by shape alone, with no check
+// that the response actually came from a DeepSeek-native-capable credential
+// and model. Any other provider's response carrying similarly-named fields
+// could have a real, paid web_search_requests count silently zeroed to 0.
+//
+// This feeds the identical DeepSeek-shaped chunk - a real web_search_requests
+// count alongside the native tool_search counter - through two extractors
+// that differ only in trustDeepSeekNativeUsage (set via deepSeekNativeCapableFor
+// at the one real call site, internal/proxy/stream.go's handleStreamingWithTokens):
+// the untrusted one must bill the real count, the trusted one may zero it.
+func TestOpenAIStreamUsageExtractor_DeepSeekNativeUsageRequiresTrustedRoute(t *testing.T) {
+	chunk := []byte("data: " + `{"id":"chatcmpl-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"web_search_requests":3,"server_tool_use":{"tool_search":2}}}` + "\n\n")
+
+	t.Run("untrusted route: the real paid count is billed, not zeroed", func(t *testing.T) {
+		extractor := &openAIStreamUsageExtractor{}
+		info := extractor.ExtractUsage(chunk)
+		require.NotNil(t, info)
+		assert.Equal(t, 3, info.WebSearchRequests, "a different provider's response must never have its real search count zeroed")
+		assert.False(t, info.DeepSeekToolUsageReported)
+		// The raw DeepSeek-shaped counters still pass through for observability
+		// (they are not billed on their own and never were), only the billed
+		// web_search_requests decision is gated.
+		assert.Equal(t, 2, info.DeepSeekSearchCalls)
+	})
+
+	t.Run("trusted DeepSeek-native route: the free native tool absorbs the search, billed count is zero", func(t *testing.T) {
+		extractor := &openAIStreamUsageExtractor{trustDeepSeekNativeUsage: true}
+		info := extractor.ExtractUsage(chunk)
+		require.NotNil(t, info)
+		assert.Equal(t, 0, info.WebSearchRequests)
+		assert.True(t, info.DeepSeekToolUsageReported)
+		assert.Equal(t, 2, info.DeepSeekSearchCalls)
+	})
+}
+
 // deepSeekNativeFake is a fake DeepSeek that answers a request declaring its
 // native server tools with a real-shaped Chat response carrying
 // server_tool_calls, annotations and usage.server_tool_use.

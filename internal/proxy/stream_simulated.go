@@ -348,6 +348,10 @@ func (p *Proxy) handleSimulatedNonStream(
 	// the outcome is a 429 with a Retry-After, not a 502.
 	var rateLimitExhausted bool
 	var result simulatedNonStreamAttemptResult
+	// lastBudgetDecline is non-nil only right after budgetCoversRetry refused
+	// a candidate and the pool was not yet known to be exhausted - see its
+	// sibling declaration in proxy.go's retry loops.
+	var lastBudgetDecline *budgetRetryDecline
 	// attemptNumber is the number of the attempt being read: the one the
 	// caller sent the first response on, and the one each retry began. The
 	// outcome of the attempt is reported for it, and the 429's kind is put on
@@ -414,21 +418,55 @@ func (p *Proxy) handleSimulatedNonStream(
 					// Nothing follows the last attempt: its outcome is the request's.
 					logCtx.StreamOutcome = lastOutcome
 				}
+				if !p.strictBudgetRetryDecline && lastBudgetDecline != nil {
+					p.declineRetryForBudget(w, r, logCtx, *lastBudgetDecline)
+					return
+				}
 				break
 			}
 
 			resp = nil
 
-			cred = nextCred
-			triedCreds[cred.Name] = true
-			logCtx.Credential = cred
-			requestBody = nextReq.body
-			realModelID = nextReq.realModelID
-			r.URL.Path = nextReq.path
-			prepared.useCredential(cred, nextReq)
-			logCtx.RealModelID = realModelID
-			if !p.adjustReservationForRetry(w, r, logCtx, cred, modelID, realModelID, requestBody) {
-				return
+			if p.strictBudgetRetryDecline {
+				cred = nextCred
+				triedCreds[cred.Name] = true
+				logCtx.Credential = cred
+				requestBody = nextReq.body
+				realModelID = nextReq.realModelID
+				r.URL.Path = nextReq.path
+				prepared.useCredential(cred, nextReq)
+				logCtx.RealModelID = realModelID
+				if !p.adjustReservationForRetry(w, r, logCtx, cred, modelID, realModelID, requestBody) {
+					return
+				}
+			} else {
+				budgetOK, decline := p.budgetCoversRetry(r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body)
+				if !budgetOK {
+					// This candidate's own top-up failed; the pool may still
+					// have a cheaper one. Exclude it and let the next
+					// iteration's nextRetryCredential offer another -- unless
+					// this was already the last iteration the loop allows, in
+					// which case there is no "next" to discover the pool is
+					// exhausted; decline right here instead of continuing into
+					// a silent, response-less loop exit.
+					triedCreds[nextCred.Name] = true
+					attemptedCreds[nextCred.Name] = true
+					if attempt >= p.maxProviderRetries {
+						p.declineRetryForBudget(w, r, logCtx, decline)
+						return
+					}
+					lastBudgetDecline = &decline
+					continue
+				}
+				lastBudgetDecline = nil
+				cred = nextCred
+				triedCreds[cred.Name] = true
+				logCtx.Credential = cred
+				requestBody = nextReq.body
+				realModelID = nextReq.realModelID
+				r.URL.Path = nextReq.path
+				prepared.useCredential(cred, nextReq)
+				logCtx.RealModelID = realModelID
 			}
 			retryReason := simulatedRetryReason(result.httpStatus, result.emptyStream)
 			httputil.AttemptsFrom(r.Context()).Next(httputil.AttemptRetry, string(retryReason))
