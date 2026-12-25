@@ -274,7 +274,7 @@ func TestForeignReasoningRetryAmongSameTierPeers(t *testing.T) {
 	assert.Equal(t, 1, withReasoning)
 }
 
-func TestDropForeignReasoningByAccountKind(t *testing.T) {
+func TestCleanForeignHistoryByAccountKind(t *testing.T) {
 	direct := &config.CredentialConfig{Name: "a", Type: config.ProviderTypeOpenAI}
 	proxy := &config.CredentialConfig{Name: "a", Type: config.ProviderTypeProxy}
 	peer := &config.CredentialConfig{Name: "a", Type: config.ProviderTypeAIR}
@@ -299,16 +299,14 @@ func TestDropForeignReasoningByAccountKind(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			r := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-			if tc.owner != "" {
-				r = withReasoningRoute(r, tc.owner)
-				reasoningRouteFrom(r.Context()).refused = tc.refused
-			}
+			r = withReasoningRoute(r, tc.owner, tc.owner != "")
+			reasoningRouteFrom(r.Context()).refused = tc.refused
 			req := credentialPreparedRequest{
 				body:                 []byte(foreignReasoningRequest),
 				proxyBody:            []byte(foreignReasoningRequest),
 				passthroughResponses: tc.passthrough,
 			}
-			req.dropForeignReasoning(r.Context(), tc.cred, false)
+			req.cleanForeignHistory(r.Context(), tc.cred, false)
 			for _, got := range []struct {
 				body  []byte
 				drops bool
@@ -465,4 +463,111 @@ func TestOpenAIForeignReasoningGetsNoPlaceholder(t *testing.T) {
 	got := primary.received()
 	require.Len(t, got, 2)
 	assert.NotContains(t, got[1], "reasoning_text")
+}
+
+const (
+	signedToolCallRequest = `{"model":"gemini-3-flash","messages":[{"role":"user","content":"hi"},` +
+		`{"role":"assistant","tool_calls":[{"id":"call_1__thought__c2ln","type":"function","function":{"name":"f","arguments":"{}"}}]},` +
+		`{"role":"tool","tool_call_id":"call_1__thought__c2ln","content":"ok"}]}`
+	realThoughtSignature        = `"thoughtSignature":"c2ln"`
+	placeholderThoughtSignature = `"thoughtSignature":"c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="`
+)
+
+func answerGemini(_ string, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = io.WriteString(w, `{"candidates":[{"content":{"parts":[{"text":"hi"}],"role":"model"},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"totalTokenCount":7}}`)
+}
+
+func rejectThoughtSignature(body string, w http.ResponseWriter) {
+	if strings.Contains(body, realThoughtSignature) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"code":400,"message":"Corrupted thought signature.","status":"INVALID_ARGUMENT"}}`)
+		return
+	}
+	answerGemini(body, w)
+}
+
+func twoGeminiAccountProxy(firstURL, secondURL string) *Proxy {
+	return NewTestProxyBuilder().WithCredentials(
+		config.CredentialConfig{
+			Name: "primary", Type: config.ProviderTypeGemini, BaseURL: firstURL, APIKey: "primary-key",
+			Priority: 1, RPM: 100, TPM: 100000,
+		},
+		config.CredentialConfig{
+			Name: "secondary", Type: config.ProviderTypeGemini, BaseURL: secondURL, APIKey: "secondary-key",
+			Priority: 3, RPM: 100, TPM: 100000,
+		},
+	).WithMaxProviderRetries(3).Build()
+}
+
+func TestForeignThoughtSignatureRetriesSameCredentialWithPlaceholder(t *testing.T) {
+	primary := &recordingUpstream{answer: rejectThoughtSignature}
+	primaryServer := primary.server(t)
+	defer primaryServer.Close()
+	secondary := &recordingUpstream{answer: answerGemini}
+	secondaryServer := secondary.server(t)
+	defer secondaryServer.Close()
+
+	prx := twoGeminiAccountProxy(primaryServer.URL, secondaryServer.URL)
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, newRequestHeadersClientRequest("/v1/chat/completions", signedToolCallRequest))
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	got := primary.received()
+	require.Len(t, got, 2)
+	assert.Contains(t, got[0], realThoughtSignature)
+	assert.Contains(t, got[1], placeholderThoughtSignature)
+	assert.Empty(t, secondary.received())
+}
+
+func TestRetryOnAnotherGeminiAccountDropsThoughtSignature(t *testing.T) {
+	primary := &recordingUpstream{answer: func(_ string, w http.ResponseWriter) { w.WriteHeader(http.StatusServiceUnavailable) }}
+	primaryServer := primary.server(t)
+	defer primaryServer.Close()
+	secondary := &recordingUpstream{answer: answerGemini}
+	secondaryServer := secondary.server(t)
+	defer secondaryServer.Close()
+
+	prx := twoGeminiAccountProxy(primaryServer.URL, secondaryServer.URL)
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, newRequestHeadersClientRequest("/v1/chat/completions", signedToolCallRequest))
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Len(t, primary.received(), 1)
+	assert.Contains(t, primary.received()[0], realThoughtSignature)
+	got := secondary.received()
+	require.Len(t, got, 1)
+	assert.Contains(t, got[0], placeholderThoughtSignature)
+}
+
+func TestWithoutForeignSignaturesByAccount(t *testing.T) {
+	cases := []struct {
+		name    string
+		kind    config.ProviderType
+		owner   string
+		refused bool
+		keeps   bool
+	}{
+		{"conversation's Gemini account", config.ProviderTypeGemini, "a", false, true},
+		{"conversation's Vertex account", config.ProviderTypeVertexAI, "a", false, true},
+		{"another Gemini account", config.ProviderTypeGemini, "x", false, false},
+		{"conversation's Gemini account after a refusal", config.ProviderTypeGemini, "a", true, false},
+		{"AIR peer", config.ProviderTypeAIR, "x", true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := withReasoningRoute(httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil), tc.owner, false)
+			reasoningRouteFrom(r.Context()).refused = tc.refused
+			got := withoutForeignSignatures(r.Context(), &config.CredentialConfig{Name: "a", Type: tc.kind}, []byte(signedToolCallRequest))
+			if tc.keeps {
+				assert.Equal(t, signedToolCallRequest, string(got))
+				return
+			}
+			assert.NotContains(t, string(got), "__thought__")
+			assert.Contains(t, string(got), `"tool_call_id":"call_1"`)
+		})
+	}
+	gemini := &config.CredentialConfig{Name: "a", Type: config.ProviderTypeGemini}
+	assert.Equal(t, signedToolCallRequest, string(withoutForeignSignatures(httptest.NewRequest(http.MethodPost, "/", nil).Context(), gemini, []byte(signedToolCallRequest))))
 }
