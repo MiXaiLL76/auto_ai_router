@@ -22,6 +22,10 @@ const (
 	// credential-level guess about whether audio_tokens includes cached audio.
 	HeaderAIRUsageAudioTokens = "Air-Usage-Audio-Tokens" //nolint:gosec // G101: HTTP header name, not a credential
 
+	// HeaderAIRRefusalBeforeOutput marks, for a calling AIR only, a 200 answer
+	// that is a Claude refusal before any output (see answerRefusalWithError).
+	HeaderAIRRefusalBeforeOutput = "Air-Refusal-Before-Output"
+
 	airUsageAudioTokensExcludeCached = "exclude-cached"
 	airUsageAudioTokensIncludeCached = "include-cached"
 

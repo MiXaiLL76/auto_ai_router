@@ -1,0 +1,210 @@
+package proxy
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"testing/iotest"
+
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
+	pricing "github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const refusalTestModel = "claude-sonnet-4.5"
+
+// refusingClaude answers like Claude declining a request before any output.
+func refusingClaude(t *testing.T, bedrock bool) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		// Anthropic bills this category even before output.
+		const details = `"stop_reason":"refusal","stop_details":{"type":"refusal","category":"bio"}`
+		if !strings.Contains(string(body), `"stream":true`) && !strings.Contains(r.URL.Path, "stream") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"id":"msg_1","type":"message","role":"assistant","content":[],`+details+`,"usage":{"input_tokens":17,"output_tokens":0}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if bedrock {
+			w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
+		}
+		for _, event := range []string{
+			`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"usage":{"input_tokens":17,"output_tokens":0}}}`,
+			`{"type":"ping"}`,
+			`{"type":"message_delta","delta":{` + details + `},"usage":{"output_tokens":0}}`,
+			`{"type":"message_stop"}`,
+		} {
+			if bedrock {
+				_, _ = w.Write(refusalBedrockFrame(event))
+			} else {
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", event)
+			}
+			w.(http.Flusher).Flush()
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func refusalTestProxy(builder *TestProxyBuilder) (*Proxy, *stubLiteLLMManager) {
+	prx := builder.Build()
+	db := &stubLiteLLMManager{}
+	prx.LiteLLMDB = db
+	setTestModelPrice(prx, refusalTestModel, &pricing.ModelPrice{InputCostPerToken: 1, OutputCostPerToken: 2})
+	return prx, db
+}
+
+func sendRefusedRequest(prx *Proxy, endpoint string, stream bool) *httptest.ResponseRecorder {
+	input := `"messages":[{"role":"user","content":"hi"}],"max_tokens":100`
+	if endpoint == "/v1/responses" {
+		input = `"input":"hi","max_output_tokens":100`
+	}
+	req := httptest.NewRequest(http.MethodPost, endpoint,
+		strings.NewReader(fmt.Sprintf(`{"model":%q,%s,"stream":%t}`, refusalTestModel, input, stream)))
+	req.Header.Set("Authorization", "Bearer master-key")
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, req)
+	return w
+}
+
+func assertRefusalError(t *testing.T, w *httptest.ResponseRecorder) {
+	t.Helper()
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.Contains(t, w.Header().Get("Content-Type"), "application/json")
+	assert.Empty(t, w.Header().Get(HeaderAIRRefusalBeforeOutput), "router-internal header")
+	var reply struct {
+		Error APIError `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &reply), w.Body.String())
+	assert.Equal(t, "invalid_request_error", reply.Error.Type)
+	assert.Contains(t, w.Body.String(), `"code":"content_policy_violation"`)
+	assert.Equal(t, "The prompt was blocked by the provider's content policy", reply.Error.Message)
+}
+
+// The row keeps the refusal's tokens and price although the client got an error.
+func assertRefusalRow(t *testing.T, entries []*dbmodels.SpendLogEntry) {
+	t.Helper()
+	require.Len(t, entries, 1)
+	assert.Equal(t, "failure", entries[0].Status)
+	assert.Equal(t, 17, entries[0].PromptTokens)
+	assert.Zero(t, entries[0].CompletionTokens)
+	assert.InDelta(t, 17, entries[0].Spend, 1e-9)
+}
+
+func TestPreOutputRefusalIsAnError(t *testing.T) {
+	for _, provider := range []config.ProviderType{config.ProviderTypeAnthropic, config.ProviderTypeBedrock} {
+		for _, endpoint := range []string{"/v1/chat/completions", "/v1/responses", "/v1/messages"} {
+			for _, mode := range []string{"buffered", "stream", "forced_stream"} {
+				t.Run(fmt.Sprintf("%s%s/%s", provider, endpoint, mode), func(t *testing.T) {
+					upstream := refusingClaude(t, provider == config.ProviderTypeBedrock)
+					builder := NewTestProxyBuilder().
+						WithSingleCredential("claude", provider, upstream.URL, "key").
+						WithForceStreamForTTFT(mode == "forced_stream").
+						WithResponseCostInBody(true)
+					if provider == config.ProviderTypeBedrock {
+						builder.config.ModelManager = pricing.New(builder.config.Logger, 50, []config.ModelRPMConfig{
+							{Name: refusalTestModel, Model: "anthropic.claude-sonnet-4-5-test", Credential: "claude"},
+						})
+						builder.config.ModelManager.LoadModelsFromConfig(builder.config.Credentials)
+					}
+					prx, db := refusalTestProxy(builder)
+					w := sendRefusedRequest(prx, endpoint, mode == "stream")
+					if endpoint == "/v1/messages" {
+						require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+						assert.Contains(t, w.Body.String(), `"stop_reason":"refusal"`)
+						return
+					}
+					assertRefusalError(t, w)
+					assertRefusalRow(t, db.loggedEntries)
+				})
+			}
+		}
+	}
+}
+
+// The AIR next to Claude answers a calling AIR 200, so the AIR in front keeps
+// the usage it bills by, and answers the client 400 itself.
+func TestPreOutputRefusalIsAnErrorBehindAnotherAIR(t *testing.T) {
+	for _, route := range []string{"primary", "fallback"} {
+		for _, endpoint := range []string{"/v1/chat/completions", "/v1/responses", "/v1/messages"} {
+			for _, stream := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s%s/stream=%t", route, endpoint, stream), func(t *testing.T) {
+					claude := refusingClaude(t, false)
+					// An allowlisting next hop must still name the refusal to its caller.
+					next, nextDB := refusalTestProxy(NewTestProxyBuilder().
+						WithSingleCredential("claude", config.ProviderTypeAnthropic, claude.URL, "key").
+						WithResponseHeaderMode(config.ResponseHeaderModeAllowlist))
+					nextStatus := 0
+					nextServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						recorder := httptest.NewRecorder()
+						next.ProxyRequest(recorder, r)
+						nextStatus = recorder.Code
+						for key, values := range recorder.Header() {
+							w.Header()[key] = values
+						}
+						w.WriteHeader(recorder.Code)
+						_, _ = w.Write(recorder.Body.Bytes())
+					}))
+					defer nextServer.Close()
+
+					creds := []config.CredentialConfig{{Name: "next-air", Type: config.ProviderTypeAIR, BaseURL: nextServer.URL, APIKey: "master-key", RPM: 100, TPM: 100000}}
+					if route == "fallback" {
+						broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+							w.WriteHeader(http.StatusInternalServerError)
+						}))
+						defer broken.Close()
+						creds[0].IsFallback = true
+						creds = append(creds, config.CredentialConfig{Name: "broken", Type: config.ProviderTypeProxy, BaseURL: broken.URL, APIKey: "key", RPM: 100, TPM: 100000})
+					}
+					front, frontDB := refusalTestProxy(NewTestProxyBuilder().WithCredentials(creds...).WithMaxProviderRetries(0))
+					w := sendRefusedRequest(front, endpoint, stream)
+					nextServer.Close()
+
+					assert.Equal(t, http.StatusOK, nextStatus, "a calling AIR gets the answer, not the error")
+					if endpoint == "/v1/messages" {
+						require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+						assert.Empty(t, w.Header().Get(HeaderAIRRefusalBeforeOutput))
+						return
+					}
+					assertRefusalError(t, w)
+					assertRefusalRow(t, frontDB.loggedEntries)
+					require.Len(t, nextDB.loggedEntries, 1)
+					assert.InDelta(t, 17, nextDB.loggedEntries[0].Spend, 1e-9)
+				})
+			}
+		}
+	}
+}
+
+func TestNoteStreamRefusal(t *testing.T) {
+	const start = "event: message_start\ndata: {\"type\":\"message_start\"}\n\n"
+	for name, tc := range map[string]struct {
+		stream  string
+		refused bool
+	}{
+		"refusal first":           {start + "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":0}}\n\n", true},
+		"output tokens reported":  {start + "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":5}}\n\n", false},
+		"refusal after a block":   {start + "data: {\"type\":\"content_block_start\"}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":0}}\n\n", false},
+		"empty ordinary answer":   {start + "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":0}}\n\n", false},
+		"cut after message_start": {start, false},
+		"provider error":          {"data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logCtx := &RequestLogContext{refusalIsError: true}
+			resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(iotest.OneByteReader(strings.NewReader(tc.stream)))}
+			logCtx.noteStreamRefusal(resp, &config.CredentialConfig{Type: config.ProviderTypeAnthropic}, refusalTestModel)
+			assert.Equal(t, tc.refused, logCtx.refusedBeforeOutput)
+			replayed, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			assert.Equal(t, tc.stream, string(replayed), "the stream is forwarded as received")
+		})
+	}
+}

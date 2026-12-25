@@ -2057,6 +2057,19 @@ func (p *Proxy) streamToClient(
 		return proxyProviderStreamError{payload: payload, statusCode: statusCode, beforeCommit: true}
 	}
 
+	if logCtx.answerRefusalWithError(w) {
+		// The stream is only a refusal and its usage: read it all for billing.
+		for {
+			n, err := reader.Read(*buf)
+			if n > 0 && onChunk != nil {
+				onChunk((*buf)[:n])
+			}
+			if err != nil {
+				return writeEarlyStreamError(refusalErrorBody)
+			}
+		}
+	}
+
 	for {
 		n, err := reader.Read(*buf)
 		if n > 0 {

@@ -583,6 +583,7 @@ func (p *Proxy) writeFallbackResponse(
 	start time.Time,
 ) (bool, string) {
 	p.unwrapFallbackJSONRefusal(r.Context(), proxyResp)
+	logCtx.noteRelayedRefusal(fallbackCred, proxyResp)
 	// Validate native Messages before final status metrics and usage accounting.
 	// writeProxyResponse also guards this boundary when called directly.
 	if !proxyResp.IsStreaming && r.URL.Path == "/v1/messages" {
@@ -716,6 +717,10 @@ func (p *Proxy) writeFallbackResponse(
 				"model", modelID,
 				"tokens", tokens,
 			)
+		}
+		if logCtx.answerRefusalWithError(w) {
+			proxyResp.StatusCode, proxyResp.Body = http.StatusBadRequest, []byte(refusalErrorBody)
+			logCtx.Status, logCtx.HTTPStatus = "failure", http.StatusBadRequest
 		}
 	}
 

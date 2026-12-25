@@ -288,7 +288,7 @@ func shouldSkipResponseHeaderForClient(key string, cred *config.CredentialConfig
 	// Content-Length is recalculated after conversion/compression, and Go's client
 	// has already decompressed gzip/deflate bodies when Content-Encoding is present.
 	switch canonical {
-	case "Content-Length", "Content-Encoding", "Transfer-Encoding", "X-Credential-Name", HeaderResponseCost, HeaderCostBreakdown:
+	case "Content-Length", "Content-Encoding", "Transfer-Encoding", "X-Credential-Name", HeaderResponseCost, HeaderCostBreakdown, HeaderAIRRefusalBeforeOutput:
 		return true
 	}
 	if strings.EqualFold(canonical, HeaderAIRUsageAudioTokens) && (cred == nil || !cred.IsProxyLike()) {
