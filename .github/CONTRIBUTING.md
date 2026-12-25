@@ -20,6 +20,13 @@ See the [repository map](../AGENTS.md) for entry points and local checks.
 
 See [request orchestration](../internal/proxy/orchestrator.go), [retry policy](../internal/proxy/retry.go) and [streaming](../internal/proxy/stream.go).
 
+### PostgreSQL, Redis and Kafka
+
+- Use the existing LiteLLM PostgreSQL tables for keys, organizations, budgets and spend. Check the [reference Prisma schema](../internal/litellmdb/schema.prisma) and the [SQL queries](../internal/litellmdb/queries/) before changing a query or adding storage. The deployed PostgreSQL schema determines compatibility. Check existing deployments when introducing a schema dependency.
+- Use the existing Redis backends and key families for shared runtime state such as rate limits, budget reservations and caches. Keep ownership, expiration and failure behavior explicit. Verify the supported local or hybrid backend where the feature uses one.
+- Use the existing [Kafka event contracts](../internal/kafkalog/event.go) for asynchronous spend and telemetry. When producer and consumer deployments can overlap, verify that each can handle the event versions it will encounter. Check the ClickHouse ingestion schema when spend fields change.
+- Reuse an existing table, key family or event contract when it fits the data and its lifecycle. If a new table, key family or topic is needed, explain the gap in the PR and document ownership, retention, rollout or migration, and rollback. For changes that write to multiple systems, specify which system owns the data and what each partial failure or replay does.
+
 ### Budgets, pricing and spend
 
 - Price each candidate with the same rules used for final billing. On retry, check the candidate's reserve before sending. If a candidate-specific top-up is denied, keep looking within the retry limit. Test a retry sequence where the second candidate is unaffordable and the third fits, and a separate case where the eligible pool is exhausted and the client gets HTTP 402.
