@@ -92,7 +92,9 @@ func pngMaskHeaderOf(data []byte) (pngMaskHeader, error) {
 // Convert transparent pixels to white (edit) and opaque pixels to black (keep).
 // Fully opaque masks already use luminance and are forwarded unchanged.
 func convertOpenAIMaskToGemini(data []byte, maxPixels int) ([]byte, error) {
-	// Compressed byte limits do not bound the decoded image or its grayscale copy.
+	// Compressed byte limits do not bound the decoded image, so the pixel
+	// budget is enforced from the cheap header peek before the real decode
+	// below ever runs.
 	h, err := pngMaskHeaderOf(data)
 	if err != nil {
 		return nil, err
@@ -100,19 +102,25 @@ func convertOpenAIMaskToGemini(data []byte, maxPixels int) ([]byte, error) {
 	if maxPixels > 0 && h.width > maxPixels/h.height {
 		return nil, imageValidationError("mask", fmt.Sprintf("Mask exceeds %d pixels", maxPixels), "invalid_mask")
 	}
+	// pngMaskHeaderOf only validates the chunk headers up to the first IDAT;
+	// it never inflates the pixel data, so a mask with a well-formed header
+	// but a truncated or corrupt image stream would otherwise pass straight
+	// through on the opaque fast path below. Decode fully first so such a
+	// mask is rejected as invalid_mask instead of being forwarded upstream.
+	img, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, imageValidationError("mask", "Invalid PNG mask", "invalid_mask")
+	}
 	// Color types 4 and 6 carry an alpha channel; 0, 2 and 3 only when a tRNS
 	// chunk is present. Without transparency there is nothing to convert, so
-	// skip the decode and the per-pixel grayscale copy entirely.
+	// skip the per-pixel grayscale copy and re-encode (the decode above still
+	// validated the image).
 	const ctGrayscale, ctTrueColor, ctPaletted, ctGrayscaleAlpha, ctTrueColorAlpha = 0, 2, 3, 4, 6
 	opaque := (h.colorType == ctGrayscale || h.colorType == ctTrueColor || h.colorType == ctPaletted) && !h.hasTRNS
 	if opaque {
 		return data, nil
 	}
 
-	img, err := png.Decode(bytes.NewReader(data))
-	if err != nil {
-		return nil, imageValidationError("mask", "Invalid PNG mask", "invalid_mask")
-	}
 	bounds := img.Bounds()
 	gray := image.NewGray(bounds)
 	hasAlpha := false

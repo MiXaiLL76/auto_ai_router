@@ -3,8 +3,10 @@ package vertex
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/png"
@@ -378,6 +380,42 @@ func TestNanoBanana3MaskPixelLimit(t *testing.T) {
 		require.ErrorContains(t, err, "pixels")
 	}
 	testhelpers.RequireValidationError(t, convert([]byte("invalid PNG")), "mask", "invalid_mask")
+}
+
+// TestNanoBanana3MaskRejectsOpaqueWithCorruptImageData guards the opaque fast
+// path in convertOpenAIMaskToGemini: pngMaskHeaderOf only validates chunk
+// headers up to the first IDAT, so a mask whose declared size/color type look
+// fine but whose image data is corrupt must still be decoded (and rejected),
+// not forwarded upstream unchanged just because it classified as opaque.
+func TestNanoBanana3MaskRejectsOpaqueWithCorruptImageData(t *testing.T) {
+	chunk := func(typ string, body []byte) []byte {
+		var buf bytes.Buffer
+		length := make([]byte, 4)
+		binary.BigEndian.PutUint32(length, uint32(len(body)))
+		buf.Write(length)
+		buf.WriteString(typ)
+		buf.Write(body)
+		crc := make([]byte, 4)
+		binary.BigEndian.PutUint32(crc, crc32.ChecksumIEEE(append([]byte(typ), body...)))
+		buf.Write(crc)
+		return buf.Bytes()
+	}
+	ihdr := make([]byte, 13)
+	binary.BigEndian.PutUint32(ihdr[0:4], 8) // width
+	binary.BigEndian.PutUint32(ihdr[4:8], 8) // height
+	ihdr[8] = 8                              // bit depth
+	ihdr[9] = 0                              // color type 0: grayscale, no alpha -> classifies opaque
+	var mask bytes.Buffer
+	mask.Write(pngSignature)
+	mask.Write(chunk("IHDR", ihdr))
+	// Structurally a valid chunk (correct length and CRC for the bytes it
+	// declares), but not an actual deflate-compressed image stream, and no
+	// IEND follows: pngMaskHeaderOf accepts this (it stops at the first
+	// IDAT), png.Decode must not.
+	mask.Write(chunk("IDAT", []byte("not a real deflate stream")))
+
+	_, err := OpenAIToVertex(nano3EditBodyWithMask(t, mask.Bytes()), false, true, nanoBanana3, "application/json")
+	testhelpers.RequireValidationError(t, err, "mask", "invalid_mask")
 }
 
 func TestNanoBanana3MaskConversion(t *testing.T) {
