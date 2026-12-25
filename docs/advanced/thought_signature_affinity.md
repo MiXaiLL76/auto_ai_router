@@ -32,7 +32,8 @@ turn carrying it back to that credential.
 3. **Never cross platforms.** A credential of the other platform is never tried
    for a turn carrying a known signature: it would refuse the signature with a
    400\. When the issuing platform has nothing available the client gets the
-   usual unavailable/rate-limit error (`503`/`429`). Retries of such a turn
+   usual no-credentials error (`429`, or `503` under a credential scope
+   restriction). Retries of such a turn
    follow the same project → platform order and do not fall back to a proxy
    credential.
 4. **Unknown signatures are routed as before.** An old conversation, an expired

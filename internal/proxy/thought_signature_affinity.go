@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"strings"
@@ -370,18 +371,22 @@ func (p *Proxy) selectCredentialByThoughtSignature(
 		return cred, true
 	}
 
-	errCode := http.StatusServiceUnavailable
+	// Same outcome as selectCredentialForModel's exhausted pool: 429 by
+	// default (the client may retry later), 503 only when the caller's scope
+	// restricts the credentials it may use. The only difference is that the
+	// candidates here are the issuing platform's credentials alone.
+	errCode := http.StatusTooManyRequests
 	var errorMsg string
 	var errorOrigin ErrorOrigin
 	if errors.Is(err, balancer.ErrRateLimitExceeded) {
-		errCode = http.StatusTooManyRequests
 		errorMsg = "Rate limit exceeded"
 		errorOrigin = ErrorOriginAllCredentialsRateLimited
 	} else if logCtx.Scope.HasCredentialRestriction() {
+		errCode = http.StatusServiceUnavailable
 		errorMsg = errNoPermittedCredential.Error()
 		errorOrigin = ErrorOriginNoCredentialsForModel
 	} else {
-		errorMsg = "No credentials available for model " + modelID
+		errorMsg = fmt.Sprintf("No credentials available for model %s", modelID)
 		errorOrigin = ErrorOriginNoCredentialsForModel
 	}
 	p.logger.ErrorContext(logCtx.Context(), "No credentials of the thought signature's platform available",

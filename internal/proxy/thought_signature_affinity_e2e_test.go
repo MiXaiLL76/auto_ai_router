@@ -295,10 +295,12 @@ func TestGeminiThoughtSignature_ProjectThenPlatformFallback(t *testing.T) {
 	assert.Equal(t, int32(1), callsP2.Load(), "another project of the same platform serves")
 	assert.Equal(t, int32(0), callsGemini.Load())
 
-	// Whole platform banned: the request fails without touching Gemini API.
+	// Whole platform banned: the request fails with the ordinary
+	// no-credentials status (429, the pool is momentarily over its limit)
+	// without touching the Gemini API credential.
 	prx.balancer.AdminBan("vertex-p2", "gemini-3.6-flash", time.Minute, "test")
 	w = send()
-	assert.GreaterOrEqual(t, w.Code, http.StatusInternalServerError)
+	assert.Equal(t, http.StatusTooManyRequests, w.Code)
 	assert.Equal(t, int32(0), callsGemini.Load(), "no cross-platform attempt on a signed turn")
 }
 
