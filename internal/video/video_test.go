@@ -651,16 +651,16 @@ func TestRunwayChargeOfUnfinishedJobIsSettled(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var reads, deletes atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch {
-				case r.Method == http.MethodPost:
+				switch r.Method {
+				case http.MethodPost:
 					_, _ = io.WriteString(w, `{"id":"task-1"}`)
-				case r.Method == http.MethodGet:
+				case http.MethodGet:
 					if reads.Add(1) <= int32(tc.readFailures) {
 						w.WriteHeader(http.StatusServiceUnavailable)
 						return
 					}
 					_, _ = io.WriteString(w, tc.task)
-				case r.Method == http.MethodDelete:
+				case http.MethodDelete:
 					deletes.Add(1)
 					if tc.rejectDelete {
 						w.WriteHeader(http.StatusServiceUnavailable)
