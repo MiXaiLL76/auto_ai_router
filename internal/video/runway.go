@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"net/http"
 	"net/url"
 	"strings"
@@ -169,6 +170,7 @@ func (c *RunwayClient) Poll(ctx context.Context, id string) (ProviderResult, err
 		r.Status = StatusInProgress
 	case "SUCCEEDED":
 		r.Status = StatusCompleted
+		r.ProviderCost = runwayCost(out)
 		r.ResultURL = findText(out, "output", "url", "video_url")
 		if r.ResultURL == "" {
 			return ProviderResult{}, fmt.Errorf("runway success has no output")
@@ -177,12 +179,39 @@ func (c *RunwayClient) Poll(ctx context.Context, id string) (ProviderResult, err
 		r.Status = StatusFailed
 		r.ErrorCode = "provider_failed"
 		r.ErrorMessage = findText(out, "failure", "message")
+		r.ProviderErrorCode = findText(out, "failureCode")
+		// Runway refunds every failure but SAFETY.INPUT.*, a refusal of the input.
+		if strings.HasPrefix(r.ProviderErrorCode, "SAFETY.INPUT.") {
+			r.ProviderCost = runwayCost(out)
+		}
 	case "CANCELED", "CANCELLED":
 		r.Status = StatusCancelled
+		r.ProviderCost = runwayCost(out)
 	default:
 		return ProviderResult{}, fmt.Errorf("unknown runway state %q", state)
 	}
 	return r, nil
+}
+
+// runwayFailureCode translates the failureCode of a task Runway refused because of its content.
+func runwayFailureCode(code string) string {
+	switch {
+	case strings.Contains(code, "SAFETY."):
+		return CodeContentPolicy
+	case code == "ASSET.INVALID":
+		return CodeInvalidImage
+	}
+	return ""
+}
+
+// runwayCost converts the final charge at 1 credit = $0.01.
+func runwayCost(task map[string]any) string {
+	cost, _ := task["cost"].(map[string]any)
+	credits, _ := cost["credits"].(float64)
+	if credits <= 0 {
+		return ""
+	}
+	return new(big.Rat).Quo(new(big.Rat).SetFloat64(credits), big.NewRat(100, 1)).FloatString(2)
 }
 
 func (c *RunwayClient) Cancel(ctx context.Context, id string) error {
@@ -223,8 +252,13 @@ func (c *RunwayClient) do(ctx context.Context, method, path string, body any, id
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if method == http.MethodDelete && resp.StatusCode == http.StatusNotFound {
-			return nil
+		if resp.StatusCode == http.StatusNotFound {
+			switch method {
+			case http.MethodDelete:
+				return nil
+			case http.MethodGet:
+				return ErrNotFound
+			}
 		}
 		return fmt.Errorf("runway status %d", resp.StatusCode)
 	}

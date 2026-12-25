@@ -92,8 +92,7 @@ func (w *Worker) process(ctx context.Context, j *Job) error {
 	case StateReserving:
 		reservation, err := w.cfg.Billing.Reserve(ctx, j, j.ID+":reserve")
 		if errors.Is(err, ErrQuota) {
-			_, err = w.cfg.Store.RejectJob(ctx, j, "insufficient_quota", "usage reservation failed")
-			return err
+			return w.reject(ctx, j, "insufficient_quota", "usage reservation failed")
 		}
 		if err != nil {
 			return w.retryOrFail(ctx, j, err)
@@ -174,9 +173,14 @@ func (w *Worker) submit(ctx context.Context, j *Job) error {
 func (w *Worker) markSubmissionUnknown(ctx context.Context, job *Job, cause error) error {
 	code := "submission_unknown"
 	message := "provider submission outcome is unknown"
-	_, err := w.cfg.Store.Transition(ctx, job, StateSubmissionUnknown, JobUpdate{
-		ErrorCode: &code, ErrorMessage: &message,
-	})
+	failed := *job
+	failed.ErrorCode, failed.ErrorMessage = code, message
+	err := w.cfg.Billing.Release(ctx, &failed, job.ID+":release")
+	if err == nil {
+		_, err = w.cfg.Store.Transition(ctx, job, StateSubmissionUnknown, JobUpdate{
+			ErrorCode: &code, ErrorMessage: &message,
+		})
+	}
 	if err != nil {
 		return fmt.Errorf("provider submission outcome unknown: %v; persist ambiguity: %w", cause, err)
 	}
@@ -196,10 +200,15 @@ func (w *Worker) poll(ctx context.Context, j *Job) error {
 	case StatusFailed:
 		code := first(r.ErrorCode, "provider_failed")
 		message := first(r.ErrorMessage, "video generation failed")
-		_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code, ErrorMessage: &message})
+		reason := first(r.ProviderErrorCode, code)
+		_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{
+			ErrorCode: &code, ErrorMessage: &message, ProviderCost: &r.ProviderCost, ProviderCostReason: &reason,
+		})
 	case StatusCancelled:
 		code := "cancelled"
-		_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code})
+		_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{
+			ErrorCode: &code, ProviderCost: &r.ProviderCost, ProviderCostReason: &code,
+		})
 	default:
 		err = ErrStateChanged
 	}
@@ -221,12 +230,42 @@ func (w *Worker) settle(ctx context.Context, j *Job) error {
 	return err
 }
 func (w *Worker) cancel(ctx context.Context, j *Job) error {
+	r, err := w.cfg.Provider.Poll(ctx, j.ProviderJobID)
+	if err != nil && !errors.Is(err, ErrNotFound) && j.Attempts+1 < min(3, w.cfg.MaxAttempts) {
+		return w.retryOrFail(ctx, j, err)
+	}
+
+	code := "cancelled"
+	switch r.Status {
+	case StatusCompleted, StatusFailed, StatusCancelled:
+		// The provider has already finished. Persist its final charge before
+		// attempting billing, while the result is still available.
+		reason := first(r.ProviderErrorCode, code)
+		_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{
+			ErrorCode: &code, ProviderCost: &r.ProviderCost, ProviderCostReason: &reason,
+		})
+		return err
+	}
+
+	// Runway decides refund eligibility during DELETE, which returns no charge.
+	// An earlier status read cannot confirm whether credits were retained.
 	if err := w.cfg.Provider.Cancel(ctx, j.ProviderJobID); err != nil {
 		return w.retryOrFail(ctx, j, err)
 	}
-	code := "cancelled"
-	_, err := w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code})
+	message := "provider charge could not be confirmed after cancellation"
+	_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code, ErrorMessage: &message})
 	return err
+}
+
+// reject ends a job that holds nothing yet. The failure is recorded only once
+// the rejection is saved: a job that is not rejected may still be charged, and
+// billing keeps one record per job.
+func (w *Worker) reject(ctx context.Context, j *Job, code, message string) error {
+	rejected, err := w.cfg.Store.RejectJob(ctx, j, code, message)
+	if err != nil {
+		return err
+	}
+	return w.cfg.Billing.Release(ctx, rejected, j.ID+":release")
 }
 func (w *Worker) release(ctx context.Context, j *Job) error {
 	if err := w.cfg.Billing.Release(ctx, j, j.ID+":release"); err != nil {
@@ -251,7 +290,7 @@ func (w *Worker) retryOrFail(ctx context.Context, j *Job, cause error) error {
 	var err error
 	if j.State == StateReserving {
 		// Nothing is held yet, and reserving cannot move to releasing.
-		_, err = w.cfg.Store.RejectJob(ctx, j, code, message)
+		err = w.reject(ctx, j, code, message)
 	} else {
 		_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code, ErrorMessage: &message})
 	}

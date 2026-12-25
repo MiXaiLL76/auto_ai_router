@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,9 +37,12 @@ func (r testResolver) ResolvePrincipal(w http.ResponseWriter, req *http.Request,
 }
 
 type testBilling struct {
-	mu                          sync.Mutex
-	reserved, settled, released int
-	reserveErr                  error
+	mu                 sync.Mutex
+	reserved, settled  int
+	reserveErr         error
+	charged            string
+	settlementFailures int
+	failures           []string
 }
 
 func (b *testBilling) Reserve(_ context.Context, j *Job, _ string) (Reservation, error) {
@@ -56,10 +60,18 @@ func (b *testBilling) Settle(_ context.Context, _ *Job, _ string) error {
 	b.mu.Unlock()
 	return nil
 }
-func (b *testBilling) Release(_ context.Context, _ *Job, _ string) error {
+func (b *testBilling) Release(_ context.Context, j *Job, _ string) error {
 	b.mu.Lock()
-	b.released++
-	b.mu.Unlock()
+	defer b.mu.Unlock()
+	if b.settlementFailures > 0 {
+		b.settlementFailures--
+		return errors.New("billing temporarily unavailable")
+	}
+	reason := first(j.ProviderCostReason, j.ErrorCode)
+	if j.ProviderCost != "" {
+		b.charged = j.ProviderCost + " " + reason
+	}
+	b.failures = append(b.failures, reason)
 	return nil
 }
 
@@ -183,8 +195,8 @@ func TestVideoEndToEnd(t *testing.T) {
 	h.ServeHTTP(headResponse, headRequest)
 	require.Equal(t, http.StatusOK, headResponse.Code)
 	require.Empty(t, headResponse.Body.Bytes())
-	if billing.settled != 1 || billing.released != 0 {
-		t.Fatalf("billing settled=%d released=%d", billing.settled, billing.released)
+	if billing.settled != 1 || len(billing.failures) != 0 {
+		t.Fatalf("billing settled=%d failures=%v", billing.settled, billing.failures)
 	}
 }
 
@@ -407,7 +419,7 @@ func TestCancelBeforeSubmitReleasesWithoutProviderCall(t *testing.T) {
 	job, err = service.Get(t.Context(), principal.OrganizationID, job.ID)
 	require.NoError(t, err)
 	require.Equal(t, StatusCancelled, job.Status)
-	require.Equal(t, 1, billing.released)
+	require.Equal(t, []string{"cancelled"}, billing.failures)
 	require.Equal(t, 0, provider.calls)
 }
 
@@ -455,6 +467,7 @@ func TestAmbiguousSubmitIsNotRetried(t *testing.T) {
 	require.Equal(t, 1, provider.calls)
 	require.ErrorIs(t, worker.RunOnce(t.Context()), ErrNotFound)
 	require.Equal(t, 1, provider.calls)
+	require.Equal(t, []string{"submission_unknown"}, billing.failures)
 }
 
 func TestRecoveredSubmittingJobIsNotSubmittedAgain(t *testing.T) {
@@ -525,6 +538,7 @@ func TestReserveFailureKeepsJobUnlessQuotaRefused(t *testing.T) {
 	billing.reserveErr = ErrQuota
 	_, _, err = service.Create(t.Context(), principal, "quota", request)
 	require.ErrorIs(t, err, ErrQuota)
+	require.Equal(t, []string{"internal_error", "insufficient_quota"}, billing.failures)
 }
 
 type failingActivateStore struct{ *MemoryStore }
@@ -576,11 +590,13 @@ func TestCreateAnswers402OnlyAfterSavingTheRefusal(t *testing.T) {
 	principal := Principal{OrganizationID: "org-a", PriceProfileID: "r8", PriceProfileSHA256: "sha", RatePerSecond: "0.07", Currency: "USD"}
 	request := CreateRequest{Model: "runway/gen4.5", Prompt: "test", DurationSeconds: 5, AspectRatio: "16:9"}
 	repo := NewMemoryStore()
-	service, err := NewService(ServiceConfig{Store: failingRejectStore{repo}, Objects: NewMemoryObjectStore(), Billing: &testBilling{reserveErr: ErrQuota}})
+	billing := &testBilling{reserveErr: ErrQuota}
+	service, err := NewService(ServiceConfig{Store: failingRejectStore{repo}, Objects: NewMemoryObjectStore(), Billing: billing})
 	require.NoError(t, err)
 	job, _, err := service.Create(t.Context(), principal, "reject-fails", request)
 	require.NoError(t, err)
 	require.Equal(t, StateReserving, job.State)
+	require.Empty(t, billing.failures, "a job that may still run must not be logged as failed")
 }
 
 // A key without an organization owns its jobs: another key cannot see them.
@@ -614,4 +630,103 @@ func TestQuoteAppliesCostMargin(t *testing.T) {
 	require.Equal(t, "0.10", amount)
 	_, err = quote(Principal{RatePerSecond: "0.05", MarginPercent: "x"}, 2)
 	require.ErrorIs(t, err, ErrInvalid)
+}
+
+func TestRunwayChargeOfUnfinishedJobIsSettled(t *testing.T) {
+	for name, tc := range map[string]struct {
+		task                                         string
+		cancel                                       bool
+		status                                       Status
+		charged, logged                              string
+		readFailures, settleFailures, reads, deletes int
+		chargeUnknown, rejectDelete                  bool
+	}{
+		"moderation":              {task: `{"status":"FAILED","failure":"Text prompt did not pass moderation","failureCode":"SAFETY.INPUT.PUBLIC_FIGURE","cost":{"credits":24}}`, status: StatusFailed, charged: "0.24 SAFETY.INPUT.PUBLIC_FIGURE", settleFailures: 3, reads: 1, logged: "SAFETY.INPUT.PUBLIC_FIGURE"},
+		"internal failure":        {task: `{"status":"FAILED","failure":"An unexpected error occurred","failureCode":"INTERNAL.BAD_OUTPUT.CODE01","cost":{"credits":24}}`, status: StatusFailed, reads: 1, logged: "INTERNAL.BAD_OUTPUT.CODE01"},
+		"cancelled while running": {task: `{"status":"RUNNING","estimatedCost":{"credits":60}}`, cancel: true, status: StatusCancelled, reads: 1, deletes: 1, chargeUnknown: true, logged: "cancelled"},
+		"cancelled while queued":  {task: `{"status":"PENDING","estimatedCost":{"credits":60}}`, cancel: true, status: StatusCancelled, reads: 1, deletes: 1, chargeUnknown: true, logged: "cancelled"},
+		"cancel rejected":         {task: `{"status":"RUNNING","cost":{"credits":60}}`, cancel: true, status: StatusFailed, reads: 2, deletes: 2, rejectDelete: true, logged: "internal_error"},
+		"cancelled when finished": {task: `{"status":"SUCCEEDED","output":["https://example.com/v.mp4"],"cost":{"credits":60}}`, cancel: true, status: StatusCancelled, charged: "0.60 cancelled", settleFailures: 3, reads: 1, logged: "cancelled"},
+		"already cancelled":       {task: `{"status":"CANCELLED","estimatedCost":{"credits":60}}`, cancel: true, status: StatusCancelled, reads: 1, logged: "cancelled"},
+		"transient read failure":  {task: `{"status":"FAILED","failureCode":"SAFETY.INPUT.PUBLIC_FIGURE","cost":{"credits":24}}`, cancel: true, status: StatusCancelled, charged: "0.24 SAFETY.INPUT.PUBLIC_FIGURE", readFailures: 1, reads: 2, logged: "SAFETY.INPUT.PUBLIC_FIGURE"},
+		"persistent read failure": {cancel: true, status: StatusCancelled, readFailures: 2, reads: 2, deletes: 1, chargeUnknown: true, logged: "cancelled"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var reads, deletes atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodPost:
+					_, _ = io.WriteString(w, `{"id":"task-1"}`)
+				case http.MethodGet:
+					if reads.Add(1) <= int32(tc.readFailures) {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					_, _ = io.WriteString(w, tc.task)
+				case http.MethodDelete:
+					deletes.Add(1)
+					if tc.rejectDelete {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
+				}
+			}))
+			defer server.Close()
+			provider, err := NewRunwayClient(RunwayConfig{BaseURL: server.URL, APIKey: "secret"})
+			require.NoError(t, err)
+			repo := NewMemoryStore()
+			billing := &testBilling{settlementFailures: tc.settleFailures}
+			service, err := NewService(ServiceConfig{Store: repo, Objects: NewMemoryObjectStore(), Billing: billing})
+			require.NoError(t, err)
+			principal := Principal{OrganizationID: "org-a", PriceProfileID: "r8", PriceProfileSHA256: "sha", RatePerSecond: "0.12", Currency: "USD"}
+			job, _, err := service.Create(t.Context(), principal, "idem", CreateRequest{Model: "runway/gen4.5", Prompt: "test", DurationSeconds: 2})
+			require.NoError(t, err)
+			clock := time.Now().UTC()
+			worker, err := NewWorker(WorkerConfig{
+				Store: repo, Provider: provider, Objects: NewMemoryObjectStore(), Billing: billing,
+				ID: "worker", MaxAttempts: 2, Now: func() time.Time { clock = clock.Add(time.Hour); return clock },
+			})
+			require.NoError(t, err)
+			for range 15 {
+				if tc.cancel && job.State == StateSubmitted {
+					_, err = service.Cancel(t.Context(), principal.OrganizationID, job.ID)
+					require.NoError(t, err)
+				}
+				if err = worker.RunOnce(t.Context()); errors.Is(err, ErrNotFound) {
+					break
+				}
+				require.NoError(t, err)
+				job, err = service.Get(t.Context(), principal.OrganizationID, job.ID)
+				require.NoError(t, err)
+			}
+			job, err = service.Get(t.Context(), principal.OrganizationID, job.ID)
+			require.NoError(t, err)
+			require.Equal(t, tc.status, job.Status)
+			require.Equal(t, tc.charged, billing.charged)
+			require.Equal(t, []string{tc.logged}, billing.failures)
+			require.Equal(t, int32(tc.reads), reads.Load())
+			require.Equal(t, int32(tc.deletes), deletes.Load())
+			require.Equal(t, tc.chargeUnknown, strings.Contains(job.ErrorMessage, "charge could not be confirmed"))
+		})
+	}
+}
+
+// Runway's codes are translated for Runway models only; without a translation
+// the job's own code stays.
+func TestFailureCodeTranslatesProviderCodes(t *testing.T) {
+	for reason, want := range map[string]string{
+		"SAFETY.INPUT.PUBLIC_FIGURE":      CodeContentPolicy,
+		"SAFETY.OUTPUT.VIDEO":             CodeContentPolicy,
+		"INPUT_PREPROCESSING.SAFETY.TEXT": CodeContentPolicy,
+		"ASSET.INVALID":                   CodeInvalidImage,
+		"INPUT_PREPROCESSING.INTERNAL":    "provider_failed",
+		"INTERNAL.BAD_OUTPUT.01":          "provider_failed",
+		"":                                "provider_failed",
+	} {
+		job := &Job{Request: CreateRequest{Model: "runway/gen4.5"}, ErrorCode: "provider_failed", ProviderCostReason: reason}
+		require.Equal(t, want, job.FailureCode(), reason)
+	}
+	other := &Job{Request: CreateRequest{Model: "other/model"}, ErrorCode: "provider_failed", ProviderCostReason: "ASSET.INVALID"}
+	require.Equal(t, "provider_failed", other.FailureCode())
 }

@@ -88,14 +88,18 @@ type Job struct {
 	ReservationHandle string        `json:"-"`
 	QuotedAmount      string        `json:"-"`
 	Currency          string        `json:"-"`
-	ErrorCode         string        `json:"error_code,omitempty"`
-	ErrorMessage      string        `json:"error_message,omitempty"`
-	LeaseOwner        string        `json:"-"`
-	LeaseExpiresAt    *time.Time    `json:"-"`
-	NextRunAt         time.Time     `json:"-"`
-	Attempts          int           `json:"-"`
-	CreatedAt         time.Time     `json:"created_at"`
-	UpdatedAt         time.Time     `json:"updated_at"`
+
+	ProviderCost       string `json:"-"`
+	ProviderCostReason string `json:"-"`
+
+	ErrorCode      string     `json:"error_code,omitempty"`
+	ErrorMessage   string     `json:"error_message,omitempty"`
+	LeaseOwner     string     `json:"-"`
+	LeaseExpiresAt *time.Time `json:"-"`
+	NextRunAt      time.Time  `json:"-"`
+	Attempts       int        `json:"-"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
 }
 
 type UploadRequest struct {
@@ -222,6 +226,29 @@ var providerSupports = map[string]func(CreateRequest) error{
 	"runway": runwaySupports,
 }
 
+// Provider-neutral codes of a job the provider refused because of its content.
+const (
+	CodeContentPolicy = "content_policy_violation"
+	CodeInvalidImage  = "invalid_image"
+)
+
+// providerFailureCodes translates a provider's own failure code into a neutral one, or "" when it has none.
+// A provider needs an entry only when it has such codes. Keyed by the model prefix.
+var providerFailureCodes = map[string]func(string) string{
+	"runway": runwayFailureCode,
+}
+
+// FailureCode is the provider-neutral reason the job failed.
+func (j *Job) FailureCode() string {
+	provider, _, _ := strings.Cut(j.Request.Model, "/")
+	if translate := providerFailureCodes[provider]; translate != nil {
+		if code := translate(j.ProviderCostReason); code != "" {
+			return code
+		}
+	}
+	return j.ErrorCode
+}
+
 func validVideoRatio(hasImage bool, ratio string) bool {
 	if !hasImage {
 		return ratio == "1280:720" || ratio == "720:1280"
@@ -286,6 +313,10 @@ type JobUpdate struct {
 	ReservationHandle *string
 	QuotedAmount      *string
 	Currency          *string
+
+	ProviderCost       *string
+	ProviderCostReason *string
+
 	ErrorCode         *string
 	ErrorMessage      *string
 	NextRunAt         *time.Time
@@ -294,11 +325,13 @@ type JobUpdate struct {
 }
 
 type ProviderResult struct {
-	ID           string
-	Status       Status
-	ResultURL    string
-	ErrorCode    string
-	ErrorMessage string
+	ID                string
+	Status            Status
+	ResultURL         string
+	ProviderCost      string
+	ProviderErrorCode string
+	ErrorCode         string
+	ErrorMessage      string
 }
 
 type Provider interface {
@@ -313,6 +346,8 @@ type Billing interface {
 	// Every method must be idempotent for operationKey across process crashes.
 	Reserve(context.Context, *Job, string) (Reservation, error)
 	Settle(context.Context, *Job, string) error
+	// Release records a job that ends without a result, and charges the client
+	// for it only when the job has a ProviderCost.
 	Release(context.Context, *Job, string) error
 }
 

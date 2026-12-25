@@ -281,6 +281,71 @@ func TestVideoBillingUsesStableSpendIdentityAndOrganizationProfile(t *testing.T)
 	}
 }
 
+func TestVideoBillingChargesUnfinishedJobTheProviderCharged(t *testing.T) {
+	committer := new(videoSpendCommitter)
+	billing := NewVideoBilling(committer, nil, nil)
+	job := &video.Job{
+		ID:           "vid-refused",
+		QuotedAmount: "0.30",
+		Request:      video.CreateRequest{Model: "runway/gen4.5", DurationSeconds: 2},
+		Principal:    video.Principal{OrganizationID: "org-1", APIKeyHash: "key-hash", Payer: "organization"},
+	}
+	job.ErrorCode, job.ErrorMessage = "provider_failed", "Text prompt did not pass moderation"
+	job.ProviderCost, job.ProviderCostReason = "0.24", "SAFETY.INPUT.PUBLIC_FIGURE"
+	require.NoError(t, billing.Release(t.Context(), job, ""))
+	require.Len(t, committer.entries, 1)
+	entry := committer.entries[0]
+	require.Equal(t, job.ID, entry.RequestID)
+	require.Equal(t, "failure", entry.Status)
+	require.Equal(t, 0.30, entry.Spend, "the client pays the quoted amount")
+	require.Equal(t, "key-hash", entry.APIKey)
+	var metadata map[string]any
+	require.NoError(t, json.Unmarshal([]byte(entry.Metadata), &metadata))
+	require.Equal(t, 0.24, metadata["provider_reported_cost"])
+	require.Equal(t, "failure", metadata["status"])
+	require.Equal(t, map[string]any{
+		"error_message": "The prompt was blocked by the provider's content policy",
+		"error_code":    float64(http.StatusBadRequest),
+		"error_class":   "BadRequestError",
+	}, metadata["error_information"])
+}
+
+// Every failed job is logged with the error fields of a text request, and
+// costs nothing unless the provider charged for it. The job's own text may come from
+// the provider and is never logged.
+func TestVideoBillingLogsFailedJobAsFailure(t *testing.T) {
+	for code, want := range map[string]struct {
+		status  int
+		class   string
+		message string
+	}{
+		"cancelled":             {StatusClientClosedRequest, "ClientDisconnected", "Cancelled by the client"},
+		"insufficient_quota":    {http.StatusPaymentRequired, "InsufficientQuotaError", "Budget exceeded"},
+		"internal_error":        {http.StatusInternalServerError, "InternalServerError", "Request failed"},
+		"provider_failed":       {http.StatusBadGateway, "APIConnectionError", "Request failed"},
+		"submission_unknown":    {http.StatusBadGateway, "APIConnectionError", "Request failed"},
+		video.CodeContentPolicy: {http.StatusBadRequest, "BadRequestError", "The prompt was blocked by the provider's content policy"},
+		video.CodeInvalidImage:  {http.StatusBadRequest, "BadRequestError", "Invalid image data"},
+	} {
+		t.Run(code, func(t *testing.T) {
+			committer := new(videoSpendCommitter)
+			job := &video.Job{ID: "vid-failed", QuotedAmount: "0.30", ErrorCode: code, ErrorMessage: "job text"}
+			require.NoError(t, NewVideoBilling(committer, nil, nil).Release(t.Context(), job, ""))
+			require.Len(t, committer.entries, 1)
+			require.Equal(t, "failure", committer.entries[0].Status)
+			require.Zero(t, committer.entries[0].Spend)
+			var metadata map[string]any
+			require.NoError(t, json.Unmarshal([]byte(committer.entries[0].Metadata), &metadata))
+			require.NotContains(t, metadata, "provider_reported_cost")
+			require.Equal(t, map[string]any{
+				"error_message": want.message,
+				"error_code":    float64(want.status),
+				"error_class":   want.class,
+			}, metadata["error_information"])
+		})
+	}
+}
+
 // A Qodo-flagged Medium finding: the window a schedule resolved at admission
 // (recorded on video.Principal.PriceWindow by ResolvePrincipal) must reach
 // settlement metadata the same way a text/vision request's spend event

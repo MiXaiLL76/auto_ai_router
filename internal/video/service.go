@@ -77,7 +77,9 @@ func (s *Service) Create(ctx context.Context, p Principal, idem string, request 
 	}
 	reservation, err = s.billing.Reserve(ctx, job, job.ID+":reserve")
 	if errors.Is(err, ErrQuota) {
-		if _, rejectErr := s.store.RejectJob(ctx, job, "insufficient_quota", "usage reservation failed"); rejectErr == nil {
+		if rejected, rejectErr := s.store.RejectJob(ctx, job, "insufficient_quota", "usage reservation failed"); rejectErr == nil {
+			// Only logs the refusal, which must not change the client's answer.
+			_ = s.billing.Release(ctx, rejected, job.ID+":release")
 			return nil, false, ErrQuota
 		}
 		// The refusal is not saved and the worker may still hold the budget

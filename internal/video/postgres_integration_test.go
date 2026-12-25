@@ -84,4 +84,10 @@ func TestPostgresStoreIdempotencyIsolationAndLeaseFencing(t *testing.T) {
 	require.ErrorIs(t, err, ErrNotFound)
 	_, err = store.Transition(t.Context(), job, StateSubmitting, JobUpdate{})
 	require.ErrorIs(t, err, ErrStateChanged)
+
+	cost, reason := "0.24", "SAFETY.INPUT.PUBLIC_FIGURE"
+	failed, err := store.Transition(t.Context(), claimed, StateFailed, JobUpdate{ProviderCost: &cost, ProviderCostReason: &reason})
+	require.NoError(t, err)
+	require.Equal(t, cost, failed.ProviderCost)
+	require.Equal(t, reason, failed.ProviderCostReason)
 }
