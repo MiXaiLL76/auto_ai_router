@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -376,39 +377,34 @@ func (b *VideoBilling) Settle(ctx context.Context, job *video.Job, _ string) err
 	return b.commitSpend(ctx, job, true, "success", nil)
 }
 
-// Release logs the failed job with zero spend. A job SettleUnfinished already
-// logged keeps that row: CommitSpend writes one row per job.
-func (b *VideoBilling) Release(ctx context.Context, job *video.Job, _ string) error {
-	return b.SettleUnfinished(ctx, job, "")
-}
-
-// SettleUnfinished logs a job that ends without a result, for its ErrorCode
-// and ErrorMessage. With a providerCost the client is charged the quoted
-// amount, and the provider's charge is in provider_reported_cost.
-func (b *VideoBilling) SettleUnfinished(ctx context.Context, job *video.Job, providerCost string) error {
+// SettleFailed logs a job that ends without a result. When the provider
+// charged for it, the client is charged the quoted amount, and the provider's
+// charge is in provider_reported_cost; otherwise the spend is zero.
+func (b *VideoBilling) SettleFailed(ctx context.Context, job *video.Job) error {
 	if job == nil {
 		return video.ErrInvalid
 	}
 	status, message := videoError(job)
 	extra := map[string]any{}
 	addErrorInformation(extra, message, status, mapHTTPStatusToErrorClass(status))
-	if providerCost != "" {
-		cost, err := strconv.ParseFloat(providerCost, 64)
+	if job.ProviderCost != "" {
+		cost, err := strconv.ParseFloat(job.ProviderCost, 64)
 		if err != nil || cost < 0 {
 			return video.ErrInvalid
 		}
 		extra["provider_reported_cost"] = cost
 	}
-	return b.commitSpend(ctx, job, providerCost != "", "failure", extra)
+	return b.commitSpend(ctx, job, job.ProviderCost != "", "failure", extra)
 }
 
 // videoError is the HTTP status and message a text request would log for the
 // same failure: a video job fails in the background and has no status of its
 // own. The provider's text is never logged, only the router's own wording. The
-// upper-case codes are Runway's failureCode.
+// provider's code, when the job has one, says more than the job's generic one;
+// the upper-case codes are Runway's failureCode.
 func videoError(job *video.Job) (int, string) {
 	status, body := http.StatusBadGateway, ""
-	switch code := job.ErrorCode; {
+	switch code := cmp.Or(job.ProviderCostReason, job.ErrorCode); {
 	case code == "cancelled":
 		return StatusClientClosedRequest, "Cancelled by the client"
 	case code == "insufficient_quota":

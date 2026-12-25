@@ -37,12 +37,12 @@ func (r testResolver) ResolvePrincipal(w http.ResponseWriter, req *http.Request,
 }
 
 type testBilling struct {
-	mu                          sync.Mutex
-	reserved, settled, released int
-	reserveErr                  error
-	charged                     string
-	settlementFailures          int
-	failures                    []string
+	mu                 sync.Mutex
+	reserved, settled  int
+	reserveErr         error
+	charged            string
+	settlementFailures int
+	failures           []string
 }
 
 func (b *testBilling) Reserve(_ context.Context, j *Job, _ string) (Reservation, error) {
@@ -60,21 +60,18 @@ func (b *testBilling) Settle(_ context.Context, _ *Job, _ string) error {
 	b.mu.Unlock()
 	return nil
 }
-func (b *testBilling) SettleUnfinished(_ context.Context, j *Job, cost string) error {
+func (b *testBilling) SettleFailed(_ context.Context, j *Job) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.settlementFailures > 0 {
 		b.settlementFailures--
 		return errors.New("billing temporarily unavailable")
 	}
-	b.charged = cost + " " + j.ErrorCode
-	return nil
-}
-func (b *testBilling) Release(_ context.Context, j *Job, _ string) error {
-	b.mu.Lock()
-	b.released++
-	b.failures = append(b.failures, j.ErrorCode)
-	b.mu.Unlock()
+	reason := first(j.ProviderCostReason, j.ErrorCode)
+	if j.ProviderCost != "" {
+		b.charged = j.ProviderCost + " " + reason
+	}
+	b.failures = append(b.failures, reason)
 	return nil
 }
 
@@ -198,8 +195,8 @@ func TestVideoEndToEnd(t *testing.T) {
 	h.ServeHTTP(headResponse, headRequest)
 	require.Equal(t, http.StatusOK, headResponse.Code)
 	require.Empty(t, headResponse.Body.Bytes())
-	if billing.settled != 1 || billing.released != 0 {
-		t.Fatalf("billing settled=%d released=%d", billing.settled, billing.released)
+	if billing.settled != 1 || len(billing.failures) != 0 {
+		t.Fatalf("billing settled=%d failures=%v", billing.settled, billing.failures)
 	}
 }
 
@@ -422,7 +419,7 @@ func TestCancelBeforeSubmitReleasesWithoutProviderCall(t *testing.T) {
 	job, err = service.Get(t.Context(), principal.OrganizationID, job.ID)
 	require.NoError(t, err)
 	require.Equal(t, StatusCancelled, job.Status)
-	require.Equal(t, 1, billing.released)
+	require.Equal(t, []string{"cancelled"}, billing.failures)
 	require.Equal(t, 0, provider.calls)
 }
 
@@ -706,7 +703,6 @@ func TestRunwayChargeOfUnfinishedJobIsSettled(t *testing.T) {
 			job, err = service.Get(t.Context(), principal.OrganizationID, job.ID)
 			require.NoError(t, err)
 			require.Equal(t, tc.status, job.Status)
-			require.Equal(t, 1, billing.released)
 			require.Equal(t, tc.charged, billing.charged)
 			require.Equal(t, []string{tc.logged}, billing.failures)
 			require.Equal(t, int32(tc.reads), reads.Load())
