@@ -672,3 +672,66 @@ func TestModerationInputHistoryIsBounded(t *testing.T) {
 	}
 	require.GreaterOrEqual(t, found, 3)
 }
+
+// A Qodo-flagged Medium finding: nativeWSSession.finish used to hard-code
+// trustDeepSeekNativeUsage to false on the mistaken assumption that the
+// native WebSocket path can never reach a DeepSeek-native-capable
+// credential - but prepare's own eligibility check (passthroughResponses +
+// ProviderTypeOpenAI/proxy-like) is exactly what a DeepSeek credential
+// (deepseek_tools enabled, typed OpenAI like every other OpenAI-compatible
+// provider in this router) satisfies too. A genuine native-tool search
+// turn's free server-side search must not be billed as an ordinary paid one.
+func TestNativeWebSocketDeepSeekNativeSearchIsNotBilledAsPaid(t *testing.T) {
+	accepted := make(chan *websocket.Conn, 1)
+	done := make(chan struct{})
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := wsUpgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		accepted <- conn
+		<-done
+	}))
+	t.Cleanup(upstreamServer.Close)
+	t.Cleanup(func() { close(done) })
+
+	cred := config.CredentialConfig{
+		Name: "upstream", Type: config.ProviderTypeOpenAI, BaseURL: upstreamServer.URL,
+		APIKey: "upstream-key", RPM: 1000, TPM: 1000000, DeepSeekTools: true,
+	}
+	prx := NewTestProxyBuilder().WithCredentials(cred).WithMasterKey("master-key").Build()
+	prx.modelManager = models.New(prx.logger, 1000, []config.ModelRPMConfig{
+		{Name: "astra", Model: "deepseek-flash", Credential: "upstream", WebSocketResponses: true},
+	})
+	prx.modelManager.LoadModelsFromConfig([]config.CredentialConfig{cred})
+	db := &nativeWSTestDB{clientAuthTestDB: &clientAuthTestDB{tokens: map[string]*dbmodels.TokenInfo{"client-key": {Token: "client-hash", Models: []string{"astra"}}}, errors: make(map[string]error)}, entries: make(chan *dbmodels.SpendLogEntry, 32)}
+	prx.LiteLLMDB = db
+	prx.strictAllTeamModelsACL = true
+	prx.priceRegistry = models.NewModelPriceRegistry()
+	prx.priceRegistry.Update(map[string]*models.ModelPrice{"astra": {InputCostPerToken: 1, OutputCostPerToken: 2}})
+	server := httptest.NewServer(http.HandlerFunc(prx.HandleWebSocketResponses))
+	t.Cleanup(server.Close)
+	client, response, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", http.Header{
+		"Authorization": {"Bearer client-key"}, "Openai-Beta": {"responses_websockets=2026-02-06"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusSwitchingProtocols, response.StatusCode)
+	t.Cleanup(func() { _ = client.Close() })
+	f := &nativeWSFixture{prx, db, client, accepted}
+
+	wsWrite(t, f.client, `{"type":"response.create","model":"astra","input":"search for iceland population"}`)
+	upstream := f.upstream(t)
+	wsEvent(t, upstream, "response.create")
+	wsWrite(t, upstream, wsCreated("resp_1"))
+	wsEvent(t, f.client, "response.created")
+	wsWrite(t, upstream, `{"type":"response.completed","response":{"id":"resp_1","model":"deepseek-flash","status":"completed","output":[{"type":"web_search_call","status":"completed"}],"usage":{"input_tokens":100,"output_tokens":20,"server_tool_use":{"tool_search":2}}}}`)
+	wsEvent(t, f.client, "response.completed")
+
+	entry := f.entry(t)
+	assert.Equal(t, 100, entry.PromptTokens)
+	searchCalls, webSearches := deepSeekNativeCountsFromMetadata(t, entry.Metadata)
+	assert.Equal(t, 2, searchCalls, "the native search counters must be reported")
+	assert.Zero(t, webSearches, "a DeepSeek-native-capable credential's free native search must not be billed as a paid web search")
+}
