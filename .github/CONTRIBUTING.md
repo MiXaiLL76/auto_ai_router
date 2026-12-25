@@ -1,5 +1,7 @@
 # Contributing to Auto AI Router
 
+See the [repository map](../AGENTS.md) for entry points and local checks.
+
 ## Preparing a pull request
 
 - Keep each PR focused on one outcome. Put changes to routing, retries, access, budgets or pricing in the title when they affect client behavior. If two changes must ship together, explain the dependency and show how each was verified.
@@ -39,7 +41,7 @@ See [startup wiring](../cmd/server/main.go), [organization policy store](../inte
 ### Request bodies and provider compatibility
 
 - Gate extra parsing, conversion and network calls on cheap applicability checks. Reuse an existing `jsonscan` index or projected fields for the same body. Use `ScanTop` / `Project` for reads and `ParseObject` / `Encode` for targeted edits. Rebuild dependent indexes and caches when the body changes. In `orchestrator.go`, update `baseBody` and `baseProxyBody` together through `setBaseBody` to preserve the direct model name and proxy alias.
-- Explain any new full-body pass. For frequently used paths, compare time and allocations before and after under the same conditions. Include representative large bodies and a request that does not use the feature. When changing a JSON rewrite, compare with the previous full-decode behavior and use the checks in [REVIEW_JSON.md](../REVIEW_JSON.md). Use the existing `realEscapes` helper and `%u` marker in fixtures that test escaped code points. For incremental stream parsing, check that work stays bounded as the buffered prefix grows.
+- Explain any new full-body pass. For frequently used paths, compare time and allocations before and after under the same conditions. Include representative large bodies and a request that does not use the feature. When changing a JSON rewrite, compare with the previous full-decode behavior and use the existing equivalence tests and fuzz targets where applicable. Use the existing `realEscapes` helper and `%u` marker in fixtures that test escaped code points. For incremental stream parsing, check that work stays bounded as the buffered prefix grows.
 - Verify wire formats against provider SDK source and [reference docs](../docs/refs/). Reuse provider or model capability profiles for model-specific behavior when a profile exists. Test any advertised capability through the public endpoint, including a supported route, an unsupported route and the resulting error or fallback.
 
 ## Verification
