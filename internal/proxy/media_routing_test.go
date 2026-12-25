@@ -227,6 +227,11 @@ func TestDetectMediaNeeds(t *testing.T) {
 			want: mediaNeeds{audio: true},
 		},
 		{
+			name: "chat tool role content array audio",
+			body: `{"model":"m","messages":[{"role":"tool","tool_call_id":"c","content":[{"type":"input_audio","input_audio":{"data":"QkFTRTY0","format":"wav"}}]}]}`,
+			want: mediaNeeds{audio: true},
+		},
+		{
 			name: "messages video content block",
 			body: `{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"describe"},{"type":"video","source":{"type":"url","url":"https://example.com/a.mp4"}}]}]}`,
 			want: mediaNeeds{videoInputClient: true},
@@ -753,4 +758,73 @@ func TestMediaRouting_DenylistedCapableCredentialLeadsToMedia400(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), "Model gpt-6.3-astra: no credential accepts audio input")
 	assert.Zero(t, deniedCalls.Load())
 	assert.Zero(t, azureCalls.Load())
+}
+
+// A request needing server-mode video must not hide an empty permitted pool:
+// when every credential is excluded by policy, the router reports no
+// credentials available instead of the Files API message.
+func TestMediaRouting_VideoServerWithNoPermittedCredentialsDoesNotClaimFilesAPI(t *testing.T) {
+	openai := newMediaTestProvider(t)
+	builder := NewTestProxyBuilder().
+		WithCredentials(directDenylistCredential("openai", openai.server.URL)).
+		WithMasterKey("master-key")
+	mm := models.New(builder.config.Logger, 100, nil)
+	creds := builder.config.Credentials
+	mm.UpdateDBModels([]config.ModelRPMConfig{
+		{Name: "gpt-6.3-astra", Credential: "openai", RPM: 100, TPM: -1, SupportsVideoServer: boolPtr(true)},
+	}, creds, creds)
+	prx := builder.WithModelManager(mm).Build()
+	prx.LiteLLMDB = &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{
+		"deny-token": {
+			Token: "deny-hash", UserID: "deny-user",
+			Metadata: map[string]interface{}{"credential_denylist": []interface{}{"openai"}},
+		},
+	}}
+	setTestModelPrice(prx, "gpt-6.3-astra", &models.ModelPrice{InputCostPerToken: 0.001, OutputCostPerToken: 0.001})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(
+		`{"model":"gpt-6.3-astra","input":[{"type":"input_video_reference","video_id":"vid_1","execution":"server"}],"tools":[{"type":"video_read","execution":"server"}]}`,
+	))
+	req.Header.Set("Authorization", "Bearer deny-token")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	prx.ProxyRequest(rec, req)
+
+	assert.NotEqual(t, http.StatusOK, rec.Code)
+	assert.NotContains(t, rec.Body.String(), "Files API")
+	assert.Contains(t, rec.Body.String(), "No credentials available for model gpt-6.3-astra")
+	assert.Zero(t, openai.calls.Load())
+}
+
+// A proxy-like credential with passthrough_responses: false converts the
+// Responses request to Chat Completions, which cannot carry video input. It
+// must not be treated as a native Responses route: the native credential is
+// used instead.
+func TestMediaRouting_VideoProxyLikeWithPassthroughFalseIsChatConverted(t *testing.T) {
+	native := newMediaTestProvider(t)
+	proxy := newMediaTestProvider(t)
+	proxyCred := directDenylistCredential("proxy", proxy.server.URL)
+	proxyCred.Type = config.ProviderTypeProxy
+	builder := NewTestProxyBuilder().
+		WithCredentials(
+			directDenylistCredential("native", native.server.URL),
+			proxyCred,
+		).
+		WithMasterKey("master-key").
+		WithMaxProviderRetries(1)
+	mm := models.New(builder.config.Logger, 100, nil)
+	creds := builder.config.Credentials
+	mm.UpdateDBModels([]config.ModelRPMConfig{
+		{Name: "gpt-6.3-astra", Credential: "native", RPM: 100, TPM: -1},
+		{Name: "gpt-6.3-astra", Credential: "proxy", RPM: 100, TPM: -1, PassthroughResponses: boolPtr(false)},
+	}, creds, creds)
+	prx := builder.WithModelManager(mm).Build()
+
+	body := `{"model":"gpt-6.3-astra","input":[{"role":"user","content":[{"type":"input_text","text":"describe"},{"type":"video_url","video_url":{"url":"https://example.com/a.mp4"}}]}]}`
+	for i := 0; i < 4; i++ {
+		rec := mediaPost(prx, "/v1/responses", body)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	}
+	assert.Zero(t, proxy.calls.Load(), "a proxy-like credential converting to Chat cannot carry video input")
+	assert.Equal(t, int32(4), native.calls.Load())
 }

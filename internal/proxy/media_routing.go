@@ -348,11 +348,8 @@ func (p *Proxy) credentialForwardsResponsesNatively(modelID, baseRealModelID str
 	if cred == nil {
 		return false
 	}
-	if cred.IsProxyLike() {
-		return true
-	}
 	realModelID := baseRealModelID
-	if p.modelManager != nil {
+	if !cred.IsProxyLike() && p.modelManager != nil {
 		if resolved, ok := p.modelManager.GetRealModelNameForCredential(modelID, cred.Name); ok {
 			realModelID = resolved
 		}
@@ -366,7 +363,7 @@ func (p *Proxy) credentialForwardsResponsesNatively(modelID, baseRealModelID str
 		(p.modelManager == nil || !p.modelManager.HasPassthroughResponsesOverride(modelID, cred.Name)) {
 		return true
 	}
-	if effectiveType == config.ProviderTypeOpenAI && p.modelManager != nil &&
+	if !cred.IsProxyLike() && effectiveType == config.ProviderTypeOpenAI && p.modelManager != nil &&
 		p.modelManager.IsResponsesOnlyForCredential(modelID, cred.Name) {
 		return true
 	}
@@ -446,24 +443,22 @@ func (p *Proxy) applyMediaRouting(
 		return nil, false
 	}
 
-	if needs.videoServer {
-		if len(permitted) > 0 {
-			accepted := false
-			for _, name := range permitted {
-				if !flagFalse(p.modelManager.GetSupportsVideoServer(modelID, name)) {
-					accepted = true
-					break
-				}
-			}
-			if !accepted {
-				return reject("Model " + modelID + ": no credential accepts video_read with execution: server")
-			}
-		}
-		return reject("Model " + modelID + ": video_read with execution: server requires the Files API (/v1/files), which this router does not provide")
-	}
-
 	if len(permitted) == 0 {
 		return excluded, true
+	}
+
+	if needs.videoServer {
+		accepted := false
+		for _, name := range permitted {
+			if !flagFalse(p.modelManager.GetSupportsVideoServer(modelID, name)) {
+				accepted = true
+				break
+			}
+		}
+		if !accepted {
+			return reject("Model " + modelID + ": no credential accepts video_read with execution: server")
+		}
+		return reject("Model " + modelID + ": video_read with execution: server requires the Files API (/v1/files), which this router does not provide")
 	}
 
 	// A /v1/responses request carrying client video can only be served by a

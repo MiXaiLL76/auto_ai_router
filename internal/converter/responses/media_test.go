@@ -292,3 +292,55 @@ func TestExtractInputArray_PreservesVideoItemsRaw(t *testing.T) {
 	require.NoError(t, json.Unmarshal(body, &want))
 	assert.Equal(t, want["input"], got)
 }
+
+func TestRequestToChat_InputAudioNestedLegacyShape(t *testing.T) {
+	body := `{"model":"gpt-4o","input":[{"role":"user","content":[
+		{"type":"input_audio","input_audio":{"data":"QkFTRTY0","format":"wav"}}
+	]}]}`
+	result, err := RequestToChat([]byte(body))
+	require.NoError(t, err)
+
+	var parsed map[string]interface{}
+	require.NoError(t, json.Unmarshal(result, &parsed))
+	messages := parsed["messages"].([]interface{})
+	part := messages[0].(map[string]interface{})["content"].([]interface{})[0].(map[string]interface{})
+	audio := part["input_audio"].(map[string]interface{})
+	assert.Equal(t, "QkFTRTY0", audio["data"])
+	assert.Equal(t, "wav", audio["format"])
+}
+
+func TestRequestToChat_InputAudioTopLevelLegacyItem(t *testing.T) {
+	body := `{"model":"gpt-4o","input":[
+		{"type":"input_audio","input_audio":{"data":"QkFTRTY0","format":"mp3"}}
+	]}`
+	result, err := RequestToChat([]byte(body))
+	require.NoError(t, err)
+
+	var parsed map[string]interface{}
+	require.NoError(t, json.Unmarshal(result, &parsed))
+	messages := parsed["messages"].([]interface{})
+	require.Len(t, messages, 1)
+	msg := messages[0].(map[string]interface{})
+	assert.Equal(t, "user", msg["role"])
+	part := msg["content"].([]interface{})[0].(map[string]interface{})
+	audio := part["input_audio"].(map[string]interface{})
+	assert.Equal(t, "QkFTRTY0", audio["data"])
+	assert.Equal(t, "mp3", audio["format"])
+}
+
+func TestPrepareCodexPassthrough_InputAudioNestedLegacyForm(t *testing.T) {
+	body := []byte(`{"model":"gpt-5","input":[{"type":"message","role":"user","content":[
+		{"type":"input_text","text":"listen"},
+		{"type":"input_audio","input_audio":{"data":"QkFTRTY0","format":"wav"}}
+	]}]}`)
+	assertCodexPassthroughMatchesDecode(t, body)
+
+	var parsed map[string]interface{}
+	require.NoError(t, json.Unmarshal(PrepareCodexPassthrough(body, false), &parsed))
+	parts := parsed["input"].([]interface{})[0].(map[string]interface{})["content"].([]interface{})
+	audio := parts[1].(map[string]interface{})
+	assert.Equal(t, "data:audio/wav;base64,QkFTRTY0", audio["audio_url"])
+	assert.NotContains(t, audio, "input_audio")
+	assert.NotContains(t, audio, "data")
+	assert.NotContains(t, audio, "format")
+}

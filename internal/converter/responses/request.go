@@ -833,8 +833,15 @@ func normalizeAudioPartMap(partMap map[string]interface{}) bool {
 	if _, hasURL := partMap["audio_url"]; hasURL {
 		return false
 	}
-	data, _ := partMap["data"].(string)
-	format, _ := partMap["format"].(string)
+	var data, format string
+	if nested, ok := partMap["input_audio"].(map[string]interface{}); ok {
+		// The SDK/older nested shape: {"type":"input_audio","input_audio":{data,format}}.
+		data, _ = nested["data"].(string)
+		format, _ = nested["format"].(string)
+	} else {
+		data, _ = partMap["data"].(string)
+		format, _ = partMap["format"].(string)
+	}
 	if data == "" || format == "" {
 		return false
 	}
@@ -844,6 +851,7 @@ func normalizeAudioPartMap(partMap map[string]interface{}) bool {
 	}
 	delete(partMap, "data")
 	delete(partMap, "format")
+	delete(partMap, "input_audio")
 	partMap["audio_url"] = "data:" + mime + ";base64," + data
 	return true
 }
@@ -1412,6 +1420,20 @@ func (c *inputMessageConverter) addItem(itemMap map[string]interface{}) error {
 			c.flushAssistantTurn()
 		}
 
+	case "input_audio":
+		// A legacy top-level audio item ({"type":"input_audio", ...}) is a user
+		// audio message; carry it as a user message content part so conversion
+		// handles it instead of dropping it in addMessage (it has no role).
+		c.endAssistantTurn()
+		msg, err := convertMessage(map[string]interface{}{
+			"role":    "user",
+			"content": []interface{}{itemMap},
+		})
+		if err != nil {
+			return err
+		}
+		c.messages = append(c.messages, msg)
+
 	case "input_video_reference", "video_metadata_call", "video_metadata_call_output", "video_read_call", "video_read_call_output":
 		// Video input and video history items exist only in the Responses API;
 		// skipping them here would silently drop the video the conversation
@@ -1774,11 +1796,17 @@ func convertContentParts(parts []interface{}) ([]interface{}, error) {
 				})
 				continue
 			}
+			// The flat {data, format} and the older nested {input_audio:{data,
+			// format}} shapes both map straight across to Chat Completions.
+			data, format := partMap["data"], partMap["format"]
+			if nested, ok := partMap["input_audio"].(map[string]interface{}); ok {
+				data, format = nested["data"], nested["format"]
+			}
 			entry := map[string]interface{}{
 				"type": "input_audio",
 				"input_audio": map[string]interface{}{
-					"data":   partMap["data"],
-					"format": partMap["format"],
+					"data":   data,
+					"format": format,
 				},
 			}
 			result = append(result, entry)

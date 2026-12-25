@@ -94,12 +94,12 @@ resumed or billed through the router. The Images API's string `background` is ke
 
 The `input` array accepts items of different types. Supported `ContentPart` types within messages:
 
-| `type`        | Fields                                                                | Description                                  |
-| ------------- | --------------------------------------------------------------------- | -------------------------------------------- |
-| `input_text`  | `text`                                                                | Plain text                                   |
-| `input_image` | `image_url` (string or `{url, detail}`), `file_id`, `detail`          | Image from URL or provider-supported file ID |
-| `input_audio` | `audio_url` (`data:<mime>;base64,<base64>`), legacy `data` + `format` | Audio clip: wav, mp3, m4a, webm, ogg         |
-| `input_file`  | `file_data`, `file_url`, `file_id`, `filename`                        | File/document input                          |
+| `type`        | Fields                                                                                             | Description                                  |
+| ------------- | -------------------------------------------------------------------------------------------------- | -------------------------------------------- |
+| `input_text`  | `text`                                                                                             | Plain text                                   |
+| `input_image` | `image_url` (string or `{url, detail}`), `file_id`, `detail`                                       | Image from URL or provider-supported file ID |
+| `input_audio` | `audio_url` (`data:<mime>;base64,<base64>`), legacy `data` + `format`, legacy nested `input_audio` | Audio clip: wav, mp3, m4a, webm, ogg         |
+| `input_file`  | `file_data`, `file_url`, `file_id`, `filename`                                                     | File/document input                          |
 
 ### Anthropic-backed `input_file`
 
@@ -450,9 +450,10 @@ Limitations of the `/v1/chat/completions` conversion:
 
 - **Custom tools** (`{"type":"custom"}` in `tools` or `tool_choice`) are rejected with 400.
 - **Audio**: an `input_audio` content part (`audio_url` data URL, or the legacy `data` + `format`
-  pair) is translated to Chat Completions' `input_audio {data, format}`; wav, mp3, m4a, webm and
-  ogg are accepted, any other format is a 400. The reverse direction (Chat → Responses) turns
-  `input_audio {data, format}` into `input_audio` with an `audio_url` data URL.
+  and nested `input_audio` pairs) is translated to Chat Completions' `input_audio {data, format}`;
+  wav, mp3, m4a, webm and ogg are accepted, any other format is a 400. The reverse direction
+  (Chat → Responses) turns `input_audio {data, format}` into `input_audio` with an `audio_url`
+  data URL.
 - **Video**: video content parts (`video_url`, `input_video`), the `video_read` tool and
   `input_video_reference` / `video_metadata_call(_output)` / `video_read_call(_output)` items are
   rejected with 400 on the Chat Completions route; video is only available through the Responses

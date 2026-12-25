@@ -11,12 +11,15 @@ import (
 // responsesToolsToAnthropic converts Responses API tools to Anthropic tool definitions.
 // Unsupported tool types (file_search, code_interpreter, mcp, image_generation) are
 // dropped — Anthropic has no equivalent. web_search variants are converted (see below).
-func responsesToolsToAnthropic(tools []responses.Tool) ([]anthropic.AnthropicTool, []string) {
+func responsesToolsToAnthropic(tools []responses.Tool) ([]anthropic.AnthropicTool, []string, error) {
 	var anthropicTools []anthropic.AnthropicTool
 	var betas []string
 
 	for _, t := range tools {
 		switch t.Type {
+		case "video_read":
+			return nil, nil, converterutil.NewRequestValidationError("tools", "video_read is not supported on the Anthropic route")
+
 		case "function":
 			anthropicTools = append(anthropicTools, anthropic.AnthropicTool{
 				Name:        t.Name,
@@ -88,7 +91,7 @@ func responsesToolsToAnthropic(tools []responses.Tool) ([]anthropic.AnthropicToo
 		}
 	}
 
-	return anthropicTools, betas
+	return anthropicTools, betas, nil
 }
 
 // applyResponsesWebSearchOptions copies the Anthropic-only web_search restriction

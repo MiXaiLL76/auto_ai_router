@@ -1,6 +1,7 @@
 package vertexresponses
 
 import (
+	"encoding/base64"
 	"testing"
 
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
@@ -116,4 +117,59 @@ func TestParseDataURLToPart_EmptyPayloadIsNotUsable(t *testing.T) {
 	part, err = parseDataURLToPart("data:image/png;base64,====")
 	require.NoError(t, err)
 	assert.Nil(t, part)
+}
+
+func TestConvertInputAudioPart_AudioURL(t *testing.T) {
+	raw := []byte("fake wav bytes")
+	encoded := base64.StdEncoding.EncodeToString(raw)
+	parts, err := convertInputAudioPart(map[string]interface{}{
+		"type":      "input_audio",
+		"audio_url": "data:audio/wav;base64," + encoded,
+	})
+	require.NoError(t, err)
+	require.Len(t, parts, 1)
+	require.NotNil(t, parts[0].InlineData)
+	assert.Equal(t, "audio/wav", parts[0].InlineData.MIMEType)
+	assert.Equal(t, raw, parts[0].InlineData.Data)
+}
+
+func TestConvertInputAudioPart_AudioURLRejected(t *testing.T) {
+	for _, audioURL := range []string{
+		"msaudio/wav;base64,QQ==",
+		"data:text/plain;base64,QQ==",
+		"data:audio/wav;base64,!!!not-base64!!!",
+	} {
+		parts, err := convertInputAudioPart(map[string]interface{}{
+			"type":      "input_audio",
+			"audio_url": audioURL,
+		})
+		assert.Nil(t, parts, audioURL)
+		var validationErr *converterutil.RequestValidationError
+		assert.ErrorAs(t, err, &validationErr, audioURL)
+	}
+}
+
+func TestConvertInputAudioPart_FileIDRejected(t *testing.T) {
+	parts, err := convertInputAudioPart(map[string]interface{}{
+		"type":    "input_audio",
+		"file_id": "file-audio",
+	})
+	assert.Nil(t, parts)
+	var validationErr *converterutil.RequestValidationError
+	require.ErrorAs(t, err, &validationErr)
+	assert.Equal(t, "input_audio.file_id", validationErr.Param)
+}
+
+func TestContentPartToVertexParts_VideoPartsRejected(t *testing.T) {
+	for _, part := range []map[string]interface{}{
+		{"type": "input_video_reference", "video_id": "vid_1", "execution": "client"},
+		{"type": "video_url", "video_url": map[string]interface{}{"url": "https://example.com/a.mp4"}},
+		{"type": "input_video", "video_url": "https://example.com/a.mp4"},
+		{"type": "video"},
+	} {
+		parts, err := contentPartToVertexParts(part)
+		assert.Nil(t, parts, part["type"])
+		var validationErr *converterutil.RequestValidationError
+		require.ErrorAs(t, err, &validationErr, part["type"])
+	}
 }

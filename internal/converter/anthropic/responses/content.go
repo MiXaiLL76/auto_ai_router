@@ -66,8 +66,13 @@ func contentPartToAnthropic(partMap map[string]interface{}, budget *converteruti
 		return convertInputImageToAnthropic(partMap, budget)
 
 	case "input_audio":
-		// Anthropic does not support audio input natively.
+		// Anthropic has no audio content block.
 		return nil, converterutil.NewRequestValidationError("input_audio", "input_audio is not supported by Anthropic")
+
+	case "input_video_reference", "video_url", "input_video", "video":
+		// The native Responses converter has no video path; dropping the part
+		// would send the prompt without the video, so refuse instead.
+		return nil, converterutil.NewRequestValidationError(partType, "video input is not supported on the Anthropic route")
 
 	case "input_file":
 		return convertInputFileToAnthropic(partMap)

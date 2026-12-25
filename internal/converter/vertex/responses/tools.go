@@ -45,6 +45,9 @@ func responsesToolsToVertex(tools []responses.Tool) ([]*genai.Tool, error) {
 				builtinTools = append(builtinTools, tool)
 			}
 
+		case "video_read":
+			return nil, errVideoNotSupportedOnVertex("tools[].video_read")
+
 		case "code_interpreter":
 			builtinTools = append(builtinTools, &genai.Tool{
 				CodeExecution: &genai.ToolCodeExecution{},
