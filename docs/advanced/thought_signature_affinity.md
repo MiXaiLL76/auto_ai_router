@@ -4,8 +4,7 @@ Gemini 3 and 4 attach a **thought signature** to every function call (and, on
 prefix-bound models such as Gemini 4 Neon/Hydrogen/Helium, to answer text). The
 client must send the signature back with the next turn, and only the platform
 that issued it verifies it: a signature issued by **Vertex AI** is refused by
-the **Gemini API** and the other way round, with HTTP 400 `Invalid thought
-signature` / `Corrupted thought signature`.
+the **Gemini API** and the other way round, with HTTP 400 `Invalid thought signature` / `Corrupted thought signature`.
 
 The router therefore remembers which credential issued a signature and routes a
 turn carrying it back to that credential.
@@ -32,7 +31,7 @@ turn carrying it back to that credential.
       Gemini API.
 3. **Never cross platforms.** A credential of the other platform is never tried
    for a turn carrying a known signature: it would refuse the signature with a
-   400. When the issuing platform has nothing available the client gets the
+   400\. When the issuing platform has nothing available the client gets the
    usual unavailable/rate-limit error (`503`/`429`). Retries of such a turn
    follow the same project → platform order and do not fall back to a proxy
    credential.
