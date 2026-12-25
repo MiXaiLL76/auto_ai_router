@@ -344,3 +344,17 @@ func TestPrepareCodexPassthrough_InputAudioNestedLegacyForm(t *testing.T) {
 	assert.NotContains(t, audio, "data")
 	assert.NotContains(t, audio, "format")
 }
+
+func TestPrepareCodexPassthrough_TopLevelInputAudioNestedLegacyForm(t *testing.T) {
+	body := []byte(`{"model":"gpt-5","input":[
+		{"type":"input_audio","input_audio":{"data":"QkFTRTY0","format":"mp3"}}
+	]}`)
+	assertCodexPassthroughMatchesDecode(t, body)
+
+	var parsed map[string]interface{}
+	require.NoError(t, json.Unmarshal(PrepareCodexPassthrough(body, false), &parsed))
+	item := parsed["input"].([]interface{})[0].(map[string]interface{})
+	assert.Equal(t, "input_audio", item["type"])
+	assert.Equal(t, "data:audio/mpeg;base64,QkFTRTY0", item["audio_url"])
+	assert.NotContains(t, item, "input_audio")
+}

@@ -740,6 +740,19 @@ func normalizeCodexInput(inputRaw []byte) (out []byte, changed, ok bool) {
 			if !drop {
 				kept = append(kept, replacement)
 			}
+		case "input_audio":
+			// Rule 8 also covers a legacy top-level audio item
+			// ({"type":"input_audio","input_audio":{data,format}}).
+			replacement, touched, itemOK := normalizeCodexAudioItem(item)
+			if !itemOK {
+				return nil, false, false
+			}
+			if !touched {
+				kept = append(kept, item)
+				continue
+			}
+			changed = true
+			kept = append(kept, replacement)
 		case "message", "":
 			// Rule 8: an input_audio content part in the older flat form
 			// ({data, format}) becomes the audio_url data URL form. A message
@@ -856,8 +869,29 @@ func normalizeAudioPartMap(partMap map[string]interface{}) bool {
 	return true
 }
 
-// normalizeCodexInputAudio applies rule 8 by whole-body decode: every message
-// item's input_audio parts in the flat form become the audio_url form.
+// normalizeCodexAudioItem applies rule 8 to a top-level input_audio item,
+// whose legacy nested shape is {input_audio:{data, format}}.
+func normalizeCodexAudioItem(item []byte) (replacement []byte, touched, ok bool) {
+	if !bytes.Contains(item, []byte("input_audio")) && !jsonscan.HasEscapedASCII(item) {
+		return nil, false, true
+	}
+	var partMap map[string]interface{}
+	if err := json.Unmarshal(item, &partMap); err != nil {
+		return nil, false, false
+	}
+	if !normalizeAudioPartMap(partMap) {
+		return nil, false, true
+	}
+	encoded, err := json.Marshal(partMap)
+	if err != nil {
+		return nil, false, false
+	}
+	return encoded, true, true
+}
+
+// normalizeCodexInputAudio applies rule 8 by whole-body decode: message items'
+// input_audio parts in the flat or nested form become the audio_url form, and
+// so does a legacy top-level input_audio item.
 func normalizeCodexInputAudio(raw map[string]interface{}) {
 	inputArr, ok := raw["input"].([]interface{})
 	if !ok {
@@ -866,6 +900,10 @@ func normalizeCodexInputAudio(raw map[string]interface{}) {
 	for _, item := range inputArr {
 		itemMap, ok := item.(map[string]interface{})
 		if !ok {
+			continue
+		}
+		if itemMap["type"] == "input_audio" {
+			normalizeAudioPartMap(itemMap)
 			continue
 		}
 		content, ok := itemMap["content"].([]interface{})
