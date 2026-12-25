@@ -483,6 +483,17 @@ func main() {
 		if err := litellmDBManager.FetchMasterKey(bgCtx, cfg.Server.MasterKey); err != nil {
 			log.Warn("Failed to fetch master key from LiteLLM DB.", "error", err)
 		}
+		if cfg.LiteLLMDB.SyncConfig {
+			// A DB-only organization (air_org_policy), price profile or catalog
+			// must be in effect for the first request after a restart, not only
+			// after the sync loop's first tick (db_model_sync_interval, 1m by
+			// default): the readiness probe passes below only after this sync.
+			// The load_db_models half already has applyInitialDBModelTable; the
+			// air_* half had no startup equivalent.
+			applyInitialAirConfig(bgCtx, log, litellmDBManager, modelManager, priceProfileStore,
+				modelCatalogStore, rolloutStore, orgPolicyStore, organizationPolicies,
+				prx.SetOrganizationPolicies, cfg)
+		}
 		if cfg.LiteLLMDB.LoadLitellmDBModels || cfg.LiteLLMDB.SyncConfig {
 			startDBModelTableSyncLoop(bgCtx, log, litellmDBManager, staticCreds,
 				bal, modelManager, rateLimiter, priceRegistry, priceProfileStore, modelCatalogStore, rolloutStore,
@@ -768,11 +779,7 @@ func airConfigProxyStores(
 // policy load is a fatal startup misconfiguration, before any background work
 // worth draining exists.
 func loadOrganizationPoliciesOrExit(log *slog.Logger, cfg *config.Config, modelManager *models.Manager) *models.OrganizationPolicyRegistry {
-	policies, err := models.LoadOrganizationPolicies(cfg.OrganizationPolicies, modelManager, models.OrganizationPolicyLoadOptions{
-		LiteLLMDBEnabled:      cfg.LiteLLMDB.Enabled,
-		LiteLLMDBRequired:     cfg.LiteLLMDB.IsRequired,
-		DisableSpendLogsWrite: cfg.LiteLLMDB.DisableSpendLogsWrite,
-	})
+	policies, err := models.LoadOrganizationPolicies(cfg.OrganizationPolicies, modelManager, orgPolicyLoadOptions(cfg))
 	if err != nil {
 		log.Error("Failed to load organization policies", "error", err)
 		os.Exit(1)
@@ -1140,11 +1147,7 @@ func syncDBModelTable(
 	}
 	if cfg.LiteLLMDB.SyncConfig {
 		syncAirConfig(ctx, log, dbManager, modelManager, priceProfileStore, modelCatalogStore, rolloutStore,
-			orgPolicyStore, staticOrgPolicies, setOrganizationPolicies, models.OrganizationPolicyLoadOptions{
-				LiteLLMDBEnabled:      cfg.LiteLLMDB.Enabled,
-				LiteLLMDBRequired:     cfg.LiteLLMDB.IsRequired,
-				DisableSpendLogsWrite: cfg.LiteLLMDB.DisableSpendLogsWrite,
-			})
+			orgPolicyStore, staticOrgPolicies, setOrganizationPolicies, orgPolicyLoadOptions(cfg))
 	}
 }
 
@@ -1226,6 +1229,48 @@ func syncDBModels(
 		"models", len(dbModelCfgs),
 		"prices", len(dbPrices),
 	)
+}
+
+// applyInitialAirConfig runs one air_* config sync synchronously at startup
+// when litellm_db.sync_config is on. startDBModelTableSyncLoop's ticker fires
+// only after db_model_sync_interval (1m by default), so without this call an
+// organization configured only in the DB (air_org_policy) has no policy of its
+// own until that first tick: requests from it are admitted without its model
+// allowlist, credential denylist or custom pricing enforced, and DB price
+// profiles/catalog are not applied either. The call happens before the HTTP
+// server is bound, so the readiness probe only passes once the first sync
+// finished -- the same condition a tick runs under.
+//
+// A fetch failure is logged and left to the loop to retry, exactly like a
+// failed tick: config.yaml policies and the static baseline stay in effect.
+func applyInitialAirConfig(
+	ctx context.Context,
+	log *slog.Logger,
+	dbManager litellmdb.Manager,
+	modelManager *models.Manager,
+	priceProfileStore *models.PriceProfileStore,
+	modelCatalogStore *models.ModelCatalogStore,
+	rolloutStore *models.RolloutStore,
+	orgPolicyStore *models.OrganizationPolicyStore,
+	staticOrgPolicies *models.OrganizationPolicyRegistry,
+	setOrganizationPolicies func(*models.OrganizationPolicyRegistry),
+	cfg *config.Config,
+) {
+	if !cfg.LiteLLMDB.SyncConfig {
+		return
+	}
+	syncAirConfig(ctx, log, dbManager, modelManager, priceProfileStore, modelCatalogStore, rolloutStore,
+		orgPolicyStore, staticOrgPolicies, setOrganizationPolicies, orgPolicyLoadOptions(cfg))
+}
+
+// orgPolicyLoadOptions is the litellm_db prerequisite set BuildDBOrganizationPolicies
+// reads: the same flags LoadOrganizationPolicies was given for config.yaml.
+func orgPolicyLoadOptions(cfg *config.Config) models.OrganizationPolicyLoadOptions {
+	return models.OrganizationPolicyLoadOptions{
+		LiteLLMDBEnabled:      cfg.LiteLLMDB.Enabled,
+		LiteLLMDBRequired:     cfg.LiteLLMDB.IsRequired,
+		DisableSpendLogsWrite: cfg.LiteLLMDB.DisableSpendLogsWrite,
+	}
 }
 
 // syncAirConfig reads this router's air_* rows from LiteLLM_Config and
