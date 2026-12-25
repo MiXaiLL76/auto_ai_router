@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
@@ -140,15 +142,53 @@ func (p *Proxy) admitOrganizationModel(
 		logCtx.PublicAliasID = resolution.PublicModelID
 	}
 	logCtx.RealModelID = resolution.RealModelID
-	logCtx.PriceModelID = resolution.PriceModelID
-	effectivePrice, source := p.effectiveOrganizationPrice(r.Context(), policy, keyHashForPricing(logCtx.TokenInfo), resolution.PriceModelID, resolution.ModelPrice)
-	logCtx.ModelPrice = p.requestBillingPrices(logCtx).Apply(resolution.PriceModelID, effectivePrice)
-	logCtx.billingPriceResolved = true
-	logCtx.billingPriceModelID = resolution.PriceModelID
-	logCtx.billingPrice = logCtx.ModelPrice
+	resolvedPrice, window, source := p.resolveOrganizationPriceAt(r.Context(), logCtx, policy, keyHashForPricing(logCtx.TokenInfo), resolution.PriceModelID, resolution.ModelPrice)
+	logCtx.setBillingPrice(resolution.PriceModelID, resolvedPrice, window)
 	applyPriceSourceToLogCtx(logCtx, source)
 
 	return body, resolution.ModelID, resolution.RealModelID, true
+}
+
+// resolveOrganizationPriceAt computes the price, pricing_schedule window,
+// and price-source metadata for priceModelID - the shape every org-price
+// dispatch surface needs once its own authorization checks pass
+// (admitOrganizationModel for chat/image, videoPrice for video jobs): a
+// non-nil policy goes through effectiveOrganizationPrice's shadow/canary/
+// full rollout decision and then applies this request's own override layer
+// at `at`; a nil policy is a plain file-sourced lookup among candidates.
+// Kept in one place so a future change to how pricing_schedule or a new
+// rollout mode interacts with organization pricing is made once instead of
+// once per calling surface - see PR #546 review: billing_price_window
+// needed a separate follow-up fix here and at video.go specifically because
+// the two surfaces had independently duplicated this.
+//
+// basePrice is the already-resolved candidate row a non-nil policy prices;
+// candidates are the names to look up when policy is nil. Whether policy is
+// nil here (as opposed to non-nil but HasCustomPricing()==false) is each
+// caller's own authorization decision made beforehand - admitOrganizationModel
+// never reaches this call with a policy that lacks custom pricing (it
+// returns earlier in that case), and videoPrice branches on policy != nil
+// the same way before calling in with either a real policy or nil. This
+// helper mirrors whichever branch the caller already took; it does not
+// re-decide it.
+func (p *Proxy) resolveOrganizationPriceAt(
+	ctx context.Context,
+	logCtx *RequestLogContext,
+	policy *routermodels.OrganizationPolicy,
+	keyHash string,
+	priceModelID string,
+	basePrice *routermodels.ModelPrice,
+	candidates ...string,
+) (*routermodels.ModelPrice, string, priceSourceInfo) {
+	at := logCtx.priceInstant()
+	snapshot := p.requestBillingPrices(logCtx)
+	if policy != nil {
+		effectivePrice, source := p.effectiveOrganizationPrice(ctx, policy, keyHash, priceModelID, basePrice)
+		resolved, window := snapshot.ApplyAt(at, priceModelID, effectivePrice)
+		return resolved, window, source
+	}
+	_, resolved, window := snapshot.LookupAt(at, candidates...)
+	return resolved, window, priceSourceInfo{Source: priceSourceFile}
 }
 
 // applyPriceSourceToLogCtx records which price actually billed the request.
@@ -291,6 +331,14 @@ func (p *Proxy) effectiveOrganizationPrice(ctx context.Context, policy *routermo
 // distinct outcome; see priceShadowComparisonWarnings) when they disagree.
 // Called only from effectiveOrganizationPrice's shadow branch, so it never
 // changes what the request is billed.
+//
+// The comparison itself (modelPricesEqual) is cached by (profile, file SHA,
+// DB version, model) in priceShadowComparisonResults: a scheduled model's
+// equality check resolves and marshals a row at every hour of the week, and
+// every admitted request during the shadow window would otherwise redo that
+// work from scratch even though the same profile/file pair already agreed.
+// A new DB version or a changed file SHA is a different key, so it is free
+// to be compared fresh - the discrepancy may be a different one now.
 func (p *Proxy) logPriceShadowComparison(ctx context.Context, policy *routermodels.OrganizationPolicy, priceModelID string, filePrice *routermodels.ModelPrice) {
 	dbProfile, ok := p.priceProfileStore.Profile(policy.PriceProfileID)
 	fields := []any{
@@ -309,12 +357,53 @@ func (p *Proxy) logPriceShadowComparison(ctx context.Context, policy *routermode
 			"Price shadow comparison: no DB price for this model", fields)
 		return
 	}
-	if !modelPricesEqual(filePrice, dbPrice) {
+	if !p.cachedModelPricesEqual(policy, dbProfile.Version, priceModelID, filePrice, dbPrice) {
 		p.warnPriceEventOnce(ctx, &priceShadowComparisonWarnings, "disagree", policy, dbProfile.Version, priceModelID,
 			"Price shadow comparison: file and DB prices disagree", append(fields, "file_price", filePrice, "db_price", dbPrice))
 		return
 	}
 	p.logger.DebugContext(ctx, "Price shadow comparison: file and DB prices agree", fields...)
+}
+
+// priceShadowComparisonResults caches modelPricesEqual's result by (profile,
+// file SHA, DB version, model), the same key shape warnPriceEventOnce's dedup
+// already uses, so repeated requests for an unchanged profile/file pair do
+// not re-resolve and re-marshal a scheduled model's rows at every hour of
+// the week for no new information.
+//
+// Every price-profile sync (a new DB version, or a changed file SHA) adds a
+// fresh set of keys that the old ones can never be looked up under again -
+// a long-running router accumulates them forever otherwise, with nothing in
+// this map ever evicted. Rather than track per-key staleness (the key
+// carries no timestamp, and nothing else here observes a sync completing),
+// cap the map at a generous size and reset it wholesale once that's
+// exceeded: a reset only costs a round of cache misses - modelPricesEqual
+// is re-run, not a wrong result - so an approximate, racy count is fine.
+var (
+	priceShadowComparisonResults      sync.Map
+	priceShadowComparisonResultsCount atomic.Int64
+	// priceShadowComparisonResultsMaxEntries is a var, not a const, only so a
+	// test can shrink it to force the reset path without manufacturing
+	// thousands of distinct keys.
+	priceShadowComparisonResultsMaxEntries int64 = 10_000
+)
+
+func (p *Proxy) cachedModelPricesEqual(policy *routermodels.OrganizationPolicy, dbVersion, modelID string, filePrice, dbPrice *routermodels.ModelPrice) bool {
+	key := strings.Join([]string{policy.PriceProfileID, policy.ProfileSHA256, dbVersion, modelID}, "\x00")
+	if cached, ok := priceShadowComparisonResults.Load(key); ok {
+		return cached.(bool)
+	}
+	equal := modelPricesEqual(filePrice, dbPrice)
+	if _, loaded := priceShadowComparisonResults.LoadOrStore(key, equal); !loaded {
+		if priceShadowComparisonResultsCount.Add(1) > priceShadowComparisonResultsMaxEntries {
+			priceShadowComparisonResults.Range(func(k, _ any) bool {
+				priceShadowComparisonResults.Delete(k)
+				return true
+			})
+			priceShadowComparisonResultsCount.Store(0)
+		}
+	}
+	return equal
 }
 
 // warnPriceEventOnce logs message at Warn the first time this exact
@@ -338,7 +427,42 @@ func (p *Proxy) warnPriceEventOnce(ctx context.Context, store *sync.Map, outcome
 // tag that already folds nil and empty collections into the same omitted
 // output, so marshaling both sides and comparing the bytes normalizes this
 // for every such field at once, present or future, without listing them.
+//
+// A pricing_schedule needs its own comparison first: comparing the raw
+// schedules byte-for-byte would false-positive on two numerically identical
+// windows written differently (1e-6 vs 0.000001), and comparing the base
+// rows alone would ignore the schedule entirely. Instead, when either side
+// has one, both are resolved at every hour of the week and the *resolved*
+// rows are compared slot by slot - safe to recurse into modelPriceBytesEqual
+// since a resolved row has its own PricingSchedule cleared.
 func modelPricesEqual(a, b *routermodels.ModelPrice) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if len(a.PricingSchedule) == 0 && len(b.PricingSchedule) == 0 {
+		return modelPriceBytesEqual(a, b)
+	}
+	for slot := range routermodels.WeekHours {
+		at := scheduleWeekAnchor.Add(time.Duration(slot) * time.Hour)
+		ra, _ := a.PriceAt(at)
+		rb, _ := b.PriceAt(at)
+		if !modelPriceBytesEqual(ra, rb) {
+			return false
+		}
+	}
+	return true
+}
+
+// scheduleWeekAnchor is Monday 00:00 UTC of an arbitrary reference week, used
+// only to generate the week's routermodels.WeekHours instants for
+// modelPricesEqual's slot-by-slot comparison - the calendar date is
+// irrelevant, PriceAt only reads the weekday and hour off it.
+var scheduleWeekAnchor = func() time.Time {
+	ref := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	return ref.AddDate(0, 0, -routermodels.MondayIndex(ref.Weekday()))
+}()
+
+func modelPriceBytesEqual(a, b *routermodels.ModelPrice) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
@@ -373,15 +497,15 @@ func (p *Proxy) resolveRetryBillingPrice(
 	publicModelID string,
 	modelID string,
 	realModelID string,
-) (string, *routermodels.ModelPrice) {
+) (string, *routermodels.ModelPrice, string) {
 	if logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing() {
-		return logCtx.PriceModelID, logCtx.ModelPrice
+		return logCtx.PriceModelID, logCtx.ModelPrice, logCtx.PriceWindow
 	}
-	id, price := p.requestBillingPrices(logCtx).Lookup(publicModelID, modelID, realModelID)
+	id, price, window := p.requestBillingPrices(logCtx).LookupAt(logCtx.priceInstant(), publicModelID, modelID, realModelID)
 	if price == nil {
-		return modelID, nil
+		return modelID, nil, ""
 	}
-	return id, price
+	return id, price, window
 }
 
 func replaceModelInBodyPreserveContentType(body []byte, contentType, oldModel, newModel string) []byte {
