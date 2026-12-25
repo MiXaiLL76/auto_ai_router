@@ -11,6 +11,7 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
+	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	"github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/mixaill76/auto_ai_router/internal/responsestore"
 	"github.com/stretchr/testify/assert"
@@ -224,6 +225,11 @@ func TestDetectMediaNeeds(t *testing.T) {
 			name: "function_call_output array output with audio",
 			body: `{"model":"m","input":[{"type":"function_call_output","call_id":"c","output":[{"type":"input_audio","audio_url":"data:audio/wav;base64,QkFTRTY0"}]}]}`,
 			want: mediaNeeds{audio: true},
+		},
+		{
+			name: "messages video content block",
+			body: `{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"describe"},{"type":"video","source":{"type":"url","url":"https://example.com/a.mp4"}}]}]}`,
+			want: mediaNeeds{videoInputClient: true},
 		},
 		{
 			name: "video_read function tool (not a video_read tool) is ignored",
@@ -617,4 +623,134 @@ func TestMediaRouting_CredentialLessFlagAppliesToAllCredentials(t *testing.T) {
 	}
 	assert.Zero(t, azure.calls.Load())
 	assert.Equal(t, int32(4), openai.calls.Load())
+}
+
+// A Messages API video content block is client-mode video: a credential with
+// supports_video_client: false is excluded before selection.
+func TestMediaRouting_ExcludesCredentialWithoutVideoClientForMessagesVideoBlock(t *testing.T) {
+	openai := newMediaTestProvider(t)
+	azure := newMediaTestProvider(t)
+	prx := newMediaCapabilityProxy(t, []mediaCapabilities{
+		{credential: "openai", provider: openai, audioInput: boolPtr(true), videoClient: boolPtr(true), videoServer: boolPtr(true)},
+		{credential: "azure", provider: azure, audioInput: boolPtr(false), videoClient: boolPtr(false), videoServer: boolPtr(false)},
+	}, false)
+
+	body := `{"model":"gpt-6.3-astra","max_tokens":100,"messages":[{"role":"user","content":[{"type":"text","text":"describe"},{"type":"video","source":{"type":"url","url":"https://example.com/a.mp4"}}]}]}`
+	for i := 0; i < 4; i++ {
+		rec := mediaPost(prx, "/v1/messages", body)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	}
+	assert.Zero(t, azure.calls.Load(), "a Messages video block must not reach a credential with supports_video_client: false")
+	assert.Equal(t, int32(4), openai.calls.Load())
+}
+
+// On /v1/responses an alias can mix a native Responses credential and a
+// Chat-converted one (passthrough_responses: false). Video input cannot be
+// converted to Chat, so the Chat-converted credential is excluded when the
+// native one accepts the media, even though both flags are unset.
+func TestMediaRouting_VideoPrefersNativeResponsesRouteOverChatConverted(t *testing.T) {
+	native := newMediaTestProvider(t)
+	chat := newMediaTestProvider(t)
+	builder := NewTestProxyBuilder().
+		WithCredentials(
+			directDenylistCredential("native", native.server.URL),
+			directDenylistCredential("chat", chat.server.URL),
+		).
+		WithMasterKey("master-key").
+		WithMaxProviderRetries(1)
+	mm := models.New(builder.config.Logger, 100, nil)
+	creds := builder.config.Credentials
+	mm.UpdateDBModels([]config.ModelRPMConfig{
+		{Name: "gpt-6.3-astra", Credential: "native", RPM: 100, TPM: -1},
+		{Name: "gpt-6.3-astra", Credential: "chat", RPM: 100, TPM: -1, PassthroughResponses: boolPtr(false)},
+	}, creds, creds)
+	prx := builder.WithModelManager(mm).Build()
+
+	body := `{"model":"gpt-6.3-astra","input":[{"role":"user","content":[{"type":"input_text","text":"describe"},{"type":"video_url","video_url":{"url":"https://example.com/a.mp4"}}]}]}`
+	for i := 0; i < 4; i++ {
+		rec := mediaPost(prx, "/v1/responses", body)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	}
+	assert.Zero(t, chat.calls.Load(), "a Chat-converted credential cannot carry Responses video input")
+	assert.Equal(t, int32(4), native.calls.Load())
+}
+
+// When every credential of the alias would convert the Responses video request
+// to Chat, no route is excluded up front and the converter answers 400.
+func TestMediaRouting_VideoAllChatConvertedRoutesStill400(t *testing.T) {
+	chat := newMediaTestProvider(t)
+	builder := NewTestProxyBuilder().
+		WithCredentials(directDenylistCredential("chat", chat.server.URL)).
+		WithMasterKey("master-key")
+	mm := models.New(builder.config.Logger, 100, nil)
+	creds := builder.config.Credentials
+	mm.UpdateDBModels([]config.ModelRPMConfig{
+		{Name: "gpt-6.3-astra", Credential: "chat", RPM: 100, TPM: -1, PassthroughResponses: boolPtr(false)},
+	}, creds, creds)
+	prx := builder.WithModelManager(mm).Build()
+
+	body := `{"model":"gpt-6.3-astra","input":[{"role":"user","content":[{"type":"video_url","video_url":{"url":"https://example.com/a.mp4"}}]}]}`
+	rec := mediaPost(prx, "/v1/responses", body)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "video input is not supported on the Chat Completions route")
+	assert.Zero(t, chat.calls.Load())
+}
+
+// Permanent routing exclusions (a credential denylist) are left out of the
+// media admission pool: when the only media-capable credential is denied and
+// the remaining one declares supports_audio_input: false, the request gets the
+// media-specific 400 instead of a generic no-credential error.
+func TestMediaRouting_DenylistedCapableCredentialLeadsToMedia400(t *testing.T) {
+	var deniedCalls, azureCalls atomic.Int32
+	deniedSrv := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		deniedCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(chatCompletionOKBody("id-denied", "ok")))
+	}))
+	defer deniedSrv.Close()
+	azureSrv := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		azureCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(chatCompletionOKBody("id-azure", "ok")))
+	}))
+	defer azureSrv.Close()
+
+	builder := NewTestProxyBuilder().
+		WithCredentials(
+			directDenylistCredential("native", deniedSrv.URL),
+			directDenylistCredential("azure", azureSrv.URL),
+		).
+		WithMasterKey("master-key")
+	mm := models.New(builder.config.Logger, 100, nil)
+	creds := builder.config.Credentials
+	mm.UpdateDBModels([]config.ModelRPMConfig{
+		{Name: "gpt-6.3-astra", Credential: "native", RPM: 100, TPM: -1, SupportsAudioInput: boolPtr(true)},
+		{Name: "gpt-6.3-astra", Credential: "azure", RPM: 100, TPM: -1, SupportsAudioInput: boolPtr(false)},
+	}, creds, creds)
+	prx := builder.WithModelManager(mm).Build()
+	prx.LiteLLMDB = &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{
+		"deny-token": {
+			Token: "deny-hash", UserID: "deny-user",
+			Metadata: map[string]interface{}{
+				"credential_denylist": []interface{}{"native"},
+			},
+		},
+	}}
+	setTestModelPrice(prx, "gpt-6.3-astra", &models.ModelPrice{
+		InputCostPerToken:  0.001,
+		OutputCostPerToken: 0.001,
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+		`{"model":"gpt-6.3-astra","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"QkFTRTY0","format":"wav"}}]}]}`,
+	))
+	req.Header.Set("Authorization", "Bearer deny-token")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	prx.ProxyRequest(rec, req)
+
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "Model gpt-6.3-astra: no credential accepts audio input")
+	assert.Zero(t, deniedCalls.Load())
+	assert.Zero(t, azureCalls.Load())
 }

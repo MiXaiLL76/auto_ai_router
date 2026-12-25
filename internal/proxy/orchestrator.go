@@ -471,7 +471,14 @@ func (p *Proxy) orchestrateRequest(
 	// accepts the media, or the request needs server-mode video (the router
 	// has no /v1/files), the request is refused with 400 here, before any
 	// provider is called and before a rate-limit slot is taken.
-	mediaExcluded, ok := p.applyMediaRouting(w, logCtx, modelID, detectMediaNeeds(baseBody))
+	mediaExcluded, ok := p.applyMediaRouting(w, logCtx, mediaRoutingRequest{
+		modelID:             modelID,
+		realModelID:         baseRealModelID,
+		needs:               detectMediaNeeds(baseBody),
+		permanentExclusions: routingExclusions,
+		isResponsesAPI:      isResponsesAPI,
+		body:                baseBody,
+	})
 	if !ok {
 		return nil, false
 	}

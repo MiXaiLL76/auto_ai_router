@@ -186,7 +186,7 @@ func chatContentPartsToInput(parts []interface{}) ([]interface{}, error) {
 				"type":      "input_audio",
 				"audio_url": "data:" + mime + ";base64," + data,
 			})
-		case "video_url", "input_video":
+		case "video_url", "input_video", "video":
 			return nil, errChatVideoNotSupported()
 		case "file":
 			// Chat Completions' {"type":"file","file":{file_data|file_id,filename}} has a

@@ -447,6 +447,7 @@ func TestChatRequestToResponses_VideoPartsRejected(t *testing.T) {
 	for _, part := range []string{
 		`{"type":"video_url","video_url":{"url":"https://example.com/a.mp4"}}`,
 		`{"type":"input_video","video_url":"https://example.com/a.mp4"}`,
+		`{"type":"video","source":{"type":"url","url":"https://example.com/a.mp4"}}`,
 	} {
 		body := `{"model":"gpt-5-pro","messages":[{"role":"user","content":[` + part + `]}]}`
 		_, err := ChatRequestToResponses([]byte(body))

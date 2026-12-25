@@ -984,11 +984,11 @@ Three optional flags on a model entry restrict media routing per (model, credent
 way `weight` and `priority` are per pair: the flags are not folded onto the model name, so one
 credential of an alias can accept audio or video while another does not.
 
-| Field                    | Effect when `false`                                                                                     |
-| ------------------------ | ------------------------------------------------------------------------------------------------------- |
-| `supports_audio_input`   | The credential never receives requests with an `input_audio` content part (Chat or Responses shape).     |
-| `supports_video_client`  | The credential never receives client-mode video: a `video_read` / `input_video_reference` with `execution: client` (or no `execution`), a `video_url` / `input_video` part, or `video_*` history items in client mode. |
-| `supports_video_server`  | The credential never receives server-mode video (`execution: server`).                                    |
+| Field                   | Effect when `false`                                                                                                                                                                                                                                      |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `supports_audio_input`  | The credential never receives requests with an `input_audio` content part (Chat or Responses shape).                                                                                                                                                     |
+| `supports_video_client` | The credential never receives client-mode video: a `video_read` / `input_video_reference` with `execution: client` (or no `execution`), a `video_url` / `input_video` part, a Messages `video` content block, or `video_*` history items in client mode. |
+| `supports_video_server` | The credential never receives server-mode video (`execution: server`).                                                                                                                                                                                   |
 
 An omitted flag means "not declared": the credential is routed as before. The router detects the
 media on the body after `previous_response_id` history is prepended, so audio and video replayed

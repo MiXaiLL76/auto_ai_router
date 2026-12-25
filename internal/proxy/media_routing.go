@@ -29,6 +29,8 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 	"github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
@@ -60,6 +62,7 @@ var mediaDetectionTokens = [][]byte{
 	[]byte("video_metadata_call"),
 	[]byte("input_video"),
 	[]byte("video_url"),
+	[]byte(`"video"`),
 }
 
 // detectMediaNeeds reads the media a request requires from the body, after
@@ -192,6 +195,10 @@ func scanMediaParts(raw []byte, needs *mediaNeeds, depth int) {
 			markVideoExecution(rawTopString(part, "execution"), needs)
 		case "video_url", "input_video":
 			needs.videoInputClient = true
+		case "video":
+			// Messages API video block (Anthropic-compatible providers accept
+			// it; MessagesToChat preserves it as a {"type":"video"} part).
+			needs.videoInputClient = true
 		}
 		if nested, ok := part.Raw("content"); ok {
 			scanMediaParts(nested, needs, depth+1)
@@ -263,13 +270,13 @@ func credentialAcceptsMedia(mm *models.Manager, modelID, credential string, need
 // entry (no credential:) applies its flags to every credential by design, and
 // a credential of another model must neither be excluded nor counted in the
 // metric for this model's request.
-func (p *Proxy) mediaExclusionsForModel(modelID string, needs mediaNeeds) map[string]bool {
+func (p *Proxy) mediaExclusionsForModel(modelID string, needs mediaNeeds, permanentExclusions map[string]bool) map[string]bool {
 	if p.modelManager == nil || p.balancer == nil || !needs.any() {
 		return nil
 	}
 	var excluded map[string]bool
 	for _, name := range p.modelManager.GetCredentialsForModel(modelID) {
-		if p.balancer.CredentialByName(name) == nil {
+		if permanentExclusions[name] || p.balancer.CredentialByName(name) == nil {
 			continue
 		}
 		if !credentialRejectsMedia(p.modelManager, modelID, name, needs) {
@@ -333,6 +340,39 @@ func credentialAcceptsRequirement(mm *models.Manager, modelID, credential string
 	return accepted
 }
 
+// credentialForwardsResponsesNatively reports whether a /v1/responses request
+// for the model is forwarded natively (passthrough or native Responses
+// converter) on cred, rather than converted to Chat Completions where video
+// input is refused. It mirrors the route selection in buildCredentialRequestInner.
+func (p *Proxy) credentialForwardsResponsesNatively(modelID, baseRealModelID string, cred *config.CredentialConfig, body []byte) bool {
+	if cred == nil {
+		return false
+	}
+	if cred.IsProxyLike() {
+		return true
+	}
+	realModelID := baseRealModelID
+	if p.modelManager != nil {
+		if resolved, ok := p.modelManager.GetRealModelNameForCredential(modelID, cred.Name); ok {
+			realModelID = resolved
+		}
+	}
+	effectiveType := cred.EffectiveProviderType()
+	if p.modelManager != nil && p.modelManager.IsPassthroughResponsesForProvider(modelID, cred.Name, cred.Type) &&
+		!p.routerRunsBuiltInTools(modelID, realModelID, cred, body) {
+		return true
+	}
+	if responses.HasNativeResponsesForModel(effectiveType, realModelID) &&
+		(p.modelManager == nil || !p.modelManager.HasPassthroughResponsesOverride(modelID, cred.Name)) {
+		return true
+	}
+	if effectiveType == config.ProviderTypeOpenAI && p.modelManager != nil &&
+		p.modelManager.IsResponsesOnlyForCredential(modelID, cred.Name) {
+		return true
+	}
+	return false
+}
+
 // applyMediaRouting enforces the media capabilities of the model's credentials
 // before a credential is picked:
 //
@@ -347,12 +387,26 @@ func credentialAcceptsRequirement(mm *models.Manager, modelID, credential string
 //     refused with 400 naming the missing capability.
 //
 // A model with no configured credentials is left to the normal 404/503 path.
+// mediaRoutingRequest carries what applyMediaRouting needs to judge the
+// request: the detected media, the permanent routing exclusions established
+// earlier in orchestration, and the request shape (to tell whether a /v1/responses
+// video request can reach a credential natively or would be converted to Chat).
+type mediaRoutingRequest struct {
+	modelID             string
+	realModelID         string
+	needs               mediaNeeds
+	permanentExclusions map[string]bool
+	isResponsesAPI      bool
+	body                []byte
+}
+
 func (p *Proxy) applyMediaRouting(
 	w http.ResponseWriter,
 	logCtx *RequestLogContext,
-	modelID string,
-	needs mediaNeeds,
+	input mediaRoutingRequest,
 ) (excluded map[string]bool, ok bool) {
+	modelID := input.modelID
+	needs := input.needs
 	if !needs.any() || p.modelManager == nil || p.balancer == nil || !p.isConfiguredModel(modelID) {
 		return nil, true
 	}
@@ -363,6 +417,9 @@ func (p *Proxy) applyMediaRouting(
 
 	permitted := make([]string, 0, len(candidates))
 	for _, name := range candidates {
+		if input.permanentExclusions[name] {
+			continue
+		}
 		cred := p.balancer.CredentialByName(name)
 		if cred == nil || !cred.VisibleTo(logCtx.Scope) {
 			continue
@@ -373,7 +430,7 @@ func (p *Proxy) applyMediaRouting(
 		permitted = append(permitted, name)
 	}
 
-	excluded = p.mediaExclusionsForModel(modelID, needs)
+	excluded = p.mediaExclusionsForModel(modelID, needs, input.permanentExclusions)
 
 	reject := func(message string) (map[string]bool, bool) {
 		p.logger.WarnContext(logCtx.Context(), "Request rejected: no credential accepts the requested media",
@@ -407,6 +464,41 @@ func (p *Proxy) applyMediaRouting(
 
 	if len(permitted) == 0 {
 		return excluded, true
+	}
+
+	// A /v1/responses request carrying client video can only be served by a
+	// credential that forwards Responses natively: the Responses -> Chat
+	// converter refuses video (video_url/input_video parts, video_read tool,
+	// video_* history items). When at least one permitted credential accepts
+	// the media flags and forwards natively, exclude the Chat-converted ones so
+	// selection lands on a capable route instead of failing with 400. When no
+	// credential can serve it natively, leave selection alone and let the
+	// converter report its own 400.
+	if input.isResponsesAPI && needs.needsVideoClient() {
+		nativeAccepts := false
+		for _, name := range permitted {
+			if !credentialAcceptsMedia(p.modelManager, modelID, name, needs) {
+				continue
+			}
+			if p.credentialForwardsResponsesNatively(modelID, input.realModelID, p.balancer.CredentialByName(name), input.body) {
+				nativeAccepts = true
+				break
+			}
+		}
+		if nativeAccepts {
+			for _, name := range permitted {
+				if !credentialAcceptsMedia(p.modelManager, modelID, name, needs) {
+					continue
+				}
+				if p.credentialForwardsResponsesNatively(modelID, input.realModelID, p.balancer.CredentialByName(name), input.body) {
+					continue
+				}
+				if excluded == nil {
+					excluded = make(map[string]bool)
+				}
+				excluded[name] = true
+			}
+		}
 	}
 
 	// A permitted credential accepts the request only if it accepts every

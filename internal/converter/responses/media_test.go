@@ -44,6 +44,40 @@ func TestRequestToChat_InputAudioURL(t *testing.T) {
 	}
 }
 
+func TestRequestToChat_InputAudioURLMIMEAliases(t *testing.T) {
+	cases := []struct {
+		mime   string
+		format string
+	}{
+		{"audio/x-wav", "wav"},
+		{"audio/wave", "wav"},
+		{"audio/vnd.wave", "wav"},
+		{"audio/mp3", "mp3"},
+		{"audio/x-mp3", "mp3"},
+		{"audio/x-m4a", "m4a"},
+		{"audio/m4a", "m4a"},
+		{"AUDIO/X-WAV;codecs=1", "wav"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.mime, func(t *testing.T) {
+			body := `{"model":"gpt-4o","input":[{"role":"user","content":[
+				{"type":"input_audio","audio_url":"data:` + tc.mime + `;base64,QkFTRTY0"}
+			]}]}`
+			result, err := RequestToChat([]byte(body))
+			require.NoError(t, err)
+
+			var parsed map[string]interface{}
+			require.NoError(t, json.Unmarshal(result, &parsed))
+			content := parsed["messages"].([]interface{})[0].(map[string]interface{})["content"].([]interface{})
+			require.Len(t, content, 1)
+			part := content[0].(map[string]interface{})
+			audio := part["input_audio"].(map[string]interface{})
+			assert.Equal(t, "QkFTRTY0", audio["data"])
+			assert.Equal(t, tc.format, audio["format"])
+		})
+	}
+}
+
 func TestRequestToChat_InputAudioURLInvalid(t *testing.T) {
 	for _, audioURL := range []string{
 		"https://example.com/a.wav",
@@ -64,6 +98,7 @@ func TestRequestToChat_VideoPartsRejected(t *testing.T) {
 		`{"type":"input_video_reference","video_url":"https://example.com/a.mp4","execution":"client"}`,
 		`{"type":"video_url","video_url":{"url":"https://example.com/a.mp4"}}`,
 		`{"type":"input_video","video_url":"https://example.com/a.mp4"}`,
+		`{"type":"video","source":{"type":"url","url":"https://example.com/a.mp4"}}`,
 	}
 	for _, part := range parts {
 		body := `{"model":"gpt-4o","input":[{"role":"user","content":[` + part + `]}]}`

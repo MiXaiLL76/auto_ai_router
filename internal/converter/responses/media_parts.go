@@ -41,13 +41,29 @@ func audioInputMIME(format string) (string, bool) {
 	return mime, ok
 }
 
+// audioInputMIMEAliases maps common non-canonical MIME spellings (sent by
+// browsers and audio tools) onto the canonical format names.
+var audioInputMIMEAliases = map[string]string{
+	"audio/x-wav":    "wav",
+	"audio/wave":     "wav",
+	"audio/vnd.wave": "wav",
+	"audio/mp3":      "mp3",
+	"audio/x-mp3":    "mp3",
+	"audio/x-m4a":    "m4a",
+	"audio/m4a":      "m4a",
+}
+
 // audioFormatFromMIME is the reverse of audioInputMIME. A data URL's media
-// type is matched exactly (parameters such as ";codecs=opus" are ignored).
+// type is matched after stripping parameters (such as ";codecs=opus") and
+// lowercasing, with common MIME aliases accepted as their canonical format.
 func audioFormatFromMIME(mime string) (string, bool) {
 	if i := strings.IndexByte(mime, ';'); i >= 0 {
 		mime = mime[:i]
 	}
 	mime = strings.ToLower(strings.TrimSpace(mime))
+	if format, ok := audioInputMIMEAliases[mime]; ok {
+		return format, true
+	}
 	for format, mapped := range audioInputMIMETypes {
 		if mapped == mime {
 			return format, true

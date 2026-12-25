@@ -291,26 +291,6 @@ func outputToInputJSON(output []OutputItem) ([]json.RawMessage, error) {
 	return out, nil
 }
 
-// inputToArray coerces any valid "input" value to []interface{}.
-func inputToArray(input interface{}) ([]interface{}, error) {
-	if input == nil {
-		return nil, fmt.Errorf("missing input field")
-	}
-	if s, ok := input.(string); ok {
-		return []interface{}{
-			map[string]interface{}{"role": "user", "content": s},
-		}, nil
-	}
-	switch v := input.(type) {
-	case []interface{}:
-		return v, nil
-	case map[string]interface{}:
-		return []interface{}{v}, nil
-	default:
-		return nil, fmt.Errorf("unsupported input type")
-	}
-}
-
 // outputToInputItems converts Responses API output items to input array items
 // suitable for use as the "input" of the next request (multi-turn history).
 func outputToInputItems(output []OutputItem) []interface{} {
@@ -1805,7 +1785,7 @@ func convertContentParts(parts []interface{}) ([]interface{}, error) {
 
 		case "input_video_reference":
 			return nil, errVideoToolNotSupportedInChat("input_video_reference", "input_video_reference")
-		case "video_url", "input_video":
+		case "video_url", "input_video", "video":
 			return nil, errVideoNotSupportedInChat()
 
 		default:

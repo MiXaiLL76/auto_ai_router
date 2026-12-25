@@ -94,12 +94,12 @@ resumed or billed through the router. The Images API's string `background` is ke
 
 The `input` array accepts items of different types. Supported `ContentPart` types within messages:
 
-| `type`        | Fields                                                       | Description                                  |
-| ------------- | ------------------------------------------------------------ | -------------------------------------------- |
-| `input_text`  | `text`                                                       | Plain text                                   |
-| `input_image` | `image_url` (string or `{url, detail}`), `file_id`, `detail` | Image from URL or provider-supported file ID |
-| `input_audio` | `audio_url` (`data:<mime>;base64,<base64>`), legacy `data` + `format` | Audio clip: wav, mp3, m4a, webm, ogg |
-| `input_file`  | `file_data`, `file_url`, `file_id`, `filename`               | File/document input                          |
+| `type`        | Fields                                                                | Description                                  |
+| ------------- | --------------------------------------------------------------------- | -------------------------------------------- |
+| `input_text`  | `text`                                                                | Plain text                                   |
+| `input_image` | `image_url` (string or `{url, detail}`), `file_id`, `detail`          | Image from URL or provider-supported file ID |
+| `input_audio` | `audio_url` (`data:<mime>;base64,<base64>`), legacy `data` + `format` | Audio clip: wav, mp3, m4a, webm, ogg         |
+| `input_file`  | `file_data`, `file_url`, `file_id`, `filename`                        | File/document input                          |
 
 ### Anthropic-backed `input_file`
 

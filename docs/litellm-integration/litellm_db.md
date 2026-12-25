@@ -215,15 +215,15 @@ same rule `config.yaml` uses. Values that are real keys are encrypted by LiteLLM
 
 **`litellm_params`** - the model's own fields, beside LiteLLM's `model`, `rpm`, `tpm` and `credential_name`:
 
-| Key                                                                                                                                                    | Meaning                                                        |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------- |
-| `air_weight`                                                                                                                                           | the model's balance weight                                     |
-| `air_service_tier`                                                                                                                                     | the tier AIR requests upstream (`priority`, `flex`, ...)       |
-| `air_response_header_timeout`, `air_first_token_timeout`, `air_commit_deadline`, `air_attempt_reserve`, `air_drain_timeout`, `air_attempt_timeout_ban` | per-model budgets, overriding the credential's                 |
+| Key                                                                                                                                                                                             | Meaning                                                        |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| `air_weight`                                                                                                                                                                                    | the model's balance weight                                     |
+| `air_service_tier`                                                                                                                                                                              | the tier AIR requests upstream (`priority`, `flex`, ...)       |
+| `air_response_header_timeout`, `air_first_token_timeout`, `air_commit_deadline`, `air_attempt_reserve`, `air_drain_timeout`, `air_attempt_timeout_ban`                                          | per-model budgets, overriding the credential's                 |
 | `air_passthrough_responses`, `air_passthrough_messages`, `air_websocket_responses`, `air_supports_vision`, `air_supports_audio_input`, `air_supports_video_client`, `air_supports_video_server` | tri-state: a pointer, so `false` is a statement, not "inherit" |
-| `air_drain_upstream_on_abort`                                                                                                                          | per-model, overriding the credential's; absent = inherit it    |
-| `air_reasoning_effort_map`                                                                                                                             | `{client_effort: sent_effort, default: ...}`                   |
-| `air_messages_reasoning`                                                                                                                               | Messages thinking overrides for the model route                |
+| `air_drain_upstream_on_abort`                                                                                                                                                                   | per-model, overriding the credential's; absent = inherit it    |
+| `air_reasoning_effort_map`                                                                                                                                                                      | `{client_effort: sent_effort, default: ...}`                   |
+| `air_messages_reasoning`                                                                                                                                                                        | Messages thinking overrides for the model route                |
 
 `air_messages_reasoning` can set `adaptive_effort` to an effort or `provider_default` (omit the
 upstream effort), `allow_disabled: false` to reject disabled thinking in Messages, and
