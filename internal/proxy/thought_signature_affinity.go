@@ -338,6 +338,9 @@ func (r geminiSignatureRoute) nextRetry(p *Proxy, modelID string, current *confi
 	retryExclude := exclude
 	if current != nil && !exclude[current.Name] {
 		retryExclude = maps.Clone(exclude)
+		if retryExclude == nil {
+			retryExclude = make(map[string]bool, 1)
+		}
 		retryExclude[current.Name] = true
 	}
 	if current != nil && r.project != "" &&
