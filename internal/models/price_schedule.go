@@ -423,4 +423,3 @@ func prepareLoadedPrice(modelName string, price *ModelPrice) *ModelPrice {
 	}
 	return price
 }
-
