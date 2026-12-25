@@ -714,7 +714,7 @@ func TestApplyInitialAirConfig_RetriesFetchFailure(t *testing.T) {
 
 	// Keep the retry budget test instant: swap the sleep for a no-op.
 	origSleep := airConfigInitialSyncSleep
-	airConfigInitialSyncSleep = func(time.Duration) {}
+	airConfigInitialSyncSleep = func(context.Context, time.Duration) {}
 	t.Cleanup(func() { airConfigInitialSyncSleep = origSleep })
 
 	airRows := modeltable.AirConfigRows{
@@ -782,6 +782,52 @@ func (m *flakyFetchAirManager) FetchAirConfig(ctx context.Context) (modeltable.A
 		return modeltable.AirConfigRows{}, errors.New("connection refused")
 	}
 	return m.fakeAirSyncManager.FetchAirConfig(ctx)
+}
+
+// TestApplyInitialAirConfig_StalledFetchRespectsBound is the regression test
+// for the High Qodo finding on the retry PR: the overall bound must cut off a
+// stalled fetch itself, not just stop retrying between attempts. Each fetch
+// gets its own 30s timeout inside syncAirConfig, so a between-attempts check
+// alone let the first attempt hold startup for up to 30s despite the 5s bound.
+func TestApplyInitialAirConfig_StalledFetchRespectsBound(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	modelManager := models.New(logger, 0, nil)
+	staticOrgPolicies, err := models.LoadOrganizationPolicies(nil, modelManager,
+		models.OrganizationPolicyLoadOptions{LiteLLMDBEnabled: true, LiteLLMDBRequired: true})
+	require.NoError(t, err)
+
+	origBound := airConfigInitialSyncBound
+	airConfigInitialSyncBound = 250 * time.Millisecond
+	t.Cleanup(func() { airConfigInitialSyncBound = origBound })
+	origSleep := airConfigInitialSyncSleep
+	airConfigInitialSyncSleep = func(context.Context, time.Duration) {}
+	t.Cleanup(func() { airConfigInitialSyncSleep = origSleep })
+
+	fake := &stalledFetchAirManager{fakeAirSyncManager: fakeAirSyncManager{NoopManager: litellmdb.NewNoopManager()}}
+	cfg := &config.Config{LiteLLMDB: config.LiteLLMDBConfig{Enabled: true, IsRequired: true, SyncConfig: true}}
+
+	start := time.Now()
+	applyInitialAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(),
+		models.NewModelCatalogStore(), models.NewRolloutStore(), models.NewOrganizationPolicyStore(),
+		staticOrgPolicies, func(*models.OrganizationPolicyRegistry) {}, cfg)
+	elapsed := time.Since(start)
+
+	assert.Less(t, elapsed, 2*time.Second,
+		"a stalled fetch must be cut off by the startup bound, not run its own 30s timeout")
+	assert.Equal(t, 1, fake.airCalls, "the bound expired during the first attempt, so no retry should start")
+}
+
+// stalledFetchAirManager blocks FetchAirConfig until the passed context ends,
+// standing in for a DB connection that hangs instead of failing fast.
+type stalledFetchAirManager struct {
+	fakeAirSyncManager
+}
+
+func (m *stalledFetchAirManager) FetchAirConfig(ctx context.Context) (modeltable.AirConfigRows, error) {
+	m.fetchedAir = true
+	m.airCalls++
+	<-ctx.Done()
+	return modeltable.AirConfigRows{}, ctx.Err()
 }
 
 // TestAirConfigProxyStores is a Qodo-flagged regression: main wired

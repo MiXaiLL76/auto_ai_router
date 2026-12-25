@@ -1242,12 +1242,23 @@ const (
 	airConfigInitialSyncAttempts  = 4
 	airConfigInitialSyncBaseDelay = 500 * time.Millisecond
 	airConfigInitialSyncMaxDelay  = 2 * time.Second
-	airConfigInitialSyncBound     = 5 * time.Second
 )
 
-// airConfigInitialSyncSleep is swapped in tests to keep the retry-budget test
-// instant; production always sleeps for real.
-var airConfigInitialSyncSleep = time.Sleep
+// airConfigInitialSyncBound caps wall-clock time of the startup sync. A var so
+// the stalled-fetch regression test can shorten it.
+var airConfigInitialSyncBound = 5 * time.Second
+
+// airConfigInitialSyncSleep waits between startup sync attempts, honoring the
+// overall startup deadline (ctx) so a cancellation ends the wait at once. It is
+// swapped in tests to keep the retry-budget tests instant.
+var airConfigInitialSyncSleep = func(ctx context.Context, d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
+}
 
 // applyInitialAirConfig runs the first air_* config sync synchronously at
 // startup when litellm_db.sync_config is on. startDBModelTableSyncLoop's ticker
@@ -1283,37 +1294,46 @@ func applyInitialAirConfig(
 		return
 	}
 	opts := orgPolicyLoadOptions(cfg)
+	// The overall bound is a context deadline, not a between-attempts check:
+	// syncAirConfig derives each fetch's timeout from the context it is given,
+	// so a stalled fetch cannot run for its own 30s past the bound -- the first
+	// attempt and every retry are cut off at the same deadline.
+	boundCtx, cancel := context.WithTimeout(ctx, airConfigInitialSyncBound)
+	defer cancel()
 	sync := func() error {
-		return syncAirConfig(ctx, log, dbManager, modelManager, priceProfileStore, modelCatalogStore, rolloutStore,
+		return syncAirConfig(boundCtx, log, dbManager, modelManager, priceProfileStore, modelCatalogStore, rolloutStore,
 			orgPolicyStore, staticOrgPolicies, setOrganizationPolicies, opts)
 	}
 
-	deadline := time.Now().Add(airConfigInitialSyncBound)
 	delay := airConfigInitialSyncBaseDelay
 	var err error
+	attempts := 0
 	for attempt := 1; attempt <= airConfigInitialSyncAttempts; attempt++ {
-		if attempt > 1 && time.Now().After(deadline) {
+		if attempt > 1 && boundCtx.Err() != nil {
 			log.Warn("Air config initial sync retry budget exhausted",
 				"attempt", attempt, "max_attempts", airConfigInitialSyncAttempts)
 			break
 		}
+		attempts = attempt
 		if err = sync(); err == nil {
 			return
 		}
-		if attempt == airConfigInitialSyncAttempts {
+		if attempt == airConfigInitialSyncAttempts || boundCtx.Err() != nil {
 			break
 		}
 		sleepFor := delay
-		if remaining := time.Until(deadline); remaining < sleepFor {
-			sleepFor = remaining
+		if deadline, ok := boundCtx.Deadline(); ok {
+			if remaining := time.Until(deadline); remaining < sleepFor {
+				sleepFor = remaining
+			}
 		}
 		if sleepFor > 0 {
-			airConfigInitialSyncSleep(sleepFor)
+			airConfigInitialSyncSleep(boundCtx, sleepFor)
 		}
 		delay = min(delay*2, airConfigInitialSyncMaxDelay)
 	}
 	log.Error("Air config initial sync failed; serving with config.yaml policies until the sync loop retries",
-		"error", err, "attempts", airConfigInitialSyncAttempts)
+		"error", err, "attempts", attempts)
 }
 
 // orgPolicyLoadOptions is the litellm_db prerequisite set BuildDBOrganizationPolicies
