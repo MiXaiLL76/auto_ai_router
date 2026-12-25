@@ -285,6 +285,17 @@ func resolveScheduleWindow(base *ModelPrice, win PriceScheduleWindow) (*ModelPri
 	if err := dec.Decode(&resolved); err != nil {
 		return nil, err
 	}
+	// A window's overrides are checked for known field names and JSON types
+	// above, but that alone would let a window reach billing with a price
+	// an ordinary strict row could never have - a negative tool charge, an
+	// unsupported tool key, or malformed image-tier/request-defaults data.
+	// The same semantic checks a strict row gets apply to the resolved row.
+	if err := validateStrictImagePricing(doc, &resolved); err != nil {
+		return nil, err
+	}
+	if err := validateStrictToolAndModePricing(&resolved); err != nil {
+		return nil, err
+	}
 	return &resolved, nil
 }
 
@@ -353,7 +364,11 @@ func (p *ModelPrice) PriceAt(at time.Time) (*ModelPrice, string) {
 		}
 		break
 	}
-	return p, window
+	// The window's rates could not be resolved (an unprepared row with a
+	// malformed override, reaching this ad-hoc fallback) - bill the
+	// undiscounted base row, and do not report a window name for rates that
+	// were never actually applied.
+	return p, ""
 }
 
 // prepareLoadedPrice validates a freshly loaded row's pricing_schedule and

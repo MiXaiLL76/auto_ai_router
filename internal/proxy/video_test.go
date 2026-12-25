@@ -19,6 +19,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/ratelimit"
 	"github.com/mixaill76/auto_ai_router/internal/testhelpers"
 	"github.com/mixaill76/auto_ai_router/internal/video"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -277,6 +278,119 @@ func TestVideoBillingUsesStableSpendIdentityAndOrganizationProfile(t *testing.T)
 		require.NoError(t, json.Unmarshal([]byte(entry.Metadata), &metadata))
 		require.Equal(t, float64(5), metadata["video_duration_seconds"])
 		require.Equal(t, "cloud-ru-usd-2026-07-15-r8", metadata["organization_price_profile_id"])
+	}
+}
+
+// A Qodo-flagged Medium finding: the window a schedule resolved at admission
+// (recorded on video.Principal.PriceWindow by ResolvePrincipal) must reach
+// settlement metadata the same way a text/vision request's spend event
+// records billing_price_window, and must not appear at all for a job whose
+// price had no schedule.
+func TestVideoBillingRecordsPriceWindow(t *testing.T) {
+	committer := new(videoSpendCommitter)
+	billing := NewVideoBilling(committer, nil, nil)
+	job := &video.Job{
+		ID:           "vid-window",
+		CreatedAt:    time.Date(2026, 9, 16, 12, 0, 0, 0, time.UTC),
+		QuotedAmount: "0.35",
+		Currency:     "USD",
+		Request: video.CreateRequest{
+			Model:           "runway/gen4_turbo",
+			DurationSeconds: 5,
+		},
+		Principal: video.Principal{
+			OrganizationID: "org-1",
+			APIKeyHash:     "key-hash",
+			RatePerSecond:  "0.07",
+			Currency:       "USD",
+			Payer:          "organization",
+			PriceWindow:    "night",
+		},
+	}
+
+	require.NoError(t, billing.Settle(t.Context(), job, job.ID+":settle"))
+	require.Len(t, committer.entries, 1)
+	var metadata map[string]any
+	require.NoError(t, json.Unmarshal([]byte(committer.entries[0].Metadata), &metadata))
+	assert.Equal(t, "night", metadata["billing_price_window"])
+}
+
+func TestVideoBillingOmitsPriceWindowWhenUnscheduled(t *testing.T) {
+	committer := new(videoSpendCommitter)
+	billing := NewVideoBilling(committer, nil, nil)
+	job := &video.Job{
+		ID:           "vid-no-window",
+		CreatedAt:    time.Date(2026, 9, 16, 12, 0, 0, 0, time.UTC),
+		QuotedAmount: "0.35",
+		Currency:     "USD",
+		Request: video.CreateRequest{
+			Model:           "runway/gen4_turbo",
+			DurationSeconds: 5,
+		},
+		Principal: video.Principal{
+			OrganizationID: "org-1",
+			APIKeyHash:     "key-hash",
+			RatePerSecond:  "0.07",
+			Currency:       "USD",
+			Payer:          "organization",
+		},
+	}
+
+	require.NoError(t, billing.Settle(t.Context(), job, job.ID+":settle"))
+	require.Len(t, committer.entries, 1)
+	var metadata map[string]any
+	require.NoError(t, json.Unmarshal([]byte(committer.entries[0].Metadata), &metadata))
+	assert.NotContains(t, metadata, "billing_price_window")
+}
+
+// A Qodo-flagged Medium finding: videoPrice/ResolvePrincipal resolved a
+// scheduled price's window but never recorded it on the principal, so a
+// video job's settlement metadata could never say which window applied.
+func TestVideoPrincipalResolverPropagatesPriceWindow(t *testing.T) {
+	pricePath := filepath.Join(t.TempDir(), "prices.json")
+	require.NoError(t, os.WriteFile(pricePath, []byte(`{"runway/gen4_turbo":{
+		"output_cost_per_video_per_second":0.07,
+		"pricing_schedule":[
+			{"name":"day","start_utc":"06:00","end_utc":"18:00","output_cost_per_video_per_second":0.07},
+			{"name":"night","start_utc":"18:00","end_utc":"06:00","output_cost_per_video_per_second":0.03}
+		]
+	}}`), 0600))
+	manager := routermodels.New(testhelpers.NewTestLogger(), 100, nil)
+	manager.SetClientModelIDs([]string{"runway/gen4_turbo"})
+	manager.SetExternalModelIDs([]string{"runway/gen4_turbo"})
+	policies, err := routermodels.LoadOrganizationPolicies([]config.OrganizationPolicyConfig{{
+		OrganizationID:  "org-1",
+		PriceProfileID:  "r8",
+		ModelPricesLink: pricePath,
+		AllowlistSet:    true,
+		ModelAllowlist:  []string{"runway/gen4_turbo"},
+	}}, manager, routermodels.OrganizationPolicyLoadOptions{
+		LiteLLMDBEnabled: true, LiteLLMDBRequired: true,
+	})
+	require.NoError(t, err)
+	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{
+		"video-key": {
+			Token: "video-key-hash", UserID: "user-1", TeamID: "team-1",
+			DirectOrganizationID: "org-1", OrganizationID: "org-1", Payer: dbmodels.PayerOrganization,
+		},
+	}}
+	builder := NewTestProxyBuilder().WithMasterKey("master-key")
+	builder.config.ModelManager = manager
+	builder.config.OrganizationPolicies = policies
+	prx := builder.Build()
+	prx.LiteLLMDB = db
+
+	request := httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+	request.Header.Set("Authorization", "Bearer video-key")
+	response := httptest.NewRecorder()
+	principal, err := NewVideoPrincipalResolver(prx, nil).ResolvePrincipal(response, request, "runway/gen4_turbo")
+	require.NoError(t, err)
+	require.Contains(t, []string{"day", "night"}, principal.PriceWindow,
+		"whichever window the admission instant fell into must be recorded on the principal")
+	if principal.PriceWindow == "day" {
+		assert.Equal(t, "0.07", principal.RatePerSecond)
+	} else {
+		assert.Equal(t, "0.03", principal.RatePerSecond)
 	}
 }
 

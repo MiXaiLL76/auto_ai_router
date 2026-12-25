@@ -358,3 +358,70 @@ func TestModelPricesEqual_Schedule(t *testing.T) {
 	assert.True(t, modelPricesEqual(&routermodels.ModelPrice{InputCostPerToken: 1}, &routermodels.ModelPrice{InputCostPerToken: 1}))
 	assert.False(t, modelPricesEqual(&routermodels.ModelPrice{InputCostPerToken: 1}, &routermodels.ModelPrice{InputCostPerToken: 2}))
 }
+
+// A Qodo-flagged Medium finding: resolveRetryBillingPrice's fresh-lookup
+// branch (no custom pricing reused from logCtx) called LookupAt but dropped
+// the window it returned, so a retried request on a scheduled model never
+// recorded which window its retry was billed from.
+func TestResolveRetryBillingPrice_FreshLookupPropagatesWindow(t *testing.T) {
+	prx := NewTestProxyBuilder().Build()
+	prx.priceRegistry = scheduleRegistry(t, schedulePricesJSON)
+
+	logCtx := testLogCtx(t)
+	logCtx.StartTime = time.Date(2026, 12, 18, 22, 0, 0, 0, time.UTC) // night
+
+	id, price, window := prx.resolveRetryBillingPrice(logCtx, "gpt-4o-mini", "gpt-4o-mini", "")
+	require.NotNil(t, price)
+	assert.Equal(t, "gpt-4o-mini", id)
+	assert.Equal(t, "night", window)
+	assert.Equal(t, 5e-7, price.InputCostPerToken)
+}
+
+// The companion branch: a custom-priced organization's retry reuses the
+// logCtx's already-resolved price and must reuse its PriceWindow too, not
+// report no window for a request that was in fact billed from one.
+func TestResolveRetryBillingPrice_CustomPricingReusesStoredWindow(t *testing.T) {
+	policy := &routermodels.OrganizationPolicy{
+		OrganizationID: "org-1", PriceProfileID: "profile-1", ProfileSHA256: "sha",
+	}
+	price := &routermodels.ModelPrice{InputCostPerToken: 0.001}
+	logCtx := &RequestLogContext{
+		OrganizationPolicy: policy,
+		PriceModelID:       "public/shared",
+		ModelPrice:         price,
+		PriceWindow:        "day",
+	}
+	prx := NewTestProxyBuilder().Build()
+
+	id, resolved, window := prx.resolveRetryBillingPrice(logCtx, "public/shared", "route-b", "route-b")
+	assert.Equal(t, "public/shared", id)
+	assert.Same(t, price, resolved)
+	assert.Equal(t, "day", window)
+}
+
+// A Qodo-flagged Medium finding: logPriceShadowComparison's cache
+// (priceShadowComparisonResults) must cache modelPricesEqual's actual
+// result, not just dedupe the warning - a second call with the same
+// (profile, file SHA, DB version, model) key must return the first call's
+// result even when given different price arguments the second time, and a
+// different key must not share that cached result.
+func TestCachedModelPricesEqual_CachesResultByKey(t *testing.T) {
+	prx := NewTestProxyBuilder().Build()
+	policy := &routermodels.OrganizationPolicy{PriceProfileID: "profile-cache", ProfileSHA256: "sha-1"}
+	filePrice := &routermodels.ModelPrice{InputCostPerToken: 1}
+	dbPriceEqual := &routermodels.ModelPrice{InputCostPerToken: 1}
+	dbPriceDifferent := &routermodels.ModelPrice{InputCostPerToken: 2}
+
+	first := prx.cachedModelPricesEqual(policy, "v1", "public/a", filePrice, dbPriceEqual)
+	require.True(t, first)
+
+	// Same key, genuinely different inputs this time: the cached (true) result
+	// must still come back, not a fresh (false) recomputation.
+	second := prx.cachedModelPricesEqual(policy, "v1", "public/a", filePrice, dbPriceDifferent)
+	assert.True(t, second, "a cache hit must return the first call's result, not recompute from the new arguments")
+
+	// A different DB version is a different key: it must be compared fresh and
+	// correctly report the real disagreement.
+	third := prx.cachedModelPricesEqual(policy, "v2", "public/a", filePrice, dbPriceDifferent)
+	assert.False(t, third, "a new cache key must not inherit another key's cached result")
+}

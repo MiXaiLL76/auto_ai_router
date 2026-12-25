@@ -1237,6 +1237,14 @@ func addOrganizationPolicySpendMetadata(metadata string, logCtx *RequestLogConte
 	// unlike the policy-specific fields below, which need an actual policy
 	// to mean anything and so stay conditional on one existing.
 	spendMetadata["vat_included"] = logCtx.OrganizationPolicy.IncludesVAT()
+	// billing_price_window likewise is not policy-specific: resolveBillingPrice
+	// sets it for every request billed from the default/static registry too
+	// (a DeepSeek-style scheduled row with no organization policy at all), so
+	// it must not be guarded by the policy check below or that traffic's spend
+	// records would never say which window applied.
+	if logCtx.PriceWindow != "" {
+		spendMetadata["billing_price_window"] = logCtx.PriceWindow
+	}
 	if logCtx.OrganizationPolicy != nil {
 		spendMetadata["public_model_name"] = logCtx.PublicModelID
 		spendMetadata["canonical_model_name"] = logCtx.CanonicalModelID
@@ -1254,9 +1262,6 @@ func addOrganizationPolicySpendMetadata(metadata string, logCtx *RequestLogConte
 		}
 		spendMetadata["billing_price_model_name"] = logCtx.PriceModelID
 		spendMetadata["billing_organization_id"] = logCtx.BillingOrganizationID
-		if logCtx.PriceWindow != "" {
-			spendMetadata["billing_price_window"] = logCtx.PriceWindow
-		}
 	}
 	encoded, err := json.Marshal(doc)
 	if err != nil {

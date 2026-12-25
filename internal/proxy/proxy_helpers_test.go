@@ -531,6 +531,40 @@ func TestAddOrganizationPolicySpendMetadata_RecordsVATIncluded(t *testing.T) {
 	}
 }
 
+// TestAddOrganizationPolicySpendMetadata_RecordsPriceWindow: a Qodo-flagged
+// Medium finding, the same shape as the VAT regression above -- the write
+// had been placed inside the `if logCtx.OrganizationPolicy != nil` block,
+// so a request billed from the default/static registry (a DeepSeek-style
+// scheduled row with no organization policy at all) would never record
+// which window applied even though resolveBillingPrice set PriceWindow for
+// it the same way it does for a policy-priced request.
+func TestAddOrganizationPolicySpendMetadata_RecordsPriceWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy *aimodels.OrganizationPolicy
+		window string
+		want   interface{}
+	}{
+		{"no organization policy, no schedule", nil, "", nil},
+		{"no organization policy, scheduled model", nil, "night", "night"},
+		{"custom pricing, scheduled model", &aimodels.OrganizationPolicy{PriceProfileID: "profile-1"}, "day", "day"},
+		{"custom pricing, no schedule", &aimodels.OrganizationPolicy{PriceProfileID: "profile-1"}, "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logCtx := &RequestLogContext{OrganizationPolicy: tc.policy, PriceWindow: tc.window}
+			result := addOrganizationPolicySpendMetadata("{}", logCtx)
+			var doc map[string]interface{}
+			require.NoError(t, json.Unmarshal([]byte(result), &doc))
+			spendMetadata := doc["spend_logs_metadata"].(map[string]interface{})
+			if tc.want == nil {
+				assert.NotContains(t, spendMetadata, "billing_price_window")
+				return
+			}
+			assert.Equal(t, tc.want, spendMetadata["billing_price_window"])
+		})
+	}
+}
+
 func TestAddRequestSpendMetadata(t *testing.T) {
 	t.Run("reasoning requested", func(t *testing.T) {
 		metadata := addRequestSpendMetadata(`{"spend_logs_metadata":{"air_event_id":"event-1"}}`, &RequestLogContext{

@@ -292,6 +292,14 @@ func (p *Proxy) effectiveOrganizationPrice(ctx context.Context, policy *routermo
 // distinct outcome; see priceShadowComparisonWarnings) when they disagree.
 // Called only from effectiveOrganizationPrice's shadow branch, so it never
 // changes what the request is billed.
+//
+// The comparison itself (modelPricesEqual) is cached by (profile, file SHA,
+// DB version, model) in priceShadowComparisonResults: a scheduled model's
+// equality check resolves and marshals a row at every hour of the week, and
+// every admitted request during the shadow window would otherwise redo that
+// work from scratch even though the same profile/file pair already agreed.
+// A new DB version or a changed file SHA is a different key, so it is free
+// to be compared fresh - the discrepancy may be a different one now.
 func (p *Proxy) logPriceShadowComparison(ctx context.Context, policy *routermodels.OrganizationPolicy, priceModelID string, filePrice *routermodels.ModelPrice) {
 	dbProfile, ok := p.priceProfileStore.Profile(policy.PriceProfileID)
 	fields := []any{
@@ -310,12 +318,29 @@ func (p *Proxy) logPriceShadowComparison(ctx context.Context, policy *routermode
 			"Price shadow comparison: no DB price for this model", fields)
 		return
 	}
-	if !modelPricesEqual(filePrice, dbPrice) {
+	if !p.cachedModelPricesEqual(policy, dbProfile.Version, priceModelID, filePrice, dbPrice) {
 		p.warnPriceEventOnce(ctx, &priceShadowComparisonWarnings, "disagree", policy, dbProfile.Version, priceModelID,
 			"Price shadow comparison: file and DB prices disagree", append(fields, "file_price", filePrice, "db_price", dbPrice))
 		return
 	}
 	p.logger.DebugContext(ctx, "Price shadow comparison: file and DB prices agree", fields...)
+}
+
+// priceShadowComparisonResults caches modelPricesEqual's result by (profile,
+// file SHA, DB version, model), the same key shape warnPriceEventOnce's dedup
+// already uses, so repeated requests for an unchanged profile/file pair do
+// not re-resolve and re-marshal a scheduled model's rows at every hour of
+// the week for no new information.
+var priceShadowComparisonResults sync.Map
+
+func (p *Proxy) cachedModelPricesEqual(policy *routermodels.OrganizationPolicy, dbVersion, modelID string, filePrice, dbPrice *routermodels.ModelPrice) bool {
+	key := strings.Join([]string{policy.PriceProfileID, policy.ProfileSHA256, dbVersion, modelID}, "\x00")
+	if cached, ok := priceShadowComparisonResults.Load(key); ok {
+		return cached.(bool)
+	}
+	equal := modelPricesEqual(filePrice, dbPrice)
+	priceShadowComparisonResults.Store(key, equal)
+	return equal
 }
 
 // warnPriceEventOnce logs message at Warn the first time this exact
@@ -415,15 +440,15 @@ func (p *Proxy) resolveRetryBillingPrice(
 	publicModelID string,
 	modelID string,
 	realModelID string,
-) (string, *routermodels.ModelPrice) {
+) (string, *routermodels.ModelPrice, string) {
 	if logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing() {
-		return logCtx.PriceModelID, logCtx.ModelPrice
+		return logCtx.PriceModelID, logCtx.ModelPrice, logCtx.PriceWindow
 	}
-	id, price, _ := p.requestBillingPrices(logCtx).LookupAt(logCtx.priceInstant(), publicModelID, modelID, realModelID)
+	id, price, window := p.requestBillingPrices(logCtx).LookupAt(logCtx.priceInstant(), publicModelID, modelID, realModelID)
 	if price == nil {
-		return modelID, nil
+		return modelID, nil, ""
 	}
-	return id, price
+	return id, price, window
 }
 
 func replaceModelInBodyPreserveContentType(body []byte, contentType, oldModel, newModel string) []byte {

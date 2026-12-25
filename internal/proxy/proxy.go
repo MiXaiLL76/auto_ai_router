@@ -412,7 +412,7 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 		if publicModelID == "" {
 			publicModelID = modelID
 		}
-		retryPriceModelID, retryPrice := p.resolveRetryBillingPrice(
+		retryPriceModelID, retryPrice, retryWindow := p.resolveRetryBillingPrice(
 			logCtx, publicModelID, modelID, preparedRetry.realModelID,
 		)
 		if retryPrice == nil && p.spendTrackingEnabled() {
@@ -425,6 +425,7 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 		}
 		logCtx.ModelPrice = retryPrice
 		logCtx.PriceModelID = retryPriceModelID
+		logCtx.PriceWindow = retryWindow
 		logCtx.billingPriceResolved = true
 		logCtx.billingPriceModelID = retryPriceModelID
 		logCtx.billingPrice = retryPrice
@@ -2126,7 +2127,7 @@ func (p *Proxy) nextRetryCredential(
 			if publicModelID == "" {
 				publicModelID = modelID
 			}
-			retryPriceModelID, retryPrice := p.resolveRetryBillingPrice(
+			retryPriceModelID, retryPrice, retryWindow := p.resolveRetryBillingPrice(
 				logCtx, publicModelID, modelID, preparedRetry.realModelID,
 			)
 			if retryPrice == nil && p.spendTrackingEnabled() {
@@ -2141,6 +2142,7 @@ func (p *Proxy) nextRetryCredential(
 			}
 			logCtx.ModelPrice = retryPrice
 			logCtx.PriceModelID = retryPriceModelID
+			logCtx.PriceWindow = retryWindow
 			logCtx.billingPriceResolved = true
 			logCtx.billingPriceModelID = retryPriceModelID
 			logCtx.billingPrice = retryPrice
