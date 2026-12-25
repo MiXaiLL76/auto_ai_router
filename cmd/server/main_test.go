@@ -626,6 +626,71 @@ func TestSyncAirConfig_OrganizationPolicyDBFeed(t *testing.T) {
 	assert.Equal(t, "profile-1", stillThere.PriceProfileID)
 }
 
+// TestApplyInitialAirConfig_SyncsBeforeFirstTick is the regression test for
+// the startup window the audit flagged: with sync_config on and a DB-only
+// organization, the air_* config must already be in effect before the sync
+// loop's first tick (db_model_sync_interval, 1m by default). The loop starts
+// its ticker and fires only a full interval later, so applyInitialAirConfig --
+// the synchronous startup sync main runs ahead of it -- is what closes that
+// window. With sync_config off nothing is fetched.
+func TestApplyInitialAirConfig_SyncsBeforeFirstTick(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	modelManager := models.New(logger, 0, nil)
+	staticOrgPolicies, err := models.LoadOrganizationPolicies(nil, modelManager,
+		models.OrganizationPolicyLoadOptions{LiteLLMDBEnabled: true, LiteLLMDBRequired: true})
+	require.NoError(t, err)
+
+	airRows := modeltable.AirConfigRows{
+		PriceProfiles: map[string]modeltable.AirPriceProfile{
+			"profile-1": {
+				CurrentVersion: "v1",
+				Versions: map[string]modeltable.AirPriceVersion{
+					"v1": {SHA256: "abc", Prices: map[string]*models.ModelPrice{"gpt-5": {InputCostPerToken: 1}}},
+				},
+			},
+		},
+		OrgPolicies: map[string]queries.AirOrgPolicy{
+			"org-db-only": {PriceProfileID: "profile-1"},
+		},
+	}
+
+	t.Run("sync_config on: DB-only organization and price profile are live at startup", func(t *testing.T) {
+		fake := &fakeAirSyncManager{NoopManager: litellmdb.NewNoopManager(), airRows: airRows}
+		var installed *models.OrganizationPolicyRegistry
+		setOrgPolicies := func(r *models.OrganizationPolicyRegistry) { installed = r }
+		priceProfileStore := models.NewPriceProfileStore()
+		cfg := &config.Config{LiteLLMDB: config.LiteLLMDBConfig{
+			Enabled: true, IsRequired: true, SyncConfig: true,
+		}}
+
+		applyInitialAirConfig(t.Context(), logger, fake, modelManager, priceProfileStore,
+			models.NewModelCatalogStore(), models.NewRolloutStore(), models.NewOrganizationPolicyStore(),
+			staticOrgPolicies, setOrgPolicies, cfg)
+
+		require.True(t, fake.fetchedAir, "startup sync must fetch air_* rows synchronously")
+		require.NotNil(t, installed, "the merged policy registry must be installed before the first tick")
+		policy, ok := installed.Policy("org-db-only")
+		require.True(t, ok, "a DB-only organization must be in the live registry for the first request after restart")
+		assert.Equal(t, "profile-1", policy.PriceProfileID)
+		_, ok = priceProfileStore.Price("profile-1", "gpt-5")
+		assert.True(t, ok, "DB price profiles must be synced before the first tick too")
+	})
+
+	t.Run("sync_config off: nothing is fetched", func(t *testing.T) {
+		fake := &fakeAirSyncManager{NoopManager: litellmdb.NewNoopManager(), airRows: airRows}
+		installed := false
+		setOrgPolicies := func(*models.OrganizationPolicyRegistry) { installed = true }
+		cfg := &config.Config{LiteLLMDB: config.LiteLLMDBConfig{Enabled: true, SyncConfig: false}}
+
+		applyInitialAirConfig(t.Context(), logger, fake, models.New(logger, 0, nil),
+			models.NewPriceProfileStore(), models.NewModelCatalogStore(), models.NewRolloutStore(),
+			models.NewOrganizationPolicyStore(), staticOrgPolicies, setOrgPolicies, cfg)
+
+		assert.False(t, fake.fetchedAir, "sync_config off must not touch air_* rows")
+		assert.False(t, installed)
+	})
+}
+
 // TestAirConfigProxyStores is a Qodo-flagged regression: main wired
 // priceProfileStore/modelCatalogStore/rolloutStore into the Proxy
 // unconditionally, so with litellm_db.sync_config off (the default, and
