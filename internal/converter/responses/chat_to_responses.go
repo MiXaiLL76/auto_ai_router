@@ -3,6 +3,7 @@ package responses
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
@@ -161,19 +162,32 @@ func chatContentPartsToInput(parts []interface{}) ([]interface{}, error) {
 			result = append(result, entry)
 		case "input_audio":
 			// Chat Completions' {"type":"input_audio","input_audio":{data,format}}
-			// has no faithful Responses API equivalent to convert to: the
-			// Responses API's input content union (text/image/file) has no
-			// audio variant at all, so there is no wire shape -- flat or
-			// nested -- that an actual /v1/responses endpoint accepts here.
-			// Silently sending something it will 400 on (or worse, silently
-			// drop) is worse than telling the client up front; mirrors how
-			// request.go's reverse converter already errors on
-			// input_file.file_id rather than the generic "unknown part"
-			// skip used for a truly unrecognized type, since this is a
-			// recognized type we simply can't carry, not an unrecognized one.
-			return nil, converterutil.NewRequestValidationError(
-				"content[].input_audio", "audio input is not supported for a responses_only model",
-			)
+			// becomes the Responses API's input_audio part (data URL form):
+			// {"type":"input_audio","audio_url":"data:<mime>;base64,<data>"}.
+			// The format maps onto a MIME type from audioInputMIME; a format
+			// outside the accepted list is a clear 400 naming the allowed ones
+			// rather than a data URL the provider would reject.
+			audio, _ := partMap["input_audio"].(map[string]interface{})
+			data, _ := audio["data"].(string)
+			format, _ := audio["format"].(string)
+			if data == "" {
+				return nil, converterutil.NewRequestValidationError(
+					"content[].input_audio.data", "input_audio.data is required",
+				)
+			}
+			mime, ok := audioInputMIME(format)
+			if !ok {
+				return nil, converterutil.NewRequestValidationError(
+					"content[].input_audio.format",
+					fmt.Sprintf("unsupported audio format %q: must be one of %s", format, strings.Join(audioInputFormats, ", ")),
+				)
+			}
+			result = append(result, map[string]interface{}{
+				"type":      "input_audio",
+				"audio_url": "data:" + mime + ";base64," + data,
+			})
+		case "video_url", "input_video":
+			return nil, errChatVideoNotSupported()
 		case "file":
 			// Chat Completions' {"type":"file","file":{file_data|file_id,filename}} has a
 			// direct Responses API equivalent, input_file (convertContentParts in

@@ -3039,3 +3039,83 @@ func TestConfig_Validate_ModelPriority(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "fallback credential")
 }
+
+func TestLoad_ModelMediaCapabilityFlags(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	configContent := `
+server:
+  master_key: sk-test
+credentials:
+  - name: openai
+    type: openai
+    base_url: https://api.openai.com/v1
+    api_key: test-key
+    rpm: -1
+  - name: azure
+    type: openai
+    base_url: https://example.openai.azure.com
+    api_key: test-key
+    rpm: -1
+models:
+  - name: gpt-6.3-astra
+    credential: openai
+    supports_audio_input: true
+    supports_video_client: true
+    supports_video_server: true
+  - name: gpt-6.3-astra
+    credential: azure
+    supports_audio_input: false
+    supports_video_client: "false"
+    supports_video_server: false
+  - name: plain
+    credential: openai
+`
+	require.NoError(t, os.WriteFile(configPath, []byte(configContent), 0600))
+
+	cfg, err := Load(configPath)
+	require.NoError(t, err)
+	require.Len(t, cfg.Models, 3)
+
+	require.NotNil(t, cfg.Models[0].SupportsAudioInput)
+	assert.True(t, *cfg.Models[0].SupportsAudioInput)
+	require.NotNil(t, cfg.Models[0].SupportsVideoClient)
+	assert.True(t, *cfg.Models[0].SupportsVideoClient)
+	require.NotNil(t, cfg.Models[0].SupportsVideoServer)
+	assert.True(t, *cfg.Models[0].SupportsVideoServer)
+
+	require.NotNil(t, cfg.Models[1].SupportsAudioInput)
+	assert.False(t, *cfg.Models[1].SupportsAudioInput)
+	require.NotNil(t, cfg.Models[1].SupportsVideoClient)
+	assert.False(t, *cfg.Models[1].SupportsVideoClient)
+	require.NotNil(t, cfg.Models[1].SupportsVideoServer)
+	assert.False(t, *cfg.Models[1].SupportsVideoServer)
+
+	// Not stated: nil, the credential is routed as before.
+	assert.Nil(t, cfg.Models[2].SupportsAudioInput)
+	assert.Nil(t, cfg.Models[2].SupportsVideoClient)
+	assert.Nil(t, cfg.Models[2].SupportsVideoServer)
+}
+
+func TestLoad_ModelMediaCapabilityFlagsInvalid(t *testing.T) {
+	for _, field := range []string{"supports_audio_input", "supports_video_client", "supports_video_server"} {
+		configPath := filepath.Join(t.TempDir(), "config.yaml")
+		configContent := `
+server:
+  master_key: sk-test
+credentials:
+  - name: openai
+    type: openai
+    base_url: https://api.openai.com/v1
+    api_key: test-key
+    rpm: -1
+models:
+  - name: gpt-6.3-astra
+    credential: openai
+    ` + field + `: maybe
+`
+		require.NoError(t, os.WriteFile(configPath, []byte(configContent), 0600))
+		_, err := Load(configPath)
+		require.Error(t, err, field)
+		assert.Contains(t, err.Error(), field)
+	}
+}

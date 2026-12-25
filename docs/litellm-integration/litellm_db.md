@@ -220,7 +220,7 @@ same rule `config.yaml` uses. Values that are real keys are encrypted by LiteLLM
 | `air_weight`                                                                                                                                           | the model's balance weight                                     |
 | `air_service_tier`                                                                                                                                     | the tier AIR requests upstream (`priority`, `flex`, ...)       |
 | `air_response_header_timeout`, `air_first_token_timeout`, `air_commit_deadline`, `air_attempt_reserve`, `air_drain_timeout`, `air_attempt_timeout_ban` | per-model budgets, overriding the credential's                 |
-| `air_passthrough_responses`, `air_passthrough_messages`, `air_websocket_responses`, `air_supports_vision`                                              | tri-state: a pointer, so `false` is a statement, not "inherit" |
+| `air_passthrough_responses`, `air_passthrough_messages`, `air_websocket_responses`, `air_supports_vision`, `air_supports_audio_input`, `air_supports_video_client`, `air_supports_video_server` | tri-state: a pointer, so `false` is a statement, not "inherit" |
 | `air_drain_upstream_on_abort`                                                                                                                          | per-model, overriding the credential's; absent = inherit it    |
 | `air_reasoning_effort_map`                                                                                                                             | `{client_effort: sent_effort, default: ...}`                   |
 | `air_messages_reasoning`                                                                                                                               | Messages thinking overrides for the model route                |
@@ -251,6 +251,21 @@ on passthrough and proxy routes.
 
 The catalog loader logs invalid profiles, including unknown fields, with the model and credential.
 It discards the invalid profile's effort settings and preserves a valid explicit `allow_disabled: false`.
+
+`air_supports_audio_input`, `air_supports_video_client` and `air_supports_video_server` are per
+(model, credential) media capabilities, like `air_weight` and `air_priority`: they are not folded onto
+the model name, and an omitted key leaves the credential routed as before. A request carrying audio
+input, a client-mode video request (`video_read` / `input_video_reference` with `execution: client`
+or no `execution`, or a `video_url` / `input_video` content part), or a server-mode video request is
+not routed to a credential of the model that declared the matching flag `false`; the credential is
+excluded before selection and stays excluded on retries. When no permitted credential of the model
+accepts the media, the router answers `400` (`Model <id>: no credential accepts ...`) without
+calling any provider. Server-mode video (`execution: server`, Files API `file_id`) is always refused
+with `400`: the router does not provide `/v1/files`.
+
+The catalog side (`account-service`) must emit these three keys in `litellm_params` for the flags to
+reach the router; at the time of writing it does not yet, so routes served from the database rely on
+the router's default (unset = accepted).
 
 `model_info.mode: "responses"` and `model_info.supports_vision` keep their LiteLLM meaning and are read as before;
 `air_*` is only for what LiteLLM itself does not read.

@@ -67,7 +67,16 @@ func TestChatStreamRefusalSurvivesFinalResponse(t *testing.T) {
 				}
 			}
 			assert.Equal(t, []string{"response.content_part.added", "response.refusal.delta", "response.refusal.delta", "response.refusal.done", "response.content_part.done", "response.output_item.done"}, lifecycle)
-			assert.Equal(t, final.Output, snapshot.Output)
+			// snapshot was decoded from the stream's JSON while final was built
+			// in code: same items, saved through the same JSON.
+			snapshotBody, err := json.Marshal(snapshot.Output)
+			require.NoError(t, err)
+			finalBody, err := json.Marshal(final.Output)
+			require.NoError(t, err)
+			var snapshotItems, finalItems []OutputItem
+			require.NoError(t, json.Unmarshal(snapshotBody, &snapshotItems))
+			require.NoError(t, json.Unmarshal(finalBody, &finalItems))
+			assert.Equal(t, finalItems, snapshotItems)
 		})
 	}
 }
