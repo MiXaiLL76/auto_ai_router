@@ -9,12 +9,20 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
 	"github.com/mixaill76/auto_ai_router/internal/converter/vertex"
+	"github.com/mixaill76/auto_ai_router/internal/thoughtsig"
 	"google.golang.org/genai"
 )
 
 // VertexToResponsesResponse converts a Vertex AI GenerateContent response to a
 // responses.Response, using displayModelID as the echoed model name.
 func VertexToResponsesResponse(body []byte, displayModelID, responseID string, createdAt int64) (*responses.Response, error) {
+	return VertexToResponsesResponseWithSignatures(nil, body, displayModelID, responseID, createdAt)
+}
+
+// VertexToResponsesResponseWithSignatures is VertexToResponsesResponse, recording
+// the thought signatures the answer carries in signatures (nil to skip), so the
+// proxy can remember which credential issued them.
+func VertexToResponsesResponseWithSignatures(signatures *thoughtsig.Sink, body []byte, displayModelID, responseID string, createdAt int64) (*responses.Response, error) {
 	var vertexResp genai.GenerateContentResponse
 	if err := json.Unmarshal(body, &vertexResp); err != nil {
 		return nil, fmt.Errorf("VertexToResponsesResponse: parse: %w", err)
@@ -25,7 +33,7 @@ func VertexToResponsesResponse(body []byte, displayModelID, responseID string, c
 	if createdAt == 0 {
 		createdAt = time.Now().Unix()
 	}
-	resp := buildResponsesResponse(body, &vertexResp, displayModelID, responseID, createdAt)
+	resp := buildResponsesResponse(body, &vertexResp, displayModelID, responseID, createdAt, signatures)
 	if initial := vertex.InitialPromptTokens(body); initial > 0 && resp.Usage != nil {
 		resp.Usage.InputTokensDetails.InitialPromptTokens = int(initial)
 	}
@@ -39,11 +47,12 @@ func buildResponsesResponse(
 	vertexResp *genai.GenerateContentResponse,
 	model, responseID string,
 	createdAt int64,
+	signatures *thoughtsig.Sink,
 ) *responses.Response {
 	status, incompleteDetails := finishReasonToStatus(vertexResp)
 	var toolUse vertex.ToolUseSources
 	toolUse.Add(vertexResp.Candidates, vertexResp.ModelVersion)
-	output := candidatesToOutputItems(vertexResp, toolUse.AnsweringModel(model))
+	output := candidatesToOutputItems(vertexResp, toolUse.AnsweringModel(model), signatures)
 	usage := usageMetadataToUsage(vertex.BillableResponseUsage(body, vertexResp.UsageMetadata, toolUse, model))
 	webSearchRequests := vertex.CountResponseWebSearchRequests(body, vertexResp.Candidates, toolUse.AnsweringModel(model))
 	if usage == nil && webSearchRequests > 0 {
@@ -72,7 +81,7 @@ func setWebSearchUsage(usage *responses.Usage, requests int) {
 
 // candidatesToOutputItems converts Vertex candidates to Responses API OutputItems;
 // model is the model that answered (see encodeCallID).
-func candidatesToOutputItems(vertexResp *genai.GenerateContentResponse, model string) []responses.OutputItem {
+func candidatesToOutputItems(vertexResp *genai.GenerateContentResponse, model string, signatures *thoughtsig.Sink) []responses.OutputItem {
 	var output []responses.OutputItem
 	keepTextSignatures := vertex.UsesPrefixBoundSignatures(model)
 
@@ -126,6 +135,9 @@ func candidatesToOutputItems(vertexResp *genai.GenerateContentResponse, model st
 					if b, err := json.Marshal(part.FunctionCall.Args); err == nil {
 						argsJSON = string(b)
 					}
+				}
+				if vertex.UsesThoughtSignatures(model) {
+					signatures.Add(part.ThoughtSignature)
 				}
 				output = append(output, responses.OutputItem{
 					Type:      "function_call",
@@ -181,6 +193,7 @@ func candidatesToOutputItems(vertexResp *genai.GenerateContentResponse, model st
 				var signature string
 				if keepTextSignatures {
 					signature = base64.StdEncoding.EncodeToString(part.ThoughtSignature)
+					signatures.Add(part.ThoughtSignature)
 				}
 				// Regular text → accumulate as output_text content part.
 				msgContent = append(msgContent, responses.OutputContent{

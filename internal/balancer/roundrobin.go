@@ -440,6 +440,13 @@ func (r *RoundRobin) nextScoped(modelID string, allowOnlyFallback, allowOnlyProx
 //     (grouped by the explicit priority: field for the primary pool — see selectPriorityGroupCandidate).
 //  3. Commit the highest-priority candidate that passes its rate limits.
 func (r *RoundRobin) nextExcludingScoped(modelID string, allowOnlyFallback, allowOnlyProxy bool, requiredType config.ProviderType, exclude map[string]bool, visibility scope.Context) (*config.CredentialConfig, error) {
+	return r.nextExcludingScopedMatching(modelID, allowOnlyFallback, allowOnlyProxy, requiredType, exclude, visibility, nil)
+}
+
+// nextExcludingScopedMatching is nextExcludingScoped restricted to credentials
+// accept reports true for (nil accepts every credential). The filter is applied
+// structurally, before bans and rate limits, exactly like the type filter.
+func (r *RoundRobin) nextExcludingScopedMatching(modelID string, allowOnlyFallback, allowOnlyProxy bool, requiredType config.ProviderType, exclude map[string]bool, visibility scope.Context, accept func(*config.CredentialConfig) bool) (*config.CredentialConfig, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -450,6 +457,11 @@ func (r *RoundRobin) nextExcludingScoped(modelID string, allowOnlyFallback, allo
 		cred := &r.credentials[i]
 
 		if len(exclude) > 0 && exclude[cred.Name] {
+			continue
+		}
+
+		if accept != nil && !accept(cred) {
+			monitoring.CredentialSelectionRejected.WithLabelValues("filtered").Inc()
 			continue
 		}
 
@@ -792,6 +804,20 @@ func (r *RoundRobin) NextForModelExcludingScoped(modelID string, exclude map[str
 	return r.nextExcludingScoped(modelID, false, false, "", exclude, visibility)
 }
 
+// NextForModelMatchingScoped is NextForModelExcludingScoped restricted to the
+// credentials accept reports true for, keeping the same priority order, ban,
+// rate-limit and model-availability rules. Used for routing a Gemini turn
+// whose thought signature belongs to a known platform/project.
+func (r *RoundRobin) NextForModelMatchingScoped(modelID string, exclude map[string]bool, visibility scope.Context, accept func(*config.CredentialConfig) bool) (*config.CredentialConfig, error) {
+	return r.nextExcludingScopedMatching(modelID, false, false, "", exclude, visibility, accept)
+}
+
+// NextFallbackForModelMatchingScoped is NextFallbackForModelExcludingScoped
+// restricted to the credentials accept reports true for.
+func (r *RoundRobin) NextFallbackForModelMatchingScoped(modelID string, exclude map[string]bool, visibility scope.Context, accept func(*config.CredentialConfig) bool) (*config.CredentialConfig, error) {
+	return r.nextExcludingScopedMatching(modelID, true, false, "", exclude, visibility, accept)
+}
+
 // NextSameTypeForModelExcluding returns the next available non-fallback credential of the
 // same type as credType, excluding credentials in the exclude set. Used for same-type
 // credential retry on provider errors (429/5xx/auth errors) to prevent cross-type routing.
@@ -809,11 +835,20 @@ func (r *RoundRobin) NextRetryForModelExcluding(modelID string, current *config.
 
 // Exclusions restrict selection. Only dispatched attempts advance retry history.
 func (r *RoundRobin) NextRetryForModelExcludingScoped(modelID string, current *config.CredentialConfig, exclude, attempted map[string]bool, visibility scope.Context) (*config.CredentialConfig, error) {
+	return r.NextRetryForModelMatchingScoped(modelID, current, exclude, attempted, visibility, nil)
+}
+
+// NextRetryForModelMatchingScoped is NextRetryForModelExcludingScoped
+// restricted to the credentials accept reports true for (nil accepts every
+// credential). Used for retrying a Gemini turn whose thought signature pins it
+// to one platform: only that platform's credentials (and first the same
+// project's) may take the next attempt.
+func (r *RoundRobin) NextRetryForModelMatchingScoped(modelID string, current *config.CredentialConfig, exclude, attempted map[string]bool, visibility scope.Context, accept func(*config.CredentialConfig) bool) (*config.CredentialConfig, error) {
 	if current == nil {
 		return nil, ErrNoCredentialsAvailable
 	}
 	if current.IsFallback {
-		return r.NextSameTypeForModelExcludingScoped(modelID, current.Type, exclude, visibility)
+		return r.nextExcludingScopedMatching(modelID, false, false, current.Type, exclude, visibility, accept)
 	}
 	// No same-type-only step for an unprioritized current credential: nextPriorityRetry
 	// already is "every credential with an explicit priority tier, lowest tier first, any
@@ -836,7 +871,7 @@ func (r *RoundRobin) NextRetryForModelExcludingScoped(modelID string, current *c
 		currentPriority = r.effectivePriorityWithOverrides(current, modelID, visibility)
 	}
 	if currentPriority <= 0 && r.hasTriedPriorityCredential(modelID, attempted, visibility) {
-		return r.nextUnprioritizedRetry(modelID, exclude, visibility)
+		return r.nextUnprioritizedRetry(modelID, exclude, visibility, accept)
 	}
 	// The second one: a tier learned from an upstream's /health ranks that upstream's own
 	// credentials and does not show which tiers this chain has been through (a sticky
@@ -845,14 +880,14 @@ func (r *RoundRobin) NextRetryForModelExcludingScoped(modelID string, current *c
 	if learned {
 		currentPriority = 0
 	}
-	return r.nextPriorityRetry(modelID, currentPriority, exclude, attempted, visibility)
+	return r.nextPriorityRetry(modelID, currentPriority, exclude, attempted, visibility, accept)
 }
 
-func (r *RoundRobin) nextPriorityRetry(modelID string, minPriority int, exclude, attempted map[string]bool, visibility scope.Context) (*config.CredentialConfig, error) {
+func (r *RoundRobin) nextPriorityRetry(modelID string, minPriority int, exclude, attempted map[string]bool, visibility scope.Context, accept func(*config.CredentialConfig) bool) (*config.CredentialConfig, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	priorityCandidates, unprioritizedCandidates := r.splitPriorityRetryCandidatesLocked(modelID, minPriority, exclude, visibility)
+	priorityCandidates, unprioritizedCandidates := r.splitPriorityRetryCandidatesLocked(modelID, minPriority, exclude, visibility, accept)
 	cred, found, priorityRateLimitHit := r.selectPriorityRetryCandidateLocked(modelID, priorityCandidates, visibility)
 	if found {
 		return cred, nil
@@ -917,16 +952,16 @@ func (r *RoundRobin) attemptedCredentialRateLimitedLocked(modelID string, attemp
 // already dispatched to a real priority-tiered credential — see NextRetryForModelExcludingScoped —
 // so a later unprioritized node doesn't pick up some other, unrelated priority tier that
 // was never part of this chain's own cascade.
-func (r *RoundRobin) nextUnprioritizedRetry(modelID string, exclude map[string]bool, visibility scope.Context) (*config.CredentialConfig, error) {
+func (r *RoundRobin) nextUnprioritizedRetry(modelID string, exclude map[string]bool, visibility scope.Context, accept func(*config.CredentialConfig) bool) (*config.CredentialConfig, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	_, candidates := r.splitRetryCandidatesLocked(modelID, 1, true, exclude, visibility)
+	_, candidates := r.splitRetryCandidatesLocked(modelID, 1, true, exclude, visibility, accept)
 	return r.selectUnprioritizedRetryCandidateLocked(modelID, candidates, false, visibility)
 }
 
-func (r *RoundRobin) splitPriorityRetryCandidatesLocked(modelID string, minPriority int, exclude map[string]bool, visibility scope.Context) ([]candidateEntry, []candidateEntry) {
-	return r.splitRetryCandidatesLocked(modelID, minPriority, false, exclude, visibility)
+func (r *RoundRobin) splitPriorityRetryCandidatesLocked(modelID string, minPriority int, exclude map[string]bool, visibility scope.Context, accept func(*config.CredentialConfig) bool) ([]candidateEntry, []candidateEntry) {
+	return r.splitRetryCandidatesLocked(modelID, minPriority, false, exclude, visibility, accept)
 }
 
 // splitRetryCandidatesLocked classifies retry candidates into priority-tier candidates and
@@ -937,12 +972,16 @@ func (r *RoundRobin) splitPriorityRetryCandidatesLocked(modelID string, minPrior
 // expands entirely into priority candidates, and if the narrowing dropped those, a chain
 // that has already tried a real tier would lose a live default-group proxy entirely
 // (second qodo round / critical review finding on #488).
-func (r *RoundRobin) splitRetryCandidatesLocked(modelID string, minPriority int, unprioritizedOnly bool, exclude map[string]bool, visibility scope.Context) ([]candidateEntry, []candidateEntry) {
+func (r *RoundRobin) splitRetryCandidatesLocked(modelID string, minPriority int, unprioritizedOnly bool, exclude map[string]bool, visibility scope.Context, accept func(*config.CredentialConfig) bool) ([]candidateEntry, []candidateEntry) {
 	priorityCandidates := make([]candidateEntry, 0, len(r.credentials))
 	unprioritizedCandidates := make([]candidateEntry, 0, len(r.credentials))
 	for i := range r.credentials {
 		cred := &r.credentials[i]
 		if len(exclude) > 0 && exclude[cred.Name] {
+			continue
+		}
+		if accept != nil && !accept(cred) {
+			monitoring.CredentialSelectionRejected.WithLabelValues("filtered").Inc()
 			continue
 		}
 		if cred.IsFallback {

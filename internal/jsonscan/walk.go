@@ -277,3 +277,131 @@ func (s *syntaxScanner) skipObjectFinding(member string) (value []byte, ok bool)
 		}
 	}
 }
+
+// KeyValue is one object member found by FindKeyValues: its decoded name and
+// the raw bytes of its value.
+type KeyValue struct {
+	Name  string
+	Value []byte
+}
+
+// FindKeyValues walks a JSON value and returns, in document order, every
+// object member whose name match accepts, with the raw value of that member.
+// It does not descend into a matched member's value. ok is false whenever the
+// walk cannot promise the answer a decode-and-search would give; the caller
+// should then decode instead (the same contract as FindKey).
+//
+// It is the multi-name counterpart of FindKey for callers that act on a few
+// names and need them in document order.
+func FindKeyValues(raw []byte, match func(name string) bool) (found []KeyValue, ok bool) {
+	w := memberWalker{syntaxScanner: syntaxScanner{b: raw}, match: match}
+	w.skipSpace()
+	if !w.walk(0) || !w.atEnd() {
+		return nil, false
+	}
+	return w.found, true
+}
+
+type memberWalker struct {
+	syntaxScanner
+	match func(name string) bool
+	found []KeyValue
+}
+
+func (w *memberWalker) walk(depth int) bool {
+	if w.i >= len(w.b) {
+		return false
+	}
+	switch w.b[w.i] {
+	case '{':
+		if depth >= maxDepth {
+			return false
+		}
+		w.i++
+		w.skipSpace()
+		if w.i < len(w.b) && w.b[w.i] == '}' {
+			w.i++
+			return true
+		}
+		for {
+			if w.i >= len(w.b) || w.b[w.i] != '"' {
+				return false
+			}
+			nameStart := w.i
+			escaped, ok := w.skipString()
+			if !ok {
+				return false
+			}
+			name, ok := decodeName(w.b[nameStart:w.i], escaped)
+			if !ok {
+				return false
+			}
+			w.skipSpace()
+			if w.i >= len(w.b) || w.b[w.i] != ':' {
+				return false
+			}
+			w.i++
+			w.skipSpace()
+			start := w.i
+			if !w.skipValue(depth + 1) {
+				return false
+			}
+			matched := w.match(name)
+			if matched {
+				w.found = append(w.found, KeyValue{Name: name, Value: w.b[start:w.i:w.i]})
+			} else if w.b[start] == '{' || w.b[start] == '[' {
+				// Descend into the value, now that its span is known, from the
+				// same walker so the nesting limit stays cumulative.
+				w.i = start
+				if !w.walk(depth + 1) {
+					return false
+				}
+			}
+			w.skipSpace()
+			if w.i >= len(w.b) {
+				return false
+			}
+			switch w.b[w.i] {
+			case ',':
+				w.i++
+				w.skipSpace()
+			case '}':
+				w.i++
+				return true
+			default:
+				return false
+			}
+		}
+	case '[':
+		if depth >= maxDepth {
+			return false
+		}
+		w.i++
+		w.skipSpace()
+		if w.i < len(w.b) && w.b[w.i] == ']' {
+			w.i++
+			return true
+		}
+		for {
+			if !w.walk(depth + 1) {
+				return false
+			}
+			w.skipSpace()
+			if w.i >= len(w.b) {
+				return false
+			}
+			switch w.b[w.i] {
+			case ',':
+				w.i++
+				w.skipSpace()
+			case ']':
+				w.i++
+				return true
+			default:
+				return false
+			}
+		}
+	default:
+		return w.skipValue(depth)
+	}
+}

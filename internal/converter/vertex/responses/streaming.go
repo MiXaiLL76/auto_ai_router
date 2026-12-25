@@ -20,6 +20,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
 	"github.com/mixaill76/auto_ai_router/internal/converter/vertex"
+	"github.com/mixaill76/auto_ai_router/internal/thoughtsig"
 	"google.golang.org/genai"
 )
 
@@ -29,6 +30,7 @@ type vertexStreamAccumulator struct {
 	model      string
 	createdAt  int64
 	meta       *responses.ResponsesMetadata
+	signatures *thoughtsig.Sink
 
 	// Accumulated content
 	textParts      []responses.OutputContent
@@ -91,6 +93,20 @@ func TransformVertexStreamToResponses(
 	meta *responses.ResponsesMetadata,
 	onComplete func(*responses.Response),
 ) error {
+	return TransformVertexStreamToResponsesWithSignatures(reader, writer, model, responseID, meta, onComplete, nil)
+}
+
+// TransformVertexStreamToResponsesWithSignatures is TransformVertexStreamToResponses,
+// recording the thought signatures the stream hands to the client in signatures
+// (nil to skip), so the proxy can remember which credential issued them.
+func TransformVertexStreamToResponsesWithSignatures(
+	reader io.Reader,
+	writer io.Writer,
+	model, responseID string,
+	meta *responses.ResponsesMetadata,
+	onComplete func(*responses.Response),
+	signatures *thoughtsig.Sink,
+) error {
 	if responseID == "" {
 		responseID = generateResponseID()
 	}
@@ -99,6 +115,7 @@ func TransformVertexStreamToResponses(
 		model:      model,
 		createdAt:  time.Now().Unix(),
 		meta:       meta,
+		signatures: signatures,
 	}
 
 	scanner := bufio.NewScanner(reader)
@@ -187,6 +204,9 @@ func processPart(w io.Writer, acc *vertexStreamAccumulator, part *genai.Part) er
 		return processThoughtDelta(w, acc, part.Text)
 
 	case part.FunctionCall != nil:
+		if vertex.UsesThoughtSignatures(acc.toolUse.AnsweringModel(acc.model)) {
+			acc.signatures.Add(part.ThoughtSignature)
+		}
 		return processFunctionCallPart(w, acc, part.FunctionCall, part.ThoughtSignature)
 
 	case part.ExecutableCode != nil:
@@ -203,6 +223,7 @@ func processPart(w io.Writer, acc *vertexStreamAccumulator, part *genai.Part) er
 		var signature string
 		if vertex.UsesPrefixBoundSignatures(acc.toolUse.AnsweringModel(acc.model)) {
 			signature = base64.StdEncoding.EncodeToString(part.ThoughtSignature)
+			acc.signatures.Add(part.ThoughtSignature)
 		}
 		return processTextDelta(w, acc, part.Text, signature)
 	}

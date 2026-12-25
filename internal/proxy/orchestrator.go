@@ -464,13 +464,25 @@ func (p *Proxy) orchestrateRequest(
 
 	logCtx.stickyExclude = routingExclusions
 	logCtx.stickyRequestExcluded = reasoningExcluded
+	// A Gemini turn replaying a thought signature must go back to the
+	// credential/platform that issued it (or another credential of that
+	// project/platform), regardless of session_id and priority: the other
+	// platform refuses the signature with a 400.
+	logCtx.thoughtSignatureRoute = p.geminiThoughtSignatureRoute(r, logCtx, baseBody)
 	cred, ok := p.selectCredentialForModel(w, modelID, p.stickySessionKey(logCtx), preferredCredentialName, routingExclusions, logCtx)
 	if !ok {
 		return nil, false
 	}
 	logCtx.mark(markRouted)
 	if isResponsesAPI {
-		r = withReasoningRoute(r, conversationOwner(preferredCredentialName, logCtx, cred.Name))
+		// The credential that served a signature-bound turn is the owner of the
+		// conversation's reasoning by construction, whatever previous_response_id
+		// points at.
+		reasoningOwner := conversationOwner(preferredCredentialName, logCtx, cred.Name)
+		if logCtx.thoughtSignatureRoute != nil {
+			reasoningOwner = cred.Name
+		}
+		r = withReasoningRoute(r, reasoningOwner)
 	}
 
 	p.logger.DebugContext(r.Context(), "Responses API detection",
@@ -1905,6 +1917,13 @@ func (p *Proxy) selectCredentialForModel(
 		logCtx.ErrorMsg = "WebSocket credential unavailable; reconnect to select another credential"
 		WriteErrorRateLimit(w, logCtx.ErrorMsg)
 		return nil, false
+	}
+
+	// A Gemini turn replaying a thought signature goes back to the credential
+	// that issued it (or its project/platform), ahead of previous_response_id
+	// and session binding: the other platform refuses the signature.
+	if logCtx.thoughtSignatureRoute != nil {
+		return p.selectCredentialByThoughtSignature(w, modelID, exclude, logCtx)
 	}
 
 	if preferredCredentialName != "" && !exclude[preferredCredentialName] {

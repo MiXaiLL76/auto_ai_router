@@ -44,7 +44,7 @@ func (v *VertexResponses) ResponseTo(body []byte, displayModelID string) (*respo
 	// The provider's own finishReason (SAFETY, IMAGE_SAFETY, ...): the converted
 	// Response only carries status/incomplete reason (incomplete/content_filter).
 	v.mode.Stops.ObserveBody(body)
-	return VertexToResponsesResponse(body, model, "", 0)
+	return VertexToResponsesResponseWithSignatures(v.mode.Signatures, body, model, "", 0)
 }
 
 // StreamTo reads a Vertex AI SSE stream and writes Responses API SSE events.
@@ -59,7 +59,7 @@ func (v *VertexResponses) StreamTo(
 	if model == "" {
 		model = v.mode.DisplayModel()
 	}
-	return TransformVertexStreamToResponses(reader, writer, model, "", meta, onComplete)
+	return TransformVertexStreamToResponsesWithSignatures(reader, writer, model, "", meta, onComplete, v.mode.Signatures)
 }
 
 // BuildURL constructs the Vertex AI upstream URL for the given credential.

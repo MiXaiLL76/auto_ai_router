@@ -2807,7 +2807,7 @@ func TestSplitPriorityRetryCandidates_ProxyTierExpansionRestartsAtCheapestTier(t
 	bal.SetModelChecker(mc)
 
 	bal.mu.Lock()
-	priorityCandidates, _ := bal.splitPriorityRetryCandidatesLocked("m", 20, nil, scope.AdminContext())
+	priorityCandidates, _ := bal.splitPriorityRetryCandidatesLocked("m", 20, nil, scope.AdminContext(), nil)
 	bal.mu.Unlock()
 
 	require.Len(t, priorityCandidates, 3)
@@ -2839,7 +2839,7 @@ func TestSplitPriorityRetryCandidates_TierZeroProxyGetsExpanded(t *testing.T) {
 	bal.SetModelChecker(mc)
 
 	bal.mu.Lock()
-	priorityCandidates, unprioritized := bal.splitPriorityRetryCandidatesLocked("m", 0, nil, scope.AdminContext())
+	priorityCandidates, unprioritized := bal.splitPriorityRetryCandidatesLocked("m", 0, nil, scope.AdminContext(), nil)
 	bal.mu.Unlock()
 
 	assert.Empty(t, unprioritized, "a proxy with a routable breakdown never lands in the unprioritized pool")
@@ -2876,7 +2876,7 @@ func TestSplitPriorityRetryCandidates_FloorDoesNotDropLiveCheaperTier(t *testing
 	bal.SetModelChecker(mc)
 
 	bal.mu.Lock()
-	priorityCandidates, _ := bal.splitPriorityRetryCandidatesLocked("m", 20, nil, scope.AdminContext())
+	priorityCandidates, _ := bal.splitPriorityRetryCandidatesLocked("m", 20, nil, scope.AdminContext(), nil)
 	bal.mu.Unlock()
 
 	require.Len(t, priorityCandidates, 2, "the recovered tier 10 must be available again")
@@ -2902,7 +2902,7 @@ func TestSplitPriorityRetryCandidates_SaturatedProxyTierIsDropped(t *testing.T) 
 	bal.SetModelChecker(mc)
 
 	bal.mu.Lock()
-	priorityCandidates, _ := bal.splitPriorityRetryCandidatesLocked("m", 20, nil, scope.AdminContext())
+	priorityCandidates, _ := bal.splitPriorityRetryCandidatesLocked("m", 20, nil, scope.AdminContext(), nil)
 	bal.mu.Unlock()
 
 	require.Len(t, priorityCandidates, 1)
@@ -2929,7 +2929,7 @@ func TestSplitPriorityRetryCandidates_FloorAdvancesWhenCheapestTierGone(t *testi
 	bal.SetModelChecker(mc)
 
 	bal.mu.Lock()
-	priorityCandidates, _ := bal.splitPriorityRetryCandidatesLocked("m", 20, nil, scope.AdminContext())
+	priorityCandidates, _ := bal.splitPriorityRetryCandidatesLocked("m", 20, nil, scope.AdminContext(), nil)
 	bal.mu.Unlock()
 
 	require.Len(t, priorityCandidates, 1)
@@ -2972,7 +2972,7 @@ func TestSplitPriorityRetryCandidates_HealthPollRaceFallsBackToScalarFloor(t *te
 	bal.SetModelChecker(race)
 
 	bal.mu.Lock()
-	priorityCandidates, unprioritized := bal.splitPriorityRetryCandidatesLocked("m", 20, nil, scope.AdminContext())
+	priorityCandidates, unprioritized := bal.splitPriorityRetryCandidatesLocked("m", 20, nil, scope.AdminContext(), nil)
 	bal.mu.Unlock()
 
 	assert.Empty(t, unprioritized)
@@ -2981,7 +2981,7 @@ func TestSplitPriorityRetryCandidates_HealthPollRaceFallsBackToScalarFloor(t *te
 	// Same race, but the scalar tier clears the floor: the plain candidate is admitted.
 	race.tierCalls = 0
 	bal.mu.Lock()
-	priorityCandidates, unprioritized = bal.splitPriorityRetryCandidatesLocked("m", 5, nil, scope.AdminContext())
+	priorityCandidates, unprioritized = bal.splitPriorityRetryCandidatesLocked("m", 5, nil, scope.AdminContext(), nil)
 	bal.mu.Unlock()
 
 	assert.Empty(t, unprioritized)

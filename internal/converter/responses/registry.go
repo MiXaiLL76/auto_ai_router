@@ -4,6 +4,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
+	"github.com/mixaill76/auto_ai_router/internal/thoughtsig"
 )
 
 // ResponsesRequestMode holds context for a native Responses API conversion session.
@@ -20,6 +21,10 @@ type ResponsesRequestMode struct {
 	// response, so the log never decodes the body a second time. Nil when the
 	// caller has no log context.
 	Stops *stopinfo.Sink
+	// Signatures, when set, collects the thought signatures the provider's
+	// native response hands to the client (Vertex/Gemini), so the proxy can
+	// remember which credential issued them.
+	Signatures *thoughtsig.Sink
 }
 
 // DisplayModel returns the model name to embed in responses.

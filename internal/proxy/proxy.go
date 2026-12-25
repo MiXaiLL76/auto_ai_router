@@ -52,12 +52,28 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/scope"
 	"github.com/mixaill76/auto_ai_router/internal/security"
 	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
+	"github.com/mixaill76/auto_ai_router/internal/thoughtsig"
 	"github.com/mixaill76/auto_ai_router/internal/toolhttp"
 	"github.com/mixaill76/auto_ai_router/internal/upstreamerror"
 	"github.com/mixaill76/auto_ai_router/internal/utils"
 	"github.com/valkey-io/valkey-go"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+)
+
+// Credential routing reasons recorded on the spend event (air.logs
+// credential_routing_reason) when a credential was chosen for a reason other
+// than the normal priority/session selection.
+const (
+	// CredentialRoutingThoughtSignatureOwner: the credential that issued the
+	// Gemini thought signature the request replays.
+	CredentialRoutingThoughtSignatureOwner = "thought_signature_owner"
+	// CredentialRoutingThoughtSignatureProject: another credential of the
+	// issuing credential's Google project.
+	CredentialRoutingThoughtSignatureProject = "thought_signature_project"
+	// CredentialRoutingThoughtSignaturePlatform: another project of the
+	// issuing platform.
+	CredentialRoutingThoughtSignaturePlatform = "thought_signature_platform"
 )
 
 // DefaultResponseBodyMultiplier is the default multiplier for response body size limit
@@ -340,6 +356,12 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 	allowProxy bool,
 ) (*config.CredentialConfig, credentialPreparedRequest, bool, bool, error) {
 	modelID := prepared.modelID
+	// A turn bound by a Gemini thought signature never hands over to a proxy
+	// credential: the peer may route it to the other platform, which refuses
+	// the signature.
+	if logCtx.thoughtSignatureRoute != nil {
+		allowProxy = false
+	}
 	allowProxy = allowProxy && (!logCtx.IsProxyRequest || cred.IsProxyLike())
 	exclude := triedCreds
 	if !allowProxy {
@@ -350,11 +372,17 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 		}
 	}
 	for {
-		candidate, err := p.balancer.NextRetryForModelExcludingScoped(modelID, cred, exclude, attemptedCreds, logCtx.Scope)
+		var candidate *config.CredentialConfig
+		var err error
+		if logCtx.thoughtSignatureRoute != nil {
+			candidate, err = logCtx.thoughtSignatureRoute.nextRetry(p, modelID, cred, exclude, logCtx)
+		} else {
+			candidate, err = p.balancer.NextRetryForModelExcludingScoped(modelID, cred, exclude, attemptedCreds, logCtx.Scope)
+		}
 		if err != nil {
 			p.logger.DebugContext(r.Context(), "No more retry credentials available",
 				"model", modelID, "attempt", attempt, "error", err)
-			return nil, credentialPreparedRequest{}, false, errors.Is(err, balancer.ErrRateLimitExceeded), nil
+			return nil, credentialPreparedRequest{}, false, errRateLimit(err), nil
 		}
 		triedCreds[candidate.Name] = true
 		exclude[candidate.Name] = true
@@ -424,6 +452,9 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 			continue
 		}
 		logCtx.setBillingPrice(retryPriceModelID, retryPrice, retryWindow)
+		if logCtx.thoughtSignatureRoute != nil {
+			logCtx.CredentialRoutingReason = logCtx.thoughtSignatureRoute.reasonFor(candidate)
+		}
 		return candidate, preparedRetry, true, false, nil
 	}
 }
@@ -583,8 +614,21 @@ type RequestLogContext struct {
 	// point, and same retry-survival rule, as CacheControlOutcome below) --
 	// it answers "what did this attempt actually send upstream". Zero value
 	// for a request that never tried an Anthropic-wire credential.
-	CacheMarkersOut           anthropicconv.CacheMarkerCounts
-	CacheControlOutcome       string
+	CacheMarkersOut     anthropicconv.CacheMarkerCounts
+	CacheControlOutcome string
+	// thoughtSignatureRoute, when non-nil, is the Gemini platform/project the
+	// request's latest thought signature came from: the turn must go to that
+	// platform (and first to that project) regardless of session_id, priority
+	// or previous_response_id. See thought_signature_affinity.go.
+	thoughtSignatureRoute *geminiSignatureRoute
+	// CredentialRoutingReason explains a non-standard credential choice, as
+	// recorded in the spend event: CredentialRoutingThoughtSignatureOwner /
+	// _Project / _Platform for a Gemini thought-signature turn. Empty for
+	// every ordinary selection.
+	CredentialRoutingReason string
+	// thoughtSignatureSink collects the signatures the current attempt's
+	// response hands to the client; recorded after a successful turn.
+	thoughtSignatureSink      *thoughtsig.Sink
 	StickyHeldCredential      string               // Credential the session stays bound to although it could not take this request (busy or excluded for it)
 	stickyBoundCredential     string               // Credential the session was bound to when this request arrived
 	stickyExclude             map[string]bool      // Credentials excluded for this request (denylist, reasoning, tried); used to find the model's best tier
@@ -1032,14 +1076,15 @@ type Proxy struct {
 	moonshotToolsClients             *toolhttp.Cache
 	responseStore                    responsestore.Store // Optional: Responses API store (bbolt or Redis)
 	imagePolicyCache                 *imagepolicycache.RedisCache
-	sessionStore                     sessionBindingStore // Optional: session-sticky credential routing
-	stickyAutoCacheCtrl              bool                // Auto-inject Anthropic cache_control when session is active
-	stickyPromptHash                 bool                // Bind cache_control requests without a session marker by prompt prefix hash
-	drainUpstreamOnAbort             bool                // Keep reading upstream after client disconnect to get real usage chunk
-	drainTimeout                     time.Duration       // How long a drain may keep reading upstream after a client disconnect; resolved per model/credential, StreamDrainTimeout when unset
-	forceStreamForTTFT               bool                // Force stream:true upstream for non-streaming chat requests and reassemble the response back to non-stream JSON (TTFT on every request)
-	responseCostInBody               bool                // Add usage.cost to every client response of the text endpoints
-	tiktokenEnabled                  bool                // Local tiktoken-based prompt/completion token fallback estimation
+	sessionStore                     sessionBindingStore   // Optional: session-sticky credential routing
+	thoughtSignatureStore            thoughtSignatureStore // Always on: Gemini thought signature -> issuing credential
+	stickyAutoCacheCtrl              bool                  // Auto-inject Anthropic cache_control when session is active
+	stickyPromptHash                 bool                  // Bind cache_control requests without a session marker by prompt prefix hash
+	drainUpstreamOnAbort             bool                  // Keep reading upstream after client disconnect to get real usage chunk
+	drainTimeout                     time.Duration         // How long a drain may keep reading upstream after a client disconnect; resolved per model/credential, StreamDrainTimeout when unset
+	forceStreamForTTFT               bool                  // Force stream:true upstream for non-streaming chat requests and reassemble the response back to non-stream JSON (TTFT on every request)
+	responseCostInBody               bool                  // Add usage.cost to every client response of the text endpoints
+	tiktokenEnabled                  bool                  // Local tiktoken-based prompt/completion token fallback estimation
 	strictAllTeamModelsACL           bool
 	responseHeaderMode               config.ResponseHeaderMode
 	credentialNameAsTeamID           bool
@@ -1122,6 +1167,15 @@ func New(cfg *Config) *Proxy {
 		}
 	}
 
+	// The thought-signature store is always on: a signature refused by the
+	// wrong platform is a hard 400 that no session id can avoid.
+	var thoughtSignatureStore thoughtSignatureStore
+	if cfg.SessionStoreRedis != nil {
+		thoughtSignatureStore = newRedisThoughtSignatureStore(cfg.SessionStoreRedis, cfg.SessionStoreKeyPrefix, defaultThoughtSignatureTTL, cfg.Logger)
+	} else {
+		thoughtSignatureStore = newLocalThoughtSignatureStore(defaultThoughtSignatureTTL)
+	}
+
 	// A Config built in code (tests) has no loop_gate section parsed: start from
 	// the same defaults config.Load gives an absent section.
 	loopGate := cfg.LoopGate
@@ -1179,6 +1233,7 @@ func New(cfg *Config) *Proxy {
 		responseStore:                    cfg.ResponseStore,
 		imagePolicyCache:                 cfg.ImagePolicyCache,
 		sessionStore:                     sessionStore,
+		thoughtSignatureStore:            thoughtSignatureStore,
 		stickyAutoCacheCtrl:              cfg.SessionStickyAutoCacheCtrl,
 		stickyPromptHash:                 cfg.SessionStickyPromptHash,
 		drainUpstreamOnAbort:             cfg.DrainUpstreamOnAbort,
@@ -1606,6 +1661,9 @@ func (p *Proxy) Start(ctx context.Context) {
 	if p.sessionStore != nil {
 		go p.sessionStore.StartCleanup(ctx, 2*time.Minute)
 	}
+	if p.thoughtSignatureStore != nil {
+		go p.thoughtSignatureStore.StartCleanup(ctx, 2*time.Minute)
+	}
 }
 
 func (p *Proxy) setSessionBinding(sessionID, modelID, credentialName string) {
@@ -1650,13 +1708,23 @@ func (p *Proxy) stickySessionKey(logCtx *RequestLogContext) string {
 //     has, so a turn served by a lower tier (cascade fallback) leaves the next
 //     turn free to return to the primary tier.
 func (p *Proxy) bindSessionAfterSuccess(logCtx *RequestLogContext, modelID, credentialName string) {
-	if logCtx == nil || p.sessionStore == nil {
+	if logCtx == nil {
+		return
+	}
+	p.recordThoughtSignatures(logCtx, credentialName)
+	if p.sessionStore == nil {
 		return
 	}
 	if held := logCtx.StickyHeldCredential; held != "" && held != credentialName {
 		return
 	}
-	if !p.balancer.IsTopPriorityForModel(credentialName, modelID, logCtx.stickyExclude, logCtx.Scope) {
+	// A turn routed by a Gemini thought signature was deliberately served by
+	// the credential that issued the signature (or its platform), possibly a
+	// lower priority one; the session binding follows it without the
+	// best-priority rule, so the next turn stays on the same platform even
+	// before its own signature is read.
+	if logCtx.thoughtSignatureRoute == nil &&
+		!p.balancer.IsTopPriorityForModel(credentialName, modelID, logCtx.stickyExclude, logCtx.Scope) {
 		// The credential that served this turn isn't eligible to become the
 		// session's home (reserve/lower tier). Any existing binding must still
 		// go: it was never "held" here (that case returned above), so if it
@@ -1670,6 +1738,50 @@ func (p *Proxy) bindSessionAfterSuccess(logCtx *RequestLogContext, modelID, cred
 		return
 	}
 	p.setSessionBinding(p.stickySessionKey(logCtx), modelID, credentialName)
+}
+
+// resetAttemptSignatureSink starts a fresh signature sink for one upstream
+// attempt: signatures collected by a failed or abandoned attempt must not be
+// recorded as issued by whoever ends up serving the request.
+func (p *Proxy) resetAttemptSignatureSink(logCtx *RequestLogContext, credentialName string) *thoughtsig.Sink {
+	if logCtx == nil {
+		return nil
+	}
+	sink := thoughtsig.NewSink(credentialName)
+	logCtx.thoughtSignatureSink = sink
+	return sink
+}
+
+// attemptSignatureSink returns the current attempt's sink, creating one when
+// the attempt has none (a streaming handler that builds its own converter, or
+// a test that drives the handler directly).
+func (p *Proxy) attemptSignatureSink(logCtx *RequestLogContext, credentialName string) *thoughtsig.Sink {
+	if logCtx == nil {
+		return nil
+	}
+	if logCtx.thoughtSignatureSink != nil && logCtx.thoughtSignatureSink.Credential() == credentialName {
+		return logCtx.thoughtSignatureSink
+	}
+	sink := thoughtsig.NewSink(credentialName)
+	logCtx.thoughtSignatureSink = sink
+	return sink
+}
+
+// recordThoughtSignatures remembers which credential issued the Gemini
+// thought signatures the completed turn handed to the client (the sink of the
+// attempt that served it). Failed or cut-off attempts never reach here, so a
+// mapping is only taught for a response the client actually received.
+func (p *Proxy) recordThoughtSignatures(logCtx *RequestLogContext, credentialName string) {
+	if p.thoughtSignatureStore == nil || logCtx == nil {
+		return
+	}
+	sink := logCtx.thoughtSignatureSink
+	if sink == nil || sink.Credential() != credentialName {
+		return
+	}
+	for _, signature := range sink.Signatures() {
+		p.thoughtSignatureStore.Set(thoughtsig.Key(signature), credentialName)
+	}
 }
 
 // shouldClearSessionBindingOnFailure decides whether an incomplete request may
@@ -2046,6 +2158,11 @@ func (p *Proxy) WithResponseCompatibility(
 	}
 }
 
+// errRateLimit reports whether err means every candidate was rate limited.
+func errRateLimit(err error) bool {
+	return errors.Is(err, balancer.ErrRateLimitExceeded)
+}
+
 // nextRetryCredential picks the next untried credential for modelID via the
 // balancer (respecting triedCreds/attemptedCreds/logCtx.Scope exactly as
 // proxyRequest's main retry loop does), prepares the request for it, and
@@ -2082,11 +2199,17 @@ func (p *Proxy) nextRetryCredential(
 		exclude[proxyCred.Name] = true
 	}
 	for {
-		candidate, err := p.balancer.NextRetryForModelExcludingScoped(modelID, cred, exclude, attemptedCreds, logCtx.Scope)
+		var candidate *config.CredentialConfig
+		var err error
+		if logCtx.thoughtSignatureRoute != nil {
+			candidate, err = logCtx.thoughtSignatureRoute.nextRetry(p, modelID, cred, exclude, logCtx)
+		} else {
+			candidate, err = p.balancer.NextRetryForModelExcludingScoped(modelID, cred, exclude, attemptedCreds, logCtx.Scope)
+		}
 		if err != nil {
 			p.logger.DebugContext(r.Context(), "No more retry credentials available",
 				"model", modelID, "attempt", attempt, "error", err)
-			return nil, credentialPreparedRequest{}, false, errors.Is(err, balancer.ErrRateLimitExceeded), nil
+			return nil, credentialPreparedRequest{}, false, errRateLimit(err), nil
 		}
 		preparedRetry, prepErr := p.prepareRequestForCredential(
 			r,
@@ -2145,6 +2268,9 @@ func (p *Proxy) nextRetryCredential(
 				continue
 			}
 			logCtx.setBillingPrice(retryPriceModelID, retryPrice, retryWindow)
+			if logCtx.thoughtSignatureRoute != nil {
+				logCtx.CredentialRoutingReason = logCtx.thoughtSignatureRoute.reasonFor(candidate)
+			}
 			return candidate, preparedRetry, true, false, nil
 		}
 		triedCreds[candidate.Name] = true
@@ -2246,6 +2372,7 @@ func (p *Proxy) sendToCredential(
 			IsStreaming:    nativeStreaming,
 			ImageBudget:    prepared.imageBudget,
 			Stops:          logCtx.stops(),
+			Signatures:     p.resetAttemptSignatureSink(logCtx, cred.Name),
 		}
 		provResponses = responses.NewProviderResponses(cred.EffectiveProviderType(), mode)
 		if provResponses == nil {
@@ -2327,6 +2454,7 @@ func (p *Proxy) sendToCredential(
 			BaseURL:             cred.BaseURL,
 			IsVLLM:              cred.Type == config.ProviderTypeVLLM,
 			Stops:               logCtx.stops(),
+			Signatures:          p.resetAttemptSignatureSink(logCtx, cred.Name),
 		})
 		var convErr error
 		requestBody, convErr = conv.RequestFrom(body)
@@ -4157,7 +4285,10 @@ dispatch:
 	// upstream call (with no budget left to bound it) would only push the
 	// answer further past the deadline. The miss is reported as a timeout
 	// below instead.
-	if shouldRetry && !isStreamingResp && !commitDeadlineExceeded {
+	// A turn carrying a Gemini thought signature never falls back to a proxy
+	// credential: the peer could route it to the other platform, which would
+	// refuse the signature.
+	if shouldRetry && !isStreamingResp && !commitDeadlineExceeded && logCtx.thoughtSignatureRoute == nil {
 		fallbackStatus := 0
 		if resp == nil && priorRetryResp != nil {
 			fallbackStatus = priorRetryResp.StatusCode

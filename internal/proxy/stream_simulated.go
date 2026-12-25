@@ -106,6 +106,7 @@ func (p *Proxy) attemptSimulatedNonStream(
 		IsStreaming:         true,
 		AllowDeepSeekNative: deepSeekNativeCapableFor(modelID, converterModelID, cred),
 		Stops:               logCtx.stops(),
+		Signatures:          p.attemptSignatureSink(logCtx, cred.Name),
 	})
 	providerLabel := streamingProviderLabel(cred, prepared.convertedMessages)
 	tokenUsageOptions := tokenUsageExtractionOptionsForResponse(cred, resp.Header)
