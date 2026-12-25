@@ -492,7 +492,10 @@ func TestSyncAirConfig_CatalogRolloutModeDrivesModelManager(t *testing.T) {
 	airRows := modeltable.AirConfigRows{
 		CatalogVersion: "v1",
 		ModelCatalog: map[string]modeltable.AirModelCatalogVersion{
-			"v1": {AirModelCatalogPayload: queries.AirModelCatalogPayload{ModelAlias: map[string]string{"gpt-5": "openai/gpt-5"}}},
+			"v1": {AirModelCatalogPayload: queries.AirModelCatalogPayload{
+				ModelAlias:     map[string]string{"gpt-5": "openai/gpt-5"},
+				ClientModelIDs: []string{"gpt-5"},
+			}},
 		},
 		Rollout: queries.AirRollout{Catalog: queries.AirRolloutMode{Mode: "full"}},
 	}
@@ -554,6 +557,40 @@ func TestSyncAirConfig_CatalogFullWithNoUsableCatalogKeepsStaticBoundary(t *test
 
 	assert.False(t, modelManager.IsClientModelIDRoutable("backend-model"),
 		"full mode with no usable DB catalog must not lift the config.yaml client_model_ids boundary")
+}
+
+// TestSyncAirConfig_CatalogFullWithNilClientModelIDsKeepsStaticBoundary is
+// the second half of the empty-catalog guard (see the decoder's own rejection
+// of a payload without client_model_ids): a catalog that reached the store
+// with nil ClientModelIDs -- e.g. a store built outside the decoder -- must
+// not be applied in full mode. ApplyDBModelCatalog would read nil as "not
+// configured" and lift the config.yaml client_model_ids boundary.
+func TestSyncAirConfig_CatalogFullWithNilClientModelIDsKeepsStaticBoundary(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	modelManager := models.New(logger, 0, nil)
+	creds := []config.CredentialConfig{{Name: "c1"}}
+	modelManager.UpdateDBModels([]config.ModelRPMConfig{{Name: "backend-model", Credential: "c1"}}, creds, creds)
+	modelManager.SetCredentials(creds)
+	modelManager.SetClientModelIDs([]string{"gpt-4"})
+
+	require.False(t, modelManager.IsClientModelIDRoutable("backend-model"), "sanity: the static boundary must already exclude it")
+
+	modelCatalogStore := models.NewModelCatalogStore()
+	modelCatalogStore.Replace(models.ModelCatalog{Version: "v1", ModelAlias: map[string]string{"gpt-5": "openai/gpt-5"}}) // ClientModelIDs nil
+	fake := &fakeAirSyncManager{
+		NoopManager: litellmdb.NewNoopManager(),
+		airRows:     modeltable.AirConfigRows{Rollout: queries.AirRollout{Catalog: queries.AirRolloutMode{Mode: "full"}}},
+	}
+	rolloutStore := models.NewRolloutStore()
+	orgPolicyStore, staticOrgPolicies, setOrgPolicies := noopOrganizationPolicySync()
+
+	syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, rolloutStore,
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+
+	assert.False(t, modelManager.IsClientModelIDRoutable("backend-model"),
+		"full mode with a nil client_model_ids catalog must not lift the config.yaml boundary")
+	_, aliased := modelManager.ResolveAlias("gpt-5")
+	assert.False(t, aliased, "a catalog lacking client_model_ids must not be applied in full mode")
 }
 
 // TestSyncAirConfig_OrganizationPolicyDBFeed is item 2 of the router-side

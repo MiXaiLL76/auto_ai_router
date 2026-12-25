@@ -1475,6 +1475,14 @@ func syncAirConfig(
 			// real version is available.
 			log.Warn("Air config sync: catalog rollout is full but no usable DB catalog has loaded yet, keeping config.yaml in effect")
 			modelManager.ClearDBModelCatalogOverride()
+		} else if currentCatalog.ClientModelIDs == nil {
+			// The decoder rejects a payload without client_model_ids, so
+			// this only guards a catalog that reached the store another
+			// way: nil means "not configured", which would lift the
+			// deny-all boundary -- the same fail-open the decoder prevents.
+			log.Warn("Air config sync: DB catalog has no client_model_ids, keeping config.yaml's client surface",
+				"catalog_version", currentCatalog.Version)
+			modelManager.ClearDBModelCatalogOverride()
 		} else {
 			modelManager.ApplyDBModelCatalog(currentCatalog)
 		}
