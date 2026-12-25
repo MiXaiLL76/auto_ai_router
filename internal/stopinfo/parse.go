@@ -249,7 +249,13 @@ func (s *Sink) observeChat(doc map[string]json.RawMessage) {
 		// the spend log can tell an unbilled refusal from a normal answer.
 		for _, key := range []string{"delta", "message"} {
 			if inner, ok := rawObject(choice[key]); ok {
-				if category, ok := publicRefusalCategory(rawString(inner["refusal"])); ok {
+				text := rawString(inner["refusal"])
+				if text == "" {
+					// An AIR in LiteLLM compatibility mode nests it here.
+					fields, _ := rawObject(inner["provider_specific_fields"])
+					text = rawString(fields["refusal"])
+				}
+				if category, ok := publicRefusalCategory(text); ok {
 					s.observeProviderStopIfEmpty("refusal", category)
 				}
 			}

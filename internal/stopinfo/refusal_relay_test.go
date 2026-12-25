@@ -53,12 +53,20 @@ func TestObservePayload_NullRefusalIsIgnored(t *testing.T) {
 }
 
 func TestObserveBody_RelayedAnthropicRefusal(t *testing.T) {
-	sink := New()
-	sink.ObserveBody([]byte(`{"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":null,"refusal":` +
-		mustJSON(t, publicrefusal.Message("general_harms")) + `},"finish_reason":"content_filter"}]}`))
-	info := sink.Snapshot()
-	assert.Equal(t, "refusal", info.ProviderStopReason)
-	assert.Equal(t, "general_harms", info.StopCategory)
+	refusal := `"refusal":` + mustJSON(t, publicrefusal.Message("general_harms"))
+	for name, field := range map[string]string{
+		"native":         refusal,
+		"litellm compat": `"provider_specific_fields":{` + refusal + `}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			sink := New()
+			sink.ObserveBody([]byte(`{"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":null,` +
+				field + `},"finish_reason":"content_filter"}]}`))
+			info := sink.Snapshot()
+			assert.Equal(t, "refusal", info.ProviderStopReason)
+			assert.Equal(t, "general_harms", info.StopCategory)
+		})
+	}
 }
 
 func mustJSON(t *testing.T, v any) string {
