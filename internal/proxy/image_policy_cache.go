@@ -89,6 +89,10 @@ func (p *Proxy) rememberImagePolicyRefusal(logCtx *RequestLogContext, statusCode
 	if statusCode != http.StatusBadRequest || logCtx == nil || logCtx.imagePolicyCacheKey == nil {
 		return
 	}
+	// Claude may have declined the text, which the cache key does not hold.
+	if logCtx.refusedBeforeOutput {
+		return
+	}
 	if !upstreamerror.IsContentPolicyBadRequest(upstreamBody) {
 		return
 	}

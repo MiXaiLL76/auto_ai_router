@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter"
@@ -55,12 +56,14 @@ func (logCtx *RequestLogContext) noteRelayedRefusal(cred *config.CredentialConfi
 
 // noteStreamRefusal reads a Claude stream up to its first event that is not
 // message_start or ping, which tells a refusal before any output from an
-// answer. resp.Body then replays what was read.
-func (logCtx *RequestLogContext) noteStreamRefusal(resp *http.Response, cred *config.CredentialConfig, realModelID string) {
+// answer. resp.Body then replays what was read. A stream that stalls before
+// that event for longer than timeout is closed, and timedOut is true.
+func (logCtx *RequestLogContext) noteStreamRefusal(resp *http.Response, cred *config.CredentialConfig, realModelID string, timeout time.Duration) (timedOut bool) {
 	logCtx.refusedBeforeOutput = false
 	if !logCtx.refusalIsError || resp.StatusCode != http.StatusOK || !isAnthropicResponse(cred, realModelID, "") {
-		return
+		return false
 	}
+	deadline := startStreamReadDeadline(resp.Body, timeout)
 	var seen []byte
 	var readErr error
 	buf := make([]byte, 4096)
@@ -77,7 +80,9 @@ func (logCtx *RequestLogContext) noteStreamRefusal(resp *http.Response, cred *co
 		}
 		logCtx.refusedBeforeOutput, decided = streamRefusedBeforeOutput(events)
 	}
+	readErr = deadline.stop(readErr)
 	resp.Body = &replayReadCloser{prefix: seen, err: readErr, rest: resp.Body}
+	return deadline.fired.Load()
 }
 
 // anthropicRefusalFields are the fields of a Message or a stream event that

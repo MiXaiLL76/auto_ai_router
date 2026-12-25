@@ -1,6 +1,8 @@
 package proxy
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,10 +11,14 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/imagepolicycache"
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	pricing "github.com/mixaill76/auto_ai_router/internal/models"
+	compatlitellm "github.com/mixaill76/auto_ai_router/internal/responsecompat/litellm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -133,7 +139,7 @@ func TestPreOutputRefusalIsAnError(t *testing.T) {
 // The AIR next to Claude answers a calling AIR 200, so the AIR in front keeps
 // the usage it bills by, and answers the client 400 itself.
 func TestPreOutputRefusalIsAnErrorBehindAnotherAIR(t *testing.T) {
-	for _, route := range []string{"primary", "fallback"} {
+	for _, route := range []string{"primary", "fallback", "litellm_compat"} {
 		for _, endpoint := range []string{"/v1/chat/completions", "/v1/responses", "/v1/messages"} {
 			for _, stream := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s%s/stream=%t", route, endpoint, stream), func(t *testing.T) {
@@ -142,6 +148,9 @@ func TestPreOutputRefusalIsAnErrorBehindAnotherAIR(t *testing.T) {
 					next, nextDB := refusalTestProxy(NewTestProxyBuilder().
 						WithSingleCredential("claude", config.ProviderTypeAnthropic, claude.URL, "key").
 						WithResponseHeaderMode(config.ResponseHeaderModeAllowlist))
+					if route == "litellm_compat" {
+						next.responseCompat = compatlitellm.New()
+					}
 					nextStatus := 0
 					nextServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						recorder := httptest.NewRecorder()
@@ -200,11 +209,66 @@ func TestNoteStreamRefusal(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			logCtx := &RequestLogContext{refusalIsError: true}
 			resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(iotest.OneByteReader(strings.NewReader(tc.stream)))}
-			logCtx.noteStreamRefusal(resp, &config.CredentialConfig{Type: config.ProviderTypeAnthropic}, refusalTestModel)
+			logCtx.noteStreamRefusal(resp, &config.CredentialConfig{Type: config.ProviderTypeAnthropic}, refusalTestModel, 0)
 			assert.Equal(t, tc.refused, logCtx.refusedBeforeOutput)
 			replayed, err := io.ReadAll(resp.Body)
 			require.NoError(t, err)
 			assert.Equal(t, tc.stream, string(replayed), "the stream is forwarded as received")
+		})
+	}
+}
+
+// Claude stalling after message_start must not hang a client that has no headers yet.
+func TestStalledStreamBeforeOutputTimesOut(t *testing.T) {
+	for _, endpoint := range []string{"/v1/chat/completions", "/v1/responses"} {
+		for _, stream := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/stream=%t", endpoint, stream), func(t *testing.T) {
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.Copy(io.Discard, r.Body)
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n")
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+				}))
+				defer upstream.Close()
+				prx, db := refusalTestProxy(NewTestProxyBuilder().
+					WithSingleCredential("claude", config.ProviderTypeAnthropic, upstream.URL, "key").
+					WithForceStreamForTTFT(!stream).
+					WithRequestTimeout(200 * time.Millisecond).
+					WithMaxProviderRetries(0))
+				w := sendRefusedRequest(prx, endpoint, stream)
+				assert.Equal(t, http.StatusGatewayTimeout, w.Code, w.Body.String())
+				require.Len(t, db.loggedEntries, 1)
+				assert.Equal(t, "failure", db.loggedEntries[0].Status)
+			})
+		}
+	}
+}
+
+// The text may be what Claude declined, so the image is not blocked for later requests.
+func TestPreOutputRefusalIsNotCachedForTheImage(t *testing.T) {
+	client := imagePolicyRedisTestClient(t)
+	for _, mode := range []string{"buffered", "stream", "forced_stream"} {
+		t.Run(mode, func(t *testing.T) {
+			upstream := refusingClaude(t, false)
+			prx, _ := refusalTestProxy(NewTestProxyBuilder().
+				WithSingleCredential("claude", config.ProviderTypeAnthropic, upstream.URL, "key").
+				WithForceStreamForTTFT(mode == "forced_stream"))
+			prx.imagePolicyCache = imagepolicycache.NewRedis(client, "test:"+uuid.NewString()+":")
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(fmt.Sprintf(
+				`{"model":%q,"max_tokens":10,"stream":%t,"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]}`,
+				refusalTestModel, mode == "stream")))
+			req.Header.Set("Authorization", "Bearer master-key")
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			prx.ProxyRequest(w, req)
+			assertRefusalError(t, w)
+
+			hash := sha256.Sum256([]byte("master-key"))
+			cached, err := prx.imagePolicyCache.Contains(t.Context(),
+				imagepolicycache.NewImageKey(hex.EncodeToString(hash[:]), refusalTestModel, []byte{0}))
+			require.NoError(t, err)
+			assert.False(t, cached)
 		})
 	}
 }

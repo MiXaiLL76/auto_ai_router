@@ -569,7 +569,7 @@ func (p *Proxy) handleSimulatedNonStream(
 			provResponses = sendOutcome.provResponses
 		}
 
-		logCtx.noteStreamRefusal(resp, cred, realModelID)
+		logCtx.noteStreamRefusal(resp, cred, realModelID, p.requestTimeout)
 		result = p.readSimulatedResponse(resp, prepared, cred, provResponses, modelID, logCtx)
 		if closeErr := resp.Body.Close(); closeErr != nil {
 			p.logger.WarnContext(respCtx(resp), "Failed to close simulated non-stream response body", "error", closeErr)

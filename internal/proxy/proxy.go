@@ -4521,8 +4521,15 @@ func (p *Proxy) writeDirectStreamingResponse(
 		logCtx.TargetURL = targetURL
 		return
 	}
+	if logCtx.noteStreamRefusal(resp, cred, realModelID, p.requestTimeout) {
+		err := fmt.Errorf("upstream stream stalled before its first output for %s: %w", p.requestTimeout, context.DeadlineExceeded)
+		p.logStreamHandlerError(r.Context(), "Upstream stream stalled", err,
+			"credential", cred.Name, "model", modelID, "request_id", logCtx.RequestID)
+		markStreamFailure(logCtx, err)
+		p.writeSimulatedError(w, cred, logCtx, http.StatusGatewayTimeout, targetURL)
+		return
+	}
 	setSuccessfulSSEHeaders(w.Header(), resp.StatusCode)
-	logCtx.noteStreamRefusal(resp, cred, realModelID)
 	if logCtx.answerRefusalWithError(w) {
 		saveResponseFn = nil // the client never learns this response's id
 	}
