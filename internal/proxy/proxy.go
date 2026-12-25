@@ -670,6 +670,11 @@ type RequestLogContext struct {
 	// reads a snapshot once, at the end. Read it through stops(), which is safe
 	// on a nil context.
 	stopSink *stopinfo.Sink
+	// refusedBeforeOutput: Claude declined the request before any output.
+	// refusalIsError: the client's API answers that with a 400 (see
+	// answerRefusalWithError).
+	refusedBeforeOutput bool
+	refusalIsError      bool
 	// outputChars is the length of the answer text in characters, taken from the
 	// completion accumulator where its token count is read. It tells an answer
 	// the provider billed as zero output tokens apart from a request that
@@ -3267,6 +3272,12 @@ dispatch:
 		// with proxyResp.StatusCode would record the pre-remap status instead of
 		// what the client actually received.
 
+		logCtx.noteRelayedRefusal(cred, proxyResp)
+		refusedWithError := logCtx.answerRefusalWithError(w)
+		if refusedWithError {
+			saveResponseFn = nil // the client never learns this response's id
+		}
+
 		// Write response (streaming or non-streaming)
 		tokenUsageOptions := tokenUsageExtractionOptionsForResponse(cred, proxyResp.Headers)
 		// Populated in the non-streaming branch below via extractOpenAITokensAndUsage
@@ -3502,6 +3513,9 @@ dispatch:
 			if proxyResp.StatusCode >= http.StatusOK && proxyResp.StatusCode < http.StatusMultipleChoices {
 				logCtx.stops().ObserveBody(proxyResp.Body)
 				logCtx.outputChars = outputCharsFromBody(proxyResp.Body, endpointFromLogContext(logCtx))
+			}
+			if refusedWithError {
+				proxyResp.StatusCode, proxyResp.Body = http.StatusBadRequest, []byte(refusalErrorBody)
 			}
 			p.writeProxyResponse(w, proxyResp, r, cred, modelID, logCtx, usage, tokenUsageOptions)
 			tokens, usage = p.systemOneUsage(r.Context(), logCtx, cred.Name, proxyResp.StatusCode, proxyBody, realModelID, tokens, usage)
@@ -4507,7 +4521,18 @@ func (p *Proxy) writeDirectStreamingResponse(
 		logCtx.TargetURL = targetURL
 		return
 	}
+	if logCtx.noteStreamRefusal(resp, cred, realModelID, p.requestTimeout) {
+		err := fmt.Errorf("upstream stream stalled before its first output for %s: %w", p.requestTimeout, context.DeadlineExceeded)
+		p.logStreamHandlerError(r.Context(), "Upstream stream stalled", err,
+			"credential", cred.Name, "model", modelID, "request_id", logCtx.RequestID)
+		markStreamFailure(logCtx, err)
+		p.writeSimulatedError(w, cred, logCtx, http.StatusGatewayTimeout, targetURL)
+		return
+	}
 	setSuccessfulSSEHeaders(w.Header(), resp.StatusCode)
+	if logCtx.answerRefusalWithError(w) {
+		saveResponseFn = nil // the client never learns this response's id
+	}
 
 	// Arms the lazy fallback estimate; the actual json-decode + tiktoken pass only
 	// runs later, inside finalizeStreamingLog, and only if the provider never sent
@@ -4903,6 +4928,11 @@ func (p *Proxy) prepareDirectBufferedResponse(
 		if changed {
 			dropRepresentationIntegrityHeaders(resp.Header)
 		}
+		logCtx.refusedBeforeOutput = messageRefusedBeforeOutput(clean)
+	}
+	refusedWithError := logCtx.answerRefusalWithError(w)
+	if refusedWithError {
+		saveResponseFn = nil // the client never learns this response's id
 	}
 	// deepSeekToolUsage carries the tool counters of the router-run
 	// search/fetch loop. They are applied to the request's own usage
@@ -5071,6 +5101,9 @@ func (p *Proxy) prepareDirectBufferedResponse(
 		}
 	}
 
+	if refusedWithError {
+		finalResponseBody = []byte(refusalErrorBody)
+	}
 	if mappedStatus, ok := statusCodeFromProviderBodyError(resp.StatusCode, finalResponseBody); ok {
 		resp.StatusCode = mappedStatus
 	}
@@ -5078,7 +5111,10 @@ func (p *Proxy) prepareDirectBufferedResponse(
 	clientBody, clientBodyChanged, clientBodyMasked := clientResponseBodyForCredential(resp.StatusCode, finalResponseBody, cred, modelID, logCtx.RequestID)
 	if clientBodyChanged {
 		finalResponseBody = clientBody
-		bodyForTokenExtraction = clientBody
+		// A refusal is billed from the provider's answer, not from the error.
+		if !refusedWithError {
+			bodyForTokenExtraction = clientBody
+		}
 	}
 	if logCtx.HideWebSearchResults && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
 		if stripped, ok := stripWebSearchResults(finalResponseBody); ok {
