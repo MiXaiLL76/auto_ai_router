@@ -65,6 +65,7 @@ jobs:
             --mount type=bind,source=/etc/ssl/certs,target=/etc/ssl/certs,readonly
             -e PR_AGENT_LLM_BASE_URL -e PR_AGENT_LLM_API_KEY -e PR_AGENT_MODEL
             -e PR_AGENT_USE_CODE_REVIEW_SKILL
+            -e OPENCODE__TIMEOUT_SECONDS=1200
             -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
             -e NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
             -e HTTP_PROXY -e HTTPS_PROXY -e NO_PROXY -e ALL_PROXY
