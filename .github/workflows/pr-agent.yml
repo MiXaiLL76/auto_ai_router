@@ -30,6 +30,7 @@ jobs:
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           GITHUB__USER_TOKEN: ${{ github.token }}
+          GITHUB__THREAD_RESOLVE_TOKEN: ${{ secrets.PR_AGENT_THREAD_RESOLVE_TOKEN }}
           PR_AGENT_LLM_BASE_URL: ${{ secrets.PR_AGENT_API_BASE }}
           PR_AGENT_LLM_API_KEY: ${{ secrets.PR_AGENT_LLM_KEY }}
           PR_AGENT_MODEL: ${{ secrets.PR_AGENT_MODEL }}
@@ -73,7 +74,8 @@ jobs:
           docker run "${docker_args[@]}" --entrypoint pr_agent "$image_id" doctor
 
           docker run "${docker_args[@]}" \
-            -e PR_URL -e GITHUB_ACTIONS -e GITHUB__USER_TOKEN \
+            -e PR_URL -e GITHUB_ACTIONS -e GITHUB_EVENT_NAME -e GITHUB__USER_TOKEN \
+            -e GITHUB__THREAD_RESOLVE_TOKEN \
             -e PR_REVIEWER__FULL_REPOSITORY_CHECKOUT \
             -e PR_REVIEWER__INLINE_KEY_ISSUES -e PR_REVIEWER__EXTRA_INSTRUCTIONS \
             "$image_id"
