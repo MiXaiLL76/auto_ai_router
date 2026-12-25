@@ -170,6 +170,22 @@ func TestUnrecognizedRefusalCategoryIsBilledOnTheRelayHop(t *testing.T) {
 	assert.False(t, isUnbilledRefusal(proxied, usage), "an unrecognized category must not pass for a null one")
 }
 
+// A buffered answer from a fallback AIR is read for its stop reason too.
+func TestPreOutputRefusalIsNotBilledOnBufferedFallback(t *testing.T) {
+	prx := NewTestProxyBuilder().Build()
+	relay := &config.CredentialConfig{Name: "next-air", Type: config.ProviderTypeAIR}
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	logCtx := &RequestLogContext{RequestID: "fallback", StartTime: time.Now().UTC(), Request: request, ModelID: "claude-sonnet-5"}
+	body := `{"choices":[{"index":0,"message":{"role":"assistant","content":null,"refusal":"` + publicrefusal.Message("cyber") +
+		`"},"finish_reason":"content_filter"}],"usage":{"prompt_tokens":17,"completion_tokens":0,"total_tokens":17}}`
+	prx.writeFallbackResponse(httptest.NewRecorder(), request, &ProxyResponse{
+		StatusCode: http.StatusOK, Headers: http.Header{"Content-Type": {"application/json"}}, Body: []byte(body),
+	}, relay, "claude-sonnet-5", "primary", logCtx, time.Now())
+	require.NotNil(t, logCtx.TokenUsage)
+	assert.Equal(t, 17, logCtx.TokenUsage.PromptTokens)
+	assert.True(t, isUnbilledRefusal(logCtx, logCtx.TokenUsage))
+}
+
 // The spend row says why a request has no output and no cost.
 func TestBuildMetadata_StopInfo(t *testing.T) {
 	read := func(raw string) map[string]any {
