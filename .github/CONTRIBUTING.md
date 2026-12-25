@@ -1,32 +1,50 @@
 # Contributing to Auto AI Router
 
-Thanks for your interest in the project — contributions of all kinds are welcome.
+## Preparing a pull request
 
-Auto AI Router is a Go-based AI proxy that forwards requests to OpenAI, Vertex AI and
-Anthropic, with round-robin credential balancing (fail2ban + rate limiting), LiteLLM DB
-integration for spend logging and auth, and provider responses normalized to the OpenAI
-format. Development targets the Go toolchain pinned in `go.mod` (currently Go 1.27).
-Common tasks are driven through the `Makefile`: `make build`, `make test`,
-`make test-race`, `make lint` (pinned `golangci-lint`), `make vuln` and `make format`
-before you commit. `make lint` does not look for vulnerable dependencies — that is
-`make vuln`, which runs `govulncheck@latest` exactly like CI. Because the vulnerability
-database is live, CI can start failing on every branch (including `main`) with no code
-change when a new advisory lands; the fix is to bump the affected module
-(`go get -u ./...` + `go mod tidy`), not to pin the tool. New code is expected to keep package test coverage at or above the 80% threshold
-(`make test-check-coverage`), so add tests alongside behavior changes. If you touch the
-Kafka/ClickHouse spend pipeline, `make kafka-up` brings up a local stack for manual
-verification.
+- Keep each PR focused on one outcome. Put changes to routing, retries, access, budgets or pricing in the title when they affect client behavior. If two changes must ship together, explain the dependency and show how each was verified.
+- Coordinate shared changes early. If another PR touches the same request stage, config key, Redis key or billing path, link it and agree on merge order. Use a separate branch or worktree for independent work and keep unrelated edits out of the diff.
+- Compare long-lived branches with `origin/main`. After integrating main, build and run the full suite. Renamed fields, changed defaults and reordered calls can break behavior even when Git merges cleanly.
+- Use the [PR template](PULL_REQUEST_TEMPLATE.md). For contract changes, show representative input and output before and after, including error statuses and any affected SSE or WebSocket events. For operational changes, describe the default, rollout, rollback and how operators can tell which path is active.
+- Changes to access policies, budgets, pricing, Redis scripts or retry order require approval from another contributor before merge. The reviewer confirms the applicable scenarios below and asks for missing evidence before approving.
 
-A few conventions specific to this codebase. When working on the provider converters
-(`internal/converter/vertex/`, `internal/converter/openai/`, `internal/converter/anthropic/`),
-check the actual SDK source rather than relying on memory of the API surface — the
-Google genai, OpenAI and Anthropic SDKs are the ground truth for wire shapes (header vs
-body fields, struct names, casing). Watch for the recurring bug classes we keep hitting:
-never advance a balancer/round-robin position counter for filtered-out items (only when
-the selected item is returned); always nil-check `TokenUsage` before reading its fields;
-prefer `atomic.Bool` over `bool` + mutex for simple flags; don't `defer cancel()` inside
-a loop; and be careful with inner `:=` shadowing. Finally, if you are working on a
-long-lived feature branch, rebase or diff against `origin/main` before opening or
-finalizing a PR — several past PRs broke on silent semantic drift (renamed
-fields/functions on one side only) that produced no git conflict markers but failed the
-build after merge. Always run `go build ./...` and the full test suite after merging main.
+## Rules for critical paths
+
+### Routing, retries and streaming
+
+- When changing selection or retry order, document the sequence of candidate selection, request conversion, price and reservation checks, upstream send and response commitment. Check direct and proxy/AIR paths where applicable. Advance the round-robin position only when a candidate is returned.
+- For candidate-specific failures, check whether another eligible candidate can serve the request within the existing retry limits. For terminal failures, document the status and reason. Cover authorization and capability filters, sticky routing, and fallback when changing those paths. If a continuation depends on provider state, test known, unknown and expired bindings and the behavior when the bound route is unavailable.
+- Check timeouts and cancellation before the response is committed and after it starts. Test timeout before the first meaningful SSE event, including any preceding keepalives, and the intended retry or terminal status. Once output is committed, avoid replaying the request or duplicating events and spend. For WebSocket changes, verify the affected turn and what happens to later turns in the session.
+
+See [request orchestration](../internal/proxy/orchestrator.go), [retry policy](../internal/proxy/retry.go) and [streaming](../internal/proxy/stream.go).
+
+### Budgets, pricing and spend
+
+- Price each candidate with the same rules used for final billing. On retry, check the candidate's reserve before sending. If a candidate-specific top-up is denied, keep looking within the retry limit. Test a retry sequence where the second candidate is unaffordable and the third fits, and a separate case where the eligible pool is exhausted and the client gets HTTP 402.
+- Document Redis keys, Lua scripts, TTLs, write order and compatibility during rollout. For multi-step reservations, check partial failure, cancellation, concurrent requests and repeated execution. Verify the resulting balances and ensure reconciliation accounts for successful writes exactly once.
+- Use the selected route and billing configuration to interpret provider usage. Test similar usage payloads on two differently billed routes and assert final amounts. Check `TokenUsage` for nil before reading fields. For price schedules, use one request timestamp across retries and assert the resulting amount at a window boundary. When migrating prices, include a representative tariff file and its expected charge.
+- For spend schema changes, check both PostgreSQL and Kafka when affected. A new Kafka spend column also needs a ClickHouse migration and an update to the fresh-install schema.
+
+See [budget enforcement](../internal/proxy/budget_enforcement.go), [pricing schedules](../internal/models/price_schedule.go), [Kafka events](../internal/kafkalog/event.go) and [ClickHouse migrations](../clickhouse/migrations/).
+
+### Access policies, configuration and external calls
+
+- A new optional mode that changes cost, access or routing requires explicit opt-in. Document the default and validate mode values. Keep the last valid snapshot on a failed live refresh. Define what applies before the first valid load, including an unavailable DB. A startup or refresh failure must preserve access restrictions. Cover the first request, invalid refresh, missing versus empty allowlists, and policy deletion before and after restart.
+- For configuration sourced from multiple places, document precedence and fallback. Expose unexpected fallbacks and refresh failures through a counter with bounded reasons. Keep request IDs, credential IDs and other unbounded identifiers out of metric labels. Describe the cost of a sync cycle as stored versions grow.
+- Check whether a feature applies before making an external call. For moderation and media fetching, document which text, history or attachments leave the router, when they are sent, and what happens on timeout or cancellation.
+- Add new config keys to the Go schema, defaults and validation, [example config](../config.yaml.example) and [documentation](../docs/). Add new docs pages to the [navigation](../zensical.toml).
+
+See [startup wiring](../cmd/server/main.go), [organization policy store](../internal/models/organization_policy_store.go), [catalog overrides](../internal/models/model_catalog_override.go) and [moderation](../internal/proxy/moderation.go).
+
+### Request bodies and provider compatibility
+
+- Gate extra parsing, conversion and network calls on cheap applicability checks. Reuse an existing `jsonscan` index or projected fields for the same body. Use `ScanTop` / `Project` for reads and `ParseObject` / `Encode` for targeted edits. Rebuild dependent indexes and caches when the body changes. In `orchestrator.go`, update `baseBody` and `baseProxyBody` together through `setBaseBody` to preserve the direct model name and proxy alias.
+- Explain any new full-body pass. For frequently used paths, compare time and allocations before and after under the same conditions. Include representative large bodies and a request that does not use the feature. When changing a JSON rewrite, compare with the previous full-decode behavior and use the checks in [REVIEW_JSON.md](../REVIEW_JSON.md). Use the existing `realEscapes` helper and `%u` marker in fixtures that test escaped code points. For incremental stream parsing, check that work stays bounded as the buffered prefix grows.
+- Verify wire formats against provider SDK source and [reference docs](../docs/refs/). Reuse provider or model capability profiles for model-specific behavior when a profile exists. Test any advertised capability through the public endpoint, including a supported route, an unsupported route and the resulting error or fallback.
+
+## Verification
+
+- Add tests alongside behavior changes. Exercise the normal entry point and the affected failure case. For shared paths, include an unaffected route or provider in the test matrix.
+- Use the Go version in [go.mod](../go.mod). Run `go build ./...` and `go test ./...` for code changes. Run `make test-race` when changing shared state, worker lifecycles or concurrent request handling. Use `atomic.Bool` for simple shared flags, cancel per-attempt contexts promptly, and watch for shadowed variables in nested blocks.
+- Run `make lint` with the pinned linter and `pre-commit run --all-files` for Markdown changes. The local coverage target in `make test-check-coverage` is 80%. The current CI threshold is defined in [lint.yml](workflows/lint.yml). Use `make vuln` for dependency vulnerability checks and `make kafka-up` for local spend pipeline verification when needed.
+- Record the commands run and their results in the PR. If a check fails on main too, give the baseline commit and failure. If a check could not run, state the reason and the remaining verification.
