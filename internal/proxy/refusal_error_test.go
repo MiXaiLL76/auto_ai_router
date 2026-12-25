@@ -18,7 +18,9 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/imagepolicycache"
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	pricing "github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/monitoring"
 	compatlitellm "github.com/mixaill76/auto_ai_router/internal/responsecompat/litellm"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -174,6 +176,9 @@ func TestPreOutputRefusalIsAnErrorBehindAnotherAIR(t *testing.T) {
 						creds = append(creds, config.CredentialConfig{Name: "broken", Type: config.ProviderTypeProxy, BaseURL: broken.URL, APIKey: "key", RPM: 100, TPM: 100000})
 					}
 					front, frontDB := refusalTestProxy(NewTestProxyBuilder().WithCredentials(creds...).WithMaxProviderRetries(0))
+					front.metrics = monitoring.New(true)
+					refusals := monitoring.RequestsTotal.WithLabelValues("next-air", refusalTestModel, endpoint, "400")
+					before := testutil.ToFloat64(refusals)
 					w := sendRefusedRequest(front, endpoint, stream)
 					nextServer.Close()
 
@@ -185,6 +190,7 @@ func TestPreOutputRefusalIsAnErrorBehindAnotherAIR(t *testing.T) {
 					}
 					assertRefusalError(t, w)
 					assertRefusalRow(t, frontDB.loggedEntries)
+					assert.InDelta(t, 1, testutil.ToFloat64(refusals)-before, 0, "the metric has the client's status")
 					require.Len(t, nextDB.loggedEntries, 1)
 					assert.InDelta(t, 17, nextDB.loggedEntries[0].Spend, 1e-9)
 				})
