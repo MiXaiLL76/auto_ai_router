@@ -133,8 +133,6 @@ func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *ht
 // The price overrides of the key's team and key apply in both cases.
 func (r *VideoPrincipalResolver) videoPrice(ctx context.Context, w http.ResponseWriter, info *dbmodels.TokenInfo, policy *routermodels.OrganizationPolicy, visibility scope.Context, model string) (*routermodels.ModelPrice, priceSourceInfo, string, error) {
 	logCtx := &RequestLogContext{TokenInfo: info}
-	prices := r.proxy.requestBillingPrices(logCtx)
-	at := logCtx.priceInstant()
 	if policy != nil {
 		resolution, err := r.proxy.modelManager.ResolveOrganizationModelScoped(policy, model, visibility)
 		if err != nil {
@@ -145,12 +143,12 @@ func (r *VideoPrincipalResolver) videoPrice(ctx context.Context, w http.Response
 			WriteErrorForbidden(w, "Model not allowed")
 			return nil, priceSourceInfo{}, "", errors.New("video model not allowed")
 		}
-		// Same price-source decision admitOrganizationModel applies for
-		// text/vision requests, so a custom-priced organization's video jobs
-		// are covered by shadow comparison and the DB source during
-		// canary/full too, not just its chat traffic.
-		effectivePrice, source := r.proxy.effectiveOrganizationPrice(ctx, policy, keyHashForPricing(info), resolution.PriceModelID, resolution.ModelPrice)
-		resolved, window := prices.ApplyAt(at, resolution.PriceModelID, effectivePrice)
+		// resolveOrganizationPriceAt applies the same price-source decision
+		// admitOrganizationModel does for text/vision requests, so a
+		// custom-priced organization's video jobs are covered by shadow
+		// comparison and the DB source during canary/full too, not just its
+		// chat traffic.
+		resolved, window, source := r.proxy.resolveOrganizationPriceAt(ctx, logCtx, policy, keyHashForPricing(info), resolution.PriceModelID, resolution.ModelPrice)
 		return resolved, source, window, nil
 	}
 	if !r.proxy.modelManager.IsClientModelIDRoutable(model) {
@@ -161,8 +159,8 @@ func (r *VideoPrincipalResolver) videoPrice(ctx context.Context, w http.Response
 		WriteErrorForbidden(w, "Model not allowed")
 		return nil, priceSourceInfo{Source: priceSourceFile}, "", errors.New("video model not allowed")
 	}
-	_, price, window := prices.LookupAt(at, model)
-	return price, priceSourceInfo{Source: priceSourceFile}, window, nil
+	resolved, window, source := r.proxy.resolveOrganizationPriceAt(ctx, logCtx, nil, "", model, nil, model)
+	return resolved, source, window, nil
 }
 
 // isRepeat reports a create whose Idempotency-Key already has a job. It

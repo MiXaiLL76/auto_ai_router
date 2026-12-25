@@ -521,3 +521,57 @@ func TestCachedModelPricesEqual_ResetsOnceMaxEntriesExceeded(t *testing.T) {
 	got := prx.cachedModelPricesEqual(policy, "v1", "model-a", equal, different)
 	assert.False(t, got, "a reset cache must recompute instead of returning the pre-reset cached value")
 }
+
+// resolveOrganizationPriceAt is the shared price-computation core
+// admitOrganizationModel (chat/image) and videoPrice (video jobs) both call
+// once their own authorization checks pass. Unifying the two surfaces was
+// itself a Qodo-flagged Altitude finding on PR #546 - videoPrice had
+// independently duplicated admitOrganizationModel's policy-present/
+// policy-absent dispatch shape, which is exactly why billing_price_window
+// needed a separate follow-up fix at each surface rather than one. This
+// directly exercises both branches of the now-shared function.
+func TestResolveOrganizationPriceAt(t *testing.T) {
+	t.Run("nil policy looks up the file-sourced registry", func(t *testing.T) {
+		prx := NewTestProxyBuilder().Build()
+		prx.priceRegistry = scheduleRegistry(t, schedulePricesJSON)
+		logCtx := testLogCtx(t)
+		logCtx.StartTime = time.Date(2026, 12, 18, 22, 0, 0, 0, time.UTC) // night
+
+		resolved, window, source := prx.resolveOrganizationPriceAt(t.Context(), logCtx, nil, "", "ignored-without-a-policy", nil, "gpt-4o-mini")
+		require.NotNil(t, resolved)
+		assert.Equal(t, "night", window)
+		assert.Equal(t, 5e-7, resolved.InputCostPerToken)
+		assert.Equal(t, priceSourceInfo{Source: priceSourceFile}, source, "a nil policy must report the plain file source, with no DB version/digest")
+	})
+
+	t.Run("non-nil policy resolves through effectiveOrganizationPrice and ApplyAt", func(t *testing.T) {
+		prices, _, err := routermodels.DecodeStrictPriceProfile([]byte(deepseekScheduleJSON), "test profile")
+		require.NoError(t, err)
+
+		priceProfileStore := routermodels.NewPriceProfileStore()
+		priceProfileStore.Replace(map[string]routermodels.PriceProfileVersion{
+			"deepseek-profile": {Version: "v1", SHA256: "test-sha", Prices: prices},
+		})
+		rollout := routermodels.NewRolloutStore()
+		rollout.Replace(routermodels.Rollout{Mode: routermodels.RolloutFull}, routermodels.Rollout{})
+
+		prx := &Proxy{
+			logger:            slog.New(slog.DiscardHandler),
+			priceProfileStore: priceProfileStore,
+			rolloutStore:      rollout,
+			priceRegistry:     routermodels.NewModelPriceRegistry(),
+		}
+		policy := &routermodels.OrganizationPolicy{OrganizationID: "org-1", PriceProfileID: "deepseek-profile"}
+		basePrice := &routermodels.ModelPrice{InputCostPerToken: 1} // the file-side baseline; irrelevant once rollout full selects the DB profile live
+
+		logCtx := testLogCtx(t)
+		logCtx.StartTime = time.Date(2026, 12, 21, 2, 0, 0, 0, time.UTC) // Monday peak
+
+		resolved, window, source := prx.resolveOrganizationPriceAt(t.Context(), logCtx, policy, "any-key", "deepseek-v4-flash-0731", basePrice)
+		require.NotNil(t, resolved)
+		assert.Equal(t, "t01-04", window)
+		assert.InDelta(t, 0.000000572, resolved.InputCostPerToken, 1e-12)
+		assert.Equal(t, priceSourceDB, source.Source)
+		assert.True(t, source.Live, "rollout full must select the live DB profile, not the file-side basePrice passed in")
+	})
+}

@@ -142,15 +142,53 @@ func (p *Proxy) admitOrganizationModel(
 		logCtx.PublicAliasID = resolution.PublicModelID
 	}
 	logCtx.RealModelID = resolution.RealModelID
-	logCtx.PriceModelID = resolution.PriceModelID
-	effectivePrice, source := p.effectiveOrganizationPrice(r.Context(), policy, keyHashForPricing(logCtx.TokenInfo), resolution.PriceModelID, resolution.ModelPrice)
-	logCtx.ModelPrice, logCtx.PriceWindow = p.requestBillingPrices(logCtx).ApplyAt(logCtx.priceInstant(), resolution.PriceModelID, effectivePrice)
-	logCtx.billingPriceResolved = true
-	logCtx.billingPriceModelID = resolution.PriceModelID
-	logCtx.billingPrice = logCtx.ModelPrice
+	resolvedPrice, window, source := p.resolveOrganizationPriceAt(r.Context(), logCtx, policy, keyHashForPricing(logCtx.TokenInfo), resolution.PriceModelID, resolution.ModelPrice)
+	logCtx.setBillingPrice(resolution.PriceModelID, resolvedPrice, window)
 	applyPriceSourceToLogCtx(logCtx, source)
 
 	return body, resolution.ModelID, resolution.RealModelID, true
+}
+
+// resolveOrganizationPriceAt computes the price, pricing_schedule window,
+// and price-source metadata for priceModelID - the shape every org-price
+// dispatch surface needs once its own authorization checks pass
+// (admitOrganizationModel for chat/image, videoPrice for video jobs): a
+// non-nil policy goes through effectiveOrganizationPrice's shadow/canary/
+// full rollout decision and then applies this request's own override layer
+// at `at`; a nil policy is a plain file-sourced lookup among candidates.
+// Kept in one place so a future change to how pricing_schedule or a new
+// rollout mode interacts with organization pricing is made once instead of
+// once per calling surface - see PR #546 review: billing_price_window
+// needed a separate follow-up fix here and at video.go specifically because
+// the two surfaces had independently duplicated this.
+//
+// basePrice is the already-resolved candidate row a non-nil policy prices;
+// candidates are the names to look up when policy is nil. Whether policy is
+// nil here (as opposed to non-nil but HasCustomPricing()==false) is each
+// caller's own authorization decision made beforehand - admitOrganizationModel
+// never reaches this call with a policy that lacks custom pricing (it
+// returns earlier in that case), and videoPrice branches on policy != nil
+// the same way before calling in with either a real policy or nil. This
+// helper mirrors whichever branch the caller already took; it does not
+// re-decide it.
+func (p *Proxy) resolveOrganizationPriceAt(
+	ctx context.Context,
+	logCtx *RequestLogContext,
+	policy *routermodels.OrganizationPolicy,
+	keyHash string,
+	priceModelID string,
+	basePrice *routermodels.ModelPrice,
+	candidates ...string,
+) (*routermodels.ModelPrice, string, priceSourceInfo) {
+	at := logCtx.priceInstant()
+	snapshot := p.requestBillingPrices(logCtx)
+	if policy != nil {
+		effectivePrice, source := p.effectiveOrganizationPrice(ctx, policy, keyHash, priceModelID, basePrice)
+		resolved, window := snapshot.ApplyAt(at, priceModelID, effectivePrice)
+		return resolved, window, source
+	}
+	_, resolved, window := snapshot.LookupAt(at, candidates...)
+	return resolved, window, priceSourceInfo{Source: priceSourceFile}
 }
 
 // applyPriceSourceToLogCtx records which price actually billed the request.
