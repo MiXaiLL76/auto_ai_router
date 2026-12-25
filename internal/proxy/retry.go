@@ -705,6 +705,10 @@ func (p *Proxy) writeFallbackResponse(
 			if logCtx.IsImageGeneration && proxyResp.StatusCode < http.StatusBadRequest {
 				logCtx.observeImageResponseBody(proxyResp.Body)
 			}
+			// What ended the answer, which also decides whether a refusal is billed.
+			if proxyResp.StatusCode >= http.StatusOK && proxyResp.StatusCode < http.StatusMultipleChoices {
+				logCtx.stops().ObserveBody(proxyResp.Body)
+			}
 		}
 		if tokens > 0 {
 			p.rateLimiter.ConsumeTokens(fallbackCred.Name, tokens)

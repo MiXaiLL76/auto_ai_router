@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"strings"
+
+	"github.com/mixaill76/auto_ai_router/internal/converter/publicrefusal"
 )
 
 // needles gate the parse: a payload that contains none of them cannot be a
@@ -18,6 +20,7 @@ var (
 	blockReasonNeedle   = []byte(`"blockReason"`)
 	guardrailNeedle     = []byte(`"amazon-bedrock-guardrailAction"`)
 	contentFilterNeedle = []byte(`"content_filter_results"`)
+	refusalNeedle       = []byte(`"refusal"`)
 )
 
 // ObservePayload records what one already-split response payload says about the
@@ -50,7 +53,10 @@ func (s *Sink) ObservePayload(payload []byte) {
 	hasStatus := hasNonNullValue(payload, statusNeedle) && (bytes.Contains(payload, incompleteNeedle) || bytes.Contains(payload, []byte(`"response"`)))
 	hasGemini := hasNonNullValue(payload, finishRayNeedle) || hasNonNullValue(payload, blockReasonNeedle)
 	hasFilter := bytes.Contains(payload, contentFilterNeedle)
-	if !hasGuardrail && !hasFinish && !hasStop && !hasStatus && !hasGemini && !hasFilter {
+	// AIR's Chat adapter sends an Anthropic refusal's public text in its own
+	// chunk, before the chunk with finish_reason.
+	hasRefusal := hasNonNullValue(payload, refusalNeedle)
+	if !hasGuardrail && !hasFinish && !hasStop && !hasStatus && !hasGemini && !hasFilter && !hasRefusal {
 		return
 	}
 
@@ -112,11 +118,7 @@ func (s *Sink) observeAnthropicMessage(doc map[string]json.RawMessage) {
 	if reason == "" {
 		return
 	}
-	category := ""
-	if details, ok := rawObject(doc["stop_details"]); ok {
-		category = rawString(details["category"])
-	}
-	s.Observe(FinishReasonForAnthropic(reason), reason, category)
+	s.Observe(FinishReasonForAnthropic(reason), reason, anthropicStopCategory(doc))
 }
 
 // observeAnthropicDelta reads a stream's message_delta: the same two fields.
@@ -125,11 +127,19 @@ func (s *Sink) observeAnthropicDelta(doc map[string]json.RawMessage) {
 	if reason == "" {
 		return
 	}
-	category := ""
-	if details, ok := rawObject(doc["stop_details"]); ok {
-		category = rawString(details["category"])
+	s.Observe(FinishReasonForAnthropic(reason), reason, anthropicStopCategory(doc))
+}
+
+// anthropicStopCategory is stop_details.category. Behind another AIR an
+// unpublished category arrives as no category with publicrefusal's
+// Unrecognized explanation; it is restored as UnrecognizedCategory, so it is
+// never taken for a null one.
+func anthropicStopCategory(doc map[string]json.RawMessage) string {
+	details, ok := rawObject(doc["stop_details"])
+	if !ok {
+		return ""
 	}
-	s.Observe(FinishReasonForAnthropic(reason), reason, category)
+	return publicrefusal.CategoryFromDetails(rawString(details["category"]), rawString(details["explanation"]))
 }
 
 // observeResponsesResponse reads a Responses API object: status is the
@@ -162,7 +172,33 @@ func (s *Sink) observeResponsesResponse(doc map[string]json.RawMessage) {
 	// Responses) would otherwise replace "refusal"/"cyber" with
 	// "incomplete"/"content_filter".
 	s.Observe(FinishReasonForResponses(status, category), "", "")
+	// AIR's Responses adapter carries an Anthropic refusal as a refusal content
+	// part; restore it before the generic incomplete/content_filter pair.
+	s.observeRelayedResponsesRefusal(doc)
 	s.observeProviderStopIfEmpty(status, category)
+}
+
+// observeRelayedResponsesRefusal looks for AIR's public refusal text in a
+// Responses object's output[].content[] refusal parts.
+func (s *Sink) observeRelayedResponsesRefusal(doc map[string]json.RawMessage) {
+	items, _ := rawArray(doc["output"])
+	for _, rawItem := range items {
+		item, ok := rawObject(rawItem)
+		if !ok {
+			continue
+		}
+		parts, _ := rawArray(item["content"])
+		for _, rawPart := range parts {
+			part, ok := rawObject(rawPart)
+			if !ok {
+				continue
+			}
+			if category, ok := publicRefusalCategory(rawString(part["refusal"])); ok {
+				s.observeProviderStopIfEmpty("refusal", category)
+				return
+			}
+		}
+	}
 }
 
 // observeProviderStopIfEmpty records the provider's own status and category
@@ -208,6 +244,16 @@ func (s *Sink) observeChat(doc map[string]json.RawMessage) {
 		if !ok {
 			continue
 		}
+		// An Anthropic refusal relayed by another AIR (a proxy credential) is
+		// only a Chat refusal text here; restore its stop_reason and category so
+		// the spend log can tell an unbilled refusal from a normal answer.
+		for _, key := range []string{"delta", "message"} {
+			if inner, ok := rawObject(choice[key]); ok {
+				if category, ok := publicRefusalCategory(rawString(inner["refusal"])); ok {
+					s.observeProviderStopIfEmpty("refusal", category)
+				}
+			}
+		}
 		reason := rawString(choice["finish_reason"])
 		categories := filteredContentFilterCategories(choice["content_filter_results"])
 		if reason != "" {
@@ -218,6 +264,19 @@ func (s *Sink) observeChat(doc map[string]json.RawMessage) {
 			s.Observe("", "", categories)
 		}
 	}
+}
+
+// publicRefusalCategory reports whether text is one of AIR's own public refusal
+// messages (publicrefusal.Message), and the category it names. Any other
+// refusal text, such as an OpenAI model's own refusal, is not recognized.
+func publicRefusalCategory(text string) (string, bool) {
+	if text == "" {
+		return "", false
+	}
+	if category := publicrefusal.CategoryFromMessage(text); category != "" {
+		return category, true
+	}
+	return "", text == publicrefusal.Unknown
 }
 
 // observeProviderStopReasonIfEmpty records a provider's own value only when

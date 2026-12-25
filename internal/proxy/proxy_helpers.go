@@ -898,8 +898,14 @@ func costBreakdownMap(costs *converter.TokenCosts) map[string]interface{} {
 	}
 }
 
+// spendStopInfo is the stop reason the spend row records next to its usage.
+type spendStopInfo struct {
+	reason, category string
+	unbilledRefusal  bool
+}
+
 // buildMetadata builds metadata JSON with user/team alias, usage, cost, and optional error info
-func buildMetadata(hashedToken string, tokenInfo *litellmdb.TokenInfo, errorMsg string, httpStatus int, usage *converter.TokenUsage, requesterIP string, costs *converter.TokenCosts, modelID string, overheadMs float64, upstreamSendDelayMs float64, kafkaFallbackReason string, errorClass string) string {
+func buildMetadata(hashedToken string, tokenInfo *litellmdb.TokenInfo, errorMsg string, httpStatus int, usage *converter.TokenUsage, requesterIP string, costs *converter.TokenCosts, modelID string, overheadMs float64, upstreamSendDelayMs float64, kafkaFallbackReason string, errorClass string, stop ...spendStopInfo) string {
 	var userID, teamID, organizationID string
 	if tokenInfo != nil {
 		userID = tokenInfo.UserID
@@ -1075,6 +1081,20 @@ func buildMetadata(hashedToken string, tokenInfo *litellmdb.TokenInfo, errorMsg 
 		// decode): prompt_tokens sums them all, this is the context sent.
 		if usage.InitialPromptTokens > 0 {
 			metadata["initial_prompt_tokens"] = usage.InitialPromptTokens
+		}
+	}
+
+	// What ended the answer, so a row with zero output (and possibly zero
+	// spend) says why without a trip to the Kafka events.
+	if len(stop) > 0 {
+		if stop[0].reason != "" {
+			metadata["stop_reason"] = stop[0].reason
+		}
+		if stop[0].category != "" {
+			metadata["stop_category"] = stop[0].category
+		}
+		if stop[0].unbilledRefusal {
+			metadata["unbilled_reason"] = "refusal_before_output"
 		}
 	}
 
