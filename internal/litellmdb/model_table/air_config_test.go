@@ -212,6 +212,29 @@ func TestBuildAirConfig_ModelCatalogRequiresClientModelIDs(t *testing.T) {
 	}
 }
 
+// TestBuildAirConfig_ModelCatalogClientModelIDsOnlyIsEnough: only
+// client_model_ids is mandatory. A payload without the two alias maps is a
+// valid catalog (no aliases) and must decode, and an explicit empty list is
+// a valid deny-all boundary -- not "not configured".
+func TestBuildAirConfig_ModelCatalogClientModelIDsOnlyIsEnough(t *testing.T) {
+	for name, payload := range map[string]string{
+		"aliases omitted, ids present": `{"client_model_ids":["gpt-4"]}`,
+		"empty list is deny-all":       `{"client_model_ids":[]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			rows := []queries.AirConfigRow{
+				{ParamName: "air_model_catalog:v1", ParamValue: versionedRow(payload)},
+				{ParamName: "air_model_catalog", ParamValue: json.RawMessage(`{"current_version":"v1"}`)},
+			}
+			result := buildAirConfig(rows)
+			require.Empty(t, result.Errors)
+			assert.Equal(t, "v1", result.CatalogVersion)
+			require.Contains(t, result.ModelCatalog, "v1")
+			assert.NotNil(t, result.ModelCatalog["v1"].ClientModelIDs, "a decoded catalog must carry a client_model_ids slice, non-nil even when empty")
+		})
+	}
+}
+
 func TestBuildAirConfig_ModelCatalogRejectsUnknownField(t *testing.T) {
 	payload := `{"model_alias":{"gpt-4":"openai/gpt-4"},"unexpected_field":true}`
 	rows := []queries.AirConfigRow{

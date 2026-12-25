@@ -1233,20 +1233,21 @@ func syncDBModels(
 	)
 }
 
-// Retry budget for the startup air_* sync (see applyInitialAirConfig). Bounded
-// like connectRedisWithRetry's: a brief cold-start blip (DB not reachable yet,
-// DNS/CNI race) is retried instead of leaving the router on file policies for a
-// full db_model_sync_interval, but a genuinely down DB cannot hold the HTTP
-// listener/readiness probe past airConfigInitialSyncBound.
+// Retry budget for the startup air_* sync (see applyInitialAirConfig): a brief
+// cold-start blip (DB not reachable yet, DNS/CNI race) is retried instead of
+// leaving the router on file policies for a full db_model_sync_interval.
 const (
 	airConfigInitialSyncAttempts  = 4
 	airConfigInitialSyncBaseDelay = 500 * time.Millisecond
 	airConfigInitialSyncMaxDelay  = 2 * time.Second
 )
 
-// airConfigInitialSyncBound caps wall-clock time of the startup sync. A var so
-// the stalled-fetch regression test can shorten it.
-var airConfigInitialSyncBound = 5 * time.Second
+// airConfigInitialSyncBound caps wall-clock time of the startup sync. It is the
+// same 30s that syncAirConfig gives a single fetch, so a slow-but-working fetch
+// is not cut earlier than it was before the retry existed -- the retry only adds
+// time when an attempt fails fast. A var so the stalled-fetch regression test
+// can shorten it.
+var airConfigInitialSyncBound = 30 * time.Second
 
 // airConfigInitialSyncSleep waits between startup sync attempts, honoring the
 // overall startup deadline (ctx) so a cancellation ends the wait at once. It is
@@ -1321,15 +1322,9 @@ func applyInitialAirConfig(
 		if attempt == airConfigInitialSyncAttempts || boundCtx.Err() != nil {
 			break
 		}
-		sleepFor := delay
-		if deadline, ok := boundCtx.Deadline(); ok {
-			if remaining := time.Until(deadline); remaining < sleepFor {
-				sleepFor = remaining
-			}
-		}
-		if sleepFor > 0 {
-			airConfigInitialSyncSleep(boundCtx, sleepFor)
-		}
+		// The sleep already returns early on boundCtx.Done(), so the deadline
+		// needs no separate clamp here.
+		airConfigInitialSyncSleep(boundCtx, delay)
 		delay = min(delay*2, airConfigInitialSyncMaxDelay)
 	}
 	log.Error("Air config initial sync failed; serving with config.yaml policies until the sync loop retries",
