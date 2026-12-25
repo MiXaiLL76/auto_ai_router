@@ -34,9 +34,14 @@ jobs:
           PR_AGENT_LLM_API_KEY: ${{ secrets.PR_AGENT_LLM_KEY }}
           PR_AGENT_MODEL: ${{ secrets.PR_AGENT_MODEL }}
           PR_AGENT_USE_CODE_REVIEW_SKILL: ${{ vars.PR_AGENT_USE_CODE_REVIEW_SKILL }}
+          PR_REVIEWER__FULL_REPOSITORY_CHECKOUT: 'true'
           PR_REVIEWER__INLINE_KEY_ISSUES: 'true'
           PR_REVIEWER__EXTRA_INSTRUCTIONS: >-
-            Trace changed behavior through its callers and relevant tests.
+            For Go changes, read the surrounding package, interfaces, callers,
+            and relevant *_test.go files before reporting findings.
+            Check context cancellation, goroutine and channel lifetimes, shared state,
+            and cleanup of response bodies on errors and early returns.
+            Check error wrapping and classification where callers rely on errors.Is or errors.As.
             Prioritize regressions in access control, data isolation, and API compatibility.
             Check provider routing, streaming cancellation, retry and fallback behavior.
             For usage and billing changes, check accounting for retries and partial responses.
@@ -70,6 +75,7 @@ jobs:
           log_file="$RUNNER_TEMP/pr-agent.log"
           docker run "${docker_args[@]}" \
             -e PR_URL -e GITHUB_ACTIONS -e GITHUB__USER_TOKEN \
+            -e PR_REVIEWER__FULL_REPOSITORY_CHECKOUT \
             -e PR_REVIEWER__INLINE_KEY_ISSUES -e PR_REVIEWER__EXTRA_INSTRUCTIONS \
             "$image_id" 2>&1 | tee "$log_file"
           if grep -Eq 'Failed to (review|process)' "$log_file"; then
