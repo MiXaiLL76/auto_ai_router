@@ -134,14 +134,14 @@ A job fails in the background and has no HTTP status of its own, so the status i
 
 | Failure | `error_code` | `error_class` |
 | --- | --- | --- |
-| Runway `*SAFETY.*` or `ASSET.INVALID` | 400 | `BadRequestError` |
+| Content refused by the provider, or an invalid input image | 400 | `BadRequestError` |
 | Budget exceeded | 402 | `InsufficientQuotaError` |
 | Cancelled by the client | 499 | `ClientDisconnected` |
 | Internal error | 500 | `InternalServerError` |
-| Any other Runway failure, or an unknown submission outcome | 502 | `APIConnectionError` |
-| Runway `THIRD_PARTY.UNAVAILABLE` | 503 | `ServiceUnavailableError` |
+| Any other provider failure, or an unknown submission outcome | 502 | `APIConnectionError` |
 
-`error_message` is AIR's own wording, the same as for text requests: Runway's text and `failureCode` are not copied into it.
+`error_message` is AIR's own wording, the same as for text requests: the provider's text and failure code are not copied into it.
+For Runway, a `failureCode` with `SAFETY.` is refused content and `ASSET.INVALID` is an invalid input image.
 A request refused before a job is created has no row.
 
 ## Security

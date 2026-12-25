@@ -711,3 +711,22 @@ func TestRunwayChargeOfUnfinishedJobIsSettled(t *testing.T) {
 		})
 	}
 }
+
+// Runway's codes are translated for Runway models only; without a translation
+// the job's own code stays.
+func TestFailureCodeTranslatesProviderCodes(t *testing.T) {
+	for reason, want := range map[string]string{
+		"SAFETY.INPUT.PUBLIC_FIGURE":      CodeContentPolicy,
+		"SAFETY.OUTPUT.VIDEO":             CodeContentPolicy,
+		"INPUT_PREPROCESSING.SAFETY.TEXT": CodeContentPolicy,
+		"ASSET.INVALID":                   CodeInvalidImage,
+		"INPUT_PREPROCESSING.INTERNAL":    "provider_failed",
+		"INTERNAL.BAD_OUTPUT.01":          "provider_failed",
+		"":                                "provider_failed",
+	} {
+		job := &Job{Request: CreateRequest{Model: "runway/gen4.5"}, ErrorCode: "provider_failed", ProviderCostReason: reason}
+		require.Equal(t, want, job.FailureCode(), reason)
+	}
+	other := &Job{Request: CreateRequest{Model: "other/model"}, ErrorCode: "provider_failed", ProviderCostReason: "ASSET.INVALID"}
+	require.Equal(t, "provider_failed", other.FailureCode())
+}

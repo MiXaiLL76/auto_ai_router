@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -399,28 +398,21 @@ func (b *VideoBilling) Release(ctx context.Context, job *video.Job, _ string) er
 
 // videoError is the HTTP status and message a text request would log for the
 // same failure: a video job fails in the background and has no status of its
-// own. The provider's text is never logged, only the router's own wording. The
-// provider's code, when the job has one, says more than the job's generic one;
-// the upper-case codes are Runway's failureCode.
+// own. It knows only provider-neutral codes; see video.Job.FailureCode.
 func videoError(job *video.Job) (int, string) {
-	status, body := http.StatusBadGateway, ""
-	switch code := cmp.Or(job.ProviderCostReason, job.ErrorCode); {
-	case code == "cancelled":
+	switch job.FailureCode() {
+	case "cancelled":
 		return StatusClientClosedRequest, "Cancelled by the client"
-	case code == "insufficient_quota":
+	case "insufficient_quota":
 		return http.StatusPaymentRequired, "Budget exceeded"
-	case code == "internal_error":
-		return http.StatusInternalServerError, job.ErrorMessage
-	case code == "submission_unknown":
-		return http.StatusBadGateway, job.ErrorMessage
-	case strings.Contains(code, "SAFETY."):
-		status, body = http.StatusBadRequest, `{"error":{"code":"content_policy_violation"}}`
-	case code == "ASSET.INVALID":
-		status, body = http.StatusBadRequest, `{"error":{"message":"Invalid image data"}}`
-	case code == "THIRD_PARTY.UNAVAILABLE":
-		status = http.StatusServiceUnavailable
+	case "internal_error":
+		return http.StatusInternalServerError, "Request failed"
+	case video.CodeContentPolicy:
+		return http.StatusBadRequest, "The prompt was blocked by the provider's content policy"
+	case video.CodeInvalidImage:
+		return http.StatusBadRequest, "Invalid image data"
 	}
-	return status, classifiedErrorMessage(status, []byte(body))
+	return http.StatusBadGateway, "Request failed"
 }
 
 func (b *VideoBilling) commitSpend(ctx context.Context, job *video.Job, charge bool, status string, extra map[string]any) error {

@@ -193,6 +193,17 @@ func (c *RunwayClient) Poll(ctx context.Context, id string) (ProviderResult, err
 	return r, nil
 }
 
+// runwayFailureCode translates the failureCode of a task Runway refused because of its content.
+func runwayFailureCode(code string) string {
+	switch {
+	case strings.Contains(code, "SAFETY."):
+		return CodeContentPolicy
+	case code == "ASSET.INVALID":
+		return CodeInvalidImage
+	}
+	return ""
+}
+
 // runwayCost converts the final charge at 1 credit = $0.01.
 func runwayCost(task map[string]any) string {
 	cost, _ := task["cost"].(map[string]any)

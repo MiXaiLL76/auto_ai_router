@@ -310,25 +310,21 @@ func TestVideoBillingChargesUnfinishedJobTheProviderCharged(t *testing.T) {
 }
 
 // Every failed job is logged with the error fields of a text request, and
-// costs nothing unless the provider charged for it. The job's text comes from
-// the provider for a provider failure, and is then not logged.
+// costs nothing unless the provider charged for it. The job's own text may come from
+// the provider and is never logged.
 func TestVideoBillingLogsFailedJobAsFailure(t *testing.T) {
 	for code, want := range map[string]struct {
 		status  int
 		class   string
 		message string
 	}{
-		"cancelled":                       {StatusClientClosedRequest, "ClientDisconnected", "Cancelled by the client"},
-		"insufficient_quota":              {http.StatusPaymentRequired, "InsufficientQuotaError", "Budget exceeded"},
-		"internal_error":                  {http.StatusInternalServerError, "InternalServerError", "job text"},
-		"provider_failed":                 {http.StatusBadGateway, "APIConnectionError", "Request failed"},
-		"submission_unknown":              {http.StatusBadGateway, "APIConnectionError", "job text"},
-		"INTERNAL.BAD_OUTPUT.01":          {http.StatusBadGateway, "APIConnectionError", "Request failed"},
-		"INPUT_PREPROCESSING.INTERNAL":    {http.StatusBadGateway, "APIConnectionError", "Request failed"},
-		"INPUT_PREPROCESSING.SAFETY.TEXT": {http.StatusBadRequest, "BadRequestError", "The prompt was blocked by the provider's content policy"},
-		"SAFETY.OUTPUT.VIDEO":             {http.StatusBadRequest, "BadRequestError", "The prompt was blocked by the provider's content policy"},
-		"ASSET.INVALID":                   {http.StatusBadRequest, "BadRequestError", "Invalid image data"},
-		"THIRD_PARTY.UNAVAILABLE":         {http.StatusServiceUnavailable, "ServiceUnavailableError", "Request failed"},
+		"cancelled":             {StatusClientClosedRequest, "ClientDisconnected", "Cancelled by the client"},
+		"insufficient_quota":    {http.StatusPaymentRequired, "InsufficientQuotaError", "Budget exceeded"},
+		"internal_error":        {http.StatusInternalServerError, "InternalServerError", "Request failed"},
+		"provider_failed":       {http.StatusBadGateway, "APIConnectionError", "Request failed"},
+		"submission_unknown":    {http.StatusBadGateway, "APIConnectionError", "Request failed"},
+		video.CodeContentPolicy: {http.StatusBadRequest, "BadRequestError", "The prompt was blocked by the provider's content policy"},
+		video.CodeInvalidImage:  {http.StatusBadRequest, "BadRequestError", "Invalid image data"},
 	} {
 		t.Run(code, func(t *testing.T) {
 			committer := new(videoSpendCommitter)

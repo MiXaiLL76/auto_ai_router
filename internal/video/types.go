@@ -226,6 +226,29 @@ var providerSupports = map[string]func(CreateRequest) error{
 	"runway": runwaySupports,
 }
 
+// Provider-neutral codes of a job the provider refused because of its content.
+const (
+	CodeContentPolicy = "content_policy_violation"
+	CodeInvalidImage  = "invalid_image"
+)
+
+// providerFailureCodes translates a provider's own failure code into a neutral one, or "" when it has none.
+// A provider needs an entry only when it has such codes. Keyed by the model prefix.
+var providerFailureCodes = map[string]func(string) string{
+	"runway": runwayFailureCode,
+}
+
+// FailureCode is the provider-neutral reason the job failed.
+func (j *Job) FailureCode() string {
+	provider, _, _ := strings.Cut(j.Request.Model, "/")
+	if translate := providerFailureCodes[provider]; translate != nil {
+		if code := translate(j.ProviderCostReason); code != "" {
+			return code
+		}
+	}
+	return j.ErrorCode
+}
+
 func validVideoRatio(hasImage bool, ratio string) bool {
 	if !hasImage {
 		return ratio == "1280:720" || ratio == "720:1280"
