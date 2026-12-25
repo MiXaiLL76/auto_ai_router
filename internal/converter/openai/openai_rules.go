@@ -358,6 +358,13 @@ func SupportsReasoningEffortNone(modelID string) bool {
 	if matchModelFamily(modelID, "qwen4-35b-a3b") || matchModelFamily(modelID, "qwen4-max") {
 		return true
 	}
+	// DeepSeek's flash model takes reasoning_effort "none" (Responses:
+	// reasoning.effort) to turn thinking off: a plain web search instead of
+	// deep thinking search. Other DeepSeek models (chat, reasoner) do not
+	// document it, so they keep the previous value.
+	if IsDeepSeekFlashModelID(modelID) {
+		return true
+	}
 	lower := strings.ToLower(modelID)
 	for _, variant := range []string{"codex", "-pro", "chat", "astra"} {
 		if strings.Contains(lower, variant) {
@@ -369,6 +376,24 @@ func SupportsReasoningEffortNone(modelID string) bool {
 	}
 	minor, ok := gpt5MinorVersion(modelID)
 	return ok && minor >= 1
+}
+
+// nonReasoningModelFamilies do not reason, and their own API answers 400 to any
+// reasoning_effort, "none" included.
+var nonReasoningModelFamilies = []string{"gpt-4o", "gpt-4.1", "codestral", "voxtral", "mistral-large-2512"}
+
+// RejectsReasoningEffort reports whether modelID belongs to one of
+// nonReasoningModelFamilies or to Ministral, except its reasoning variants.
+func RejectsReasoningEffort(modelID string) bool {
+	if matchModelFamily(modelID, "ministral") {
+		return !strings.Contains(extractBaseModelName(modelID), "reasoning")
+	}
+	for _, family := range nonReasoningModelFamilies {
+		if matchModelFamily(modelID, family) {
+			return true
+		}
+	}
+	return false
 }
 
 // gpt5MinorVersion returns N for a GPT-5.N model ID ("gpt-5.4-mini" → 4).
@@ -561,6 +586,60 @@ func normalizeDeveloperRoleDecode(body []byte) []byte {
 	return result
 }
 
+// DeepSeekNativeWebSearchTool and DeepSeekNativeReadURLTool are the type names
+// of DeepSeek's own server tools (api-docs.deepseek.com/guides/web_tools):
+// executed inside the DeepSeek service, billed as tokens only.
+const (
+	DeepSeekNativeWebSearchTool = "deepseek_web_search"
+	DeepSeekNativeReadURLTool   = "deepseek_read_url"
+)
+
+// IsDeepSeekNativeTool reports whether a tool type is one of DeepSeek's
+// native server tools.
+func IsDeepSeekNativeTool(toolType string) bool {
+	return toolType == DeepSeekNativeWebSearchTool || toolType == DeepSeekNativeReadURLTool
+}
+
+// IsDeepSeekFlashModelID reports whether a model id names DeepSeek's flash
+// model (deepseek-flash, deepseek-flash-1214, deepseek/deepseek-v4.1-flash-1214):
+// the only family whose own web tools and reasoning_effort "none" the router
+// relies on.
+func IsDeepSeekFlashModelID(modelID string) bool {
+	base := strings.ToLower(extractBaseModelName(modelID))
+	return strings.HasPrefix(base, "deepseek") && strings.Contains(base, "flash")
+}
+
+// HasDeepSeekNativeTool reports whether a Chat Completions request body
+// declares one of DeepSeek's native server tools.
+func HasDeepSeekNativeTool(body []byte) bool {
+	if !bytes.Contains(body, []byte(`deepseek_web_search`)) &&
+		!bytes.Contains(body, []byte(`deepseek_read_url`)) &&
+		!jsonscan.HasEscapedASCII(body) {
+		return false
+	}
+	obj, ok := jsonscan.ParseObject(body)
+	if !ok {
+		return false
+	}
+	return hasDeepSeekNativeToolField(obj.Fields["tools"])
+}
+
+// hasDeepSeekNativeToolField inspects a decoded tools field.
+func hasDeepSeekNativeToolField(raw json.RawMessage) bool {
+	var tools []struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(raw, &tools) != nil {
+		return false
+	}
+	for _, tool := range tools {
+		if IsDeepSeekNativeTool(tool.Type) {
+			return true
+		}
+	}
+	return false
+}
+
 // ConvertWebSearchTools normalises non-function tools in an OpenAI Chat
 // Completions request body.
 //
@@ -584,6 +663,17 @@ func normalizeDeveloperRoleDecode(body []byte) []byte {
 // convertWebSearchToolsDecode is the whole-body implementation and the
 // reference this one is tested against.
 func ConvertWebSearchTools(body []byte) []byte {
+	return ConvertWebSearchToolsForModel(body, false)
+}
+
+// ConvertWebSearchToolsForModel is ConvertWebSearchTools with DeepSeek's
+// native server tools allowed: on a credential that can run them
+// (deepseek_tools + a DeepSeek model), deepseek_web_search and
+// deepseek_read_url are passed through instead of being dropped, and the
+// built-in web_search / web_search_preview / web_fetch tools and
+// web_search_options go away (DeepSeek rejects them together with the native
+// tools). False keeps the previous behaviour for every other credential.
+func ConvertWebSearchToolsForModel(body []byte, allowDeepSeekNative bool) []byte {
 	// Both keys the rules act on must be present literally, or be spelled
 	// with an escape.
 	if !bytes.Contains(body, []byte(`"tools"`)) &&
@@ -595,11 +685,11 @@ func ConvertWebSearchTools(body []byte) []byte {
 	if !ok {
 		return body
 	}
-	if !convertWebSearchToolsFields(obj.Fields) {
+	if !convertWebSearchToolsFieldsForModel(obj.Fields, allowDeepSeekNative) {
 		return body
 	}
 	if !utf8.Valid(body) {
-		return convertWebSearchToolsDecode(body) // see updateJSONFieldDecode
+		return convertWebSearchToolsDecodeForModel(body, allowDeepSeekNative) // see updateJSONFieldDecode
 	}
 	return obj.Encode()
 }
@@ -607,7 +697,7 @@ func ConvertWebSearchTools(body []byte) []byte {
 // convertWebSearchToolsFields is ConvertWebSearchTools on a request's
 // top-level members. It reports whether it changed them; when it does not,
 // they are left exactly as they were.
-func convertWebSearchToolsFields(fields map[string]json.RawMessage) bool {
+func convertWebSearchToolsFieldsForModel(fields map[string]json.RawMessage, allowDeepSeekNative bool) bool {
 	// The four fields the rules read, decoded as a whole-body decode would
 	// have decoded them.
 	data := make(map[string]any, 4)
@@ -622,7 +712,7 @@ func convertWebSearchToolsFields(fields map[string]json.RawMessage) bool {
 		}
 		data[key] = value
 	}
-	if !convertWebSearchToolsIn(data) {
+	if !convertWebSearchToolsInForModel(data, allowDeepSeekNative) {
 		return false
 	}
 	// tools and web_search_options are rebuilt by the rules and written back
@@ -653,11 +743,15 @@ func convertWebSearchToolsFields(fields map[string]json.RawMessage) bool {
 // convertWebSearchToolsDecode applies the same rules by decoding the whole
 // body and encoding it again.
 func convertWebSearchToolsDecode(body []byte) []byte {
+	return convertWebSearchToolsDecodeForModel(body, false)
+}
+
+func convertWebSearchToolsDecodeForModel(body []byte, allowDeepSeekNative bool) []byte {
 	var data map[string]any
 	if err := json.Unmarshal(body, &data); err != nil {
 		return body
 	}
-	if !convertWebSearchToolsIn(data) {
+	if !convertWebSearchToolsInForModel(data, allowDeepSeekNative) {
 		return body
 	}
 	result, err := json.Marshal(data)
@@ -670,7 +764,7 @@ func convertWebSearchToolsDecode(body []byte) []byte {
 // convertWebSearchToolsIn applies ConvertWebSearchTools' rules to a decoded
 // request (or to just the four fields the rules read) and reports whether
 // they changed anything.
-func convertWebSearchToolsIn(data map[string]any) bool {
+func convertWebSearchToolsInForModel(data map[string]any, allowDeepSeekNative bool) bool {
 	modelID, _ := data["model"].(string)
 	preserveWebSearch := !isOpenAIModel(modelID) || !isWebSearchModel(modelID)
 
@@ -682,6 +776,18 @@ func convertWebSearchToolsIn(data map[string]any) bool {
 	toolsArr, ok := toolsRaw.([]any)
 	if !ok {
 		return false
+	}
+
+	nativePresent := false
+	if allowDeepSeekNative {
+		for _, t := range toolsArr {
+			if toolMap, ok := t.(map[string]any); ok {
+				if toolType, _ := toolMap["type"].(string); IsDeepSeekNativeTool(toolType) {
+					nativePresent = true
+					break
+				}
+			}
+		}
 	}
 
 	var retainedTools []any
@@ -697,7 +803,20 @@ func convertWebSearchToolsIn(data map[string]any) bool {
 		}
 		toolType, _ := toolMap["type"].(string)
 		switch toolType {
+		case DeepSeekNativeWebSearchTool, DeepSeekNativeReadURLTool:
+			if allowDeepSeekNative {
+				// DeepSeek runs these inside the request; pass them through.
+				retainedTools = append(retainedTools, t)
+				continue
+			}
+			nonFunctionDropped = true
 		case "web_search", "web_search_preview":
+			if nativePresent {
+				// DeepSeek rejects the built-in web search together with its
+				// native tools.
+				nonFunctionDropped = true
+				continue
+			}
 			if preserveWebSearch {
 				// Non-legacy model: leave the built-in tool as-is and let the
 				// selected upstream validate its own tool contract.
@@ -726,11 +845,29 @@ func convertWebSearchToolsIn(data map[string]any) bool {
 	}
 
 	if !hasWebSearch && !nonFunctionDropped {
-		// Nothing changed.
-		return false
+		// Nothing in the tools changed -- but a native-tool request still
+		// needs two cleanups before it can reach DeepSeek: the built-in
+		// web_search_options goes, and a tool_choice naming a native tool
+		// (or another non-function) is dropped (DeepSeek answers 400 for
+		// tool_choice: `deepseek_web_search` cannot be forced).
+		changed := false
+		if nativePresent {
+			if _, exists := data["web_search_options"]; exists {
+				delete(data, "web_search_options")
+				changed = true
+			}
+			if dropNonFunctionToolChoice(data, false) {
+				changed = true
+			}
+		}
+		return changed
 	}
 
-	if hasWebSearch && isWebSearchModel(modelID) {
+	if nativePresent {
+		// The native tools are free inside DeepSeek: drop the adapter's
+		// built-in tool options so the request has one tool contract.
+		delete(data, "web_search_options")
+	} else if hasWebSearch && isWebSearchModel(modelID) {
 		if existing, ok := data["web_search_options"].(map[string]any); ok {
 			for key, value := range webSearchOptions {
 				if _, exists := existing[key]; !exists {
@@ -750,7 +887,9 @@ func convertWebSearchToolsIn(data map[string]any) bool {
 	}
 
 	// If tool_choice still references a non-function built-in, remove it.
-	dropNonFunctionToolChoice(data, preserveWebSearch)
+	// With the native tools present, a web_search tool_choice would name a
+	// tool this request no longer carries, so it goes too.
+	dropNonFunctionToolChoice(data, preserveWebSearch && !nativePresent)
 	return true
 }
 
@@ -940,6 +1079,26 @@ func IsZAIOpenAIEndpoint(baseURL string) bool {
 func IsZAICodingEndpoint(baseURL string) bool {
 	host, path, ok := parseBaseURL(baseURL)
 	return ok && host == "api.z.ai" && strings.HasPrefix(strings.TrimSuffix(path, "/")+"/", "/api/coding/")
+}
+
+// azureOpenAIHostSuffixes are the host names an Azure resource serves OpenAI
+// models on.
+var azureOpenAIHostSuffixes = []string{".openai.azure.com", ".cognitiveservices.azure.com", ".services.ai.azure.com"}
+
+// RejectsContextManagement reports whether the Chat Completions endpoint at
+// baseURL answers 400 to a context_management field, whatever its value:
+// OpenAI, regional hosts included, Azure OpenAI ("Unknown parameter:
+// 'context_management'") and Mistral ("Extra inputs are not permitted"). Other
+// servers ignore the field or, like LiteLLM in front of a Claude model, act on
+// it.
+func RejectsContextManagement(baseURL string) bool {
+	host, _, ok := parseBaseURL(baseURL)
+	if !ok {
+		return false
+	}
+	return host == "api.openai.com" || strings.HasSuffix(host, ".api.openai.com") ||
+		slices.ContainsFunc(azureOpenAIHostSuffixes, func(suffix string) bool { return strings.HasSuffix(host, suffix) }) ||
+		IsMistralOpenAIEndpoint(baseURL)
 }
 
 var zaiGLMVersionPattern = regexp.MustCompile(`^glm-(\d+)(?:\.(\d+))?`)
@@ -1287,6 +1446,77 @@ func isEmptyAssistantMessage(message map[string]json.RawMessage) bool {
 	return true
 }
 
+var cacheControlKey = []byte(`"cache_control"`)
+
+// StripCacheControl removes Anthropic's cache_control markers from a Chat
+// Completions body: on the request, a message, a content part, a tool call, a
+// tool and the function of either. Mistral rejects the field in each of these
+// places ("Extra inputs are not permitted"), a null one included, and caches a
+// repeated prefix without it. Nothing deeper is touched: a tool's parameters
+// may name a property cache_control, and a tool call's arguments are the
+// model's own text.
+//
+// The body is scanned, not decoded, and everything but the markers keeps its
+// bytes; a changed body that is not valid UTF-8 is repaired, as the other rules
+// repair it.
+func StripCacheControl(body []byte) []byte {
+	fromFunction := func(tool map[string]json.RawMessage) {
+		if function, ok := withoutCacheControl(tool["function"], nil); ok {
+			tool["function"] = function
+		}
+	}
+	stripped, changed := withoutCacheControl(body, func(request map[string]json.RawMessage) {
+		stripCacheControlItems(request, "messages", func(message map[string]json.RawMessage) {
+			stripCacheControlItems(message, "content", nil)
+			stripCacheControlItems(message, "tool_calls", fromFunction)
+		})
+		stripCacheControlItems(request, "tools", fromFunction)
+	})
+	if changed && !utf8.Valid(stripped) {
+		// One U+FFFD per invalid byte, as encoding/json writes it.
+		return []byte(string([]rune(string(stripped))))
+	}
+	return stripped
+}
+
+// withoutCacheControl removes cache_control from one raw object, lets nested
+// clean the members that may hold it too, and reports whether anything changed.
+func withoutCacheControl(raw []byte, nested func(fields map[string]json.RawMessage)) ([]byte, bool) {
+	if !bytes.Contains(raw, cacheControlKey) && !jsonscan.HasEscapedASCII(raw) {
+		return raw, false
+	}
+	obj, ok := jsonscan.ParseObject(raw)
+	if !ok {
+		return raw, false
+	}
+	delete(obj.Fields, "cache_control")
+	if nested != nil {
+		nested(obj.Fields)
+	}
+	if !obj.Changed() {
+		return raw, false
+	}
+	return obj.Encode(), true
+}
+
+// stripCacheControlItems applies withoutCacheControl to each object of the
+// array fields[name].
+func stripCacheControlItems(fields map[string]json.RawMessage, name string, nested func(map[string]json.RawMessage)) {
+	items, ok := jsonscan.ScanArray(fields[name])
+	if !ok {
+		return // absent or not an array
+	}
+	changed := false
+	for i, item := range items {
+		if stripped, ok := withoutCacheControl(item, nested); ok {
+			items[i], changed = stripped, true
+		}
+	}
+	if changed {
+		fields[name] = jsonscan.JoinArray(items)
+	}
+}
+
 // StripOpenRouterOnlyFields removes the `plugins` and `provider` fields from
 // a JSON request body. Both are genuine OpenRouter-only request parameters --
 // `plugins` enables OpenRouter's paid web-search plugin, `provider` picks or
@@ -1323,6 +1553,20 @@ func StripVLLMOnlySamplingParams(body []byte) []byte {
 	}
 	return UpdateJSONField(body, ModelParamsMapping{
 		KeysToRemove: []string{"chat_template_kwargs", "repetition_penalty", "length_penalty"},
+	})
+}
+
+// StripContextManagement removes context_management from a Chat Completions
+// body. It is a field of Anthropic's Messages API and of the Responses API
+// that the conversions to Chat Completions copy. Callers decide when to call
+// this based on the destination (see
+// ProviderConverter.shouldStripContextManagement).
+func StripContextManagement(body []byte) []byte {
+	if !bytes.Contains(body, []byte(`"context_management"`)) {
+		return body
+	}
+	return UpdateJSONField(body, ModelParamsMapping{
+		KeysToRemove: []string{"context_management"},
 	})
 }
 

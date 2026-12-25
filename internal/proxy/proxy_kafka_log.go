@@ -263,6 +263,22 @@ func (p *Proxy) buildKafkaSpendEvent(
 		organizationAlias = logCtx.TokenInfo.OrganizationAlias
 	}
 
+	// Mirrors addOrganizationPolicySpendMetadata's own gate: a request billed
+	// from the default price list (no custom pricing) names no tariff at all,
+	// the same as that function leaves spend_logs_metadata's billing_profile_*
+	// keys unset for it.
+	var billingPriceSource, billingProfileID, billingProfileSHA256, billingProfileVersion string
+	if logCtx.OrganizationPolicy.HasCustomPricing() {
+		billingPriceSource = logCtx.BillingPriceSource
+		billingProfileID = logCtx.BillingProfileID
+		billingProfileSHA256 = logCtx.BillingProfileSHA256
+		billingProfileVersion = logCtx.BillingProfileVersion
+	}
+	// Unlike the tariff identity above, VAT applies independently of custom
+	// pricing -- it's the organization's own tax treatment, not a property
+	// of a price profile -- so this is not gated on HasCustomPricing().
+	vatIncluded := logCtx.OrganizationPolicy.IncludesVAT()
+
 	event := &kafkalog.SpendEvent{
 		RequestID:           logCtx.spendRequestID(),
 		AirEventID:          logCtx.EventID,
@@ -331,6 +347,9 @@ func (p *Proxy) buildKafkaSpendEvent(
 		MoonshotSearchRequests:    usage.MoonshotSearchRequests,
 		MoonshotSearchProRequests: usage.MoonshotSearchProRequests,
 		MoonshotFetchRequests:     usage.MoonshotFetchRequests,
+		DeepSeekSearchCalls:       usage.DeepSeekSearchCalls,
+		DeepSeekFetchCalls:        usage.DeepSeekFetchCalls,
+		DeepSeekImageSearchCalls:  usage.DeepSeekImageSearchCalls,
 		XSearchCalls:              usage.XSearchCalls,
 		XSearchPosts:              usage.XSearchPosts,
 		XSearchProfiles:           usage.XSearchProfiles,
@@ -342,6 +361,12 @@ func (p *Proxy) buildKafkaSpendEvent(
 		ImageToolEdits:            usage.ImageToolEdits,
 
 		TotalCost: cost,
+
+		BillingPriceSource:    billingPriceSource,
+		BillingProfileID:      billingProfileID,
+		BillingProfileSHA256:  billingProfileSHA256,
+		BillingProfileVersion: billingProfileVersion,
+		VATIncluded:           vatIncluded,
 
 		APIKeyHash:        hashedToken,
 		UserID:            userID,

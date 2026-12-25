@@ -120,11 +120,12 @@ func TestBuildAirConfig_ModelCatalog(t *testing.T) {
 	catalog := result.ModelCatalog["v1"]
 	assert.Equal(t, "openai/gpt-4", catalog.ModelAlias["gpt-4"])
 	assert.Equal(t, []string{"gpt-4"}, catalog.ClientModelIDs)
+	assert.Equal(t, sha256Hex(payload), catalog.SHA256, "the verified digest of the payload must be kept, not just checked and discarded")
 }
 
 func TestBuildAirConfig_OrgPolicyAndRollout(t *testing.T) {
 	rows := []queries.AirConfigRow{
-		{ParamName: "air_org_policy:org-1", ParamValue: json.RawMessage(`{"price_profile_id":"default","model_allowlist":["public/a"],"allowlist_set":true,"model_mappings":{"public/a":"openai/gpt-4"},"credential_denylist":["cred-a"]}`)},
+		{ParamName: "air_org_policy:org-1", ParamValue: json.RawMessage(`{"price_profile_id":"default","model_allowlist":["public/a"],"allowlist_set":true,"model_mappings":{"public/a":"openai/gpt-4"},"credential_denylist":["cred-a"],"vat_included":true}`)},
 		{ParamName: "air_rollout", ParamValue: json.RawMessage(`{"prices":{"mode":"shadow"},"catalog":{"mode":"off"}}`)},
 	}
 
@@ -137,6 +138,7 @@ func TestBuildAirConfig_OrgPolicyAndRollout(t *testing.T) {
 	assert.True(t, policy.AllowlistSet)
 	assert.Equal(t, "openai/gpt-4", policy.ModelMappings["public/a"])
 	assert.Equal(t, []string{"cred-a"}, policy.CredentialDenylist)
+	assert.True(t, policy.VATIncluded)
 	assert.Equal(t, "shadow", result.Rollout.Prices.Mode)
 	assert.Equal(t, "off", result.Rollout.Catalog.Mode)
 }
@@ -146,7 +148,7 @@ func TestBuildAirConfig_OrgPolicyResponseCostInBodyAndAllowlistSetFalse(t *testi
 	// key at all) must keep AllowlistSet false: "no model_allowlist" and
 	// "model_allowlist: []" are different things (see wbOrg's client.ts policy).
 	rows := []queries.AirConfigRow{
-		{ParamName: "air_org_policy:org-1", ParamValue: json.RawMessage(`{"response_cost_in_body":true}`)},
+		{ParamName: "air_org_policy:org-1", ParamValue: json.RawMessage(`{"response_cost_in_body":true,"vat_included":true}`)},
 	}
 
 	result := buildAirConfig(rows)
@@ -156,6 +158,7 @@ func TestBuildAirConfig_OrgPolicyResponseCostInBodyAndAllowlistSetFalse(t *testi
 	assert.True(t, policy.ReturnResponseCostInBody)
 	assert.False(t, policy.AllowlistSet)
 	assert.Empty(t, policy.ModelAllowlist)
+	assert.True(t, policy.VATIncluded, "vat_included must apply even with no price_profile_id at all")
 }
 
 func TestBuildAirConfig_OrgPolicyRejectsUnknownField(t *testing.T) {

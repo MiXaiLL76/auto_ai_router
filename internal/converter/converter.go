@@ -39,6 +39,10 @@ type RequestMode struct {
 	// provider's model id in it) and the reply comes back unconverted: no
 	// chat/messages/responses conversion and no chat-only field cleanup.
 	IsSystemOne bool
+	// AllowDeepSeekNative is true when the request goes to a credential that can
+	// run DeepSeek's own server tools (deepseek_tools + a DeepSeek model): their
+	// native tool names are passed through instead of dropped.
+	AllowDeepSeekNative bool
 	// MessagesPassthrough marks a native Messages request. Bedrock still needs
 	// its InvokeModel envelope and binary stream decoding.
 	MessagesPassthrough bool
@@ -46,11 +50,12 @@ type RequestMode struct {
 	DisplayModelID      string // alias to echo in responses; falls back to ModelID when empty
 	ContentType         string // original request content type (needed for multipart endpoints)
 	// BaseURL is the credential's configured base_url. Only used to
-	// recognize genuine OpenRouter, Mistral and Z.AI among the third-party
-	// servers that merely speak OpenAI's wire protocol (see
-	// openaiconv.IsOpenRouterHost, openaiconv.IsMistralOpenAIEndpoint,
-	// openaiconv.IsZAIOpenAIEndpoint) -- provider Type alone can't tell them
-	// apart, since all are configured as type: "openai".
+	// recognize genuine OpenAI, OpenRouter, Mistral and Z.AI among the
+	// servers that speak OpenAI's wire protocol (see
+	// openaiconv.RejectsContextManagement, openaiconv.IsOpenRouterHost,
+	// openaiconv.IsMistralOpenAIEndpoint, openaiconv.IsZAIOpenAIEndpoint) --
+	// provider Type alone can't tell them apart, since all are configured as
+	// type: "openai".
 	BaseURL string
 	// ImageBudget bounds the image downloads performed while converting this
 	// request. A request may carry several image_url parts, and each one is
@@ -232,6 +237,15 @@ func (c *ProviderConverter) shouldStripOpenRouterOnlyFields() bool {
 	return !openaiconv.IsOpenRouterHost(c.mode.BaseURL)
 }
 
+// shouldStripContextManagement reports whether context_management must be
+// removed from a Chat Completions body before forwarding: only for an endpoint
+// known to reject it (see openaiconv.RejectsContextManagement). A native
+// Responses or Messages request keeps it, the field is part of both APIs.
+func (c *ProviderConverter) shouldStripContextManagement() bool {
+	return c.providerType == config.ProviderTypeOpenAI && !c.mode.IsResponsesAPI && !c.mode.MessagesPassthrough &&
+		openaiconv.RejectsContextManagement(c.mode.BaseURL)
+}
+
 // MovesReasoningToReasoningContent reports whether a Chat Completions request
 // to an OpenAI-wire credential of providerType at baseURL gets the history's
 // assistant reasoning moved into reasoning_content: Mistral's
@@ -392,12 +406,13 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 		// Native Responses requests must pass through unchanged, while Chat
 		// Completions requests need their tool list normalized.
 		//
-		// The five rules below are applied as one run (openaiconv.RequestRules):
+		// The six rules below are applied as one run (openaiconv.RequestRules):
 		// the body is read once for all of them instead of once per rule. They
 		// take effect in the order listed.
 		body = openaiconv.RequestRules{
 			// ConvertWebSearchTools, then ForceWebSearchResults.
-			ChatTools: !c.mode.IsResponsesAPI,
+			ChatTools:           !c.mode.IsResponsesAPI,
+			AllowDeepSeekNative: c.mode.AllowDeepSeekNative,
 
 			// See shouldStripCacheSalt: strip for everyone in this default bucket
 			// (aggregators, strict OpenAI-shaped deployments, genuine
@@ -423,6 +438,10 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 			// forward to a router this one doesn't control and could itself be
 			// fronting vLLM.
 			StripVLLMOnlySamplingParams: c.shouldStripVLLMOnlySamplingParams(),
+
+			// See shouldStripContextManagement: OpenAI, Azure OpenAI and Mistral
+			// reject it, a gateway in front of Claude may act on it.
+			StripContextManagement: c.shouldStripContextManagement(),
 		}.Apply(body)
 
 		// AIR and proxy peers convert document parts for their own providers.
@@ -437,6 +456,10 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 		if !c.mode.IsResponsesAPI {
 			// The helper is a no-op for a destination that gets no move.
 			body = ReasoningToReasoningContentForDestination(c.providerType, c.mode.BaseURL, body)
+			// Other destinations ignore cache_control or, as Qwen does, cache by it.
+			if c.providerType == config.ProviderTypeOpenAI && openaiconv.IsMistralOpenAIEndpoint(c.mode.BaseURL) {
+				body = openaiconv.StripCacheControl(body)
+			}
 		}
 		// A provider that speaks the OpenAI wire protocol but fronts a
 		// Claude model does not read "reasoning_effort": "none" as "no
@@ -768,6 +791,12 @@ type responsesUsageDetails struct {
 	} `json:"output_tokens_details,omitempty"`
 	ServerToolUse struct {
 		WebSearchRequests int `json:"web_search_requests,omitempty"`
+		// DeepSeek native tool counters: tool_search (searches, no image
+		// searches), tool_fetch (page reads) and tool_image_search. The
+		// object is omitted when all three are 0.
+		ToolSearch      int `json:"tool_search,omitempty"`
+		ToolFetch       int `json:"tool_fetch,omitempty"`
+		ToolImageSearch int `json:"tool_image_search,omitempty"`
 	} `json:"server_tool_use,omitempty"`
 	WebSearchRequests int `json:"web_search_requests,omitempty"`
 	// WebFetchRequests is the router's own count of the billable web fetches
@@ -799,6 +828,17 @@ func (u *responsesUsageDetails) webSearchRequests(toolUsage converterutil.Server
 		return reportedCount{requests, true}
 	}
 	return reportedCount{}
+}
+
+// deepSeekNativeToolUsage returns the DeepSeek native tool counters from
+// usage.server_tool_use, and whether the object carried them. DeepSeek omits
+// server_tool_use when all three are 0, so a present object with matching
+// keys reports even zeros.
+func (u *responsesUsageDetails) deepSeekNativeToolUsage() (search, fetch, imageSearch int, reported bool) {
+	if u.ServerToolUse.ToolSearch == 0 && u.ServerToolUse.ToolFetch == 0 && u.ServerToolUse.ToolImageSearch == 0 {
+		return 0, 0, 0, false
+	}
+	return u.ServerToolUse.ToolSearch, u.ServerToolUse.ToolFetch, u.ServerToolUse.ToolImageSearch, true
 }
 
 // providerCostUSD returns the provider's own cost figure in USD, or 0.
@@ -1001,9 +1041,21 @@ func tokenUsageFromShape(resp *tokenUsageResponseShape, opts TokenUsageExtractio
 			toolUsage, toolUsageReported = nestedToolUsage, nestedToolUsageReported
 		}
 	}
-	webSearchRequests := webSearchRequestsFromExtractedResponse(
+	// DeepSeek native server tools (deepseek_web_search / deepseek_read_url):
+	// read their counters and mark the usage as DeepSeek-tool reported. When
+	// those tools ran, the provider's citations (url_citation) must not be
+	// counted as a paid web_search_requests by the fallback: they are the
+	// native tools' citations, free.
+	deepSeekSearch, deepSeekFetch, deepSeekImageSearch, deepSeekReported := resp.Usage.deepSeekNativeToolUsage()
+	if !deepSeekReported && nested != nil {
+		deepSeekSearch, deepSeekFetch, deepSeekImageSearch, deepSeekReported = nested.deepSeekNativeToolUsage()
+	}
+	deepSeekNativePresent := deepSeekReported ||
+		hasDeepSeekServerToolCalls(resp.Choices, resp.Output, resp.Response.Output)
+	webSearchRequests := webSearchRequestsFromExtractedResponseWithNative(
 		usageRequests, nestedUsageRequests,
 		resp.Choices, resp.Output, resp.Response.Output, resp.WebSearch,
+		deepSeekNativePresent,
 	)
 	imageToolGenerations, imageToolEdits := imageGenerationToolImages(resp.Output, resp.Response.Output, toolUsage)
 
@@ -1090,8 +1142,12 @@ func tokenUsageFromShape(resp *tokenUsageResponseShape, opts TokenUsageExtractio
 	usage.AcceptedPredictionTokens = resp.Usage.CompletionTokensDetails.AcceptedPredictionTokens
 	usage.RejectedPredictionTokens = resp.Usage.CompletionTokensDetails.RejectedPredictionTokens
 	usage.WebSearchRequests = webSearchRequests + routerWebSearchRequests
-	usage.WebSearchRequestsReported = searchUsage.reported || nestedSearchUsage.reported
+	usage.WebSearchRequestsReported = searchUsage.reported || nestedSearchUsage.reported || deepSeekNativePresent
 	usage.ServerToolUsageReported = toolUsageReported
+	usage.DeepSeekSearchCalls = deepSeekSearch
+	usage.DeepSeekFetchCalls = deepSeekFetch
+	usage.DeepSeekImageSearchCalls = deepSeekImageSearch
+	usage.DeepSeekToolUsageReported = deepSeekReported
 	usage.XSearchCalls = toolUsage.XSearchCalls
 	usage.XSearchPosts = toolUsage.XPostsFetched
 	usage.XSearchProfiles = toolUsage.XUsersFetched
@@ -1132,6 +1188,9 @@ func extractUsageCache(resp *tokenUsageResponseShape, nested *responsesUsageDeta
 	cache := usageCacheBreakdown{
 		read: cmp.Or(prompt.CachedTokens, input.CachedTokens),
 		kind: cmp.Or(prompt.CacheType, input.CacheType, usage.CacheType),
+	}
+	if cache.kind == "" {
+		cache.kind = usage.XDetailsCacheType()
 	}
 	if cache.read == 0 && usage.CacheReadInputTokens > 0 {
 		cache.read = usage.CacheReadInputTokens
@@ -1204,6 +1263,9 @@ func extractUsageCache(resp *tokenUsageResponseShape, nested *responsesUsageDeta
 	if nested != nil {
 		cache.read = cmp.Or(cache.read, nested.InputTokensDetails.CachedTokens)
 		cache.kind = cmp.Or(cache.kind, nested.InputTokensDetails.CacheType, nested.CacheType)
+		if cache.kind == "" {
+			cache.kind = nested.XDetailsCacheType()
+		}
 		details := &nested.InputTokensDetails
 		cache.write = cmp.Or(cache.write, details.CacheCreationTokens, details.CacheWriteTokens)
 		cache.write12h = cmp.Or(cache.write12h, details.CacheWriteTokensDetails.TTL12hTokens)
@@ -1314,11 +1376,13 @@ func imageGenerationToolImages(
 
 type extractedChoiceWithAnnotations struct {
 	Message struct {
-		Annotations []extractedAnnotation `json:"annotations,omitempty"`
+		Annotations     []extractedAnnotation `json:"annotations,omitempty"`
+		ServerToolCalls json.RawMessage       `json:"server_tool_calls,omitempty"`
 	} `json:"message"`
-	// Streaming chunks carry annotations in delta.
+	// Streaming chunks carry annotations and the final server_tool_calls in delta.
 	Delta struct {
-		Annotations []extractedAnnotation `json:"annotations,omitempty"`
+		Annotations     []extractedAnnotation `json:"annotations,omitempty"`
+		ServerToolCalls json.RawMessage       `json:"server_tool_calls,omitempty"`
 	} `json:"delta"`
 }
 
@@ -1330,6 +1394,26 @@ type extractedOutputItem struct {
 	Type   string `json:"type"`
 	ID     string `json:"id,omitempty"`
 	Status string `json:"status,omitempty"`
+	Kind   string `json:"kind,omitempty"`
+}
+
+// hasDeepSeekServerToolCalls reports whether the response carries the
+// native DeepSeek tool calls (Chat message.server_tool_calls, or Responses
+// web_search_call items with a DeepSeek kind such as search/read_link).
+func hasDeepSeekServerToolCalls(choices []extractedChoiceWithAnnotations, output, nestedOutput []extractedOutputItem) bool {
+	for _, choice := range choices {
+		if isJSONFieldPresent(choice.Message.ServerToolCalls) || isJSONFieldPresent(choice.Delta.ServerToolCalls) {
+			return true
+		}
+	}
+	for _, items := range [][]extractedOutputItem{output, nestedOutput} {
+		for _, item := range items {
+			if item.Type == "web_search_call" && item.Kind != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // reportedCount is a provider usage counter together with whether the
@@ -1387,14 +1471,31 @@ func webSearchRequestsFromUsage(values ...int) int {
 // the provider reported as zero (xAI's server-side tool usage object) ends
 // the search too: xAI bills only successful executions, so items of failed
 // attempts or citations must not turn that zero into a charge.
-func webSearchRequestsFromExtractedResponse(
+// isJSONFieldPresent reports whether a raw JSON field is set to a non-null value.
+func isJSONFieldPresent(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+// webSearchRequestsFromExtractedResponseWithNative is the same with a flag
+// that says DeepSeek's native tools produced the citations: then url_citation
+// annotations are not counted as a paid web search (the native search is free
+// and logged in DeepSeekSearchCalls).
+func webSearchRequestsFromExtractedResponseWithNative(
 	usageRequests reportedCount,
 	nestedUsageRequests reportedCount,
 	choices []extractedChoiceWithAnnotations,
 	output []extractedOutputItem,
 	nestedOutput []extractedOutputItem,
 	searchResults json.RawMessage,
+	deepSeekNative bool,
 ) int {
+	if deepSeekNative {
+		// DeepSeek's native server tools are free: only the tokens the
+		// results add to the context are billed. Neither the provider's
+		// own web_search_requests count nor citations become a paid search.
+		return 0
+	}
 	if requests := webSearchRequestsFromUsage(usageRequests.count, nestedUsageRequests.count); requests > 0 {
 		return requests
 	}

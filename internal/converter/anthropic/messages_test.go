@@ -745,7 +745,7 @@ func TestOpenAIToAnthropic_ThinkingOffOnClaude5(t *testing.T) {
 		assert.NotContains(t, got, "temperature")
 	}
 	assert.Equal(t, betweenTools, convert(t, plain, "claude-sonnet-5-5", false)["thinking"], "gateway default-off")
-	for _, model := range []string{"claude-opus-5-5", "claude-fable-5-1", "claude-mythos-5-1"} {
+	for _, model := range []string{"claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-1", "claude-mythos-5-1"} {
 		assert.NotContains(t, convert(t, plain, model, false), "thinking", "%s can't turn thinking off", model)
 	}
 }

@@ -490,7 +490,7 @@ Two independent loops write to the registry: the price-file refresh (`server.mod
 Cache writes are read from `cache_creation_tokens` or the OpenAI-compatible `cache_write_tokens` alias in both Chat Completions and Responses API usage objects.
 Anthropic's `cache_creation_token_details` (`ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens`) is preserved in spend-log metadata while the existing aggregate cache-creation token columns remain backward-compatible. Gemini cached-audio counts are taken from `cacheTokensDetails` when the provider supplies a modality breakdown.
 
-Alibaba/Qwen reports explicit-cache mode in `usage.prompt_tokens_details.cache_type` (`"ephemeral"`) and its cache writes in `cache_creation.ephemeral_5m_input_tokens`. `cache_type` decides between the explicit and implicit cache-read tariffs and is stored in spend-log metadata and in the Kafka event. When a response carries only `ephemeral_5m_input_tokens` (no aggregate `cache_creation_input_tokens`), those tokens are billed as cache creation rather than as regular input.
+Alibaba/Qwen reports explicit-cache mode in `usage.prompt_tokens_details.cache_type` (`"ephemeral"`) and its cache writes in `cache_creation.ephemeral_5m_input_tokens`. Its Responses API reports the mode only per billing line, in `usage.x_details[].prompt_tokens_details.cache_type`; it applies only when all lines that read the cache or carry a mode agree on it. `cache_type` decides between the explicit and implicit cache-read tariffs and is stored in spend-log metadata and in the Kafka event. When a response carries only `ephemeral_5m_input_tokens` (no aggregate `cache_creation_input_tokens`), those tokens are billed as cache creation rather than as regular input.
 
 ### Spend storage contract
 
@@ -501,6 +501,23 @@ Kafka and ClickHouse expose the same breakdown as typed fields, including `web_s
 ### Lookup
 
 When a request completes, the router calls `GetPrice(modelName)` which normalises the name and returns the `*ModelPrice`. If no entry is found, cost calculation is skipped, `spend` is stored as `0`, and the metadata cost breakdown is omitted.
+
+## DeepSeek native web tools (deepseek_web_search, deepseek_read_url)
+
+On a DeepSeek credential with `deepseek_tools: true` (and a DeepSeek model), the
+router passes DeepSeek's own server tools `deepseek_web_search` and
+`deepseek_read_url` through to the provider in Chat Completions and Responses
+API requests (streaming and non-streaming). DeepSeek runs them inside the
+request and bills only the tokens the results add to the context; the calls
+themselves are free and are logged in `deepseek_search_calls`,
+`deepseek_fetch_calls` and `deepseek_image_search_calls` instead of
+`web_search_requests`. The Kafka/ClickHouse fields (and the spend event) are
+always present and are `0` when no native tool ran; the `server_tool_use` object
+of the request's logged `usage_object` metadata includes them only when they
+are non-zero. On any other credential (including other providers
+serving DeepSeek models) the native tools are dropped as before. `web_search`,
+`web_search_preview` and `web_fetch` keep using the router-run adapter described
+below.
 
 ## The router-run DeepSeek Search and Fetch tools
 

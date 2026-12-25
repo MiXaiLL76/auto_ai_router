@@ -1279,6 +1279,89 @@ func TestPrepareRequestForCredential_RejectsForcedToolChoice(t *testing.T) {
 	}
 }
 
+// A plain request to Claude Opus 5.6 or Sonnet 5.6 through an Anthropic-compatible gateway
+// reaches the provider without a thinking field: these models reject thinking "disabled",
+// which the router adds by default on gateways for models that can turn thinking off.
+func TestGatewaySendsNoThinkingOffToClaude56(t *testing.T) {
+	requests := []struct{ name, path, body string }{
+		{"chat", "/v1/chat/completions", `"messages":[{"role":"user","content":"hi"}],"max_tokens":16`},
+		{"messages", "/v1/messages", `"messages":[{"role":"user","content":"hi"}],"max_tokens":16`},
+	}
+	for _, model := range []string{"claude-opus-5-6", "claude-sonnet-5-6"} {
+		for _, tt := range requests {
+			t.Run(model+"/"+tt.name, func(t *testing.T) {
+				var calls atomic.Int32
+				captured := make(chan []byte, 1)
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, _ := io.ReadAll(r.Body)
+					if calls.Add(1) == 1 {
+						captured <- body
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"id":"msg_test","type":"message","role":"assistant","model":"` + model + `",
+						"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}`))
+				}))
+				defer upstream.Close()
+				prx := NewTestProxyBuilder().WithSingleCredential("comet", config.ProviderTypeCometAPI, upstream.URL, "key").Build()
+
+				req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader(`{"model":"`+model+`",`+tt.body+`}`))
+				req.Header.Set("Authorization", "Bearer master-key")
+				req.Header.Set("Content-Type", "application/json")
+				w := httptest.NewRecorder()
+				prx.ProxyRequest(w, req)
+
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				assert.Equal(t, int32(1), calls.Load(), "requests to the provider")
+				var outbound map[string]any
+				select {
+				case body := <-captured:
+					require.NoError(t, json.Unmarshal(body, &outbound))
+				default:
+					t.Fatal("the request did not reach the provider")
+				}
+				assert.NotContains(t, outbound, "thinking")
+			})
+		}
+	}
+}
+
+// A forced tool_choice that Claude Opus 5.6 and Sonnet 5.6 reject is answered by the router
+// on every API, before any request reaches the provider: a provider 400 would come back
+// masked and be replayed on other credentials.
+func TestForcedToolChoiceRejectedBeforeForwarding(t *testing.T) {
+	requests := []struct{ name, path, body string }{
+		{"chat required", "/v1/chat/completions",
+			`"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],"tool_choice":"required"`},
+		{"messages tool", "/v1/messages",
+			`"max_tokens":100,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"f","input_schema":{"type":"object"}}],"tool_choice":{"type":"tool","name":"f"}`},
+		{"responses required", "/v1/responses",
+			`"input":"hi","tools":[{"type":"function","name":"f","parameters":{"type":"object"}}],"tool_choice":"required"`},
+	}
+	for _, model := range []string{"claude-opus-5-6", "claude-sonnet-5-6"} {
+		for _, tt := range requests {
+			t.Run(model+"/"+tt.name, func(t *testing.T) {
+				var upstreamCalls atomic.Int32
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					upstreamCalls.Add(1)
+					w.WriteHeader(http.StatusBadRequest)
+				}))
+				defer upstream.Close()
+				prx := NewTestProxyBuilder().WithSingleCredential("anthropic", config.ProviderTypeAnthropic, upstream.URL, "key").Build()
+
+				req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader(`{"model":"`+model+`",`+tt.body+`}`))
+				req.Header.Set("Authorization", "Bearer master-key")
+				req.Header.Set("Content-Type", "application/json")
+				w := httptest.NewRecorder()
+				prx.ProxyRequest(w, req)
+
+				assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+				assert.Contains(t, w.Body.String(), "tool_choice")
+				assert.Zero(t, upstreamCalls.Load(), "the request reached the provider")
+			})
+		}
+	}
+}
+
 // Thinking off that Sonnet 5.5 rejects is a router 400 on the Messages round trip too,
 // not only on passthrough: the upstream 400 would come back masked and be retried.
 func TestPrepareRequestForCredential_RejectsInvalidThinkingOffOnEveryMessagesPath(t *testing.T) {

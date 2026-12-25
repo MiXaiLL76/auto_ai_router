@@ -49,6 +49,10 @@ type AirOrgPolicy struct {
 	ReturnResponseCostInBody  bool              `json:"response_cost_in_body"`
 	DisableAutoCacheControl   bool              `json:"disable_auto_cache_control"`
 	DisableForceStreamForTTFT bool              `json:"disable_force_stream_for_ttft"`
+	// VATIncluded marks every request this organization is billed for as
+	// including VAT, independently of PriceProfileID: the organization's own
+	// tax treatment has nothing to do with whether it has custom pricing.
+	VATIncluded bool `json:"vat_included"`
 }
 
 // AirRolloutMode is one component (prices or catalog) of the air_rollout row.

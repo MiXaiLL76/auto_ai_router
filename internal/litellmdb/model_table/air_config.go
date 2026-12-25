@@ -36,6 +36,18 @@ type AirPriceProfile struct {
 	Versions       map[string]AirPriceVersion
 }
 
+// AirModelCatalogVersion is one model-catalog version this router could
+// decode: the content it resolves to, embedded so callers keep reading
+// catalog.ModelAlias etc. directly, plus the SHA-256 of the exact payload
+// bytes it came from -- surfaced on /health (see internal/proxy/health.go)
+// so an operator can confirm the version actually installed matches what
+// account-service most recently wrote, the same way AirPriceVersion.SHA256
+// already does for price profiles.
+type AirModelCatalogVersion struct {
+	SHA256 string
+	queries.AirModelCatalogPayload
+}
+
 // AirConfigRows is everything this router read from the air_* rows of
 // LiteLLM_Config in one sync cycle.
 //
@@ -46,7 +58,7 @@ type AirPriceProfile struct {
 // state is a separate step; FetchAirConfig only reads and validates.
 type AirConfigRows struct {
 	PriceProfiles  map[string]AirPriceProfile
-	ModelCatalog   map[string]queries.AirModelCatalogPayload
+	ModelCatalog   map[string]AirModelCatalogVersion
 	CatalogVersion string
 	OrgPolicies    map[string]queries.AirOrgPolicy
 	Rollout        queries.AirRollout
@@ -103,7 +115,7 @@ func (a *ProxyModelTable) FetchAirConfig(ctx context.Context) (AirConfigRows, er
 func buildAirConfig(rows []queries.AirConfigRow) AirConfigRows {
 	result := AirConfigRows{
 		PriceProfiles: make(map[string]AirPriceProfile),
-		ModelCatalog:  make(map[string]queries.AirModelCatalogPayload),
+		ModelCatalog:  make(map[string]AirModelCatalogVersion),
 		OrgPolicies:   make(map[string]queries.AirOrgPolicy),
 	}
 	profilePointers := make(map[string]string) // profile_id -> current_version, from the pointer row
@@ -246,18 +258,19 @@ func decodeAirPriceVersion(raw json.RawMessage) (AirPriceVersion, error) {
 // row: a catalog field this router doesn't know about (a typo, or one
 // account-service added before the router learned to read it) must be
 // reported, not silently dropped from the decoded result.
-func decodeAirVersionedCatalog(raw json.RawMessage) (queries.AirModelCatalogPayload, error) {
+func decodeAirVersionedCatalog(raw json.RawMessage) (AirModelCatalogVersion, error) {
 	var versioned queries.AirVersionedPayload
 	if err := json.Unmarshal(raw, &versioned); err != nil {
-		return queries.AirModelCatalogPayload{}, fmt.Errorf("invalid version row: %w", err)
+		return AirModelCatalogVersion{}, fmt.Errorf("invalid version row: %w", err)
 	}
 	sum := sha256.Sum256([]byte(versioned.Payload))
-	if got := hex.EncodeToString(sum[:]); versioned.SHA256 != got {
-		return queries.AirModelCatalogPayload{}, fmt.Errorf("sha256 mismatch: stored %q, computed %q", versioned.SHA256, got)
+	got := hex.EncodeToString(sum[:])
+	if versioned.SHA256 != got {
+		return AirModelCatalogVersion{}, fmt.Errorf("sha256 mismatch: stored %q, computed %q", versioned.SHA256, got)
 	}
 	var payload queries.AirModelCatalogPayload
 	if err := strictUnmarshal(json.RawMessage(versioned.Payload), &payload); err != nil {
-		return queries.AirModelCatalogPayload{}, fmt.Errorf("invalid catalog payload: %w", err)
+		return AirModelCatalogVersion{}, fmt.Errorf("invalid catalog payload: %w", err)
 	}
-	return payload, nil
+	return AirModelCatalogVersion{SHA256: got, AirModelCatalogPayload: payload}, nil
 }

@@ -37,6 +37,9 @@ func TestGemini4WireThinking(t *testing.T) {
 		{neon, "", "HIGH", 0}, {neon, "low", "LOW", 0}, {neon, "medium", "MEDIUM", 0},
 		{neon, "high", "HIGH", 0}, {"google/" + neon, "xhigh", "XHIGH", 0}, {neon, "max", "XHIGH", 0},
 		{neon, "none", "LOW", 0}, {neon, "minimal", "LOW", 0},
+		{helium, "", "HIGH", 0}, {helium, "none", "MINIMAL", 0}, {helium, "minimal", "MINIMAL", 0},
+		{helium, "low", "LOW", 0}, {helium, "medium", "MEDIUM", 0}, {helium, "high", "HIGH", 0},
+		{"google/" + helium, "xhigh", "XHIGH", 0}, {helium, "max", "XHIGH", 0},
 		{"gemini-4-argon", "max", "HIGH", 0}, {"gemini-4-carbon", "xhigh", "HIGH", 0},
 		{"gemini-3.8-flash", "xhigh", "HIGH", 0}, {"gemini-2.5-pro", "max", "", 24576},
 	} {

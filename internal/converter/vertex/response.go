@@ -220,14 +220,10 @@ func convertGenaiToOpenAIFunctionCall(genaiCall *genai.FunctionCall, thoughtSign
 		}
 	}
 
-	callID := functionCallID(genaiCall, keepID)
-	if !keepID {
-		callID = converterutil.EncodeToolCallIDWithSignature(callID, thoughtSignature)
-	}
 	toolCall := openai.OpenAIToolCall{
-		// Clients may drop provider_specific_fields, so Gemini 3 also carries
-		// the signature in the ID they replay. Gemini 4 keeps its exact call ID.
-		ID:   callID,
+		// Clients may drop provider_specific_fields, so the ID they replay also
+		// carries the signature.
+		ID:   converterutil.EncodeToolCallIDWithSignature(functionCallID(genaiCall, keepID), thoughtSignature),
 		Type: "function",
 		Function: openai.OpenAIToolFunction{
 			Name:      genaiCall.Name,
@@ -252,11 +248,11 @@ func convertGenaiToOpenAIFunctionCall(genaiCall *genai.FunctionCall, thoughtSign
 	return toolCall
 }
 
-// functionCallID returns the tool call ID the client sees for a function call. With
-// keepID (see UsesFunctionCallIDs) it is the ID Gemini gave the call, or a new one
-// when it gave none: the client sends it back as the tool call's and the tool
-// result's ID, and Gemini 4 refuses a function response whose ID is not its call's.
-// Without keepID it is always a new one.
+// functionCallID returns the ID of a function call, to which the callers append its
+// thought signature. With keepID (see UsesFunctionCallIDs) it is the ID Gemini gave
+// the call, or a new one when it gave none: the client sends it back as the tool
+// call's and the tool result's ID, and Gemini 4 refuses a function response whose ID
+// is not its call's. Without keepID it is always a new one.
 func functionCallID(call *genai.FunctionCall, keepID bool) string {
 	if keepID && call.ID != "" {
 		return call.ID

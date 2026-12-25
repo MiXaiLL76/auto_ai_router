@@ -1,6 +1,7 @@
 package vertex
 
 import (
+	"log/slog"
 	"strings"
 
 	"google.golang.org/genai"
@@ -62,12 +63,22 @@ func supportsPenalty(model string) bool {
 	return strings.Contains(lower, "gemini-1.") || strings.Contains(lower, "gemini-2.0")
 }
 
-// ApplyGenerationConstraints removes the generationConfig fields the model rejects.
+// ApplyGenerationConstraints removes the generationConfig fields the model rejects
+// and logs a thinking budget sent to a Gemini model with no known thinking settings.
 // It runs after every request source is merged, so none can put one back.
 // Exported for use by sub-packages (e.g. vertex/responses).
 func ApplyGenerationConstraints(cfg *genai.GenerationConfig, model string) {
+	if cfg == nil {
+		return
+	}
+	// Without a profile a new Gemini model gets the Gemini 2.5 budgets.
+	if thinking := cfg.ThinkingConfig; thinking != nil && thinking.ThinkingBudget != nil &&
+		strings.Contains(strings.ToLower(model), "gemini") && !isThinkingCapableModel(model) {
+		slog.Warn("Sending a thinking budget to a Gemini model with no known thinking settings",
+			"model", model, "thinking_budget", *thinking.ThinkingBudget)
+	}
 	profile := lookupGeminiModelProfile(model)
-	if cfg == nil || profile == nil {
+	if profile == nil {
 		return
 	}
 	if profile.rejectsSamplingParams {

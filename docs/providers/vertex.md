@@ -212,6 +212,13 @@ response = client.chat.completions.create(
 )
 ```
 
+#### Parallel tool results
+
+Without call IDs Gemini tells the results of parallel calls of one function apart only by their position. Clients may
+send the results in any order: on every model the router puts them in the order of the calls by `tool_call_id`
+(`tool_use_id` on the Messages API, `call_id` on the Responses API). Send exactly one result for every call:
+otherwise the results may be ordered by function name only.
+
 ### Reasoning / Thinking
 
 Gemini 2.5 and Gemini 3+ models support configurable reasoning. The router supports four ways to configure it, applied in priority order:
@@ -224,7 +231,7 @@ Gemini 2.5 and Gemini 3+ models support configurable reasoning. The router suppo
 If none are specified, the router explicitly suppresses autonomous thinking for **predictable latency**.
 `gemini-2.5-pro` defaults to dynamic budget (`-1`). [`gemini-nano-banana-2.1`](#gemini-nano-banana-21),
 [`gemini-4-argon` and `gemini-4-carbon`](#gemini-4-argon-and-carbon) default to `MEDIUM`.
-[`gemini-4-hydrogen`](#gemini-4-hydrogen) defaults to `HIGH`.
+[`gemini-4-hydrogen`](#gemini-4-hydrogen), `gemini-4-neon` and [`gemini-helium`](#gemini-helium) default to `HIGH`.
 
 Each source is read at the top level (where the OpenAI SDKs put `extra_body` keys) first, then inside a literal
 `extra_body` object; `thinking_config` is also read from `extra_body.generation_config`, as in Gemini's REST
@@ -232,8 +239,8 @@ shape. Gemini's camelCase spellings are accepted as well: `thinkingLevel`, and `
 `thinkingLevel` / `thinkingBudget` / `includeThoughts`.
 
 Every source resolves by the same rules on every model: level and effort names are case-insensitive and may use
-Gemini's enum spelling (`THINKING_LEVEL_HIGH`). `xhigh` and `max` map to `XHIGH` on Hydrogen and to the same
-setting as `high` on other models. `disable` means `none`. A model
+Gemini's enum spelling (`THINKING_LEVEL_HIGH`). `xhigh` and `max` map to `XHIGH` on Hydrogen, Neon and
+Helium and to the same setting as `high` on other models. `disable` means `none`. A model
 that takes a level (Gemini 3) reads a budget-only config as the level of the same depth (`0` → its floor, `-1` →
 the model's own default, ≥5,000 → `medium`, ≥15,000 → `high`), and a Gemini 2.5 model reads a level-only config as
 that level's budget (see the tables below). An effort the router does not know leaves the depth to the model: no
@@ -662,10 +669,10 @@ routes alike:
 - **No assistant prefill.** A conversation ending with an assistant message is rejected with 400.
 - **One token limit.** Input and output (thinking, function calls and the answer) share 1,048,576 tokens; an output cap
   (`max_tokens`, `max_completion_tokens`, `max_output_tokens`) above it is rejected with 400.
-- **Function calls** keep Gemini's call IDs: they are the tool call IDs the client sees and are sent back on the calls
-  and on the tool results, which go in the order of the calls whatever order the client sends them in. On the
-  Responses API the thought signature of a call travels in its `call_id` (`<id>__thought__<signature>`), since the
-  Responses API has no field for it; clients send `call_id` back verbatim.
+- **Function calls** keep Gemini's call IDs: they are sent back on the calls and on the tool results, which go in the
+  order of the calls whatever order the client sends them in. The thought signature of a call travels in the ID the
+  client sees (`<id>__thought__<signature>`), `id` on Chat Completions and `call_id` on Responses. Clients send the ID
+  back verbatim: a truncated one can get the request rejected or cost the model its earlier reasoning.
 - **Every Google Search query run is billed.** A query text the model ran twice counts twice in
   `web_search_requests`; grounding metadata a stream repeats is not counted again.
 
@@ -690,6 +697,14 @@ the router sends a thought signature on the first call only.
 - **Responses** exposes a signature as `thought_signature` on its `output_text` part. Preserve the field and
   part boundaries when replaying output manually. The router preserves them when it restores stored output
   through `previous_response_id`.
+
+### Gemini Helium
+
+`gemini-helium` follows the [Hydrogen](#gemini-4-hydrogen) rules, with these differences:
+
+- It also accepts `MINIMAL`, natively and as `reasoning_effort: "minimal"`; `none` / `disable` get it too.
+- `prefixMismatchBehavior` is not sent.
+- The context Google Search retrieved is billed as input.
 
 ### Streaming
 

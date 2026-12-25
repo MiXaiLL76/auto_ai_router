@@ -25,9 +25,10 @@ type geminiModelProfile struct {
 	// unbilledSearchContext: Google Search context is not charged as input tokens.
 	unbilledSearchContext bool
 	// thinkingLevelsOnly: the model takes nothing but its thinking levels. A native
-	// thinking_budget or thinking_level MINIMAL is refused with 400 (Google answers
-	// both with 400 rather than mapping them), and a compatibility request to turn
-	// thinking off gets the lowest level: thinking cannot be disabled.
+	// thinking_budget, or a thinking_level MINIMAL that is not one of them, is refused
+	// with 400 (Google documents 400 for both rather than mapping them), and a
+	// compatibility request to turn thinking off gets the lowest level: thinking
+	// cannot be disabled.
 	thinkingLevelsOnly bool
 	// ignoresSamplingParams: temperature, topP and topK have no effect and are dropped.
 	ignoresSamplingParams bool
@@ -44,8 +45,8 @@ type geminiModelProfile struct {
 	longDecode bool
 	// functionCallIDs: a function response must carry its call's ID, and the call
 	// its own thought signature. The chat route keeps the IDs Gemini gives calls and
-	// sends them back on calls and responses; the Responses route carries the
-	// signature in call_id (see vertex/responses/call_id.go). Without it the chat
+	// sends them back on calls and responses; both routes append the signature to the
+	// ID the client sees (converterutil.EncodeToolCallIDWithSignature). Without it the chat
 	// route makes up tool call IDs and sends none, and a call_id stays the bare ID
 	// (with a signature it runs past the 64 characters OpenAI takes).
 	functionCallIDs bool
@@ -171,6 +172,24 @@ var geminiModelProfiles = []geminiModelProfile{
 		thinkingLevels: []genai.ThinkingLevel{
 			genai.ThinkingLevelLow, genai.ThinkingLevelMedium, genai.ThinkingLevelHigh,
 			genai.ThinkingLevelXhigh,
+		},
+		defaultThinkingLevel:  genai.ThinkingLevelHigh,
+		thinkingLevelsOnly:    true,
+		ignoresSamplingParams: true,
+		singleCandidate:       true,
+		noModelPrefill:        true,
+		tokenLimit:            1048576,
+		longDecode:            true,
+		functionCallIDs:       true,
+		billsRepeatedSearches: true,
+		prefixBoundSignatures: true,
+	},
+	{
+		// Gemini Helium takes Neon's rules and the MINIMAL level.
+		id: "gemini-helium",
+		thinkingLevels: []genai.ThinkingLevel{
+			genai.ThinkingLevelMinimal, genai.ThinkingLevelLow, genai.ThinkingLevelMedium,
+			genai.ThinkingLevelHigh, genai.ThinkingLevelXhigh,
 		},
 		defaultThinkingLevel:  genai.ThinkingLevelHigh,
 		thinkingLevelsOnly:    true,

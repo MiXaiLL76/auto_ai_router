@@ -266,6 +266,10 @@ type Usage struct {
 
 type ServerToolUseDetails struct {
 	WebSearchRequests int `json:"web_search_requests,omitempty"`
+	// DeepSeek native server tool counters (free: tokens only).
+	ToolSearch      int `json:"tool_search,omitempty"`
+	ToolFetch       int `json:"tool_fetch,omitempty"`
+	ToolImageSearch int `json:"tool_image_search,omitempty"`
 }
 
 // InputDetails represents a breakdown of input token usage.
@@ -363,6 +367,12 @@ type OutputItem struct {
 
 	// web_search_call, computer_call, local_shell_call, function_shell_call: action (discriminated)
 	Action interface{} `json:"action,omitempty"`
+	// DeepSeek's web_search_call extensions: kind (search, deep_search, read_link,
+	// image_search, deep_image_search), page {url, title, published_at} and the
+	// encrypted page signature a multi-turn reply passes back.
+	Kind      string      `json:"kind,omitempty"`
+	Page      interface{} `json:"page,omitempty"`
+	Signature string      `json:"signature,omitempty"`
 
 	// code_interpreter_call
 	ContainerID string      `json:"container_id,omitempty"`

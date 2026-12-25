@@ -281,12 +281,10 @@ func sanitizeJSONEnvelope(value *any, displayModel string) bool {
 		return false
 	}
 	changed := sanitizeEnvelopeMap(obj, displayModel)
-	// Mask only an error event's public message, never assistant text.
-	if obj["type"] == "error" {
-		if _, ok := obj["message"].(string); ok {
-			obj["message"] = "Request failed"
-			changed = true
-		}
+	// Providers can put structured details in an error event's message.
+	if obj["type"] == "error" && obj["message"] != nil {
+		obj["message"] = "Request failed"
+		changed = true
 	}
 	return changed
 }

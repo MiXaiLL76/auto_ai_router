@@ -21,6 +21,7 @@ func TestGemini4ContinuesAndBills(t *testing.T) {
 	}{
 		{"gemini-4-hydrogen", "DROP", 65736},
 		{"gemini-4-neon", "", 65762},
+		{"gemini-helium", "", 65762},
 	} {
 		t.Run(test.model, func(t *testing.T) {
 			testGemini4ContinuesAndBills(t, test.model, test.prefixMismatchBehavior, test.promptTokens)
@@ -34,7 +35,7 @@ func testGemini4ContinuesAndBills(t *testing.T, model, prefixMismatchBehavior st
 	firstCandidate := modelVersion + `"candidates":[{"content":{"role":"model","parts":[{"text":"plan","thought":true}]},"finishReason":"CONTINUATION","continuationToken":"dG9r","groundingMetadata":{"webSearchQueries":["one"]}}]`
 	const firstUsage = `"usageMetadata":{"promptTokenCount":100,"thoughtsTokenCount":65536,"toolUsePromptTokenCount":11,"totalTokenCount":65647}`
 	first := "{" + firstCandidate + "," + firstUsage + "}"
-	last := "{" + modelVersion + `"candidates":[{"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"STOP","groundingMetadata":{"webSearchQueries":["one"]}}],"usageMetadata":{"promptTokenCount":65636,"cachedContentTokenCount":65000,"candidatesTokenCount":8,"toolUsePromptTokenCount":15,"totalTokenCount":65659}}`
+	last := "{" + modelVersion + `"candidates":[{"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"STOP","groundingMetadata":{"webSearchQueries":["one","one"]}}],"usageMetadata":{"promptTokenCount":65636,"cachedContentTokenCount":65000,"candidatesTokenCount":8,"toolUsePromptTokenCount":15,"totalTokenCount":65659}}`
 	for _, endpoint := range []string{"/v1/chat/completions", "/v1/responses"} {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/stream=%t", endpoint, stream), func(t *testing.T) {
@@ -44,6 +45,11 @@ func testGemini4ContinuesAndBills(t *testing.T, model, prefixMismatchBehavior st
 					mismatch, _ := tc["prefixMismatchBehavior"].(string)
 					if mismatch != prefixMismatchBehavior || tc["thinkingLevel"] != "XHIGH" {
 						http.Error(w, "incorrect thinking config", http.StatusBadRequest)
+						return
+					}
+					// Google decodes past one request only with a cap above 65536.
+					if cfg["maxOutputTokens"] != float64(200000) {
+						http.Error(w, "incorrect output cap", http.StatusBadRequest)
 						return
 					}
 					body := first
@@ -75,6 +81,7 @@ func testGemini4ContinuesAndBills(t *testing.T, model, prefixMismatchBehavior st
 						map[string]any{"type": "function_call_output", "call_id": "a__thought__c2ln", "output": "ok"},
 					}
 					req["instructions"] = "edited system"
+					req["max_output_tokens"] = 200000
 					req["reasoning"] = map[string]any{"effort": "max"}
 				} else {
 					req["messages"] = []any{
@@ -84,6 +91,7 @@ func testGemini4ContinuesAndBills(t *testing.T, model, prefixMismatchBehavior st
 						map[string]any{"role": "tool", "tool_call_id": "a", "content": "ok"},
 					}
 					req["reasoning_effort"] = "xhigh"
+					req["max_completion_tokens"] = 200000
 				}
 				body, err := json.Marshal(req)
 				require.NoError(t, err)
@@ -98,7 +106,7 @@ func testGemini4ContinuesAndBills(t *testing.T, model, prefixMismatchBehavior st
 				entry := db.loggedEntries[0]
 				assert.Equal(t, promptTokens, entry.PromptTokens)
 				assert.Equal(t, 65544, entry.CompletionTokens)
-				assert.InDelta(t, float64(promptTokens-65000)*2e-6+65000*0.5e-6+65544*8e-6+2*0.01, entry.Spend, 1e-10)
+				assert.InDelta(t, float64(promptTokens-65000)*2e-6+65000*0.5e-6+65544*8e-6+3*0.01, entry.Spend, 1e-10)
 			})
 		}
 	}

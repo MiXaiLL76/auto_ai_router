@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"maps"
 	"math"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -209,14 +211,40 @@ func countOpenAIMessageTokens(enc tokenizer.Codec, msg map[string]interface{}) i
 		case "content":
 			total += countMessageContentTokens(enc, value)
 		case "tool_calls", "function_call":
-			total += countCompactJSONTokens(enc, value)
-		case "tool_call_id", "refusal", "reasoning_content":
+			total += countCompactJSONTokens(enc, unsignedToolCalls(value))
+		case "tool_call_id":
+			if id, ok := value.(string); ok {
+				id, _ = converterutil.SplitToolCallIDSignature(id)
+				total += countTextTokens(enc, id)
+			}
+		case "refusal", "reasoning_content":
 			if text, ok := value.(string); ok {
 				total += countTextTokens(enc, text)
 			}
 		}
 	}
 	return total
+}
+
+// unsignedToolCalls returns a message's tool calls without the Gemini thought
+// signatures their IDs carry: a signature is not prompt text. The signed calls are
+// copied, not changed.
+func unsignedToolCalls(value interface{}) interface{} {
+	calls, ok := value.([]interface{})
+	if !ok {
+		return value
+	}
+	unsigned := slices.Clone(calls)
+	for i, item := range calls {
+		call, _ := item.(map[string]interface{})
+		id, _ := call["id"].(string)
+		if baseID, signature := converterutil.SplitToolCallIDSignature(id); signature != nil {
+			call = maps.Clone(call)
+			call["id"] = baseID
+			unsigned[i] = call
+		}
+	}
+	return unsigned
 }
 
 func countMessageContentTokens(enc tokenizer.Codec, content interface{}) int {

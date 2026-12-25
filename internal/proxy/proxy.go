@@ -575,6 +575,7 @@ type RequestLogContext struct {
 	CacheMarkersOut           anthropicconv.CacheMarkerCounts
 	CacheControlOutcome       string
 	StickyHeldCredential      string               // Credential the session stays bound to although it could not take this request (busy or excluded for it)
+	stickyBoundCredential     string               // Credential the session was bound to when this request arrived
 	stickyExclude             map[string]bool      // Credentials excluded for this request (denylist, reasoning, tried); used to find the model's best tier
 	stickyRequestExcluded     map[string]bool      // Subset excluded only because of this request's shape (reasoning-only credentials)
 	clientServiceTiers        []string             // service_tier values the client sent, stripped from the body at ingress; checked per credential (see withClientServiceTiers)
@@ -618,13 +619,29 @@ type RequestLogContext struct {
 	BillingProfileSHA256  string
 	BillingOrganizationID string
 	// BillingPriceSource and BillingProfileVersion identify which price
-	// actually billed this request: "file" (the default; BillingProfileVersion
-	// stays empty) or "db" once canary/full selects the DB-sourced price
-	// profile, in which case BillingProfileSHA256 above is overwritten with
-	// that version's digest -- it must always match whichever rate was
-	// actually charged, not always claim the file source.
+	// actually billed this request: "file" for a config.yaml-loaded
+	// organization tariff (BillingProfileVersion stays empty), or "db" for
+	// any price that traces back to an air_price_profile row -- either a
+	// DB-only organization's own baseline price (its snapshot, taken from
+	// the profile at the air_org_policy row's last successful sync) or the
+	// profile canary/full selected live from priceProfileStore -- in which
+	// case BillingProfileSHA256 above is overwritten with that version's
+	// digest. It must always match whichever rate was actually charged, not
+	// always claim the file source.
 	BillingPriceSource    string
 	BillingProfileVersion string
+	// BillingPriceLive is true only when BillingPriceSource is "db" because
+	// canary/full looked priceProfileStore up live for this request, as
+	// opposed to a DB-only organization's own baseline (its policy
+	// snapshot). billingPriceResolver (billing_price.go) uses this to decide
+	// where an ImageGenerationToolModel reference resolves: a live lookup
+	// must re-consult priceProfileStore so the reference follows the same
+	// live profile version the base price just did, while a baseline must
+	// stay on the policy's own snapshot -- querying priceProfileStore live
+	// for the reference there could land on a newer version than the base
+	// price's snapshot and bill one request from two different profile
+	// versions.
+	BillingPriceLive bool
 
 	// visionInject holds image descriptions of this request to prepend to the answer
 	// (vision fallback, describe mode); nil when there is nothing to write.
@@ -809,12 +826,17 @@ type Config struct {
 	BanDecisionsExternal bool
 	PriceRegistry        *models.ModelPriceRegistry // Model pricing information (optional)
 	OrganizationPolicies *models.OrganizationPolicyRegistry
-	// PriceProfileStore and RolloutStore are optional: nil until an
-	// operator turns on litellm_db.sync_config. When set, a custom-priced
-	// organization's billed price is shadow-compared against the DB-sourced
-	// price profile while the air_rollout row's prices stage is "shadow";
-	// serving from the DB source is not implemented yet.
+	// PriceProfileStore, ModelCatalogStore and RolloutStore are optional:
+	// nil until an operator turns on litellm_db.sync_config. A custom-priced
+	// organization's billed price is shadow-compared against (while
+	// air_rollout.prices is "shadow") or served from (canary/full) the
+	// DB-sourced price profile -- see effectiveOrganizationPrice in
+	// organization_policy.go. ModelCatalogStore itself is consulted by
+	// internal/models.Manager, not read here directly; it and
+	// PriceProfileStore are only kept on Proxy so HealthCheckScoped can
+	// report their current version/SHA-256 on /health.
 	PriceProfileStore  *models.PriceProfileStore
+	ModelCatalogStore  *models.ModelCatalogStore
 	RolloutStore       *models.RolloutStore
 	MaxProviderRetries int                        // Max same-type credential retries (default: 2)
 	ImageDownload      config.ImageDownloadConfig // Limits on the images the router fetches for a client
@@ -965,10 +987,11 @@ type Proxy struct {
 	// organizationPolicies is hot-swappable (SetOrganizationPolicies): a
 	// plain field here would need a restart to pick up a changed policy.
 	organizationPolicies atomic.Pointer[models.OrganizationPolicyRegistry]
-	// priceProfileStore and rolloutStore are themselves already safe for
-	// concurrent hot-swap internally; the Proxy's own reference to them
-	// never changes after construction.
+	// priceProfileStore, modelCatalogStore and rolloutStore are themselves
+	// already safe for concurrent hot-swap internally; the Proxy's own
+	// reference to them never changes after construction.
 	priceProfileStore         *models.PriceProfileStore
+	modelCatalogStore         *models.ModelCatalogStore
 	rolloutStore              *models.RolloutStore
 	maxProviderRetries        int // Max same-type credential retries on provider errors
 	downloadImage             anthropicconv.ImageDownloader
@@ -1132,6 +1155,7 @@ func New(cfg *Config) *Proxy {
 		banDecisionsExternal:             cfg.BanDecisionsExternal,
 		priceRegistry:                    cfg.PriceRegistry,
 		priceProfileStore:                cfg.PriceProfileStore,
+		modelCatalogStore:                cfg.ModelCatalogStore,
 		rolloutStore:                     cfg.RolloutStore,
 		maxProviderRetries:               cfg.MaxProviderRetries,
 		imageDownload:                    cfg.ImageDownload,
@@ -2195,7 +2219,7 @@ func (p *Proxy) sendToCredential(
 	}
 	// A retry or model switch may replay Gemini's signed tool IDs through an
 	// unrelated provider. Keep the suffix only for Gemini and downstream AIR.
-	body = stripThoughtSignaturesForCredential(body, cred.Type)
+	body = stripThoughtSignaturesForCredential(body, cred.EffectiveProviderType())
 	body = p.applyAnthropicDefaultMaxTokens(cred, prepared, realModelID, body)
 
 	prepared.imageBudget.BeginAttempt()
@@ -2292,6 +2316,7 @@ func (p *Proxy) sendToCredential(
 			// (unlike Chat Completions) actually supports.
 			IsResponsesAPI:      prepared.passthroughResponses || prepared.convertedToResponses,
 			IsSystemOne:         logCtx.IsSystemOne,
+			AllowDeepSeekNative: deepSeekNativeCapableFor(modelID, realModelID, cred),
 			MessagesPassthrough: prepared.convertedMessages && r.URL.Path == "/v1/messages",
 			ModelID:             realModelID,
 			DisplayModelID:      modelID,
@@ -3130,6 +3155,10 @@ dispatch:
 
 			if !cred.IsFallback {
 				shouldRetry, retryReason = p.shouldRetry(cred, proxyResp.StatusCode, proxyResp.Body)
+			}
+			if cred.Type == config.ProviderTypeProxy && retryAfterForeignReasoning(r, cred, proxyResp.StatusCode, proxyResp.Body, triedCreds) {
+				shouldRetry, retryReason = true, RetryReasonForeignReasoning
+				delete(attemptedCreds, cred.Name)
 			}
 
 			if !shouldRetry {
@@ -3980,17 +4009,27 @@ dispatch:
 			}
 			if payload != "" {
 				status := statusCodeFromProviderStreamError(payload)
-				if retry, reason := ShouldRetryWithFallback(status, []byte(payload)); retry {
+				raw := []byte(payload)
+				retry, reason := ShouldRetryWithFallback(status, raw)
+				if retryAfterForeignReasoning(prepared.request, cred, status, raw, triedCreds) {
+					retry, reason = true, RetryReasonForeignReasoning
+				}
+				// A matched input refusal must be classified before the SSE
+				// sanitizer replaces its message with "Request failed".
+				if retry || (streaming && status == http.StatusBadRequest && terminalProviderMessage(raw)) {
 					closeBody()
 					isStreamingResp = false
 					resp.StatusCode = status
 					resp.Header.Set("Content-Type", "application/json")
 					resp.Header.Del("Content-Length")
-					responseBody = []byte(payload)
+					responseBody = raw
 					// Status was 200, so the per-attempt error check above didn't count it.
 					p.metrics.RecordCredentialAttemptError(cred.Name)
 					p.recordProviderResponse(r.Context(), attemptNumber, cred, modelID, realModelID, status, resp.Header, responseBody)
-					shouldRetry, retryReason = true, reason
+					shouldRetry, retryReason = retry, reason
+					if !shouldRetry {
+						break
+					}
 					retryLogArgs := []any{
 						"error_code", status, "credential", cred.Name,
 						"reason", retryReason, "model", modelID,
@@ -4107,6 +4146,9 @@ dispatch:
 			// embedded: the input is at fault, and every further credential
 			// would refuse it the same way.
 			shouldRetry = false
+		}
+		if retryAfterForeignReasoning(prepared.request, cred, resp.StatusCode, responseBody, triedCreds) {
+			shouldRetry, retryReason = true, RetryReasonForeignReasoning
 		}
 		if !shouldRetry {
 			break
@@ -4575,7 +4617,7 @@ func (p *Proxy) writeDirectStreamingResponse(
 			// As on the Chat path, only a request that offers one of the
 			// router's tools needs the buffered loop; without them the
 			// stream is relayed as it is.
-			if (p.deepSeekToolsEnabled && deepSeekToolsEnabledFor(modelID, cred) && deepseektools.ExposesTool(body)) ||
+			if (p.deepSeekToolsEnabled && deepSeekToolsEnabledFor(modelID, realModelID, cred) && !deepSeekNativeMode(modelID, realModelID, cred, body) && deepseektools.ExposesTool(body)) ||
 				(p.moonshotToolsEnabled && moonshotToolsEnabledFor(modelID, cred) && moonshottools.ExposesTool(body)) {
 				var buffered []byte
 				var loopUsage *converter.TokenUsage
@@ -4690,7 +4732,7 @@ func (p *Proxy) writeDirectStreamingResponse(
 		// client cannot be shown a tool call for a tool it never declared.
 		// The stream is buffered, the tool run, and the model asked again.
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 &&
-			((p.deepSeekToolsEnabled && deepSeekToolsEnabledFor(modelID, cred) && deepseektools.ExposesTool(body)) ||
+			((p.deepSeekToolsEnabled && deepSeekToolsEnabledFor(modelID, realModelID, cred) && !deepSeekNativeMode(modelID, realModelID, cred, body) && deepseektools.ExposesTool(body)) ||
 				(p.moonshotToolsEnabled && moonshotToolsEnabledFor(modelID, cred) && moonshottools.ExposesTool(body))) {
 			// The two adapters never overlap: each engages only for its
 			// own provider's credential, so exactly one of them runs.

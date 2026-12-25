@@ -121,6 +121,16 @@ type SpendEvent struct {
 	MoonshotSearchRequests    int `json:"moonshot_search_requests"`
 	MoonshotSearchProRequests int `json:"moonshot_search_pro_requests"`
 	MoonshotFetchRequests     int `json:"moonshot_fetch_requests"`
+	// DeepSeekSearchCalls, DeepSeekFetchCalls and DeepSeekImageSearchCalls
+	// count DeepSeek's own server tools (deepseek_web_search and
+	// deepseek_read_url) executed inside the request: searches (no image
+	// searches), page fetches and image searches. They are free at DeepSeek
+	// -- only the tokens the results add to the context are billed -- so
+	// they carry no cost and are apart from web_search_requests (the paid
+	// search, the router's DeepSeek adapter or another provider's built-in).
+	DeepSeekSearchCalls      int `json:"deepseek_search_calls"`
+	DeepSeekFetchCalls       int `json:"deepseek_fetch_calls"`
+	DeepSeekImageSearchCalls int `json:"deepseek_image_search_calls"`
 	// MoonshotSearchCost, MoonshotSearchProCost and MoonshotFetchCost are
 	// what those calls cost, at the tool price document's per-call prices.
 	// They are apart from the model's own token costs, and they are what
@@ -169,6 +179,31 @@ type SpendEvent struct {
 	// (NULL in ClickHouse) when the provider did not report one. Not part of
 	// total_cost.
 	ProviderReportedCost *float64 `json:"provider_reported_cost,omitempty"`
+
+	// BillingPriceSource, BillingProfileID, BillingProfileSHA256 and
+	// BillingProfileVersion identify the tariff actually used to price this
+	// request, the same way LiteLLM_SpendLogs.metadata's spend_logs_metadata
+	// object already does (see addOrganizationPolicySpendMetadata) -- set
+	// only for an organization with custom pricing (HasCustomPricing()), so
+	// a request billed from the default price list carries none of them.
+	// BillingPriceSource is "file" (an organization's model_prices_link) or
+	// "db" (an air_price_profile row selected by canary/full rollout, or a
+	// DB-only organization's own baseline); BillingProfileVersion is the
+	// air_price_profile version and is empty for the file source, which has
+	// no notion of one.
+	BillingPriceSource    string `json:"billing_price_source,omitempty"`
+	BillingProfileID      string `json:"billing_profile_id,omitempty"`
+	BillingProfileSHA256  string `json:"billing_profile_sha256,omitempty"`
+	BillingProfileVersion string `json:"billing_profile_version,omitempty"`
+
+	// VATIncluded marks this request's billed amount as including VAT, per
+	// the organization's own vat_included setting (OrganizationPolicy.
+	// IncludesVAT) -- independent of custom pricing, so unlike the billing_*
+	// fields above this is always present, never omitted: it is a plain
+	// yes/no on every row, not an optional identity that only applies to
+	// some of them. The router never computes or applies a VAT rate itself;
+	// this only records the organization's own configured setting.
+	VATIncluded bool `json:"vat_included"`
 
 	APIKeyHash        string `json:"api_key_hash"`
 	UserID            string `json:"user_id"`
