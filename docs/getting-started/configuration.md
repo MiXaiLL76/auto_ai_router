@@ -978,6 +978,29 @@ vision_fallback:
   describe_model: qwen-vl
 ```
 
+## Realtime sessions
+
+A realtime model (live speech translation) is served over a long-lived WebSocket session, not over the HTTP endpoints. The client opens `GET /v1/realtime?model=<name>` (alias `/realtime`) with its router key in the `Authorization` header; the router relays the frames verbatim in the provider's own protocol and only fixes the handshake, the model name and the usage.
+
+```yaml
+models:
+  - name: "live-translate"
+    credential: alibaba
+    realtime: qwen-livetranslate   # qwen-livetranslate | gemini-live
+    max_session_duration: 15m      # Optional: cap on one session (default 15m)
+
+credentials:
+  - name: "alibaba"
+    type: "openai"
+    api_key: "..."
+    realtime_base_url: "wss://dashscope-ws.cn-beijing.aliyuncs.com/api-ws/v1/realtime"
+    realtime_session_limit: 10
+```
+
+`realtime` names the provider's native protocol: `qwen-livetranslate` for Alibaba Model Studio and `gemini-live` for Google's Live API (Gemini API and Vertex AI). `realtime_base_url` overrides the provider's WebSocket endpoint, and `realtime_session_limit` caps how many realtime sessions one credential admits at the same time (unlimited by default).
+
+A realtime model on an HTTP endpoint is refused with a 400 that names the right endpoint. The router books the money per usage report: the budget is reserved per interval and cut off against the balance before the upgrade, so a session that cannot pay is refused with a 402, and a client over its own RPM or TPM limit gets a 429.
+
 ## YAML Anchors for Models
 
 When many credentials share the same set of models, YAML anchors eliminate repetition.

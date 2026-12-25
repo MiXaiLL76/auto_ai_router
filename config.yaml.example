@@ -219,6 +219,13 @@ credentials:
     base_url: "https://generativelanguage.googleapis.com"
     rpm: 60
     tpm: -1
+    # realtime_base_url: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+    #   # Optional: the provider's WebSocket endpoint for realtime sessions. The
+    #   # Gemini API endpoint is used by default; set it when the provider
+    #   # serves the Live API elsewhere.
+    # realtime_session_limit: 20  # Optional: how many realtime sessions this
+    #   # credential admits at the same time (default: unlimited). The check
+    #   # happens before the WebSocket upgrade, so the client gets a 429.
 
   # Comet API using the Anthropic-compatible Messages API
   - name: "comet_anthropic"
@@ -270,6 +277,16 @@ models:
     # commit_deadline: 2.5s          # Optional: per-model end-to-end commit budget (wins over the
                                      # credential/server value). Unset/0 inherits; -1s opts out.
     # attempt_reserve: 0.8s          # Optional: per-model reserve before another retry attempt.
+  # A realtime model is served over a long-lived WebSocket session on
+  # GET /v1/realtime?model=<name> (alias /realtime), not over the HTTP
+  # endpoints. The router relays the frames verbatim in the provider's own
+  # protocol and only fixes the handshake, the model name and the usage.
+  # - name: "live-translate"
+  #   credential: alibaba
+  #   rpm: 10
+  #   tpm: 100000
+  #   realtime: qwen-livetranslate   # qwen-livetranslate | gemini-live
+  #   max_session_duration: 15m      # Optional: cap on one session (default 15m)
   - name: "gemini-2.5-pro"
     credential: vertex_ai
     rpm: 100

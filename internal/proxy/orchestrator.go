@@ -1860,6 +1860,22 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 		realModelID = realName
 	}
 	p.captureImagePolicyCacheKey(r, logCtx, modelID, originalBody, sanitized)
+	// A realtime model has no request/response shape: it is served over a
+	// WebSocket session on /v1/realtime, and the HTTP endpoints refuse it
+	// instead of sending a request the provider cannot answer.
+	if p.modelManager != nil && p.modelManager.IsRealtime(modelID) {
+		p.logger.WarnContext(r.Context(), "Realtime model requested on an HTTP endpoint",
+			"error_code", http.StatusBadRequest,
+			"model", modelID,
+			"path", r.URL.Path,
+		)
+		logCtx.Status = "failure"
+		logCtx.HTTPStatus = http.StatusBadRequest
+		logCtx.ErrorMsg = "Model " + modelID + " is only available on /v1/realtime"
+		logCtx.Logged = true
+		WriteErrorBadRequest(w, logCtx.ErrorMsg)
+		return nil, "", "", false, false
+	}
 	return body, modelID, realModelID, streaming, true
 }
 

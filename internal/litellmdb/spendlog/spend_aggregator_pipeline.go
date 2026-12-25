@@ -69,6 +69,10 @@ var spendRoutes = []spendRoute{
 	{"anthropic_messages", "/messages", ""},
 	{"aembedding", "/embeddings", "/embeddings"},
 	{"aresponses", "/responses", "/responses"},
+	// A realtime session (GET /v1/realtime) is billed per usage chunk, so
+	// it produces several spend rows with the same call_type. LiteLLM names
+	// its realtime route after the endpoint, like the other rows here.
+	{"arealtime", "/realtime", "/realtime"},
 	{"aimage_generation", "/images/generations", "/image/generations"},
 	{"aimage_edit", "/images/edits", "/images/edits"},
 	{"avideo_generation", "/videos", "/videos"},
