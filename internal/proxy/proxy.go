@@ -500,13 +500,13 @@ type RequestLogContext struct {
 	//
 	// Never published: it lives only between the capture and the classification
 	// in the same attempt.
-	StreamErrorPayload  string      // The untruncated terminal stream-error event; see above
-	ClientResponseBody  string      // What the client actually received for this failure, AFTER masking (identical to ErrorBodyRaw when nothing was masked, e.g. mid-stream errors detected after the response already committed -- see markProxyProviderStreamError's clientSaw param). Feeds kafkalog.RawBodyEvent.ClientResponseBody.
-	ErrorOrigin         ErrorOrigin // Which code path produced this failure (see ErrorOrigin's doc comment) -- a fixed, filterable tag distinct from ErrorMsg's free text. Empty when the cause is already self-evident from HTTPStatus/ErrorBodyRaw alone. Feeds kafkalog SpendEvent.ErrorOrigin/RawBodyEvent.ErrorOrigin and LiteLLM_SpendLogs.metadata.error_information.error_origin.
-	scopedRawOnlyErrors bool
-	scopedRawUntil      time.Time
-	scopedRawRequest    string
-	RequestBodyRaw      string // Ordinary capped client request body, captured only when kafka.raw_bodies.store_raw_body is enabled (see readRequestBodyAndSelectModel). Feeds kafkalog.RawBodyEvent.RequestBody. Empty whenever the toggle is off, so it never holds prompt content by default.
+	StreamErrorPayload string      // The untruncated terminal stream-error event; see above
+	ClientResponseBody string      // What the client actually received for this failure, AFTER masking (identical to ErrorBodyRaw when nothing was masked, e.g. mid-stream errors detected after the response already committed -- see markProxyProviderStreamError's clientSaw param). Feeds kafkalog.RawBodyEvent.ClientResponseBody.
+	ErrorOrigin        ErrorOrigin // Which code path produced this failure (see ErrorOrigin's doc comment) -- a fixed, filterable tag distinct from ErrorMsg's free text. Empty when the cause is already self-evident from HTTPStatus/ErrorBodyRaw alone. Feeds kafkalog SpendEvent.ErrorOrigin/RawBodyEvent.ErrorOrigin and LiteLLM_SpendLogs.metadata.error_information.error_origin.
+	scopedRawMode      scopedRawFilter
+	scopedRawUntil     time.Time
+	scopedRawRequest   string
+	RequestBodyRaw     string // Ordinary capped client request body, captured only when kafka.raw_bodies.store_raw_body is enabled (see readRequestBodyAndSelectModel). Feeds kafkalog.RawBodyEvent.RequestBody. Empty whenever the toggle is off, so it never holds prompt content by default.
 	// RouterResponseBody is the body the router sent back to the client,
 	// captured only when kafka.router_responses is enabled (see
 	// captureRouterResponseBody). It is the response AFTER the router's own

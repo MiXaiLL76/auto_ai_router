@@ -267,7 +267,11 @@ metadata, replacing the example timestamps with an approved RFC3339 interval.
   on failures only, including streaming failures with HTTP 200. Successful
   requests follow the ordinary deployment policy. Omit the field for all
   outcomes. Older routers reject the extra field and skip scoped capture.
-- A window lasts at most 24 hours. Start is inclusive and expiry exclusive.
+- Add `"store_only_content_policy": true` inside `air_raw_bodies` to publish
+  full requests only for content-policy refusals (`error_code = content_policy_violation`); other failures and successes follow the ordinary
+  deployment policy. The two `store_only_*` fields are mutually exclusive.
+  Older routers reject this field and skip scoped capture until upgraded.
+- A window lasts at most 7 days. Start is inclusive and expiry exclusive.
   The first active window wins in key, user, team, organization order: the owner's
   own setting outranks the team's and the organization's. Inactive windows
   fall through. `{"enabled":false}` or an invalid setting blocks inherited capture.
