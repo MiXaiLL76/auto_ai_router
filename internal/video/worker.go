@@ -92,8 +92,7 @@ func (w *Worker) process(ctx context.Context, j *Job) error {
 	case StateReserving:
 		reservation, err := w.cfg.Billing.Reserve(ctx, j, j.ID+":reserve")
 		if errors.Is(err, ErrQuota) {
-			_, err = w.cfg.Store.RejectJob(ctx, j, "insufficient_quota", "usage reservation failed")
-			return err
+			return w.reject(ctx, j, "insufficient_quota", "usage reservation failed")
 		}
 		if err != nil {
 			return w.retryOrFail(ctx, j, err)
@@ -174,9 +173,12 @@ func (w *Worker) submit(ctx context.Context, j *Job) error {
 func (w *Worker) markSubmissionUnknown(ctx context.Context, job *Job, cause error) error {
 	code := "submission_unknown"
 	message := "provider submission outcome is unknown"
-	_, err := w.cfg.Store.Transition(ctx, job, StateSubmissionUnknown, JobUpdate{
-		ErrorCode: &code, ErrorMessage: &message,
-	})
+	err := w.cfg.Billing.Release(ctx, failedJob(job, code, message), job.ID+":release")
+	if err == nil {
+		_, err = w.cfg.Store.Transition(ctx, job, StateSubmissionUnknown, JobUpdate{
+			ErrorCode: &code, ErrorMessage: &message,
+		})
+	}
 	if err != nil {
 		return fmt.Errorf("provider submission outcome unknown: %v; persist ambiguity: %w", cause, err)
 	}
@@ -253,13 +255,32 @@ func (w *Worker) cancel(ctx context.Context, j *Job) error {
 	return err
 }
 
+// failedJob is j with the failure billing records for it.
+func failedJob(j *Job, code, message string) *Job {
+	failed := *j
+	failed.ErrorCode, failed.ErrorMessage = code, message
+	return &failed
+}
+
+// reject ends a job that holds nothing yet. The failure is recorded only once
+// the rejection is saved: a job that is not rejected may still be charged, and
+// billing keeps one record per job.
+func (w *Worker) reject(ctx context.Context, j *Job, code, message string) error {
+	rejected, err := w.cfg.Store.RejectJob(ctx, j, code, message)
+	if err != nil {
+		return err
+	}
+	return w.cfg.Billing.Release(ctx, rejected, j.ID+":release")
+}
 func (w *Worker) release(ctx context.Context, j *Job) error {
+	// The provider's own code says more than the job's generic one.
+	failed := failedJob(j, first(j.ProviderCostReason, j.ErrorCode), j.ErrorMessage)
 	if j.ProviderCost != "" {
-		if err := w.cfg.Billing.SettleUnfinished(ctx, j, j.ProviderCost, j.ProviderCostReason); err != nil {
+		if err := w.cfg.Billing.SettleUnfinished(ctx, failed, j.ProviderCost); err != nil {
 			return w.retryOrFail(ctx, j, err)
 		}
 	}
-	if err := w.cfg.Billing.Release(ctx, j, j.ID+":release"); err != nil {
+	if err := w.cfg.Billing.Release(ctx, failed, j.ID+":release"); err != nil {
 		return w.retryOrFail(ctx, j, err)
 	}
 	to := StateFailed
@@ -281,7 +302,7 @@ func (w *Worker) retryOrFail(ctx context.Context, j *Job, cause error) error {
 	var err error
 	if j.State == StateReserving {
 		// Nothing is held yet, and reserving cannot move to releasing.
-		_, err = w.cfg.Store.RejectJob(ctx, j, code, message)
+		err = w.reject(ctx, j, code, message)
 	} else {
 		_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code, ErrorMessage: &message})
 	}

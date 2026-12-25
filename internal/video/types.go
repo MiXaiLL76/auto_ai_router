@@ -323,11 +323,13 @@ type Billing interface {
 	// Every method must be idempotent for operationKey across process crashes.
 	Reserve(context.Context, *Job, string) (Reservation, error)
 	Settle(context.Context, *Job, string) error
+	// Release ends a job that failed with its ErrorCode and ErrorMessage. It
+	// must not replace what SettleUnfinished recorded for the job.
 	Release(context.Context, *Job, string) error
-	// SettleUnfinished charges the client for a job the provider charged for,
-	// cost USD, but that ends without a result for reason: the provider's
-	// failure code, or "cancelled".
-	SettleUnfinished(ctx context.Context, job *Job, cost, reason string) error
+	// SettleUnfinished records a job that ends without a result for its
+	// ErrorCode and ErrorMessage, and charges the client for it when the
+	// provider charged cost USD; an empty cost charges nothing.
+	SettleUnfinished(ctx context.Context, job *Job, cost string) error
 }
 
 // NoopBilling is an explicit choice for deployments that account outside AIR.
@@ -336,9 +338,9 @@ type NoopBilling struct{}
 func (NoopBilling) Reserve(_ context.Context, j *Job, _ string) (Reservation, error) {
 	return Reservation{Amount: j.QuotedAmount, Currency: j.Currency}, nil
 }
-func (NoopBilling) Settle(context.Context, *Job, string) error                   { return nil }
-func (NoopBilling) Release(context.Context, *Job, string) error                  { return nil }
-func (NoopBilling) SettleUnfinished(context.Context, *Job, string, string) error { return nil }
+func (NoopBilling) Settle(context.Context, *Job, string) error           { return nil }
+func (NoopBilling) Release(context.Context, *Job, string) error          { return nil }
+func (NoopBilling) SettleUnfinished(context.Context, *Job, string) error { return nil }
 
 type Object struct {
 	Body        io.ReadCloser

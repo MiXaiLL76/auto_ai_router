@@ -373,32 +373,70 @@ func videoBudgetExceeded(levels []budgetLevel, holds videoHolds, amount float64)
 }
 
 func (b *VideoBilling) Settle(ctx context.Context, job *video.Job, _ string) error {
-	return b.commitSpend(ctx, job, "success", nil)
+	return b.commitSpend(ctx, job, true, "success", nil)
 }
 
-func (b *VideoBilling) Release(context.Context, *video.Job, string) error {
-	return nil
+// Release logs the failed job with zero spend. A job SettleUnfinished already
+// logged keeps that row: CommitSpend writes one row per job.
+func (b *VideoBilling) Release(ctx context.Context, job *video.Job, _ string) error {
+	return b.SettleUnfinished(ctx, job, "")
 }
 
-// SettleUnfinished charges the client the quoted amount for a job the provider
-// charged for but that ends without a result (refused by moderation, cancelled
-// while running). The provider's charge is in provider_reported_cost, and why
-// the job ended in unfinished_reason.
-func (b *VideoBilling) SettleUnfinished(ctx context.Context, job *video.Job, providerCost, reason string) error {
-	cost, err := strconv.ParseFloat(providerCost, 64)
-	if err != nil || cost < 0 {
+// SettleUnfinished logs a job that ends without a result, for its ErrorCode
+// and ErrorMessage. With a providerCost the client is charged the quoted
+// amount, and the provider's charge is in provider_reported_cost.
+func (b *VideoBilling) SettleUnfinished(ctx context.Context, job *video.Job, providerCost string) error {
+	if job == nil {
 		return video.ErrInvalid
 	}
-	return b.commitSpend(ctx, job, "failure", map[string]any{"provider_reported_cost": cost, "unfinished_reason": reason})
+	status, message := videoError(job)
+	extra := map[string]any{}
+	addErrorInformation(extra, message, status, mapHTTPStatusToErrorClass(status))
+	if providerCost != "" {
+		cost, err := strconv.ParseFloat(providerCost, 64)
+		if err != nil || cost < 0 {
+			return video.ErrInvalid
+		}
+		extra["provider_reported_cost"] = cost
+	}
+	return b.commitSpend(ctx, job, providerCost != "", "failure", extra)
 }
 
-func (b *VideoBilling) commitSpend(ctx context.Context, job *video.Job, status string, extra map[string]any) error {
+// videoError is the HTTP status and message a text request would log for the
+// same failure: a video job fails in the background and has no status of its
+// own. The provider's text is never logged, only the router's own wording. The
+// upper-case codes are Runway's failureCode.
+func videoError(job *video.Job) (int, string) {
+	status, body := http.StatusBadGateway, ""
+	switch code := job.ErrorCode; {
+	case code == "cancelled":
+		return StatusClientClosedRequest, "Cancelled by the client"
+	case code == "insufficient_quota":
+		return http.StatusPaymentRequired, "Budget exceeded"
+	case code == "internal_error":
+		return http.StatusInternalServerError, job.ErrorMessage
+	case code == "submission_unknown":
+		return http.StatusBadGateway, job.ErrorMessage
+	case strings.Contains(code, "SAFETY."):
+		status, body = http.StatusBadRequest, `{"error":{"code":"content_policy_violation"}}`
+	case code == "ASSET.INVALID":
+		status, body = http.StatusBadRequest, `{"error":{"message":"Invalid image data"}}`
+	case code == "THIRD_PARTY.UNAVAILABLE":
+		status = http.StatusServiceUnavailable
+	}
+	return status, classifiedErrorMessage(status, []byte(body))
+}
+
+func (b *VideoBilling) commitSpend(ctx context.Context, job *video.Job, charge bool, status string, extra map[string]any) error {
 	if job == nil || b == nil || b.committer == nil {
 		return video.ErrInvalid
 	}
-	spend, err := strconv.ParseFloat(job.QuotedAmount, 64)
-	if err != nil || spend < 0 {
-		return video.ErrInvalid
+	var spend float64
+	if charge {
+		var err error
+		if spend, err = strconv.ParseFloat(job.QuotedAmount, 64); err != nil || spend < 0 {
+			return video.ErrInvalid
+		}
 	}
 	fields := map[string]any{
 		"air_event_id":                       job.ID,

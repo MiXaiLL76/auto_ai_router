@@ -289,7 +289,8 @@ func TestVideoBillingChargesUnfinishedJobTheProviderCharged(t *testing.T) {
 		Request:      video.CreateRequest{Model: "runway/gen4.5", DurationSeconds: 2},
 		Principal:    video.Principal{OrganizationID: "org-1", APIKeyHash: "key-hash", Payer: "organization"},
 	}
-	require.NoError(t, billing.SettleUnfinished(t.Context(), job, "0.24", "SAFETY.INPUT.PUBLIC_FIGURE"))
+	job.ErrorCode, job.ErrorMessage = "SAFETY.INPUT.PUBLIC_FIGURE", "Text prompt did not pass moderation"
+	require.NoError(t, billing.SettleUnfinished(t.Context(), job, "0.24"))
 	require.Len(t, committer.entries, 1)
 	entry := committer.entries[0]
 	require.Equal(t, job.ID, entry.RequestID)
@@ -299,7 +300,52 @@ func TestVideoBillingChargesUnfinishedJobTheProviderCharged(t *testing.T) {
 	var metadata map[string]any
 	require.NoError(t, json.Unmarshal([]byte(entry.Metadata), &metadata))
 	require.Equal(t, 0.24, metadata["provider_reported_cost"])
-	require.Equal(t, "SAFETY.INPUT.PUBLIC_FIGURE", metadata["unfinished_reason"])
+	require.Equal(t, "failure", metadata["status"])
+	require.Equal(t, map[string]any{
+		"error_message": "The prompt was blocked by the provider's content policy",
+		"error_code":    float64(http.StatusBadRequest),
+		"error_class":   "BadRequestError",
+	}, metadata["error_information"])
+}
+
+// Every failed job is logged with the error fields of a text request, and
+// costs nothing unless the provider charged for it. The job's text comes from
+// the provider for a provider failure, and is then not logged.
+func TestVideoBillingLogsReleasedJobAsFailure(t *testing.T) {
+	for code, want := range map[string]struct {
+		status  int
+		class   string
+		message string
+	}{
+		"cancelled":                       {StatusClientClosedRequest, "ClientDisconnected", "Cancelled by the client"},
+		"insufficient_quota":              {http.StatusPaymentRequired, "InsufficientQuotaError", "Budget exceeded"},
+		"internal_error":                  {http.StatusInternalServerError, "InternalServerError", "job text"},
+		"provider_failed":                 {http.StatusBadGateway, "APIConnectionError", "Request failed"},
+		"submission_unknown":              {http.StatusBadGateway, "APIConnectionError", "job text"},
+		"INTERNAL.BAD_OUTPUT.01":          {http.StatusBadGateway, "APIConnectionError", "Request failed"},
+		"INPUT_PREPROCESSING.INTERNAL":    {http.StatusBadGateway, "APIConnectionError", "Request failed"},
+		"INPUT_PREPROCESSING.SAFETY.TEXT": {http.StatusBadRequest, "BadRequestError", "The prompt was blocked by the provider's content policy"},
+		"SAFETY.OUTPUT.VIDEO":             {http.StatusBadRequest, "BadRequestError", "The prompt was blocked by the provider's content policy"},
+		"ASSET.INVALID":                   {http.StatusBadRequest, "BadRequestError", "Invalid image data"},
+		"THIRD_PARTY.UNAVAILABLE":         {http.StatusServiceUnavailable, "ServiceUnavailableError", "Request failed"},
+	} {
+		t.Run(code, func(t *testing.T) {
+			committer := new(videoSpendCommitter)
+			job := &video.Job{ID: "vid-failed", QuotedAmount: "0.30", ErrorCode: code, ErrorMessage: "job text"}
+			require.NoError(t, NewVideoBilling(committer, nil, nil).Release(t.Context(), job, ""))
+			require.Len(t, committer.entries, 1)
+			require.Equal(t, "failure", committer.entries[0].Status)
+			require.Zero(t, committer.entries[0].Spend)
+			var metadata map[string]any
+			require.NoError(t, json.Unmarshal([]byte(committer.entries[0].Metadata), &metadata))
+			require.NotContains(t, metadata, "provider_reported_cost")
+			require.Equal(t, map[string]any{
+				"error_message": want.message,
+				"error_code":    float64(want.status),
+				"error_class":   want.class,
+			}, metadata["error_information"])
+		})
+	}
 }
 
 // A user or team key without an organization owns its jobs and is priced

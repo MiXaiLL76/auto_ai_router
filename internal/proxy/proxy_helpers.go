@@ -898,6 +898,16 @@ func costBreakdownMap(costs *converter.TokenCosts) map[string]interface{} {
 	}
 }
 
+// addErrorInformation records a failure in the shape every SpendLogs row uses.
+func addErrorInformation(metadata map[string]interface{}, errorMsg string, httpStatus int, errorClass string) {
+	metadata["error_information"] = map[string]interface{}{
+		"error_message": errorMsg,
+		"error_code":    httpStatus,
+		"error_class":   errorClass,
+	}
+	metadata["status"] = "failure"
+}
+
 // buildMetadata builds metadata JSON with user/team alias, usage, cost, and optional error info
 func buildMetadata(hashedToken string, tokenInfo *litellmdb.TokenInfo, errorMsg string, httpStatus int, usage *converter.TokenUsage, requesterIP string, costs *converter.TokenCosts, modelID string, overheadMs float64, upstreamSendDelayMs float64, kafkaFallbackReason string, errorClass string) string {
 	var userID, teamID, organizationID string
@@ -1087,12 +1097,7 @@ func buildMetadata(hashedToken string, tokenInfo *litellmdb.TokenInfo, errorMsg 
 		// its own error_code back through mapHTTPStatusToErrorClass returns this
 		// exact value. Deriving it here as well would let the row drift from the
 		// Kafka events describing the same request.
-		metadata["error_information"] = map[string]interface{}{
-			"error_message": errorMsg,
-			"error_code":    httpStatus,
-			"error_class":   errorClass,
-		}
-		metadata["status"] = "failure"
+		addErrorInformation(metadata, errorMsg, httpStatus, errorClass)
 	}
 
 	// kafkaFallbackReason is set by the caller when publishing this event's
