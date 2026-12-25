@@ -39,6 +39,16 @@ For one rolling-upgrade window, AIR sends and accepts both `Air-Proxy-Client` an
 
 Roll out upstream routers first, then downstream routers. Mixed-version chains remain billable because the explicit `type: air` contract covers an older upstream that does not yet return `Air-Usage-Audio-Tokens`.
 
+## Refusals before any output
+
+For a Claude refusal before any output, an AIR called by another AIR (the marker plus the master key, as above) answers HTTP 200 with the refusal, its usage and:
+
+```http
+Air-Refusal-Before-Output: 1
+```
+
+The calling AIR bills by that usage, and answers its own client 400 `content_policy_violation` on `/v1/chat/completions` and `/v1/responses` (see [Classifier refusals](../getting-started/api.md#classifier-refusals)). Without the header (an older upstream) the client keeps getting HTTP 200. An upstream called with an ordinary key answers the 400 itself, and the calling router then sees no usage to bill.
+
 ## When to use `proxy`
 
 Use `type: proxy` for generic OpenAI-compatible APIs that are not Auto AI Router instances.

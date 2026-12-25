@@ -793,6 +793,7 @@ func (p *Proxy) handleSimulatedNonStream(
 			conv = sendOutcome.conv
 		}
 
+		logCtx.noteStreamRefusal(resp, cred, realModelID)
 		result = p.readSimulatedResponse(resp, prepared, cred, provResponses, conv, modelID, logCtx)
 		if closeErr := resp.Body.Close(); closeErr != nil {
 			p.logger.WarnContext(respCtx(resp), "Failed to close simulated non-stream response body", "error", closeErr)
@@ -890,6 +891,9 @@ func (p *Proxy) handleSimulatedNonStream(
 		}
 	}
 
+	if result.streamErr == nil && result.httpStatus == 0 && logCtx.answerRefusalWithError(w) {
+		result.httpStatus, result.httpBody = http.StatusBadRequest, []byte(refusalErrorBody)
+	}
 	p.finishSimulatedNonStream(w, r, resp, prepared, cred, modelID, realModelID, logCtx, saveResponseFn, targetURL, requestBody, result, rateLimitExhausted)
 }
 

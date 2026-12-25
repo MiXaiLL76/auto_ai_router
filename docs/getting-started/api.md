@@ -78,7 +78,20 @@ The model itself must support PDF input. A `document` inside a `tool_result` is 
 
 ### Classifier refusals
 
-An Anthropic `stop_reason: "refusal"` remains a refusal, including on Bedrock
+When Claude declines a request **before any output**, `/v1/chat/completions` and
+`/v1/responses` answer HTTP 400 with `code: "content_policy_violation"`, streaming
+or not: the same error as a prompt blocked by Azure OpenAI or Gemini.
+`/v1/messages` keeps Anthropic's own HTTP 200 with `stop_reason: "refusal"`.
+
+| Block | `/v1/chat/completions`, `/v1/responses` | `/v1/messages` |
+| --- | --- | --- |
+| Before any output | 400 `content_policy_violation` | 200, `stop_reason: "refusal"` |
+| After some output | 200, `content_filter` | 200, `stop_reason: "refusal"` |
+
+The spend log records such a 400 as a `failure` with the tokens the provider
+reported, priced like any other answer.
+
+A refusal after some output remains a refusal, including on Bedrock
 and native Messages routes. Chat Completions exposes it as `finish_reason: "content_filter"` plus `message.refusal` (`delta.refusal` when streaming).
 With `litellm_compat`, a non-streaming refusal is under
 `message.provider_specific_fields.refusal`. Responses exposes a refusal output
@@ -92,7 +105,7 @@ extensions. For an absent or unknown category, the client receives an explicit
 refusal with an unspecified reason. This describes the classifier decision,
 not proof that the client's intended use violated a policy.
 
-Valid refusals keep HTTP 200, usage accounting and the existing routing/retry
+Refusals after some output keep HTTP 200, usage accounting and the existing routing/retry
 behavior. Malformed native JSON or SSE is not relayed unfiltered. Text, tool
 arguments and thinking blocks are not rewritten by this refusal policy.
 
