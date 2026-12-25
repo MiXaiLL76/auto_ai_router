@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/imagepolicycache"
+	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
 	"github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/mixaill76/auto_ai_router/internal/requestid"
 	"github.com/mixaill76/auto_ai_router/internal/upstreamerror"
@@ -62,6 +65,85 @@ func imagePolicyRedisTestClient(t *testing.T) valkey.Client {
 	require.NoError(t, err)
 	t.Cleanup(client.Close)
 	return client
+}
+
+type memoryImagePolicyCache struct {
+	mu   sync.Mutex
+	keys map[imagepolicycache.RequestKey]bool
+}
+
+func (c *memoryImagePolicyCache) Contains(_ context.Context, key imagepolicycache.RequestKey) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.keys[key], nil
+}
+
+func (c *memoryImagePolicyCache) Remember(_ context.Context, key imagepolicycache.RequestKey) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.keys == nil {
+		c.keys = make(map[imagepolicycache.RequestKey]bool)
+	}
+	c.keys[key] = true
+	return nil
+}
+
+func TestProxyRequest_CachedImagePolicyRefusalContentPolicyCapture(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	upstream := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"message":"bad input","type":"invalid_request_error","code":"invalid_request"}}`)
+	}))
+	t.Cleanup(upstream.Close)
+
+	prx := NewTestProxyBuilder().
+		WithSingleCredential("provider", config.ProviderTypeOpenAI, upstream.URL, "upstream-key").
+		Build()
+	prx.modelManager.SetExternalModelIDs([]string{"gpt-4o-mini"})
+	setTestModelPrice(prx, "gpt-4o-mini", &models.ModelPrice{})
+	prx.imagePolicyCache = &memoryImagePolicyCache{}
+	rawBodies := &stubKafkaRawBodyManager{enabled: true}
+	prx.rawBodyLog = rawBodies
+	prx.kafkaLog = &stubKafkaManager{enabled: true}
+	prx.rawBodyStoreRawBody = true
+	prx.rawBodyStoreOnlyErrors = true
+	prx.rawBodyRedactSensitiveFields = true
+	prx.rawBodyAllowScopedCapture = true
+
+	now := time.Now()
+	window := captureWindow(now.Add(-time.Minute), now.Add(time.Hour))
+	window["air_raw_bodies"].(map[string]any)["store_only_content_policy"] = true
+	const token = "sk-scoped-content-policy"
+	const prompt = "hidden-prompt-marker"
+	body := `{"model":"gpt-4o-mini","messages":[{"role":"user","content":[{"type":"text","text":"` + prompt + `"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]}`
+	hash := sha256.Sum256([]byte(token))
+	require.NoError(t, prx.imagePolicyCache.Remember(t.Context(), imagepolicycache.NewImageKey(hex.EncodeToString(hash[:]), "gpt-4o-mini", []byte{0})))
+
+	info := &litellmdb.TokenInfo{Token: token, OrganizationMetadata: window}
+	send := func(payload string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req = withTrustedClientAuth(req, token, info)
+		w := httptest.NewRecorder()
+		prx.ProxyRequest(w, req)
+		return w
+	}
+
+	hit := send(body)
+	require.Equal(t, http.StatusBadRequest, hit.Code, hit.Body.String())
+	require.Zero(t, upstreamCalls.Load())
+	require.Len(t, rawBodies.events, 1)
+	require.Equal(t, http.StatusBadRequest, rawBodies.events[0].HTTPStatus)
+	require.Equal(t, string(ErrorOriginImagePolicyCache), rawBodies.events[0].ErrorOrigin)
+	require.Contains(t, rawBodies.events[0].RequestBody, prompt)
+
+	miss := send(strings.Replace(body, "AA==", "AQ==", 1))
+	require.Equal(t, http.StatusBadRequest, miss.Code, miss.Body.String())
+	require.Equal(t, int32(1), upstreamCalls.Load())
+	require.Len(t, rawBodies.events, 2)
+	require.NotContains(t, rawBodies.events[1].RequestBody, prompt)
 }
 
 func TestProxyRequest_ImagePolicyCacheLookup(t *testing.T) {

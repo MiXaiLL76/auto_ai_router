@@ -12,12 +12,18 @@ import (
 	"time"
 
 	goccyjson "github.com/goccy/go-json"
+	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/imagepolicycache"
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 	"github.com/mixaill76/auto_ai_router/internal/upstreamerror"
 )
 
 const imagePolicyCacheCommandTimeout = 100 * time.Millisecond
+
+type imagePolicyCacheStore interface {
+	Contains(context.Context, imagepolicycache.RequestKey) (bool, error)
+	Remember(context.Context, imagepolicycache.RequestKey) error
+}
 
 func (p *Proxy) captureImagePolicyCacheKey(r *http.Request, logCtx *RequestLogContext, modelID string, body []byte, sanitized sanitizedRequestBody) {
 	if p.imagePolicyCache == nil || r.Method != http.MethodPost || logCtx.Token == "" || logCtx.IsProxyRequest || nativeWSRoutingFromContext(r.Context()) != nil {
@@ -80,6 +86,19 @@ func (p *Proxy) rejectCachedImagePolicyRequest(w http.ResponseWriter, r *http.Re
 	logCtx.ErrorMsg = "The prompt was blocked by the provider's content policy"
 	logCtx.ErrorOrigin = ErrorOriginImagePolicyCache
 	p.metrics.RecordRequest("", r.URL.Path, modelID, http.StatusBadRequest, time.Since(logCtx.StartTime))
+	// The refusal predates credential selection; the synthetic credential lets
+	// the failure audit row and scoped raw-body capture publish as usual.
+	logCtx.Credential = &config.CredentialConfig{
+		Name: "system",
+		Type: config.ProviderTypeProxy,
+	}
+	if err := p.logSpendToLiteLLMDB(logCtx); err != nil {
+		p.logger.WarnContext(logCtx.Context(), "Failed to queue error log for cached image policy refusal",
+			"error", err,
+			"request_id", logCtx.RequestID,
+		)
+	}
+	logCtx.Logged = true
 	code := "content_policy_violation"
 	WriteJSONError(w, logCtx.HTTPStatus, logCtx.ErrorMsg, errorTypeForStatus(logCtx.HTTPStatus), nil, &code)
 	return true

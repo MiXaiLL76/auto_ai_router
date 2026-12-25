@@ -500,13 +500,13 @@ type RequestLogContext struct {
 	//
 	// Never published: it lives only between the capture and the classification
 	// in the same attempt.
-	StreamErrorPayload  string      // The untruncated terminal stream-error event; see above
-	ClientResponseBody  string      // What the client actually received for this failure, AFTER masking (identical to ErrorBodyRaw when nothing was masked, e.g. mid-stream errors detected after the response already committed -- see markProxyProviderStreamError's clientSaw param). Feeds kafkalog.RawBodyEvent.ClientResponseBody.
-	ErrorOrigin         ErrorOrigin // Which code path produced this failure (see ErrorOrigin's doc comment) -- a fixed, filterable tag distinct from ErrorMsg's free text. Empty when the cause is already self-evident from HTTPStatus/ErrorBodyRaw alone. Feeds kafkalog SpendEvent.ErrorOrigin/RawBodyEvent.ErrorOrigin and LiteLLM_SpendLogs.metadata.error_information.error_origin.
-	scopedRawOnlyErrors bool
-	scopedRawUntil      time.Time
-	scopedRawRequest    string
-	RequestBodyRaw      string // Ordinary capped client request body, captured only when kafka.raw_bodies.store_raw_body is enabled (see readRequestBodyAndSelectModel). Feeds kafkalog.RawBodyEvent.RequestBody. Empty whenever the toggle is off, so it never holds prompt content by default.
+	StreamErrorPayload string      // The untruncated terminal stream-error event; see above
+	ClientResponseBody string      // What the client actually received for this failure, AFTER masking (identical to ErrorBodyRaw when nothing was masked, e.g. mid-stream errors detected after the response already committed -- see markProxyProviderStreamError's clientSaw param). Feeds kafkalog.RawBodyEvent.ClientResponseBody.
+	ErrorOrigin        ErrorOrigin // Which code path produced this failure (see ErrorOrigin's doc comment) -- a fixed, filterable tag distinct from ErrorMsg's free text. Empty when the cause is already self-evident from HTTPStatus/ErrorBodyRaw alone. Feeds kafkalog SpendEvent.ErrorOrigin/RawBodyEvent.ErrorOrigin and LiteLLM_SpendLogs.metadata.error_information.error_origin.
+	scopedRawMode      scopedRawFilter
+	scopedRawUntil     time.Time
+	scopedRawRequest   string
+	RequestBodyRaw     string // Ordinary capped client request body, captured only when kafka.raw_bodies.store_raw_body is enabled (see readRequestBodyAndSelectModel). Feeds kafkalog.RawBodyEvent.RequestBody. Empty whenever the toggle is off, so it never holds prompt content by default.
 	// RouterResponseBody is the body the router sent back to the client,
 	// captured only when kafka.router_responses is enabled (see
 	// captureRouterResponseBody). It is the response AFTER the router's own
@@ -1031,7 +1031,7 @@ type Proxy struct {
 	// instead of paying a fresh handshake each time.
 	moonshotToolsClients             *toolhttp.Cache
 	responseStore                    responsestore.Store // Optional: Responses API store (bbolt or Redis)
-	imagePolicyCache                 *imagepolicycache.RedisCache
+	imagePolicyCache                 imagePolicyCacheStore
 	sessionStore                     sessionBindingStore // Optional: session-sticky credential routing
 	stickyAutoCacheCtrl              bool                // Auto-inject Anthropic cache_control when session is active
 	stickyPromptHash                 bool                // Bind cache_control requests without a session marker by prompt prefix hash
@@ -1135,6 +1135,11 @@ func New(cfg *Config) *Proxy {
 		responseCompat = compatlitellm.New()
 	}
 
+	var imagePolicyCache imagePolicyCacheStore
+	if cfg.ImagePolicyCache != nil {
+		imagePolicyCache = cfg.ImagePolicyCache
+	}
+
 	p := &Proxy{
 		routerID:                         routerID,
 		balancer:                         cfg.Balancer,
@@ -1177,7 +1182,7 @@ func New(cfg *Config) *Proxy {
 		deepSeekToolsMaxRetries:          cfg.DeepSeekTools.MaxRetries,
 		retryPolicy:                      newRetryPolicy(cfg.Retry),
 		responseStore:                    cfg.ResponseStore,
-		imagePolicyCache:                 cfg.ImagePolicyCache,
+		imagePolicyCache:                 imagePolicyCache,
 		sessionStore:                     sessionStore,
 		stickyAutoCacheCtrl:              cfg.SessionStickyAutoCacheCtrl,
 		stickyPromptHash:                 cfg.SessionStickyPromptHash,
