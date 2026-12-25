@@ -291,7 +291,7 @@ func TestVideoBillingChargesUnfinishedJobTheProviderCharged(t *testing.T) {
 	}
 	job.ErrorCode, job.ErrorMessage = "provider_failed", "Text prompt did not pass moderation"
 	job.ProviderCost, job.ProviderCostReason = "0.24", "SAFETY.INPUT.PUBLIC_FIGURE"
-	require.NoError(t, billing.SettleFailed(t.Context(), job))
+	require.NoError(t, billing.Release(t.Context(), job, ""))
 	require.Len(t, committer.entries, 1)
 	entry := committer.entries[0]
 	require.Equal(t, job.ID, entry.RequestID)
@@ -333,7 +333,7 @@ func TestVideoBillingLogsFailedJobAsFailure(t *testing.T) {
 		t.Run(code, func(t *testing.T) {
 			committer := new(videoSpendCommitter)
 			job := &video.Job{ID: "vid-failed", QuotedAmount: "0.30", ErrorCode: code, ErrorMessage: "job text"}
-			require.NoError(t, NewVideoBilling(committer, nil, nil).SettleFailed(t.Context(), job))
+			require.NoError(t, NewVideoBilling(committer, nil, nil).Release(t.Context(), job, ""))
 			require.Len(t, committer.entries, 1)
 			require.Equal(t, "failure", committer.entries[0].Status)
 			require.Zero(t, committer.entries[0].Spend)

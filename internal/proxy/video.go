@@ -377,10 +377,10 @@ func (b *VideoBilling) Settle(ctx context.Context, job *video.Job, _ string) err
 	return b.commitSpend(ctx, job, true, "success", nil)
 }
 
-// SettleFailed logs a job that ends without a result. When the provider
+// Release logs a job that ends without a result. When the provider
 // charged for it, the client is charged the quoted amount, and the provider's
 // charge is in provider_reported_cost; otherwise the spend is zero.
-func (b *VideoBilling) SettleFailed(ctx context.Context, job *video.Job) error {
+func (b *VideoBilling) Release(ctx context.Context, job *video.Job, _ string) error {
 	if job == nil {
 		return video.ErrInvalid
 	}

@@ -60,7 +60,7 @@ func (b *testBilling) Settle(_ context.Context, _ *Job, _ string) error {
 	b.mu.Unlock()
 	return nil
 }
-func (b *testBilling) SettleFailed(_ context.Context, j *Job) error {
+func (b *testBilling) Release(_ context.Context, j *Job, _ string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.settlementFailures > 0 {

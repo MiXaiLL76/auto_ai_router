@@ -175,7 +175,7 @@ func (w *Worker) markSubmissionUnknown(ctx context.Context, job *Job, cause erro
 	message := "provider submission outcome is unknown"
 	failed := *job
 	failed.ErrorCode, failed.ErrorMessage = code, message
-	err := w.cfg.Billing.SettleFailed(ctx, &failed)
+	err := w.cfg.Billing.Release(ctx, &failed, job.ID+":release")
 	if err == nil {
 		_, err = w.cfg.Store.Transition(ctx, job, StateSubmissionUnknown, JobUpdate{
 			ErrorCode: &code, ErrorMessage: &message,
@@ -265,10 +265,10 @@ func (w *Worker) reject(ctx context.Context, j *Job, code, message string) error
 	if err != nil {
 		return err
 	}
-	return w.cfg.Billing.SettleFailed(ctx, rejected)
+	return w.cfg.Billing.Release(ctx, rejected, j.ID+":release")
 }
 func (w *Worker) release(ctx context.Context, j *Job) error {
-	if err := w.cfg.Billing.SettleFailed(ctx, j); err != nil {
+	if err := w.cfg.Billing.Release(ctx, j, j.ID+":release"); err != nil {
 		return w.retryOrFail(ctx, j, err)
 	}
 	to := StateFailed
