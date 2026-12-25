@@ -37,9 +37,9 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/imagepolicycache"
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 	"github.com/mixaill76/auto_ai_router/internal/kafkalog"
+	"github.com/mixaill76/auto_ai_router/internal/limit"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/budget"
-	"github.com/mixaill76/auto_ai_router/internal/limit"
 	"github.com/mixaill76/auto_ai_router/internal/logger"
 	"github.com/mixaill76/auto_ai_router/internal/loopgate"
 	"github.com/mixaill76/auto_ai_router/internal/models"
@@ -414,7 +414,7 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 		if publicModelID == "" {
 			publicModelID = modelID
 		}
-		retryPriceModelID, retryPrice := p.resolveRetryBillingPrice(
+		retryPriceModelID, retryPrice, retryWindow := p.resolveRetryBillingPrice(
 			logCtx, publicModelID, modelID, preparedRetry.realModelID,
 		)
 		if retryPrice == nil && p.spendTrackingEnabled() {
@@ -425,11 +425,7 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 				"request_id", logCtx.RequestID)
 			continue
 		}
-		logCtx.ModelPrice = retryPrice
-		logCtx.PriceModelID = retryPriceModelID
-		logCtx.billingPriceResolved = true
-		logCtx.billingPriceModelID = retryPriceModelID
-		logCtx.billingPrice = retryPrice
+		logCtx.setBillingPrice(retryPriceModelID, retryPrice, retryWindow)
 		return candidate, preparedRetry, true, false, nil
 	}
 }
@@ -506,13 +502,13 @@ type RequestLogContext struct {
 	//
 	// Never published: it lives only between the capture and the classification
 	// in the same attempt.
-	StreamErrorPayload  string      // The untruncated terminal stream-error event; see above
-	ClientResponseBody  string      // What the client actually received for this failure, AFTER masking (identical to ErrorBodyRaw when nothing was masked, e.g. mid-stream errors detected after the response already committed -- see markProxyProviderStreamError's clientSaw param). Feeds kafkalog.RawBodyEvent.ClientResponseBody.
-	ErrorOrigin         ErrorOrigin // Which code path produced this failure (see ErrorOrigin's doc comment) -- a fixed, filterable tag distinct from ErrorMsg's free text. Empty when the cause is already self-evident from HTTPStatus/ErrorBodyRaw alone. Feeds kafkalog SpendEvent.ErrorOrigin/RawBodyEvent.ErrorOrigin and LiteLLM_SpendLogs.metadata.error_information.error_origin.
-	scopedRawOnlyErrors bool
-	scopedRawUntil      time.Time
-	scopedRawRequest    string
-	RequestBodyRaw      string // Ordinary capped client request body, captured only when kafka.raw_bodies.store_raw_body is enabled (see readRequestBodyAndSelectModel). Feeds kafkalog.RawBodyEvent.RequestBody. Empty whenever the toggle is off, so it never holds prompt content by default.
+	StreamErrorPayload string      // The untruncated terminal stream-error event; see above
+	ClientResponseBody string      // What the client actually received for this failure, AFTER masking (identical to ErrorBodyRaw when nothing was masked, e.g. mid-stream errors detected after the response already committed -- see markProxyProviderStreamError's clientSaw param). Feeds kafkalog.RawBodyEvent.ClientResponseBody.
+	ErrorOrigin        ErrorOrigin // Which code path produced this failure (see ErrorOrigin's doc comment) -- a fixed, filterable tag distinct from ErrorMsg's free text. Empty when the cause is already self-evident from HTTPStatus/ErrorBodyRaw alone. Feeds kafkalog SpendEvent.ErrorOrigin/RawBodyEvent.ErrorOrigin and LiteLLM_SpendLogs.metadata.error_information.error_origin.
+	scopedRawMode      scopedRawFilter
+	scopedRawUntil     time.Time
+	scopedRawRequest   string
+	RequestBodyRaw     string // Ordinary capped client request body, captured only when kafka.raw_bodies.store_raw_body is enabled (see readRequestBodyAndSelectModel). Feeds kafkalog.RawBodyEvent.RequestBody. Empty whenever the toggle is off, so it never holds prompt content by default.
 	// RouterResponseBody is the body the router sent back to the client,
 	// captured only when kafka.router_responses is enabled (see
 	// captureRouterResponseBody). It is the response AFTER the router's own
@@ -528,13 +524,29 @@ type RequestLogContext struct {
 	// this flag says so, so nobody reads the row as a byte-exact transcript
 	// of what the client got.
 	RouterResponseIsStreaming bool
-	TokenUsage                *converter.TokenUsage    // Token usage with detailed breakdown
-	ModelPrice                *models.ModelPrice       // Price resolved before the provider request
-	PriceModelID              string                   // Model identifier used for price lookup
-	UsageSource               string                   // provider, estimated, request_parameters, or missing
-	StreamOutcome             string                   // completed, client_aborted, or stream_error
-	Credential                *config.CredentialConfig // Credential used
-	SessionID                 string                   // Session ID
+	TokenUsage                *converter.TokenUsage // Token usage with detailed breakdown
+	ModelPrice                *models.ModelPrice    // Price resolved before the provider request
+	PriceModelID              string                // Model identifier used for price lookup
+	// PriceWindow is the pricing_schedule window that applied to the resolved
+	// price ("" when the row had no schedule). Recorded for the spend event.
+	PriceWindow string
+	// ToolPriceWindow is the pricing_schedule window that applied when
+	// billingPriceResolver resolved an ImageGenerationToolModel reference's
+	// own price ("" when that referenced row had no schedule, or none was
+	// referenced). Kept separate from PriceWindow, which is the PRIMARY
+	// model's window: the two can legitimately differ (a scheduled tool
+	// model referenced by an unscheduled primary model, or vice versa), and
+	// overwriting PriceWindow with the tool model's window would misreport
+	// which window actually applied to the primary charge.
+	ToolPriceWindow string
+	// priceAt freezes the instant pricing_schedule windows are resolved at for
+	// this request, so estimate, retry and final billing agree even at an hour
+	// boundary. Zero means "use StartTime" (or now when StartTime is zero).
+	priceAt       time.Time
+	UsageSource   string                   // provider, estimated, request_parameters, or missing
+	StreamOutcome string                   // completed, client_aborted, or stream_error
+	Credential    *config.CredentialConfig // Credential used
+	SessionID     string                   // Session ID
 	// CacheEligibilitySource records which client-supplied signal, if any,
 	// made this request eligible for automatic Anthropic cache_control
 	// injection (see anthropicconv.InjectCacheControl / stickyCacheEligible
@@ -1023,16 +1035,16 @@ type Proxy struct {
 	// instead of paying a fresh handshake each time.
 	moonshotToolsClients             *toolhttp.Cache
 	responseStore                    responsestore.Store // Optional: Responses API store (bbolt or Redis)
-	imagePolicyCache                 *imagepolicycache.RedisCache
-	sessionStore                     sessionBindingStore  // Optional: session-sticky credential routing
-	stickyAutoCacheCtrl              bool                 // Auto-inject Anthropic cache_control when session is active
-	stickyPromptHash                 bool                 // Bind cache_control requests without a session marker by prompt prefix hash
-	drainUpstreamOnAbort             bool                 // Keep reading upstream after client disconnect to get real usage chunk
-	drainTimeout                     time.Duration        // How long a drain may keep reading upstream after a client disconnect; resolved per model/credential, StreamDrainTimeout when unset
-	forceStreamForTTFT               bool                 // Force stream:true upstream for non-streaming chat requests and reassemble the response back to non-stream JSON (TTFT on every request)
-	imageGenerationLimit             limit.InFlight // Caps concurrent requests to a model whose profile asks for it (see Config.MaxConcurrentImageGenerations)
-	responseCostInBody               bool                 // Add usage.cost to every client response of the text endpoints
-	tiktokenEnabled                  bool                 // Local tiktoken-based prompt/completion token fallback estimation
+	imagePolicyCache                 imagePolicyCacheStore
+	sessionStore                     sessionBindingStore // Optional: session-sticky credential routing
+	stickyAutoCacheCtrl              bool                // Auto-inject Anthropic cache_control when session is active
+	stickyPromptHash                 bool                // Bind cache_control requests without a session marker by prompt prefix hash
+	drainUpstreamOnAbort             bool                // Keep reading upstream after client disconnect to get real usage chunk
+	drainTimeout                     time.Duration       // How long a drain may keep reading upstream after a client disconnect; resolved per model/credential, StreamDrainTimeout when unset
+	forceStreamForTTFT               bool                // Force stream:true upstream for non-streaming chat requests and reassemble the response back to non-stream JSON (TTFT on every request)
+	imageGenerationLimit             limit.InFlight      // Caps concurrent requests to a model whose profile asks for it (see Config.MaxConcurrentImageGenerations)
+	responseCostInBody               bool                // Add usage.cost to every client response of the text endpoints
+	tiktokenEnabled                  bool                // Local tiktoken-based prompt/completion token fallback estimation
 	strictAllTeamModelsACL           bool
 	responseHeaderMode               config.ResponseHeaderMode
 	credentialNameAsTeamID           bool
@@ -1128,6 +1140,11 @@ func New(cfg *Config) *Proxy {
 		responseCompat = compatlitellm.New()
 	}
 
+	var imagePolicyCache imagePolicyCacheStore
+	if cfg.ImagePolicyCache != nil {
+		imagePolicyCache = cfg.ImagePolicyCache
+	}
+
 	p := &Proxy{
 		routerID:                         routerID,
 		balancer:                         cfg.Balancer,
@@ -1170,7 +1187,7 @@ func New(cfg *Config) *Proxy {
 		deepSeekToolsMaxRetries:          cfg.DeepSeekTools.MaxRetries,
 		retryPolicy:                      newRetryPolicy(cfg.Retry),
 		responseStore:                    cfg.ResponseStore,
-		imagePolicyCache:                 cfg.ImagePolicyCache,
+		imagePolicyCache:                 imagePolicyCache,
 		sessionStore:                     sessionStore,
 		stickyAutoCacheCtrl:              cfg.SessionStickyAutoCacheCtrl,
 		stickyPromptHash:                 cfg.SessionStickyPromptHash,
@@ -2125,7 +2142,7 @@ func (p *Proxy) nextRetryCredential(
 			if publicModelID == "" {
 				publicModelID = modelID
 			}
-			retryPriceModelID, retryPrice := p.resolveRetryBillingPrice(
+			retryPriceModelID, retryPrice, retryWindow := p.resolveRetryBillingPrice(
 				logCtx, publicModelID, modelID, preparedRetry.realModelID,
 			)
 			if retryPrice == nil && p.spendTrackingEnabled() {
@@ -2138,11 +2155,7 @@ func (p *Proxy) nextRetryCredential(
 					"request_id", logCtx.RequestID)
 				continue
 			}
-			logCtx.ModelPrice = retryPrice
-			logCtx.PriceModelID = retryPriceModelID
-			logCtx.billingPriceResolved = true
-			logCtx.billingPriceModelID = retryPriceModelID
-			logCtx.billingPrice = retryPrice
+			logCtx.setBillingPrice(retryPriceModelID, retryPrice, retryWindow)
 			return candidate, preparedRetry, true, false, nil
 		}
 		triedCreds[candidate.Name] = true
@@ -3022,6 +3035,7 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 	var priorRetryRealModelID string
 	var priorRetryPriceModelID string
 	var priorRetryPrice *models.ModelPrice
+	var priorRetryPriceWindow string
 	rememberRetryResponse := func(resp *ProxyResponse) {
 		// 401/402/403 describe the upstream credential, not the client's key.
 		// Request-scoped 400/404 already have dedicated classification below.
@@ -3033,6 +3047,7 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		priorRetryRealModelID = realModelID
 		priorRetryPriceModelID = logCtx.PriceModelID
 		priorRetryPrice = logCtx.ModelPrice
+		priorRetryPriceWindow = logCtx.PriceWindow
 	}
 	restoreRetryResponse := func() {
 		cred = priorRetryCred
@@ -3040,10 +3055,11 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		realModelID = priorRetryRealModelID
 		logCtx.RealModelID = realModelID
 		logCtx.ActualCredentialName = priorRetryResp.ActualCredentialName
-		logCtx.PriceModelID = priorRetryPriceModelID
-		logCtx.ModelPrice = priorRetryPrice
-		logCtx.billingPriceModelID = priorRetryPriceModelID
-		logCtx.billingPrice = priorRetryPrice
+		// setBillingPrice keeps PriceWindow in lockstep with the restored
+		// price - a later retry attempt that overwrote PriceWindow before
+		// this response was chosen as the better one to keep must not leave
+		// that newer window attached to the older, now-restored price.
+		logCtx.setBillingPrice(priorRetryPriceModelID, priorRetryPrice, priorRetryPriceWindow)
 	}
 	useRetryCredential := func(next *config.CredentialConfig, nextReq credentialPreparedRequest) bool {
 		if !acquireImageSlot(nextReq.realModelID) {

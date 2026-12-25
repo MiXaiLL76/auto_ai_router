@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"sync"
+	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/models"
 )
@@ -23,19 +24,36 @@ import (
 // "google/gemini-3-flash-preview-highlimits" still win over the normalised
 // fallback for that same candidate.
 func lookupBillingModelPrice(registry *models.ModelPriceRegistry, publicModelID, modelID, realModelID string) (string, *models.ModelPrice) {
+	return lookupBillingModelPriceAt(registry, time.Time{}, publicModelID, modelID, realModelID)
+}
+
+// lookupBillingModelPriceAt is lookupBillingModelPrice with a pricing_schedule
+// resolved at `at` (UTC). A zero `at` means "now".
+func lookupBillingModelPriceAt(registry *models.ModelPriceRegistry, at time.Time, publicModelID, modelID, realModelID string) (string, *models.ModelPrice) {
+	id, price, _ := lookupBillingModelPriceWindowAt(registry, at, publicModelID, modelID, realModelID)
+	return id, price
+}
+
+// lookupBillingModelPriceWindowAt is lookupBillingModelPriceAt that also
+// reports the pricing_schedule window that applied ("" without a schedule).
+func lookupBillingModelPriceWindowAt(registry *models.ModelPriceRegistry, at time.Time, publicModelID, modelID, realModelID string) (string, *models.ModelPrice, string) {
 	if registry == nil {
-		return modelID, nil
+		return modelID, nil, ""
 	}
 
 	if realModelID == modelID {
 		realModelID = ""
 	}
 
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
 	if matchedID, modelPrice := registry.GetPriceAny(publicModelID, modelID, realModelID); modelPrice != nil {
-		return matchedID, modelPrice
+		resolved, window := modelPrice.PriceAt(at)
+		return matchedID, resolved, window
 	}
 
-	return modelID, nil
+	return modelID, nil, ""
 }
 
 // missingPriceReferenceWarnings holds the price source and referenced model
@@ -61,19 +79,24 @@ var missingPriceReferenceWarnings sync.Map
 func (p *Proxy) billingPriceResolver(logCtx *RequestLogContext) models.PriceResolver {
 	return func(modelID string) *models.ModelPrice {
 		var price *models.ModelPrice
+		var window string
 		snapshot := p.requestBillingPrices(logCtx)
+		at := logCtx.priceInstant()
 		priceSource := "default"
 		switch {
 		case logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing() && logCtx.BillingPriceSource == priceSourceDB && logCtx.BillingPriceLive && p.priceProfileStore != nil:
 			price, _ = p.priceProfileStore.Price(logCtx.OrganizationPolicy.PriceProfileID, modelID)
-			price = snapshot.Apply(modelID, price)
+			price, window = snapshot.ApplyAt(at, modelID, price)
 			priceSource = logCtx.OrganizationPolicy.PriceProfileID + "@" + logCtx.BillingProfileVersion
 		case logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing():
 			price, _ = logCtx.OrganizationPolicy.Price(modelID)
-			price = snapshot.Apply(modelID, price)
+			price, window = snapshot.ApplyAt(at, modelID, price)
 			priceSource = logCtx.OrganizationPolicy.CacheKey()
 		case p.priceRegistry != nil:
-			_, price = snapshot.Lookup(modelID)
+			_, price, window = snapshot.LookupAt(at, modelID)
+		}
+		if logCtx != nil {
+			logCtx.ToolPriceWindow = window
 		}
 		if price != nil || p.logger == nil {
 			return price
@@ -109,13 +132,14 @@ func (p *Proxy) resolveBillingPrice(logCtx *RequestLogContext, publicModelID, mo
 	if logCtx.billingPriceResolved {
 		return logCtx.billingPriceModelID, logCtx.billingPrice
 	}
-	priceModelID, modelPrice := p.requestBillingPrices(logCtx).Lookup(publicModelID, modelID, realModelID)
+	priceModelID, modelPrice, window := p.requestBillingPrices(logCtx).LookupAt(logCtx.priceInstant(), publicModelID, modelID, realModelID)
 	if modelPrice == nil {
 		priceModelID = modelID
 	}
 	logCtx.billingPriceResolved = true
 	logCtx.billingPriceModelID = priceModelID
 	logCtx.billingPrice = modelPrice
+	logCtx.PriceWindow = window
 	return priceModelID, modelPrice
 }
 
@@ -142,4 +166,40 @@ func (p *Proxy) requestBillingPrices(ctx *RequestLogContext) *models.BillingPric
 	}
 	ctx.billingPrices = p.priceRegistry.BillingPrices(org, team, key)
 	return ctx.billingPrices
+}
+
+// setBillingPrice sets every field a resolved billing price touches -
+// ModelPrice, PriceModelID, PriceWindow, and the billingPrice* cache fields
+// resolveBillingPrice populates - as one call. A retry credential switch (or
+// a later restore of an earlier attempt's remembered price) needs all six
+// fields to move together; two independent call sites once hand-copied this
+// same six-field block and both had to be fixed by hand when PriceWindow was
+// added (see PR #546 review), which is exactly the kind of edit a third
+// copy is liable to get wrong again.
+func (l *RequestLogContext) setBillingPrice(modelID string, price *models.ModelPrice, window string) {
+	l.PriceModelID = modelID
+	l.ModelPrice = price
+	l.PriceWindow = window
+	l.billingPriceResolved = true
+	l.billingPriceModelID = modelID
+	l.billingPrice = price
+}
+
+// priceInstant returns the UTC instant pricing_schedule windows are resolved
+// at for this request. The first call freezes it on logCtx so every price
+// lookup of one request (budget estimate, retry, final spend) sees the same
+// window; without a request context it is "now".
+func (l *RequestLogContext) priceInstant() time.Time {
+	if l == nil {
+		return time.Now().UTC()
+	}
+	if !l.priceAt.IsZero() {
+		return l.priceAt
+	}
+	if !l.StartTime.IsZero() {
+		l.priceAt = l.StartTime.UTC()
+		return l.priceAt
+	}
+	l.priceAt = time.Now().UTC()
+	return l.priceAt
 }

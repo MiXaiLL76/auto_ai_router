@@ -629,6 +629,17 @@ func decodeStrictPriceRow(label, modelID string, row json.RawMessage) (*ModelPri
 	if err := validateStrictToolAndModePricing(&price); err != nil {
 		return nil, fmt.Errorf("%s %q: %w", label, modelID, err)
 	}
+	// Unlike the lenient price-file loader (prepareLoadedPrice, which drops an
+	// invalid schedule with a warning rather than failing the whole row), a
+	// strict tariff/profile row rejects outright: a human publishing through
+	// the admin UI is the best time to catch a bad schedule, and a strict row
+	// reaching PriceAt unprepared would fall back to ad-hoc per-request
+	// matching with no overlap/gap guarantee.
+	if len(price.PricingSchedule) > 0 {
+		if err := preparePricingSchedule(&price); err != nil {
+			return nil, fmt.Errorf("%s %q: %w", label, modelID, err)
+		}
+	}
 	hasPriceField := false
 	for field := range fields {
 		if known[field] {
@@ -653,7 +664,8 @@ func modelPriceJSONFields() map[string]bool {
 		}
 		isPriceField := name != "litellm_provider" && name != "reasoning_tokens_additive" && name != "web_search_billing_unit" &&
 			name != "image_request_defaults" && name != "input_images_free_per_request" && name != "rate" &&
-			name != "reasoning_tokens_accounting" && name != "long_context_pricing_mode" && name != "image_generation_tool_model"
+			name != "reasoning_tokens_accounting" && name != "long_context_pricing_mode" && name != "image_generation_tool_model" &&
+			name != "pricing_schedule"
 		result[name] = isPriceField
 	}
 	return result
@@ -699,16 +711,32 @@ func validateStrictToolAndModePricing(price *ModelPrice) error {
 // misspelled or differently cased image_generation_tool_model would leave
 // every image of that tool unbilled.
 func validateStrictPriceReferences(label string, prices map[string]*ModelPrice) error {
-	for modelID, price := range prices {
-		reference := strings.TrimSpace(price.ImageGenerationToolModel)
+	checkReference := func(modelID, context, reference string) error {
+		reference = strings.TrimSpace(reference)
 		if reference == "" {
-			continue
+			return nil
 		}
 		if reference == modelID {
-			return fmt.Errorf("%s %q: image_generation_tool_model must name another price row", label, modelID)
+			return fmt.Errorf("%s %q%s: image_generation_tool_model must name another price row", label, modelID, context)
 		}
 		if _, ok := prices[reference]; !ok {
-			return fmt.Errorf("%s %q: image_generation_tool_model %q has no price row in this profile (model IDs match exactly)", label, modelID, reference)
+			return fmt.Errorf("%s %q%s: image_generation_tool_model %q has no price row in this profile (model IDs match exactly)",
+				label, modelID, context, reference)
+		}
+		return nil
+	}
+	for modelID, price := range prices {
+		if err := checkReference(modelID, "", price.ImageGenerationToolModel); err != nil {
+			return err
+		}
+		// A schedule window's own override can change image_generation_tool_model
+		// too (resolveScheduleWindow lets it override any ModelPrice field); the
+		// base row's reference being valid says nothing about the window's.
+		for window, resolved := range price.scheduleWindows {
+			context := fmt.Sprintf(" pricing_schedule window %q", window)
+			if err := checkReference(modelID, context, resolved.ImageGenerationToolModel); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
