@@ -11,9 +11,6 @@ import (
 )
 
 const (
-	VideoModelGen45     = "runway/gen4.5"
-	VideoModelGen4Turbo = "runway/gen4_turbo"
-
 	defaultRunwayBaseURL     = "https://api.dev.runwayml.com"
 	defaultRunwayAPIVersion  = "2024-11-06"
 	defaultVideoPollInterval = 5 * time.Second
@@ -110,8 +107,8 @@ func (c *VideoConfig) UnmarshalYAML(value *yaml.Node) error {
 	c.UploadSigningKey = resolveEnvString(raw.UploadSigningKey)
 	c.Models = raw.Models
 	for index := range c.Models {
-		c.Models[index].Name = resolveEnvString(c.Models[index].Name)
-		c.Models[index].ProviderModel = resolveEnvString(c.Models[index].ProviderModel)
+		c.Models[index].Name = strings.TrimSpace(resolveEnvString(c.Models[index].Name))
+		c.Models[index].ProviderModel = strings.TrimSpace(resolveEnvString(c.Models[index].ProviderModel))
 	}
 	return nil
 }
@@ -175,22 +172,13 @@ func (c VideoConfig) Validate() error {
 	if c.WorkerConcurrency <= 0 {
 		return fmt.Errorf("video.worker_concurrency must be positive")
 	}
-	want := map[string]string{
-		VideoModelGen45:     "gen4.5",
-		VideoModelGen4Turbo: "gen4_turbo",
-	}
-	if len(c.Models) != len(want) {
-		return fmt.Errorf("video.models must contain exactly %s and %s", VideoModelGen45, VideoModelGen4Turbo)
+	if len(c.Models) == 0 {
+		return fmt.Errorf("video.models must contain at least one model")
 	}
 	for _, model := range c.Models {
-		providerModel, ok := want[model.Name]
-		if !ok || model.ProviderModel != providerModel {
-			return fmt.Errorf("invalid video model mapping %q to %q", model.Name, model.ProviderModel)
+		if model.Name == "" || model.ProviderModel == "" {
+			return fmt.Errorf("video.models entries require name and provider_model, got %q and %q", model.Name, model.ProviderModel)
 		}
-		delete(want, model.Name)
-	}
-	if len(want) != 0 {
-		return fmt.Errorf("video.models must contain both supported models")
 	}
 	return nil
 }

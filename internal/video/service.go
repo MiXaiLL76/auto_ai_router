@@ -18,6 +18,7 @@ type ServiceConfig struct {
 	Store     Store
 	Objects   ObjectStore
 	Billing   Billing
+	Models    map[string]string // public model name -> provider model
 	UploadTTL time.Duration
 	Now       func() time.Time
 }
@@ -26,6 +27,7 @@ type Service struct {
 	store     Store
 	objects   ObjectStore
 	billing   Billing
+	models    map[string]string
 	uploadTTL time.Duration
 	now       func() time.Time
 }
@@ -34,17 +36,20 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	if cfg.Store == nil || cfg.Objects == nil || cfg.Billing == nil {
 		return nil, ErrInvalid
 	}
+	if len(cfg.Models) == 0 {
+		cfg.Models = defaultModels
+	}
 	if cfg.UploadTTL <= 0 {
 		cfg.UploadTTL = 15 * time.Minute
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Service{store: cfg.Store, objects: cfg.Objects, billing: cfg.Billing, uploadTTL: cfg.UploadTTL, now: cfg.Now}, nil
+	return &Service{store: cfg.Store, objects: cfg.Objects, billing: cfg.Billing, models: cfg.Models, uploadTTL: cfg.UploadTTL, now: cfg.Now}, nil
 }
 
 func (s *Service) Create(ctx context.Context, p Principal, idem string, request CreateRequest) (*Job, bool, error) {
-	req, err := request.normalized()
+	req, err := request.normalized(s.models)
 	if err != nil {
 		return nil, false, err
 	}

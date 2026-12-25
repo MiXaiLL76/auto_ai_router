@@ -91,6 +91,7 @@ func initializeVideoOrExit(cfg *config.Config, prx *proxy.Proxy, db litellmdb.Ma
 		Store:     store,
 		Objects:   objects,
 		Billing:   billing,
+		Models:    models,
 		UploadTTL: cfg.Video.UploadTTL,
 	})
 	if err != nil {

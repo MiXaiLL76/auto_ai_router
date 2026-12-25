@@ -43,17 +43,19 @@ models:
 	assert.Equal(t, int64(1<<30), cfg.MaxArtifactBytes)
 	assert.Equal(t, 1, cfg.WorkerConcurrency)
 	assert.Equal(t, "air/video", cfg.S3Prefix)
-	assert.Equal(t, []string{VideoModelGen45, VideoModelGen4Turbo}, cfg.ModelIDs())
+	assert.Equal(t, []string{"runway/gen4.5", "runway/gen4_turbo"}, cfg.ModelIDs())
 }
 
-func TestVideoConfigRejectsIncompleteModelSurface(t *testing.T) {
+func TestVideoConfigModelNames(t *testing.T) {
 	cfg := validVideoConfig()
-	cfg.Models = cfg.Models[:1]
-	require.ErrorContains(t, cfg.Validate(), "must contain exactly")
+	cfg.Models = []VideoModelConfig{{Name: "my-video", ProviderModel: "gen4.5"}}
+	require.NoError(t, cfg.Validate())
 
-	cfg = validVideoConfig()
-	cfg.Models[1].ProviderModel = "gen4.5"
-	require.ErrorContains(t, cfg.Validate(), "invalid video model mapping")
+	cfg.Models = []VideoModelConfig{{Name: "my-video"}}
+	require.ErrorContains(t, cfg.Validate(), "require name and provider_model")
+
+	cfg.Models = nil
+	require.ErrorContains(t, cfg.Validate(), "at least one model")
 }
 
 func TestVideoConfigRejectsMissingDependencies(t *testing.T) {
@@ -93,8 +95,8 @@ func validVideoConfig() VideoConfig {
 		MaxArtifactBytes:  defaultMaxArtifactBytes,
 		WorkerConcurrency: 1,
 		Models: []VideoModelConfig{
-			{Name: VideoModelGen45, ProviderModel: "gen4.5"},
-			{Name: VideoModelGen4Turbo, ProviderModel: "gen4_turbo"},
+			{Name: "runway/gen4.5", ProviderModel: "gen4.5"},
+			{Name: "runway/gen4_turbo", ProviderModel: "gen4_turbo"},
 		},
 	}
 }
