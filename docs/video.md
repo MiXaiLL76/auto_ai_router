@@ -14,12 +14,8 @@ AIR exposes an asynchronous Runway video API.
 | PUT          | `/v1/media/uploads/{id}/object`   |
 | POST         | `/v1/media/uploads/{id}/complete` |
 
-Clients pass the `name` of an entry in `video.models`. The name is arbitrary and needs no `runway/` prefix; `provider_model` is the model AIR sends to Runway.
-Model access, prices, margins and SpendLogs use `name`.
-
 `gen4.5` supports text and image input.
 `gen4_turbo` requires image input.
-Any other `provider_model` is sent to Runway as is, within the request limits below.
 Duration is an integer from 2 through 10 seconds.
 Text mode accepts `1280:720` and `720:1280`.
 Image mode also accepts `1104:832`, `832:1104`, `960:960` and `1584:672`.
