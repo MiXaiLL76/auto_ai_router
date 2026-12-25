@@ -1,11 +1,16 @@
 package jsonscan
 
 import (
+	"bytes"
 	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // findKeyByDecoding is what FindKey replaces: decode the value, search the
@@ -250,4 +255,24 @@ func TestTopEscapedASCIIMatchesByteSearch(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestFindKeyValuesDuplicateMember(t *testing.T) {
+	body := []byte(`{"a":{"k":"first"},"a":{"k":"second"}}`)
+	_, ok := FindKeyValues(body, func(name string) bool { return name == "k" })
+	assert.False(t, ok, "a duplicate object name must make the walk report ok=false so the caller decodes instead")
+}
+
+func TestFindKeyValuesVisitsEachByteOnce(t *testing.T) {
+	// Deep nesting with a large leaf: a quadratic walk would be far slower
+	// than the one-pass walk, and this stays fast on any sane machine.
+	const depth = 200
+	body := []byte(`{"k":"` + string(bytes.Repeat([]byte("x"), 64*1024)) + `"}`)
+	for i := 0; i < depth; i++ {
+		body = append(append([]byte(`{"n":`), body...), '}')
+	}
+	start := time.Now()
+	_, ok := FindKeyValues(body, func(name string) bool { return name == "thought_signature" })
+	require.True(t, ok)
+	assert.Less(t, time.Since(start), time.Second)
 }

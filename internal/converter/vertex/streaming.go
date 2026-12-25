@@ -20,6 +20,7 @@ import (
 	converterutil "github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
 	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
+	"github.com/mixaill76/auto_ai_router/internal/thoughtsig"
 	"google.golang.org/genai"
 )
 
@@ -38,6 +39,14 @@ func TransformVertexStreamToOpenAI(vertexStream io.Reader, model string, output 
 // stops as the chunk is parsed. The provider's own values are kept, including
 // the safety reasons the conversion flattens into content_filter.
 func TransformVertexStreamToOpenAIStops(stops *stopinfo.Sink, vertexStream io.Reader, model string, output io.Writer) error {
+	return TransformVertexStreamToOpenAIWithSignatures(stops, nil, vertexStream, model, output)
+}
+
+// TransformVertexStreamToOpenAIWithSignatures is TransformVertexStreamToOpenAIStops,
+// recording the thought signatures the stream hands to the client in
+// signatures (nil to skip), so the proxy can remember which credential issued
+// them.
+func TransformVertexStreamToOpenAIWithSignatures(stops *stopinfo.Sink, signatures *thoughtsig.Sink, vertexStream io.Reader, model string, output io.Writer) error {
 	scanner := bufio.NewScanner(vertexStream)
 	scanner.Buffer(make([]byte, 1024*1024), converterutil.MaxSSELineBytes)
 	chatID := converterutil.GenerateID()
@@ -218,13 +227,14 @@ func TransformVertexStreamToOpenAIStops(stops *stopinfo.Sink, vertexStream io.Re
 						continue
 					}
 					if keepTextSignatures && SignedText(part) {
-						recordTextSignature(&choice.Delta.ProviderSpecificFields, part, textOffsets[candidate.Index]+len(content))
+						recordTextSignature(&choice.Delta.ProviderSpecificFields, part, textOffsets[candidate.Index]+len(content), signatures)
 					}
 					if part.Text != "" {
 						content += part.Text
 					}
 					// Handle function calls
 					if part.FunctionCall != nil {
+						signatures.Add(part.ThoughtSignature)
 						toolCall := convertVertexFunctionCallToStreamingOpenAI(part.FunctionCall, part.ThoughtSignature, toolCallCounts[candidate.Index], keepCallIDs)
 						toolCalls = append(toolCalls, toolCall)
 						toolCallCounts[candidate.Index]++

@@ -315,6 +315,7 @@ func (p *Proxy) buildKafkaSpendEvent(
 		CredentialBaseURL:              logCtx.Credential.BaseURL,
 		CredentialIsProxyRequest:       logCtx.IsProxyRequest,
 		CredentialActualCredentialName: logCtx.ActualCredentialName,
+		CredentialRoutingReason:        logCtx.CredentialRoutingReason,
 
 		ServerRouterID: p.routerID,
 		ServerVersion:  p.version,

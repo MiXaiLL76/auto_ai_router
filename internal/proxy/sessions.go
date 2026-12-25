@@ -134,6 +134,9 @@ const (
 type sessionKV interface {
 	Get(ctx context.Context, key string) (value string, found bool, err error)
 	Set(ctx context.Context, key, value string, ttl time.Duration) error
+	// SetMany writes several keys to one value with the same TTL in a single
+	// pipeline round trip (used by the thought-signature store).
+	SetMany(ctx context.Context, keys []string, value string, ttl time.Duration) error
 	Del(ctx context.Context, key string) error
 }
 
@@ -152,6 +155,22 @@ func (kv valkeySessionKV) Get(ctx context.Context, key string) (string, bool, er
 
 func (kv valkeySessionKV) Set(ctx context.Context, key, value string, ttl time.Duration) error {
 	return kv.client.Do(ctx, kv.client.B().Set().Key(key).Value(value).Px(ttl).Build()).Error()
+}
+
+func (kv valkeySessionKV) SetMany(ctx context.Context, keys []string, value string, ttl time.Duration) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	cmds := make(valkey.Commands, 0, len(keys))
+	for _, key := range keys {
+		cmds = append(cmds, kv.client.B().Set().Key(key).Value(value).Px(ttl).Build())
+	}
+	for _, result := range kv.client.DoMulti(ctx, cmds...) {
+		if err := result.Error(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (kv valkeySessionKV) Del(ctx context.Context, key string) error {

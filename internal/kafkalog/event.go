@@ -78,6 +78,13 @@ type SpendEvent struct {
 	CredentialBaseURL              string `json:"credential_base_url"`
 	CredentialIsProxyRequest       bool   `json:"credential_is_proxy_request"`
 	CredentialActualCredentialName string `json:"credential_actual_credential_name,omitempty"`
+	// CredentialRoutingReason is why the credential was chosen when it was not
+	// the ordinary priority/session selection: "thought_signature_owner" (the
+	// credential that issued the Gemini thought signature the request replays),
+	// "thought_signature_project" (another credential of that project) or
+	// "thought_signature_platform" (another project of that platform). Empty
+	// for every ordinary turn.
+	CredentialRoutingReason string `json:"credential_routing_reason,omitempty"`
 
 	ServerRouterID string `json:"server_router_id"`
 	ServerVersion  string `json:"server_version"`

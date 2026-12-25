@@ -5,6 +5,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
+	"github.com/mixaill76/auto_ai_router/internal/thoughtsig"
 	"google.golang.org/genai"
 )
 
@@ -15,13 +16,14 @@ func SignedText(part *genai.Part) bool {
 		part.InlineData == nil && part.FileData == nil && part.ExecutableCode == nil && part.CodeExecutionResult == nil
 }
 
-func recordTextSignature(fields **openai.MessageProviderFields, part *genai.Part, start int) {
+func recordTextSignature(fields **openai.MessageProviderFields, part *genai.Part, start int, signatures *thoughtsig.Sink) {
 	if *fields == nil {
 		*fields = &openai.MessageProviderFields{}
 	}
 	(*fields).ThoughtSignatures = append((*fields).ThoughtSignatures, openai.TextSignature{
 		Start: start, End: start + len(part.Text), Signature: base64.StdEncoding.EncodeToString(part.ThoughtSignature),
 	})
+	signatures.Add(part.ThoughtSignature)
 }
 
 // Chat exposes a single content string. Split it at the original signed-part

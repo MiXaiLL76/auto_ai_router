@@ -25,6 +25,7 @@ import (
 	openaiconv "github.com/mixaill76/auto_ai_router/internal/converter/openai"
 	"github.com/mixaill76/auto_ai_router/internal/converter/vertex"
 	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
+	"github.com/mixaill76/auto_ai_router/internal/thoughtsig"
 )
 
 // RequestMode holds context parameters for a conversion session.
@@ -80,6 +81,10 @@ type RequestMode struct {
 	// event, so nothing has to be buffered or re-read for the log. Nil when
 	// the caller has no log context to fill (tests, internal conversions).
 	Stops *stopinfo.Sink
+	// Signatures, when set, collects the Gemini thought signatures the
+	// converted response hands to the client, so the proxy can remember which
+	// credential issued them (see internal/thoughtsig).
+	Signatures *thoughtsig.Sink
 }
 
 // responseModel returns the model name to embed in response/streaming output.
@@ -544,7 +549,7 @@ func (c *ProviderConverter) ResponseTo(body []byte) ([]byte, error) {
 			// Imagen: native image generation endpoint
 			return vertex.VertexImageToOpenAI(body)
 		}
-		return vertex.VertexToOpenAIStops(c.mode.Stops, body, c.mode.responseModel())
+		return vertex.VertexToOpenAIWithSignatures(c.mode.Stops, c.mode.Signatures, body, c.mode.responseModel())
 	case config.ProviderTypeAnthropic, config.ProviderTypeCometAPI, config.ProviderTypeProMan:
 		return anthropic.AnthropicToOpenAIStops(c.mode.Stops, body, c.mode.responseModel())
 	case config.ProviderTypeBedrock:
@@ -569,7 +574,7 @@ func (c *ProviderConverter) ResponseTo(body []byte) ([]byte, error) {
 func (c *ProviderConverter) StreamTo(reader io.Reader, writer io.Writer) error {
 	switch c.providerType {
 	case config.ProviderTypeVertexAI, config.ProviderTypeGemini:
-		return vertex.TransformVertexStreamToOpenAIStops(c.mode.Stops, reader, c.mode.responseModel(), writer)
+		return vertex.TransformVertexStreamToOpenAIWithSignatures(c.mode.Stops, c.mode.Signatures, reader, c.mode.responseModel(), writer)
 	case config.ProviderTypeAnthropic, config.ProviderTypeCometAPI, config.ProviderTypeProMan:
 		return anthropic.TransformAnthropicStreamToOpenAIStops(c.mode.Stops, reader, c.mode.responseModel(), writer)
 	case config.ProviderTypeBedrock:

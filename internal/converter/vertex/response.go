@@ -10,6 +10,7 @@ import (
 	converterutil "github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
 	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
+	"github.com/mixaill76/auto_ai_router/internal/thoughtsig"
 	"google.golang.org/genai"
 )
 
@@ -21,6 +22,13 @@ func VertexToOpenAI(vertexBody []byte, model string) ([]byte, error) {
 // VertexToOpenAIStops is VertexToOpenAI, recording each candidate's
 // finishReason in stops as the body is parsed.
 func VertexToOpenAIStops(stops *stopinfo.Sink, vertexBody []byte, model string) ([]byte, error) {
+	return VertexToOpenAIWithSignatures(stops, nil, vertexBody, model)
+}
+
+// VertexToOpenAIWithSignatures is VertexToOpenAIStops, recording the thought
+// signatures the answer carries in signatures (nil to skip), so the proxy can
+// remember which credential issued them.
+func VertexToOpenAIWithSignatures(stops *stopinfo.Sink, signatures *thoughtsig.Sink, vertexBody []byte, model string) ([]byte, error) {
 	var vertexResp genai.GenerateContentResponse
 	if err := json.Unmarshal(vertexBody, &vertexResp); err != nil {
 		return nil, fmt.Errorf("failed to parse Vertex response: %w", err)
@@ -67,7 +75,7 @@ func VertexToOpenAIStops(stops *stopinfo.Sink, vertexBody []byte, model string) 
 					continue
 				}
 				if keepTextSignatures && SignedText(part) {
-					recordTextSignature(&fields, part, len(content))
+					recordTextSignature(&fields, part, len(content), signatures)
 				}
 				if part.Text != "" {
 					content += part.Text
@@ -80,6 +88,7 @@ func VertexToOpenAIStops(stops *stopinfo.Sink, vertexBody []byte, model string) 
 				}
 				// Handle function calls from Vertex response
 				if part.FunctionCall != nil {
+					signatures.Add(part.ThoughtSignature)
 					toolCall := convertGenaiToOpenAIFunctionCall(part.FunctionCall, part.ThoughtSignature, keepCallIDs)
 					toolCalls = append(toolCalls, toolCall)
 				}

@@ -336,6 +336,19 @@ func (f *fakeSessionKV) Set(_ context.Context, key, value string, _ time.Duratio
 	return nil
 }
 
+func (f *fakeSessionKV) SetMany(_ context.Context, keys []string, value string, _ time.Duration) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.fail {
+		return errFakeRedisDown
+	}
+	for _, key := range keys {
+		f.data[key] = value
+	}
+	return nil
+}
+
 func (f *fakeSessionKV) Del(_ context.Context, key string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

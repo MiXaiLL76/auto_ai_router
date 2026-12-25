@@ -820,7 +820,7 @@ func (p *Proxy) handleProviderStreaming(
 }
 
 func (p *Proxy) handleVertexStreaming(w http.ResponseWriter, resp *http.Response, credName, modelID, displayModelID string, logCtx *RequestLogContext) error {
-	conv := converter.New(config.ProviderTypeVertexAI, converter.RequestMode{ModelID: modelID, DisplayModelID: displayModelID, IsStreaming: true, Stops: logCtx.stops()})
+	conv := converter.New(config.ProviderTypeVertexAI, converter.RequestMode{ModelID: modelID, DisplayModelID: displayModelID, IsStreaming: true, Stops: logCtx.stops(), Signatures: p.attemptSignatureSink(logCtx, credName)})
 	transformer := func(r io.Reader, _ string, w io.Writer) error {
 		return conv.StreamTo(r, w)
 	}
@@ -828,7 +828,7 @@ func (p *Proxy) handleVertexStreaming(w http.ResponseWriter, resp *http.Response
 }
 
 func (p *Proxy) handleAnthropicCompatibleStreaming(w http.ResponseWriter, resp *http.Response, cred *config.CredentialConfig, modelID, displayModelID string, providerType config.ProviderType, providerLabel string, logCtx *RequestLogContext) error {
-	conv := converter.New(providerType, converter.RequestMode{ModelID: modelID, DisplayModelID: displayModelID, IsStreaming: true, Stops: logCtx.stops()})
+	conv := converter.New(providerType, converter.RequestMode{ModelID: modelID, DisplayModelID: displayModelID, IsStreaming: true, Stops: logCtx.stops(), Signatures: p.attemptSignatureSink(logCtx, cred.Name)})
 	transformer := func(r io.Reader, _ string, w io.Writer) error {
 		// Sanitize unconditionally, matching handleTransformedStreaming's output-side pass:
 		// the converter can fold a raw upstream error event's message into a plain
@@ -2189,6 +2189,7 @@ func (p *Proxy) handleResponsesAPIStreaming(
 		DisplayModelID: publicModel,
 		IsStreaming:    true,
 		Stops:          logCtx.stops(),
+		Signatures:     p.attemptSignatureSink(logCtx, cred.Name),
 	})
 
 	// Extract optional metadata for field echoing (nil is fine — echoing is skipped)
@@ -2282,6 +2283,7 @@ func (p *Proxy) handleMessagesAPIStreaming(
 		DisplayModelID: publicModel,
 		IsStreaming:    true,
 		Stops:          logCtx.stops(),
+		Signatures:     p.attemptSignatureSink(logCtx, cred.Name),
 	})
 	cacheWrite5m, cacheWrite1h := kimiCacheWriteTTLFromHeaders(resp.Header)
 	transformer := func(reader io.Reader, _ string, writer io.Writer) error {

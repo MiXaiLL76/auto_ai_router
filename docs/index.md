@@ -57,6 +57,7 @@ graph LR
 - [Load Balancing](advanced/balancing.md) — round-robin, fallback credentials
 - [Retries and Request Cleanup](advanced/retry.md) — which upstream errors are retried, reasoning effort mapping
 - [Session-Sticky Routing](advanced/session_sticky.md) — cache affinity for multi-turn conversations
+- [Gemini Thought-Signature Affinity](advanced/thought_signature_affinity.md) — route a signed Gemini turn back to the credential that issued its thought signature
 - [Responses API](advanced/responses.md) — multi-turn support, passthrough models
 - [Redis / Valkey](advanced/redis.md) — distributed rate limiting and response store
 - [Security](advanced/security.md) — master key, token auth
