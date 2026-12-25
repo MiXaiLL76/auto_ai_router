@@ -473,17 +473,36 @@ func TestNanoBanana3ImageResponseMixedMediaTypeNoCommonFormat(t *testing.T) {
 // --- A7: mediaResolution ---
 
 func TestGeminiNativeMediaResolution(t *testing.T) {
+	// Only the profiled model carries the field: a model this feature was never
+	// verified against must not gain a new validation rule or a new outbound
+	// wire field from its name.
 	for _, tc := range []struct{ model, params, want string }{
 		{nanoBanana3, `"media_resolution":"MEDIA_RESOLUTION_LOW"`, "MEDIA_RESOLUTION_LOW"},
-		{"gemini-2.5-flash", `"extra_body":{"generation_config":{"mediaResolution":"MEDIA_RESOLUTION_HIGH"}}`, "MEDIA_RESOLUTION_HIGH"},
-		{"gemini-3.1-pro", `"extra_body":{"generation_config":{"media_resolution":"media_resolution_medium"}}`, "MEDIA_RESOLUTION_MEDIUM"},
-		{"gemini-4-argon", `"extra_body":{"generation_config":{"mediaResolution":"Media_Resolution_High"}}`, "MEDIA_RESOLUTION_HIGH"},
+		{nanoBanana3, `"extra_body":{"generation_config":{"mediaResolution":"Media_Resolution_High"}}`, "MEDIA_RESOLUTION_HIGH"},
+		{nanoBanana3, `"extra_body":{"generation_config":{"media_resolution":"media_resolution_medium"}}`, "MEDIA_RESOLUTION_MEDIUM"},
 	} {
 		t.Run(tc.model, func(t *testing.T) {
 			body := fmt.Sprintf(`{"messages":[{"role":"user","content":"Describe"}],%s}`, tc.params)
 			out, err := OpenAIToVertex([]byte(body), false, false, tc.model, "application/json")
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, generationConfigOf(t, decodeVertexRequest(t, out))["mediaResolution"])
+		})
+	}
+	for _, tc := range []struct{ model, params string }{
+		{"gemini-2.5-flash", `"media_resolution":"low"`},
+		{"gemini-3.1-pro", `"extra_body":{"generation_config":{"mediaResolution":"MEDIA_RESOLUTION_HIGH"}}`},
+		{"gemini-4-argon", `"extra_body":{"generation_config":{"mediaResolution":"Media_Resolution_High"}}`},
+		{"gemini-3-pro-image", `"media_resolution":"low"`},
+	} {
+		t.Run(tc.model+" ignores it", func(t *testing.T) {
+			body := fmt.Sprintf(`{"messages":[{"role":"user","content":"Describe"}],%s}`, tc.params)
+			out, err := OpenAIToVertex([]byte(body), false, false, tc.model, "application/json")
+			require.NoError(t, err)
+			assert.NotContains(t, generationConfigOf(t, decodeVertexRequest(t, out)), "mediaResolution")
+			// An unknown value is not refused for a model the field was never documented for.
+			bad := fmt.Sprintf(`{"messages":[{"role":"user","content":"Describe"}],"media_resolution":"bogus"}`)
+			_, err = OpenAIToVertex([]byte(bad), false, false, tc.model, "application/json")
+			require.NoError(t, err)
 		})
 	}
 	err := nano3ChatErr(t, `"media_resolution":"MEDIA_RESOLUTION_ULTRA_HIGH"`, false)
@@ -498,8 +517,11 @@ func TestGeminiPerImageResolutionByModel(t *testing.T) {
 		{"google/gemini-2.5-flash", "high", false},
 		{"gemini-2.0-flash", "unknown", false},
 		{nanoBanana21, "high", false},
-		{"google/gemini-3.1-pro-preview", "ultra_high", true},
-		{"publishers/google/models/gemini-4-argon", "MEDIA_RESOLUTION_ULTRA_HIGH", true},
+		{"google/gemini-3.1-pro-preview", "ultra_high", false},
+		{"publishers/google/models/gemini-4-argon", "MEDIA_RESOLUTION_ULTRA_HIGH", false},
+		{"gemini-3-pro-image", "high", false},
+		{"gemini-3.1-flash-image", "high", false},
+		{"gemini-3.1-flash-lite-image", "high", false},
 		{nanoBanana3, "ultra_high", true},
 	} {
 		t.Run(tc.model, func(t *testing.T) {
@@ -508,7 +530,11 @@ func TestGeminiPerImageResolutionByModel(t *testing.T) {
 			out, err := OpenAIToVertex([]byte(body), false, false, tc.model, "application/json")
 			require.NoError(t, err)
 			req := decodeVertexRequest(t, out)
-			assert.Equal(t, "MEDIA_RESOLUTION_LOW", generationConfigOf(t, req)["mediaResolution"])
+			if tc.supported {
+				assert.Equal(t, "MEDIA_RESOLUTION_LOW", generationConfigOf(t, req)["mediaResolution"])
+			} else {
+				assert.NotContains(t, generationConfigOf(t, req), "mediaResolution")
+			}
 			part := contentParts(t, req)[0].(map[string]any)
 			require.Contains(t, part, "inlineData")
 			if tc.supported {

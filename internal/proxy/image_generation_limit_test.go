@@ -8,39 +8,40 @@ import (
 	"testing"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/limit"
 	"github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestImageGenerationLimitAcquireRelease(t *testing.T) {
-	l := &imageGenerationLimit{max: 2}
-	assert.True(t, l.acquire())
-	assert.True(t, l.acquire())
-	assert.False(t, l.acquire(), "the cap is 2, a third slot is refused")
-	l.release()
-	assert.True(t, l.acquire(), "a released slot is available again")
-	assert.Equal(t, int64(2), l.current.Load())
+	l := &limit.InFlight{Max: 2}
+	assert.True(t, l.Acquire())
+	assert.True(t, l.Acquire())
+	assert.False(t, l.Acquire(), "the cap is 2, a third slot is refused")
+	l.Release()
+	assert.True(t, l.Acquire(), "a released slot is available again")
+	assert.Equal(t, int64(2), l.Current())
 }
 
 func TestImageGenerationLimitZeroIsNoCap(t *testing.T) {
-	l := &imageGenerationLimit{max: 0}
+	l := &limit.InFlight{Max: 0}
 	for range 1000 {
-		assert.True(t, l.acquire())
+		assert.True(t, l.Acquire())
 	}
 	// A disabled limit never bothers to count: nothing to release either.
-	assert.Zero(t, l.current.Load())
+	assert.Zero(t, l.Current())
 }
 
 func TestImageGenerationLimitConcurrent(t *testing.T) {
 	const max, attempts = 3, 200
-	l := &imageGenerationLimit{max: max}
+	l := &limit.InFlight{Max: max}
 	var wg sync.WaitGroup
 	for range attempts {
-		wg.Go(func() { l.acquire() })
+		wg.Go(func() { l.Acquire() })
 	}
 	wg.Wait()
-	assert.Equal(t, int64(max), l.current.Load())
+	assert.Equal(t, int64(max), l.Current())
 }
 
 // The initial provider and the retry can resolve the same public name differently.
@@ -81,23 +82,23 @@ func TestImageGenerationLimitRetry(t *testing.T) {
 			})
 			manager.LoadModelsFromConfig(creds)
 			p := b.WithModelManager(manager).Build()
-			p.imageGenerationLimit.max = 1
+			p.imageGenerationLimit.Max = 1
 			if tc.busy {
-				require.True(t, p.imageGenerationLimit.acquire())
-				defer p.imageGenerationLimit.release()
+				require.True(t, p.imageGenerationLimit.Acquire())
+				defer p.imageGenerationLimit.Release()
 			}
 			w := postAsMaster(t, p, "/v1/images/generations", `{"model":"public-image","prompt":"cat"}`)
 			require.Equal(t, tc.want, w.Code, w.Body.String())
 			if tc.busy {
 				assert.Equal(t, "1", w.Header().Get("Retry-After"))
-				assert.Equal(t, int64(1), p.imageGenerationLimit.current.Load())
+				assert.Equal(t, int64(1), p.imageGenerationLimit.Current())
 				if tc.first == banana3 {
 					assert.Zero(t, calls.Load())
 				} else {
 					assert.Equal(t, int32(1), calls.Load())
 				}
 			} else {
-				assert.Zero(t, p.imageGenerationLimit.current.Load())
+				assert.Zero(t, p.imageGenerationLimit.Current())
 				assert.Equal(t, int32(2), calls.Load())
 			}
 		})

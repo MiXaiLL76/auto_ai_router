@@ -53,7 +53,7 @@ func validateChatRequest(req *openai.OpenAIRequest, model string) error {
 			}
 		}
 	}
-	if err := validateMediaResolution(req); err != nil {
+	if err := validateMediaResolution(req, profile); err != nil {
 		return err
 	}
 	if req.MaxCompletionTokens != nil {
@@ -129,10 +129,14 @@ func textOnlyResponseError() error {
 }
 
 // validateMediaResolution rejects a request-level media_resolution that is
-// neither empty nor one of low/medium/high. Checked here, before anything
-// goes upstream, rather than inside buildGenerationConfig, which has no error
-// return and silently drops what it does not recognize for every other model.
-func validateMediaResolution(req *openai.OpenAIRequest) error {
+// neither empty nor one of low/medium/high, for the models whose profile asks
+// for the parameter. Checked here, before anything goes upstream, rather than
+// inside buildGenerationConfig, which has no error return and silently drops
+// what it does not recognize for every other model.
+func validateMediaResolution(req *openai.OpenAIRequest, profile *geminiModelProfile) error {
+	if !profile.hasMediaResolution() {
+		return nil
+	}
 	value := resolveMediaResolution(req)
 	if value == "" {
 		return nil

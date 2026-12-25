@@ -296,7 +296,7 @@ func messageItemToContent(itemMap map[string]interface{}, role, model string) (*
 			if !ok {
 				continue
 			}
-			converted, err := contentPartToVertexParts(pm)
+			converted, err := contentPartToVertexPartsForModel(pm, model)
 			if err != nil {
 				return nil, err
 			}
@@ -421,6 +421,12 @@ func buildGenConfig(req *responses.Request, model string, isVertex bool) (*verte
 	}
 
 	vertex.ApplyGenerationConstraints(cfg, model)
+	if err := vertex.SetRequestMediaResolution(cfg, model, req.MediaResolution); err != nil {
+		return nil, err
+	}
+	if req.MediaResolution != "" {
+		hasParams = true
+	}
 
 	if !hasParams {
 		return nil, nil

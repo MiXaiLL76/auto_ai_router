@@ -13,6 +13,12 @@ import (
 // contentPartToVertexParts converts a Responses API content part map to genai.Part(s).
 // Returns nil parts (not an error) for unknown types that should be silently skipped.
 func contentPartToVertexParts(partMap map[string]interface{}) ([]*genai.Part, error) {
+	return contentPartToVertexPartsForModel(partMap, "")
+}
+
+// contentPartToVertexPartsForModel is contentPartToVertexParts with the model
+// whose per-image capabilities (media_resolution, mask roles) apply.
+func contentPartToVertexPartsForModel(partMap map[string]interface{}, model string) ([]*genai.Part, error) {
 	partType, _ := partMap["type"].(string)
 	switch partType {
 	case "input_text", "output_text", "text":
@@ -20,7 +26,7 @@ func contentPartToVertexParts(partMap map[string]interface{}) ([]*genai.Part, er
 		return []*genai.Part{{Text: text}}, nil
 
 	case "input_image":
-		return convertInputImageParts(partMap)
+		return convertInputImagePartsForModel(partMap, model)
 
 	case "input_audio":
 		return convertInputAudioPart(partMap)
@@ -34,12 +40,23 @@ func contentPartToVertexParts(partMap map[string]interface{}) ([]*genai.Part, er
 }
 
 func convertInputImageParts(partMap map[string]interface{}) ([]*genai.Part, error) {
+	return convertInputImagePartsForModel(partMap, "")
+}
+
+func convertInputImagePartsForModel(partMap map[string]interface{}, model string) ([]*genai.Part, error) {
 	var imgURL string
+	options := map[string]interface{}{}
 	switch v := partMap["image_url"].(type) {
 	case string:
 		imgURL = v
 	case map[string]interface{}:
 		imgURL, _ = v["url"].(string)
+		for k, val := range v {
+			options[k] = val
+		}
+	}
+	if resolution, ok := partMap["media_resolution"].(string); ok && resolution != "" {
+		options["media_resolution"] = resolution
 	}
 	if imgURL == "" {
 		if fileID, _ := partMap["file_id"].(string); fileID != "" {
@@ -54,6 +71,9 @@ func convertInputImageParts(partMap map[string]interface{}) ([]*genai.Part, erro
 		return nil, err
 	}
 	if part != nil {
+		if err := vertex.ApplyImagePartOptions(part, options, model, false, "input_image.image_url"); err != nil {
+			return nil, err
+		}
 		return []*genai.Part{part}, nil
 	}
 
@@ -68,12 +88,16 @@ func convertInputImageParts(partMap map[string]interface{}) ([]*genai.Part, erro
 	if mimeType == "" {
 		return nil, converterutil.NewRequestValidationError("input_image.image_url", "cannot determine image MIME type from URL")
 	}
-	return []*genai.Part{{
+	filePart := &genai.Part{
 		FileData: &genai.FileData{
 			MIMEType: mimeType,
 			FileURI:  imgURL,
 		},
-	}}, nil
+	}
+	if err := vertex.ApplyImagePartOptions(filePart, options, model, false, "input_image.image_url"); err != nil {
+		return nil, err
+	}
+	return []*genai.Part{filePart}, nil
 }
 
 func convertInputAudioPart(partMap map[string]interface{}) ([]*genai.Part, error) {

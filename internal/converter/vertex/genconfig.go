@@ -33,8 +33,10 @@ func buildGenerationConfig(req *openai.OpenAIRequest, model string) *VertexGener
 	cfg := &VertexGenerationConfig{GenerationConfig: &genai.GenerationConfig{}}
 
 	applyChatGenerationParams(cfg.GenerationConfig, req, model)
-	if level, ok := mediaResolutionLevels[mediaResolutionKey(resolveMediaResolution(req))]; ok {
-		cfg.MediaResolution = level
+	if lookupGeminiModelProfile(model).hasMediaResolution() {
+		if level, ok := mediaResolutionLevels[mediaResolutionKey(resolveMediaResolution(req))]; ok {
+			cfg.MediaResolution = level
+		}
 	}
 	cfg.ImageConfig = resolveChatImageConfig(cfg.GenerationConfig, req, model)
 	cfg.ResponseModalities = uniqueModalities(cfg.ResponseModalities)
@@ -70,6 +72,21 @@ var mediaResolutionLevels = map[string]genai.MediaResolution{
 	"low":    genai.MediaResolutionLow,
 	"medium": genai.MediaResolutionMedium,
 	"high":   genai.MediaResolutionHigh,
+}
+
+// SetRequestMediaResolution applies a request-level media_resolution to cfg for a
+// model whose profile supports it. An empty value is a no-op; an unknown value is
+// refused the same way Chat and Images refuse it.
+func SetRequestMediaResolution(cfg *genai.GenerationConfig, model, value string) error {
+	if cfg == nil || value == "" || !lookupGeminiModelProfile(model).hasMediaResolution() {
+		return nil
+	}
+	level, ok := mediaResolutionLevels[mediaResolutionKey(value)]
+	if !ok {
+		return unsupportedImageConfigError("media_resolution", value, []string{"low", "medium", "high"})
+	}
+	cfg.MediaResolution = level
+	return nil
 }
 
 // resolveMediaResolution reads media_resolution from req's top level or

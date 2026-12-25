@@ -22,6 +22,27 @@ var partMediaResolutionLevels = map[string]genai.PartMediaResolutionLevel{
 	"ultra_high": genai.PartMediaResolutionLevelMediaResolutionUltraHigh,
 }
 
+// ApplyImagePartOptions applies the per-image capabilities shared by every image
+// surface (Chat image_url, Images edits, Responses input_image): the mask/base
+// reference role and the per-image media_resolution override. imageEdit is true
+// only for an Images edit request, where reference_type applies. paramPrefix is
+// the client field path the errors point at ("image_url", "input_image.image_url").
+func ApplyImagePartOptions(part *genai.Part, options map[string]interface{}, model string, imageEdit bool, paramPrefix string) error {
+	if referenceType, _ := options["reference_type"].(string); imageEdit && referenceType != "" {
+		if err := applyImageReferenceType(part, referenceType, model); err != nil {
+			return err
+		}
+	}
+	if resolution, _ := options["media_resolution"].(string); resolution != "" && SupportsPartMediaResolution(model) {
+		level, ok := partMediaResolutionLevels[mediaResolutionKey(resolution)]
+		if !ok {
+			return converterutil.NewInvalidValueError(paramPrefix + ".media_resolution")
+		}
+		part.MediaResolution = &genai.PartMediaResolution{Level: level}
+	}
+	return nil
+}
+
 // extractTextContent extracts the first text block from OpenAI message content
 func extractTextContent(content interface{}) string {
 	parts := converterutil.ExtractTextBlocks(content)
@@ -73,17 +94,8 @@ func convertContentParts(content interface{}, model string, imageEdit bool) ([]*
 					return nil, nil
 				}
 				// Only the Images edit adapter supplies these roles.
-				if referenceType, _ := imageURL["reference_type"].(string); imageEdit && referenceType != "" {
-					if err := applyImageReferenceType(part, referenceType); err != nil {
-						return nil, err
-					}
-				}
-				if resolution, _ := imageURL["media_resolution"].(string); resolution != "" && supportsPartMediaResolution(model) {
-					level, ok := partMediaResolutionLevels[mediaResolutionKey(resolution)]
-					if !ok {
-						return nil, converterutil.NewInvalidValueError("image_url.media_resolution")
-					}
-					part.MediaResolution = &genai.PartMediaResolution{Level: level}
+				if err := ApplyImagePartOptions(part, imageURL, model, imageEdit, "image_url"); err != nil {
+					return nil, err
 				}
 				return part, nil
 			},

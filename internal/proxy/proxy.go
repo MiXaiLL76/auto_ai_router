@@ -39,6 +39,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/kafkalog"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/budget"
+	"github.com/mixaill76/auto_ai_router/internal/limit"
 	"github.com/mixaill76/auto_ai_router/internal/logger"
 	"github.com/mixaill76/auto_ai_router/internal/loopgate"
 	"github.com/mixaill76/auto_ai_router/internal/models"
@@ -1029,7 +1030,7 @@ type Proxy struct {
 	drainUpstreamOnAbort             bool                 // Keep reading upstream after client disconnect to get real usage chunk
 	drainTimeout                     time.Duration        // How long a drain may keep reading upstream after a client disconnect; resolved per model/credential, StreamDrainTimeout when unset
 	forceStreamForTTFT               bool                 // Force stream:true upstream for non-streaming chat requests and reassemble the response back to non-stream JSON (TTFT on every request)
-	imageGenerationLimit             imageGenerationLimit // Caps concurrent requests to a model whose profile asks for it (see Config.MaxConcurrentImageGenerations)
+	imageGenerationLimit             limit.InFlight // Caps concurrent requests to a model whose profile asks for it (see Config.MaxConcurrentImageGenerations)
 	responseCostInBody               bool                 // Add usage.cost to every client response of the text endpoints
 	tiktokenEnabled                  bool                 // Local tiktoken-based prompt/completion token fallback estimation
 	strictAllTeamModelsACL           bool
@@ -1175,7 +1176,7 @@ func New(cfg *Config) *Proxy {
 		stickyPromptHash:                 cfg.SessionStickyPromptHash,
 		drainUpstreamOnAbort:             cfg.DrainUpstreamOnAbort,
 		forceStreamForTTFT:               cfg.ForceStreamForTTFT,
-		imageGenerationLimit:             imageGenerationLimit{max: int64(cfg.MaxConcurrentImageGenerations)},
+		imageGenerationLimit:             limit.InFlight{Max: int64(cfg.MaxConcurrentImageGenerations)},
 		responseCostInBody:               cfg.ResponseCostInBody,
 		tiktokenEnabled:                  cfg.TiktokenEnabled,
 		strictAllTeamModelsACL:           cfg.StrictAllTeamModelsACL,
@@ -2984,10 +2985,10 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 	// Keep the first slot acquired until the whole request has finished.
 	imageSlotHeld := false
 	acquireImageSlot := func(model string) bool {
-		if imageSlotHeld || p.imageGenerationLimit.max == 0 || !vertex.LimitsConcurrentImageGenerations(model) {
+		if imageSlotHeld || p.imageGenerationLimit.Max == 0 || !vertex.LimitsConcurrentImageGenerations(model) {
 			return true
 		}
-		if !p.imageGenerationLimit.acquire() {
+		if !p.imageGenerationLimit.Acquire() {
 			w.Header().Set("Retry-After", "1")
 			logCtx.Status = "failure"
 			logCtx.HTTPStatus = http.StatusTooManyRequests
@@ -3000,7 +3001,7 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() {
 		if imageSlotHeld {
-			p.imageGenerationLimit.release()
+			p.imageGenerationLimit.Release()
 		}
 	}()
 	if !acquireImageSlot(realModelID) || !p.enforceBudgetAndRateLimits(w, r, logCtx, modelID, realModelID, body) {

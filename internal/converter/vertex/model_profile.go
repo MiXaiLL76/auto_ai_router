@@ -68,6 +68,11 @@ type geminiModelProfile struct {
 	coversRequestedImageSize    bool
 	supportsImageOutputOptions  bool
 	limitsConcurrentGenerations bool
+	// supportsMediaResolution: the model accepts the media_resolution request
+	// parameter and the per-image image_url.media_resolution override.
+	supportsMediaResolution bool
+	// maxMaskPixels limits an inline mask's width*height; 0: not checked.
+	maxMaskPixels int
 }
 
 var geminiModelProfiles = []geminiModelProfile{
@@ -110,6 +115,8 @@ var geminiModelProfiles = []geminiModelProfile{
 		coversRequestedImageSize:    true,
 		supportsImageOutputOptions:  true,
 		limitsConcurrentGenerations: true,
+		supportsMediaResolution:     true,
+		maxMaskPixels:               2048 * 2048,
 	},
 	{
 		// Gemini 4 Argon. Its name passes the Gemini 2.5 budget checks and a Gemini 3
@@ -210,17 +217,22 @@ func geminiModelName(model string) string {
 	return name[strings.LastIndexByte(name, '/')+1:]
 }
 
-// Per-image resolution is independent of request-level media resolution.
-func supportsPartMediaResolution(model string) bool {
-	name := geminiModelName(model)
-	version, ok := strings.CutPrefix(name, "gemini-")
-	if !ok {
-		return false
+// Per-image and request-level media_resolution are opt-in per model profile: only
+// the models this feature was verified against (Nano Banana 3) accept the field.
+// No version-string fallback: another model with a similar name must never gain a
+// new validation rule or a new outbound wire field from a heuristic.
+func SupportsPartMediaResolution(model string) bool {
+	p := lookupGeminiModelProfile(model)
+	return p != nil && p.supportsMediaResolution
+}
+
+// MaxMaskPixels is the inline mask pixel budget of model, 0 when unchecked.
+func MaxMaskPixels(model string) int {
+	p := lookupGeminiModelProfile(model)
+	if p == nil {
+		return 0
 	}
-	if i := strings.IndexAny(version, ".-@"); i >= 0 {
-		version = version[:i]
-	}
-	return version == "3" || version == "4" || lookupGeminiModelProfile(name).hasImageOptions()
+	return p.maxMaskPixels
 }
 
 func lookupGeminiModelProfile(model string) *geminiModelProfile {
@@ -258,6 +270,10 @@ func (p *geminiModelProfile) hasThinkingLevels() bool {
 
 func (p *geminiModelProfile) hasImageOptions() bool {
 	return p != nil && p.supportsImageOutputOptions
+}
+
+func (p *geminiModelProfile) hasMediaResolution() bool {
+	return p != nil && p.supportsMediaResolution
 }
 
 // thinkingLevel resolves a level or effort name to the highest supported level not

@@ -599,13 +599,14 @@ white for edits and black for preserved regions.
 
 **Input resolution and output format**
 
-Chat and Images requests accept `media_resolution` (`low`, `medium`, `high`). Chat also accepts it
-in `extra_body.generation_config`. Both short names and Google enum names such as
-`MEDIA_RESOLUTION_HIGH` work regardless of case.
+Chat, Images and Responses requests accept `media_resolution` (`low`, `medium`, `high`). Chat also
+accepts it in `extra_body.generation_config`. Both short names and Google enum names such as
+`MEDIA_RESOLUTION_HIGH` work regardless of case. Only Nano Banana 3 accepts it; every other model
+ignores it and never fails on an unknown value.
 
-Nano Banana 3, Gemini 3 and Gemini 4 accept an override on each Chat `image_url` object.
-Nano Banana 3 also accepts it on individual JSON edit images. Only these per-image settings
-accept `ultra_high`. Earlier models ignore the override. OpenAI `detail` has no effect on resolution.
+Nano Banana 3 also accepts a per-image override on each Chat `image_url` object, a JSON edit image
+object and a Responses `input_image` object. Only this per-image setting accepts `ultra_high`.
+OpenAI `detail` has no effect on resolution.
 
 Each Images API item includes `media_type` (for example, `image/png`). When all images share a
 format, the response also includes `output_format` (`png`, `jpeg` or `svg`). Mixed responses such as
