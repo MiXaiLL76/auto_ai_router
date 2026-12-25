@@ -424,6 +424,10 @@ func (p *Proxy) handleSimulatedNonStream(
 						lastBudgetDecline = nil
 						break
 					}
+					// The balancer's own selection already consumed nextCred's
+					// RPM/TPM slot atomically - see proxy.go's identical
+					// comment on its sibling budget-skip loops.
+					p.rateLimiter.ReleaseLast(nextCred.Name, modelID)
 					// triedCreds only, not attemptedCreds - see proxy.go's
 					// identical comment on its sibling budget-skip loops.
 					triedCreds[nextCred.Name] = true
@@ -469,6 +473,10 @@ func (p *Proxy) handleSimulatedNonStream(
 			r.URL.Path = nextReq.path
 			prepared.useCredential(cred, nextReq)
 			logCtx.RealModelID = realModelID
+			// Applied only now that this candidate is actually being used -
+			// see credentialPreparedRequest's doc comment and proxy.go's
+			// identical useRetryCredential closure.
+			logCtx.setBillingPrice(nextReq.billingPriceModelID, nextReq.billingPrice, nextReq.billingPriceWindow)
 			if p.strictBudgetRetryDecline {
 				if !p.adjustReservationForRetry(w, r, logCtx, cred, modelID, realModelID, requestBody) {
 					return

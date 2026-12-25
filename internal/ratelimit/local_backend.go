@@ -127,6 +127,25 @@ func localCheckRPM(c *localCounter, limit int, record bool) bool {
 	return true
 }
 
+// localReleaseRequest undoes one localRecordRequest call, for a caller that
+// consumed a slot (TryAllowAll) and then decided not to use it after all (a
+// retry candidate the balancer already selected and recorded, but a later
+// check - budgetCoversRetry - rejected before any request was sent). Only
+// decrements the current second's bucket: if the window has already rolled
+// past it (meaning real time has elapsed since the matching record, not just
+// this one caller's own immediate undo), there is nothing it can still
+// correctly attribute the release to, so it is a no-op rather than risking
+// decrementing an unrelated bucket.
+func localReleaseRequest(c *localCounter) {
+	nowSec := utils.NowUTC().Unix()
+	evictBuckets(&c.reqCounts, &c.reqSeconds, &c.reqTotal, &c.reqLastSec, nowSec)
+	idx := nowSec % slidingWindowBuckets
+	if c.reqSeconds[idx] == nowSec && c.reqCounts[idx] > 0 {
+		c.reqCounts[idx]--
+		c.reqTotal--
+	}
+}
+
 // --- TPM helpers (must be called with c.mu held) ---
 
 func localCleanOldTokens(c *localCounter) int {
@@ -256,6 +275,23 @@ func (b *localBackend) tryAllowAll(_ context.Context, credKey string, credRPM, c
 		localRecordRequest(mod)
 	}
 	return true
+}
+
+// releaseLastRPM undoes the RPM recording tryAllowAll just made for credKey
+// (and modelKey, if non-empty) - see localReleaseRequest's doc comment.
+func (b *localBackend) releaseLastRPM(_ context.Context, credKey, modelKey string) {
+	cred := b.getOrCreate(credKey)
+	cred.mu.Lock()
+	localReleaseRequest(cred)
+	cred.mu.Unlock()
+
+	if modelKey == "" {
+		return
+	}
+	mod := b.getOrCreate(modelKey)
+	mod.mu.Lock()
+	localReleaseRequest(mod)
+	mod.mu.Unlock()
 }
 
 func (b *localBackend) setCurrentUsage(_ context.Context, key string, currentRPM, currentTPM int) {

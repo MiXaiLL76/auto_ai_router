@@ -397,6 +397,40 @@ func (r *RPMLimiter) TryAllowAllCtx(ctx context.Context, credentialName, modelNa
 	)
 }
 
+// ReleaseLast undoes the RPM recording a prior successful TryAllowAll made
+// for credentialName (and modelName, if it has its own configured RPM/TPM
+// limit): a retry candidate the balancer already selected - consuming its RPM
+// slot as part of that selection - can still be rejected by a later check
+// (budgetCoversRetry) before any request actually reaches it. Without this,
+// that wasted slot stays consumed for the rest of the sliding window even
+// though the candidate never served a single request - the real-traffic
+// capacity a client with that candidate's RPM limit in production would
+// otherwise have had for up to a minute.
+//
+// Call it as soon as the decision not to use the candidate is made, from the
+// same request that consumed it: see localReleaseRequest's doc comment on why
+// the release can only correctly undo a still-current record.
+func (r *RPMLimiter) ReleaseLast(credentialName, modelName string) {
+	r.ReleaseLastCtx(context.Background(), credentialName, modelName)
+}
+
+// ReleaseLastCtx is ReleaseLast with an explicit context.
+func (r *RPMLimiter) ReleaseLastCtx(ctx context.Context, credentialName, modelName string) {
+	if r.getCredentialConfig(credentialName) == nil {
+		return
+	}
+	mKey := ""
+	if modelName != "" && r.getModelConfig(credentialName, modelName) != nil {
+		mKey = modelCounterKey(credentialName, modelName)
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultContextTimeout)
+		defer cancel()
+	}
+	r.backend.releaseLastRPM(ctx, credKey(credentialName), mKey)
+}
+
 // SetCredentialCurrentUsage overwrites the sliding-window counters for a credential.
 // Used to synchronize usage from remote proxies. No-op for Redis backend.
 func (r *RPMLimiter) SetCredentialCurrentUsage(credentialName string, currentRPM, currentTPM int) {

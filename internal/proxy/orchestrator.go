@@ -23,6 +23,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/auth"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
+	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/mixaill76/auto_ai_router/internal/moonshottools"
 	"github.com/mixaill76/auto_ai_router/internal/responsestore"
 	"github.com/mixaill76/auto_ai_router/internal/scope"
@@ -150,6 +151,18 @@ type credentialPreparedRequest struct {
 	forcedChatNonStream        bool // see orchestratedRequest.forcedChatNonStream
 	completionsPath            bool // see orchestratedRequest.completionsPath
 	messagesMetadata           anthropicconv.MessagesAdapterMetadata
+	// billingPriceModelID / billingPrice / billingPriceWindow are this retry
+	// candidate's resolved billing price, carried alongside it rather than
+	// written into logCtx the moment the balancer selects the candidate: a
+	// later check (budgetCoversRetry) can still reject it before any request
+	// is sent, and a third-party review found that writing the price early
+	// let a rejected candidate's price stick for a fanned-out embeddings
+	// request's already-kept replies from an earlier, different provider if
+	// the pool then ran out and billed them. The caller applies these via
+	// setBillingPrice only once the candidate is actually used (useRetryCredential).
+	billingPriceModelID string
+	billingPrice        *routermodels.ModelPrice
+	billingPriceWindow  string
 	// cacheControlOutcome is anthropicconv.CacheControlOutcome ("none",
 	// "client_supplied", "router_injected"), or "" when this call site never
 	// ran InjectCacheControl at all (body wasn't Chat/Messages-shaped yet --

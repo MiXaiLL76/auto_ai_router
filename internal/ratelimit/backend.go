@@ -33,6 +33,16 @@ type counterBackend interface {
 	// limit == -1 means unlimited for any individual limit.
 	tryAllowAll(ctx context.Context, credKey string, credRPM, credTPM int, modelKey string, modelRPM, modelTPM int) bool
 
+	// releaseLastRPM undoes the RPM recording a successful tryAllowAll just made
+	// for credKey (and modelKey, if non-empty): the caller selected a candidate
+	// to actually use it, then decided not to (e.g. a retry candidate the
+	// balancer already selected and recorded, but a budget check rejected
+	// before any request was sent). Best-effort: if the moment has passed (the
+	// window already rolled past the matching record), there may be nothing
+	// left to correctly attribute the release to, so a backend may no-op rather
+	// than risk releasing an unrelated, later recording.
+	releaseLastRPM(ctx context.Context, credKey, modelKey string)
+
 	// setCurrentUsage overwrites the sliding-window counters to reflect the given
 	// current RPM and TPM values. Used to sync state from remote proxies.
 	// Redis backends may implement this as a no-op.

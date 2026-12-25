@@ -883,20 +883,32 @@ func (r *RoundRobin) nextPriorityRetry(modelID string, minPriority int, exclude,
 	return nil, err
 }
 
-// attemptedCredentialRateLimitedLocked reports whether any credential this
-// chain actually dispatched a request to is now over its rate limit for
-// modelID. It runs only after the normal search found nothing, so it never
-// diverts a request that could have been served by another credential. The
-// caller holds r.mu.
+// attemptedCredentialRateLimitedLocked reports whether every credential
+// eligible for modelID has actually been dispatched to by this chain, and at
+// least one of them is now over its rate limit. It runs only after the
+// normal search found nothing, so it never diverts a request that could have
+// been served by another credential. The caller holds r.mu.
+//
+// Requiring every eligible credential to be in attempted (not just scanning
+// whichever ones happen to be there) matters once a caller can exclude a
+// candidate for a reason this package knows nothing about - proxy.go's
+// retry-time budget check rejects a candidate the balancer itself already
+// found live, excluding it (triedCreds) without ever marking it attempted (a
+// request was never actually sent to it). A third-party review reproduced the
+// resulting misattribution: the chain's originally-dispatched credential
+// happened to be rate-limited for unrelated reasons, and that alone got
+// reported as "the pool is rate limited" even though the real, more recent
+// reason nothing was left was a budget rejection on a different, untried-for-
+// rate-limiting candidate. An eligible credential missing from attempted
+// means this function cannot tell why it is not a candidate anymore, so it
+// must not guess that the dead end is about rate limiting at all.
 func (r *RoundRobin) attemptedCredentialRateLimitedLocked(modelID string, attempted map[string]bool, visibility scope.Context) bool {
 	if len(attempted) == 0 {
 		return false
 	}
+	anyRateLimited := false
 	for i := range r.credentials {
 		cred := &r.credentials[i]
-		if !attempted[cred.Name] {
-			continue
-		}
 		if !cred.VisibleTo(visibility) {
 			continue
 		}
@@ -905,11 +917,14 @@ func (r *RoundRobin) attemptedCredentialRateLimitedLocked(modelID string, attemp
 				continue
 			}
 		}
+		if !attempted[cred.Name] {
+			return false
+		}
 		if r.credentialRateLimited(cred.Name, modelID) {
-			return true
+			anyRateLimited = true
 		}
 	}
-	return false
+	return anyRateLimited
 }
 
 // nextUnprioritizedRetry searches only the unprioritized pool (no credential with an

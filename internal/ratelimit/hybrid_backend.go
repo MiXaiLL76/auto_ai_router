@@ -464,6 +464,19 @@ func (h *HybridBackend) tryAllowAll(
 	return true
 }
 
+// releaseLastRPM undoes the RPM recording tryAllowAll just made, on the local
+// backend only: local is what actually gates this instance's own decisions
+// (effectiveRPMLimit folds in the last-synced remote estimate, but the
+// enforcement check itself runs against local). The async remote enqueue
+// above already fired by the time a caller can know to release, so the
+// aggregated remote estimate is left transiently one request high for this
+// key until the next sync cycle folds it back out on its own — a brief,
+// self-correcting imprecision in cross-instance observability, not a stuck
+// local block of real capacity.
+func (h *HybridBackend) releaseLastRPM(ctx context.Context, credKey, modelKey string) {
+	h.local.releaseLastRPM(ctx, credKey, modelKey)
+}
+
 // setCurrentUsage is forwarded to local backend only (used by proxy-credential sync).
 func (h *HybridBackend) setCurrentUsage(ctx context.Context, key string, currentRPM, currentTPM int) {
 	h.local.setCurrentUsage(ctx, key, currentRPM, currentTPM)

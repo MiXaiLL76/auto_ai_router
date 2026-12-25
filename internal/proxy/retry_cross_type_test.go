@@ -258,3 +258,62 @@ func TestSimulatedStreamRetryDoesNotSelectAIRForDirectSend(t *testing.T) {
 	assert.NoError(t, prepFault)
 	assert.False(t, tried["air"], "AIR must not be consumed by a direct-only retry loop")
 }
+
+// A third-party review of PR #553 found that nextCrossTypeRetryCredential /
+// nextRetryCredential wrote a retry candidate's resolved billing price into
+// logCtx the moment the balancer selected it, before budgetCoversRetry (the
+// caller's own, later check) ever ran. For a fanned-out embeddings request
+// that already has kept replies billed at an EARLIER provider's price, a
+// later candidate selected-then-budget-rejected could leave its own,
+// different price sitting in logCtx when the pool then ran out and the
+// deferred billing (billKeptEmbedFanOutReplies) priced those earlier replies
+// by whatever logCtx last held - the rejected candidate's price, not the one
+// that actually served them.
+//
+// This is the narrow, direct proof of the fix: calling either selection
+// function alone - without the caller ever deciding to use the candidate it
+// returns (no useRetryCredential call) - must leave logCtx untouched. The
+// price lives on the returned credentialPreparedRequest until a caller
+// applies it.
+func TestNextCrossTypeRetryCredential_DoesNotWriteBillingPriceUntilUsed(t *testing.T) {
+	first := config.CredentialConfig{Name: "first", Type: config.ProviderTypeOpenAI, BaseURL: "http://first.invalid", APIKey: "k1", RPM: 100, TPM: 10000}
+	second := config.CredentialConfig{Name: "second", Type: config.ProviderTypeOpenAI, BaseURL: "http://second.invalid", APIKey: "k2", Priority: 1, RPM: 100, TPM: 10000}
+	creds := []config.CredentialConfig{first, second}
+
+	// first and second route the same client-facing alias to different real
+	// models with different prices, the same way two credentials can serve
+	// one alias at different cost in production - the exact shape that lets
+	// a wrongly-early price write matter instead of being a no-op.
+	mm := models.New(testhelpers.NewTestLogger(), 100, []config.ModelRPMConfig{
+		{Name: "embed-alias", Model: "real-first", Credential: "first"},
+		{Name: "embed-alias", Model: "real-second", Credential: "second"},
+	})
+	mm.LoadModelsFromConfig(creds)
+	mm.SetCredentials(creds)
+
+	prx := NewTestProxyBuilder().WithCredentials(creds...).WithModelManager(mm).Build()
+	registry := models.NewModelPriceRegistry()
+	registry.Update(map[string]*models.ModelPrice{
+		"real-first":  {InputCostPerToken: 1, OutputCostPerToken: 1},
+		"real-second": {InputCostPerToken: 5, OutputCostPerToken: 5},
+	})
+	prx.priceRegistry = registry
+
+	body := []byte(`{"model":"embed-alias","messages":[{"role":"user","content":"hi"}]}`)
+	logCtx := &RequestLogContext{Scope: scope.PublicContext()}
+	tried := map[string]bool{"first": true}
+
+	nextCred, nextReq, ready, _, prepFault := prx.nextCrossTypeRetryCredential(
+		httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
+		&orchestratedRequest{modelID: "embed-alias", baseBody: body, baseProxyBody: body, basePath: "/v1/chat/completions"},
+		logCtx, &first, tried, map[string]bool{"first": true}, 1, true,
+	)
+
+	require.True(t, ready)
+	require.NoError(t, prepFault)
+	require.Equal(t, "second", nextCred.Name)
+	require.NotNil(t, nextReq.billingPrice, "the candidate's price must be resolved and carried on the prepared request")
+	assert.InDelta(t, 5.0, nextReq.billingPrice.InputCostPerToken, 1e-9, "second's own real model price")
+	assert.Nil(t, logCtx.ModelPrice, "selecting a retry candidate must not write its price into logCtx before it is actually used")
+	assert.Empty(t, logCtx.PriceModelID)
+}

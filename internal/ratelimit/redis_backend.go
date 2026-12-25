@@ -183,15 +183,43 @@ end
 return 1
 `
 
+// Lua script: release (undo) the single most-recently-recorded RPM entry in
+// each of up to two ZSETs, for a caller that consumed a slot via tryAllowAll
+// and then decided not to use it (a retry candidate the balancer already
+// selected and recorded, but a budget check rejected before any request was
+// sent). ZREVRANGE picks the highest-score (most recent) member and ZREM
+// removes exactly that one entry, not an arbitrary one — correct as long as
+// no other request on the same key recorded an even later entry in the
+// meantime, the same small race window an in-process release accepts.
+//
+// KEYS[1] = cred rpm key
+// KEYS[2] = model rpm key (optional, pass "" from Go to mean "not present" —
+// Lua has no nil-vs-empty-string distinction worth relying on here, so the
+// caller only includes it in KEYS when non-empty).
+const luaReleaseLastRPM = `
+local function release_last(key)
+  local m = redis.call('ZREVRANGE', key, 0, 0)
+  if #m > 0 then
+    redis.call('ZREM', key, m[1])
+  end
+end
+release_last(KEYS[1])
+if #KEYS >= 2 then
+  release_last(KEYS[2])
+end
+return 1
+`
+
 // Hot-path scripts go through EVALSHA and fall back to EVAL on NOSCRIPT.
 var (
-	scriptTryAllowRPM   = valkey.NewLuaScript(luaTryAllowRPM)
-	scriptCanAllowRPM   = valkey.NewLuaScript(luaCanAllowRPM)
-	scriptCanAllowTPM   = valkey.NewLuaScript(luaCanAllowTPM)
-	scriptConsumeTokens = valkey.NewLuaScript(luaConsumeTokens)
-	scriptCurrentRPM    = valkey.NewLuaScript(luaCurrentRPM)
-	scriptCurrentTPM    = valkey.NewLuaScript(luaCurrentTPM)
-	scriptTryAllowAll   = valkey.NewLuaScript(luaTryAllowAll)
+	scriptTryAllowRPM    = valkey.NewLuaScript(luaTryAllowRPM)
+	scriptCanAllowRPM    = valkey.NewLuaScript(luaCanAllowRPM)
+	scriptCanAllowTPM    = valkey.NewLuaScript(luaCanAllowTPM)
+	scriptConsumeTokens  = valkey.NewLuaScript(luaConsumeTokens)
+	scriptCurrentRPM     = valkey.NewLuaScript(luaCurrentRPM)
+	scriptCurrentTPM     = valkey.NewLuaScript(luaCurrentTPM)
+	scriptTryAllowAll    = valkey.NewLuaScript(luaTryAllowAll)
+	scriptReleaseLastRPM = valkey.NewLuaScript(luaReleaseLastRPM)
 )
 
 // RedisBackend implements counterBackend using Valkey/Redis.
@@ -529,6 +557,22 @@ func (b *RedisBackend) tryAllowAll(
 		return false
 	}
 	return res == 1
+}
+
+// releaseLastRPM undoes the RPM recording tryAllowAll just made for credKey
+// (and modelKey, if non-empty) — see luaReleaseLastRPM's doc comment. Best
+// effort: swallows errors the same way other release-style paths in this
+// codebase do (budget_enforcement.go's releaseBudgetReservations), since a
+// transient Redis error here must not fail the request that is already past
+// the decision it is trying to undo bookkeeping for.
+func (b *RedisBackend) releaseLastRPM(ctx context.Context, credKey, modelKey string) {
+	keys := []string{b.rpmKey(credKey)}
+	if modelKey != "" {
+		keys = append(keys, b.rpmKey(modelKey))
+	}
+	_, _ = b.doWithRetry(ctx, func(ctx context.Context) (int64, error) {
+		return scriptReleaseLastRPM.Exec(ctx, b.client, keys, nil).AsInt64()
+	})
 }
 
 // batchCurrentStats returns [rpm, tpm] for each key in a single pipeline round-trip.

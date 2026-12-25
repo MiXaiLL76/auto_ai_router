@@ -423,7 +423,14 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 				"request_id", logCtx.RequestID)
 			continue
 		}
-		logCtx.setBillingPrice(retryPriceModelID, retryPrice, retryWindow)
+		// Carried on preparedRetry, not written into logCtx here: this
+		// candidate can still be rejected by budgetCoversRetry before any
+		// request is sent, and the caller applies the price only once it
+		// decides to actually use this candidate (useRetryCredential) - see
+		// credentialPreparedRequest's doc comment on these fields.
+		preparedRetry.billingPriceModelID = retryPriceModelID
+		preparedRetry.billingPrice = retryPrice
+		preparedRetry.billingPriceWindow = retryWindow
 		return candidate, preparedRetry, true, false, nil
 	}
 }
@@ -2152,7 +2159,12 @@ func (p *Proxy) nextRetryCredential(
 					"request_id", logCtx.RequestID)
 				continue
 			}
-			logCtx.setBillingPrice(retryPriceModelID, retryPrice, retryWindow)
+			// Carried on preparedRetry, applied only once this candidate is
+			// actually used - see credentialPreparedRequest's doc comment and
+			// its sibling in nextCrossTypeRetryCredential.
+			preparedRetry.billingPriceModelID = retryPriceModelID
+			preparedRetry.billingPrice = retryPrice
+			preparedRetry.billingPriceWindow = retryWindow
 			return candidate, preparedRetry, true, false, nil
 		}
 		triedCreds[candidate.Name] = true
@@ -3047,6 +3059,11 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		r.URL.Path = nextReq.path
 		prepared.useCredential(next, nextReq)
 		logCtx.RealModelID = realModelID
+		// Applied only now that this candidate is actually being used - see
+		// credentialPreparedRequest's doc comment on why nextCrossTypeRetryCredential/
+		// nextRetryCredential carry the price here instead of writing it as
+		// soon as the candidate is selected.
+		logCtx.setBillingPrice(nextReq.billingPriceModelID, nextReq.billingPrice, nextReq.billingPriceWindow)
 	}
 
 dispatch:
@@ -3119,6 +3136,16 @@ dispatch:
 							lastBudgetDecline = nil
 							break
 						}
+						// The balancer's own selection (inside
+						// nextCrossTypeRetryCredential, just above) already
+						// consumed nextCred's RPM/TPM slot atomically as part of
+						// returning it as a candidate - before this budget check
+						// ever ran. Rejecting it here without releasing that slot
+						// would waste real capacity on a candidate that never
+						// actually received a request: a third-party review
+						// reproduced this against live Valkey (a route with
+						// RPM=1 was reported exhausted after zero provider calls).
+						p.rateLimiter.ReleaseLast(nextCred.Name, modelID)
 						// triedCreds only, not attemptedCreds: this candidate was
 						// never actually dispatched to (rejected before the
 						// request left), and attemptedCreds is the balancer's
@@ -3799,6 +3826,10 @@ dispatch:
 						lastBudgetDecline = nil
 						break
 					}
+					// The balancer's own selection already consumed nextCred's
+					// RPM/TPM slot atomically - see the sibling proxy-like
+					// dispatch branch's identical comment above.
+					p.rateLimiter.ReleaseLast(nextCred.Name, modelID)
 					// triedCreds only, not attemptedCreds - see the sibling
 					// proxy-like dispatch branch's identical comment above.
 					triedCreds[nextCred.Name] = true

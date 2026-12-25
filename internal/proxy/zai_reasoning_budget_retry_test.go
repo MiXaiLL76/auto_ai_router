@@ -607,3 +607,155 @@ func TestRetryBudgetDeclineReachesPriorityTierCandidateFromUnprioritizedCurrent(
 	assert.Zero(t, zaiHits.Load(), "Z.AI's own request must never be sent once its top-up is refused")
 	assert.EqualValues(t, 1, goodHits.Load(), "the affordable priority-tier candidate must have served the request")
 }
+
+// A third-party review of PR #553 found that the balancer's own selection
+// (inside nextCrossTypeRetryCredential/nextRetryCredential) atomically
+// consumes a candidate's RPM/TPM slot via TryAllowAll as part of returning
+// it, before budgetCoversRetry - the caller's own, later check - ever runs.
+// A candidate rejected by budget was therefore never actually dispatched to,
+// yet kept the RPM slot it consumed at selection for the rest of the sliding
+// window: real capacity wasted on zero provider calls. Reproduced here
+// against live Valkey with a credential whose RPM=1, confirming its slot is
+// released (p.rateLimiter.ReleaseLast) when budgetCoversRetry rejects it.
+func TestRetryBudgetSkipDoesNotWasteTheCandidatesRPMSlot(t *testing.T) {
+	addr := os.Getenv("VALKEY_ADDR")
+	if addr == "" {
+		t.Skip("requires disposable Redis")
+	}
+	client, err := ratelimit.NewValkeyClient(config.RedisConfig{InitAddresses: []string{addr}, ForceSingleClient: true})
+	require.NoError(t, err)
+	defer client.Close()
+
+	var firstHits, zaiHits atomic.Int32
+	reasoning := strings.Repeat("previous history ", 500)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var req struct{ Messages []map[string]any }
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&req)) || !assert.Len(t, req.Messages, 3) {
+			w.WriteHeader(400)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/first/") {
+			firstHits.Add(1)
+			w.WriteHeader(503)
+			_, _ = w.Write([]byte(`{"error":{"message":"overloaded"}}`))
+			return
+		}
+		zaiHits.Add(1)
+		_, _ = w.Write([]byte(`{"id":"chat_2","model":"glm-5.4","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1020,"completion_tokens":1,"total_tokens":1021}}`))
+	}))
+	defer server.Close()
+	target, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	first := directDenylistCredential("first", "https://example.test/first/v1")
+	zai := directDenylistCredential("zai", "https://api.z.ai/api/paas/v4/")
+	zai.RPM = 1
+	creds := []config.CredentialConfig{first, zai}
+
+	limit := 50.0
+	info := &dbmodels.TokenInfo{Token: "hash-rpm-waste", UserID: "test-user", OrganizationID: "org-1", DirectOrganizationID: "org-1", MaxBudget: &limit}
+	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{"token": info}}
+	var rows []config.ModelRPMConfig
+	for _, c := range creds {
+		rows = append(rows, config.ModelRPMConfig{Name: "glm-5.4", Credential: c.Name})
+	}
+	mm := routermodels.New(testhelpers.NewTestLogger(), 100, rows)
+	mm.LoadModelsFromConfig(creds)
+	mm.SetCredentials(creds)
+	p := NewTestProxyBuilder().WithCredentials(creds...).WithMasterKey("master-key").WithModelManager(mm).Build()
+	p.LiteLLMDB = db
+	p.maxProviderRetries = 2
+	p.client = &http.Client{Transport: rewriteHostTransport{target: target}}
+	p.tiktokenEnabled = true
+	p.budgetReservationEnabled = true
+	p.budgetReserver = budget.New(client, "review-rpm-waste:"+t.TempDir(), time.Minute)
+	setTestModelPrice(p, "glm-5.4", &routermodels.ModelPrice{InputCostPerToken: 1, OutputCostPerToken: 1})
+	payload := `{"model":"glm-5.4","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ok","thinking_blocks":[{"type":"thinking","thinking":"` + reasoning + `"}]},{"role":"user","content":"next"}],"max_tokens":10}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer token")
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	p.ProxyRequest(w, req)
+	t.Logf("first=%d zai=%d status=%d body=%s", firstHits.Load(), zaiHits.Load(), w.Code, w.Body.String())
+	assert.Zero(t, zaiHits.Load(), "zai's own request must never be sent")
+	t.Logf("zai RPM after budget-skip: %d", p.rateLimiter.GetCurrentRPM("zai"))
+	assert.Zero(t, p.rateLimiter.GetCurrentRPM("zai"), "a budget-rejected candidate must not consume an RPM slot it never used")
+}
+
+// A third-party review of PR #553 found a second bug alongside the RPM-waste
+// one above: nextPriorityRetry's fallback (attemptedCredentialRateLimitedLocked)
+// scanned the ENTIRE attempted history for any credential now over its rate
+// limit, not just the candidates genuinely still reachable in this retry
+// opportunity. Once a real candidate (zai) can be excluded for a reason the
+// balancer knows nothing about (a retry-time budget rejection) without being
+// marked attempted, the only entry left in that history can be the ORIGINAL
+// credential this chain already used - and its current rate-limit status
+// (irrelevant to why zai was actually excluded) got misattributed as "the
+// pool is rate limited", masking a budget decline that should have produced
+// 402 behind a stale, unrelated 429/502-shaped outcome. Reproduced here
+// against live Valkey: the original credential's own RPM=1 is exhausted by
+// its own initial dispatch, unrelated to zai's budget rejection.
+func TestRetryBudgetDeclineNotMaskedByOriginalCredentialsOwnRateLimit(t *testing.T) {
+	addr := os.Getenv("VALKEY_ADDR")
+	if addr == "" {
+		t.Skip("requires disposable Redis")
+	}
+	client, err := ratelimit.NewValkeyClient(config.RedisConfig{InitAddresses: []string{addr}, ForceSingleClient: true})
+	require.NoError(t, err)
+	defer client.Close()
+
+	var firstHits, zaiHits atomic.Int32
+	reasoning := strings.Repeat("previous history ", 500)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var req struct{ Messages []map[string]any }
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&req)) || !assert.Len(t, req.Messages, 3) {
+			w.WriteHeader(400)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/first/") {
+			firstHits.Add(1)
+			w.WriteHeader(503)
+			_, _ = w.Write([]byte(`{"error":{"message":"overloaded"}}`))
+			return
+		}
+		zaiHits.Add(1)
+		_, _ = w.Write([]byte(`{"id":"chat_2","model":"glm-5.4","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1020,"completion_tokens":1,"total_tokens":1021}}`))
+	}))
+	defer server.Close()
+	target, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	first := directDenylistCredential("first", "https://example.test/first/v1")
+	first.RPM = 1
+	zai := directDenylistCredential("zai", "https://api.z.ai/api/paas/v4/")
+	creds := []config.CredentialConfig{first, zai}
+
+	limit := 50.0
+	info := &dbmodels.TokenInfo{Token: "hash-already-dispatched-rpm", UserID: "test-user", OrganizationID: "org-1", DirectOrganizationID: "org-1", MaxBudget: &limit}
+	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{"token": info}}
+	var rows []config.ModelRPMConfig
+	for _, c := range creds {
+		rows = append(rows, config.ModelRPMConfig{Name: "glm-5.4", Credential: c.Name})
+	}
+	mm := routermodels.New(testhelpers.NewTestLogger(), 100, rows)
+	mm.LoadModelsFromConfig(creds)
+	mm.SetCredentials(creds)
+	p := NewTestProxyBuilder().WithCredentials(creds...).WithMasterKey("master-key").WithModelManager(mm).Build()
+	p.LiteLLMDB = db
+	p.maxProviderRetries = 2
+	p.client = &http.Client{Transport: rewriteHostTransport{target: target}}
+	p.tiktokenEnabled = true
+	p.budgetReservationEnabled = true
+	p.budgetReserver = budget.New(client, "review-already-dispatched-rpm:"+t.TempDir(), time.Minute)
+	setTestModelPrice(p, "glm-5.4", &routermodels.ModelPrice{InputCostPerToken: 1, OutputCostPerToken: 1})
+	payload := `{"model":"glm-5.4","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ok","thinking_blocks":[{"type":"thinking","thinking":"` + reasoning + `"}]},{"role":"user","content":"next"}],"max_tokens":10}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer token")
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	p.ProxyRequest(w, req)
+	t.Logf("first=%d zai=%d status=%d body=%s", firstHits.Load(), zaiHits.Load(), w.Code, w.Body.String())
+	assert.Equal(t, 402, w.Code, "the pool ran out purely for budget reasons (first's own RPM exhaustion is irrelevant), so the client must get 402")
+}
