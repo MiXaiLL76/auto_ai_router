@@ -197,9 +197,14 @@ var (
 var nanoBanana2_1ImageProfile = geminiImageProfile{ratios: gemini31FlashImageRatios, resolutions: gemini3ImageResolutions}
 
 // Custom dimensions on Nano Banana 3 span 0.25–4 megapixels and ratios from 1:8 to 8:1.
+// These are Nano Banana 3's own bounds, set on its model profile
+// (exactSizeMinArea/exactSizeMaxArea/exactSizeMaxRatio); withinExactImageSizeBounds
+// itself takes the profile so a future model with exactImageSizePassthrough set
+// supplies its own bounds instead of inheriting these.
 const (
-	nanoBanana3ExactSizeMinArea = 512 * 512
-	nanoBanana3ExactSizeMaxArea = 2048 * 2048
+	nanoBanana3ExactSizeMinArea  = 512 * 512
+	nanoBanana3ExactSizeMaxArea  = 2048 * 2048
+	nanoBanana3ExactSizeMaxRatio = 8
 )
 
 func geminiImageProfileForModel(model string) geminiImageProfile {
@@ -241,7 +246,7 @@ func mapGeminiImageSize(model, size string) (*geminiImageConfig, error) {
 				return config, nil
 			}
 		}
-		if modelProfile != nil && modelProfile.exactImageSizePassthrough && withinExactImageSizeBounds(width, height) {
+		if modelProfile != nil && modelProfile.exactImageSizePassthrough && withinExactImageSizeBounds(modelProfile, width, height) {
 			return &geminiImageConfig{imageSize: fmt.Sprintf("%dx%d", width, height)}, nil
 		}
 	}
@@ -259,13 +264,16 @@ func mapGeminiImageSize(model, size string) (*geminiImageConfig, error) {
 	return &geminiImageConfig{aspectRatio: ratio.value, imageSize: resolution.value}, nil
 }
 
-// withinExactImageSizeBounds reports whether width x height is inside Nano Banana
-// 3's exact pixel size passthrough bounds (see nanoBanana3ExactSize* constants).
-func withinExactImageSizeBounds(width, height int) bool {
-	if width <= 0 || height <= 0 || width > nanoBanana3ExactSizeMaxArea/height {
+// withinExactImageSizeBounds reports whether width x height is inside profile's
+// own exact pixel size passthrough bounds (exactSizeMinArea/exactSizeMaxArea/
+// exactSizeMaxRatio) — each model with exactImageSizePassthrough set carries its
+// own bounds, so this never falls back to another model's numbers.
+func withinExactImageSizeBounds(profile *geminiModelProfile, width, height int) bool {
+	if profile == nil || width <= 0 || height <= 0 || width > profile.exactSizeMaxArea/height {
 		return false
 	}
-	return width*height >= nanoBanana3ExactSizeMinArea && width <= 8*height && height <= 8*width
+	maxRatio := profile.exactSizeMaxRatio
+	return width*height >= profile.exactSizeMinArea && width <= maxRatio*height && height <= maxRatio*width
 }
 
 // smallestCoveringGeminiImageResolution returns the smallest resolution in
@@ -394,10 +402,10 @@ func validateGeminiImageConfig(model string, imageConfig *genai.ImageConfig) err
 			if imageConfig.AspectRatio != "" {
 				return exactImageSizeError(trimmedSize, "an exact image_size may not be combined with aspect_ratio")
 			}
-			if !withinExactImageSizeBounds(width, height) {
+			if !withinExactImageSizeBounds(profile, width, height) {
 				return exactImageSizeError(trimmedSize, fmt.Sprintf(
-					"an exact image_size must be between %d and %d pixels in area with an aspect ratio between 1:8 and 8:1",
-					nanoBanana3ExactSizeMinArea, nanoBanana3ExactSizeMaxArea))
+					"an exact image_size must be between %d and %d pixels in area with an aspect ratio between 1:%d and %d:1",
+					profile.exactSizeMinArea, profile.exactSizeMaxArea, profile.exactSizeMaxRatio, profile.exactSizeMaxRatio))
 			}
 			imageConfig.ImageSize = fmt.Sprintf("%dx%d", width, height)
 			return nil

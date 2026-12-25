@@ -63,8 +63,17 @@ type geminiModelProfile struct {
 	rejectsTextOnlyResponse bool
 	skipsForceStreamTTFT    bool
 	// Exact matches on the previous grid keep their price tier when the model changes.
-	legacyImageProfile          *geminiImageProfile
-	exactImageSizePassthrough   bool
+	legacyImageProfile        *geminiImageProfile
+	exactImageSizePassthrough bool
+	// exactSizeMinArea, exactSizeMaxArea and exactSizeMaxRatio bound an exact
+	// image_size passthrough (see exactImageSizePassthrough): width*height
+	// must fall in [exactSizeMinArea, exactSizeMaxArea] with an aspect ratio
+	// no more extreme than exactSizeMaxRatio:1 or 1:exactSizeMaxRatio. Each
+	// model that sets exactImageSizePassthrough must set its own bounds here
+	// instead of sharing another model's.
+	exactSizeMinArea            int
+	exactSizeMaxArea            int
+	exactSizeMaxRatio           int
 	coversRequestedImageSize    bool
 	supportsImageOutputOptions  bool
 	limitsConcurrentGenerations bool
@@ -112,6 +121,9 @@ var geminiModelProfiles = []geminiModelProfile{
 		unbilledSearchContext:       true,
 		legacyImageProfile:          &nanoBanana2_1ImageProfile,
 		exactImageSizePassthrough:   true,
+		exactSizeMinArea:            nanoBanana3ExactSizeMinArea,
+		exactSizeMaxArea:            nanoBanana3ExactSizeMaxArea,
+		exactSizeMaxRatio:           nanoBanana3ExactSizeMaxRatio,
 		coversRequestedImageSize:    true,
 		supportsImageOutputOptions:  true,
 		limitsConcurrentGenerations: true,
@@ -226,13 +238,32 @@ func SupportsPartMediaResolution(model string) bool {
 	return p != nil && p.supportsMediaResolution
 }
 
-// MaxMaskPixels is the inline mask pixel budget of model, 0 when unchecked.
+// defaultMaskPixelBudget is the inline mask pixel budget for a model profile
+// that tags images with reference-type roles (hasImageOptions, the only way
+// applyImageReferenceType is ever reached with a mask) but does not set its
+// own maxMaskPixels: such a profile still decodes a client-supplied PNG mask
+// into memory, so a missing maxMaskPixels must never silently mean unchecked.
+const defaultMaskPixelBudget = 2048 * 2048
+
+// MaxMaskPixels is the inline mask pixel budget of model: the profile's own
+// value when it sets one, defaultMaskPixelBudget when the profile supports
+// image reference-type tagging but didn't set one, 0 (unchecked) only for a
+// model that cannot reach mask conversion at all.
 func MaxMaskPixels(model string) int {
-	p := lookupGeminiModelProfile(model)
-	if p == nil {
+	return lookupGeminiModelProfile(model).maskPixelBudget()
+}
+
+// maskPixelBudget is MaxMaskPixels' logic on the profile itself, factored out
+// so it can be unit-tested against a synthetic profile without registering one
+// in geminiModelProfiles.
+func (p *geminiModelProfile) maskPixelBudget() int {
+	if p == nil || !p.hasImageOptions() {
 		return 0
 	}
-	return p.maxMaskPixels
+	if p.maxMaskPixels > 0 {
+		return p.maxMaskPixels
+	}
+	return defaultMaskPixelBudget
 }
 
 func lookupGeminiModelProfile(model string) *geminiModelProfile {
