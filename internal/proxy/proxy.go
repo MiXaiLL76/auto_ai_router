@@ -3095,7 +3095,7 @@ dispatch:
 						"attempt", attempt+1, "request_id", logCtx.RequestID)
 					break
 				}
-				nextCred, nextReq, ok, _, prepFault := p.nextCrossTypeRetryCredential(r, prepared, logCtx, cred, triedCreds, attemptedCreds, attempt, true)
+				nextCred, nextReq, ok, rateLimited, prepFault := p.nextCrossTypeRetryCredential(r, prepared, logCtx, cred, triedCreds, attemptedCreds, attempt, true)
 				if prepFault != nil {
 					// The request itself is at fault: no other credential can
 					// accept it either, so the client gets the classified error
@@ -3103,39 +3103,49 @@ dispatch:
 					writeClientRequestFault(w, logCtx, prepFault)
 					return
 				}
+				if !p.strictBudgetRetryDecline {
+					// A Qodo-flagged Confirmed finding: skipping a budget-rejected
+					// candidate by `continue`-ing the outer attempt loop consumed
+					// one of the limited attempt slots per skip, so a string of
+					// budget-rejected candidates could exhaust maxProviderRetries
+					// before ever reaching an affordable one deeper in the pool,
+					// even though the pool itself was not exhausted. Candidate
+					// selection now loops here, within this same retry
+					// opportunity, until it finds an affordable candidate or the
+					// pool itself runs out - neither consumes an attempt slot.
+					for ok {
+						budgetOK, decline := p.budgetCoversRetry(r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body)
+						if budgetOK {
+							lastBudgetDecline = nil
+							break
+						}
+						triedCreds[nextCred.Name] = true
+						attemptedCreds[nextCred.Name] = true
+						lastBudgetDecline = &decline
+						nextCred, nextReq, ok, rateLimited, prepFault = p.nextCrossTypeRetryCredential(r, prepared, logCtx, cred, triedCreds, attemptedCreds, attempt, true)
+						if prepFault != nil {
+							writeClientRequestFault(w, logCtx, prepFault)
+							return
+						}
+					}
+				}
 				if !ok {
-					if !p.strictBudgetRetryDecline && lastBudgetDecline != nil {
+					// A Qodo-flagged Medium finding: a prior budget decline must
+					// not mask a genuine rate-limit exhaustion (the pool's
+					// remaining candidates are RPM/TPM-saturated, not
+					// unaffordable) with the wrong status - only decline for
+					// budget when that is actually why nothing is left.
+					if !p.strictBudgetRetryDecline && !rateLimited && lastBudgetDecline != nil {
 						p.declineRetryForBudget(w, r, logCtx, *lastBudgetDecline)
 						return
 					}
 					break
 				}
+				useRetryCredential(nextCred, nextReq)
 				if p.strictBudgetRetryDecline {
-					useRetryCredential(nextCred, nextReq)
 					if !p.adjustReservationForRetry(w, r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body) {
 						return
 					}
-				} else {
-					budgetOK, decline := p.budgetCoversRetry(r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body)
-					if !budgetOK {
-						// This candidate's own top-up failed; the pool may still
-						// have a cheaper one. Exclude it and let the next
-						// iteration's nextCrossTypeRetryCredential offer another
-						// -- unless this was already the last iteration the loop
-						// allows, in which case there is no "next" to discover
-						// the pool is exhausted; decline right here instead of
-						// continuing into a silent, response-less loop exit.
-						triedCreds[nextCred.Name] = true
-						attemptedCreds[nextCred.Name] = true
-						if attempt >= p.maxProviderRetries {
-							p.declineRetryForBudget(w, r, logCtx, decline)
-							return
-						}
-						lastBudgetDecline = &decline
-						continue
-					}
-					lastBudgetDecline = nil
-					useRetryCredential(nextCred, nextReq)
 				}
 				httputil.AttemptsFrom(r.Context()).Next(httputil.AttemptRetry, string(retryReason))
 				p.logger.WarnContext(r.Context(), "Retrying with next credential",
@@ -3322,7 +3332,7 @@ dispatch:
 		// what the client actually received.
 
 		// Write response (streaming or non-streaming)
-		tokenUsageOptions := tokenUsageExtractionOptionsForResponse(cred, proxyResp.Headers)
+		tokenUsageOptions := tokenUsageExtractionOptionsForResponse(modelID, realModelID, cred, proxyResp.Headers)
 		// Populated in the non-streaming branch below via extractOpenAITokensAndUsage
 		// (plan item G — one shared decode of proxyResp.Body instead of the
 		// rate-limiter's extractTokensFromResponse and the spend-logging
@@ -3763,6 +3773,32 @@ dispatch:
 				writeClientRequestFault(w, logCtx, prepFault)
 				return
 			}
+			if !p.strictBudgetRetryDecline {
+				// A Qodo-flagged Confirmed finding: skipping a budget-rejected
+				// candidate by `continue`-ing the outer attempt loop consumed
+				// one of the limited attempt slots per skip, so a string of
+				// budget-rejected candidates could exhaust maxProviderRetries
+				// before ever reaching an affordable one deeper in the pool,
+				// even though the pool itself was not exhausted. Candidate
+				// selection now loops here, within this same retry
+				// opportunity, until it finds an affordable candidate or the
+				// pool itself runs out - neither consumes an attempt slot.
+				for ok {
+					budgetOK, decline := p.budgetCoversRetry(r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body)
+					if budgetOK {
+						lastBudgetDecline = nil
+						break
+					}
+					triedCreds[nextCred.Name] = true
+					attemptedCreds[nextCred.Name] = true
+					lastBudgetDecline = &decline
+					nextCred, nextReq, ok, retryRateLimited, prepFault = p.nextCrossTypeRetryCredential(r, prepared, logCtx, cred, triedCreds, attemptedCreds, attempt, len(embedFanOutReplies.byInput) == 0)
+					if prepFault != nil {
+						writeClientRequestFault(w, logCtx, prepFault)
+						return
+					}
+				}
+			}
 			if !ok {
 				// The cascade ran out because every candidate was rate-limited
 				// (RPM/TPM saturated), not because there is no candidate at all.
@@ -3774,7 +3810,12 @@ dispatch:
 				if retryRateLimited {
 					rateLimitExhausted = true
 				}
-				if !p.strictBudgetRetryDecline && lastBudgetDecline != nil {
+				// A Qodo-flagged Medium finding: a prior budget decline must
+				// not mask a genuine rate-limit exhaustion (the pool's
+				// remaining candidates are RPM/TPM-saturated, not
+				// unaffordable) with the wrong status - only decline for
+				// budget when that is actually why nothing is left.
+				if !p.strictBudgetRetryDecline && !retryRateLimited && lastBudgetDecline != nil {
 					p.declineRetryForBudget(w, r, logCtx, *lastBudgetDecline)
 					return
 				}
@@ -3789,32 +3830,11 @@ dispatch:
 			resp = nil
 			responseBody = nil
 
+			useRetryCredential(nextCred, nextReq)
 			if p.strictBudgetRetryDecline {
-				useRetryCredential(nextCred, nextReq)
 				if !p.adjustReservationForRetry(w, r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body) {
 					return
 				}
-			} else {
-				budgetOK, decline := p.budgetCoversRetry(r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body)
-				if !budgetOK {
-					// This candidate's own top-up failed; the pool may still
-					// have a cheaper one. Exclude it and let the next
-					// iteration's nextCrossTypeRetryCredential offer another
-					// -- unless this was already the last iteration the loop
-					// allows, in which case there is no "next" to discover the
-					// pool is exhausted; decline right here instead of
-					// continuing into a silent, response-less loop exit.
-					triedCreds[nextCred.Name] = true
-					attemptedCreds[nextCred.Name] = true
-					if attempt >= p.maxProviderRetries {
-						p.declineRetryForBudget(w, r, logCtx, decline)
-						return
-					}
-					lastBudgetDecline = &decline
-					continue
-				}
-				lastBudgetDecline = nil
-				useRetryCredential(nextCred, nextReq)
 			}
 			httputil.AttemptsFrom(r.Context()).Next(httputil.AttemptRetry, string(retryReason))
 
@@ -4749,7 +4769,7 @@ func (p *Proxy) writeDirectStreamingResponse(
 	} else if prepared.passthroughResponses {
 		// Codex passthrough: provider returns native Responses API SSE — forward as-is.
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			if err := p.handlePassthroughResponsesStreaming(w, resp, cred.Name, realModelID, logCtx, saveResponseFn); err != nil {
+			if err := p.handlePassthroughResponsesStreaming(w, resp, cred.Name, realModelID, logCtx, saveResponseFn, tokenUsageExtractionOptionsForResponse(modelID, realModelID, cred, resp.Header)); err != nil {
 				p.logStreamHandlerError(r.Context(), "Failed to handle passthrough Responses API streaming", err,
 					"credential", cred.Name, "model", modelID, "request_id", logCtx.RequestID)
 			} else {
@@ -4838,7 +4858,7 @@ func (p *Proxy) writeDirectStreamingResponse(
 				// away is an outcome of its own, and the spend row
 				// says so.
 				markStreamFailure(logCtx, context.Canceled)
-				p.finalizeStreamingLog(logCtx, 0, nil, "openai", resp.StatusCode, false)
+				p.finalizeStreamingLog(logCtx, 0, nil, "openai", resp.StatusCode, false, deepSeekNativeCapableFor(modelID, realModelID, cred))
 				return
 			case streamErr != nil:
 				p.logger.WarnContext(r.Context(), "The router-run search/fetch loop failed",
@@ -4881,7 +4901,7 @@ func (p *Proxy) writeDirectStreamingResponse(
 					logCtx.ErrorMsg = "the upstream stream broke before it ended"
 					p.finalizeStreamingLog(logCtx, p.countStreamedTextTokens(modelID, loop.body),
 						withDeepSeekToolUsage(loop.lastChunk, loop.usage),
-						"openai", resp.StatusCode, false)
+						"openai", resp.StatusCode, false, deepSeekNativeCapableFor(modelID, realModelID, cred))
 					streamCompleted = true
 					break
 				}
@@ -4924,7 +4944,7 @@ func (p *Proxy) writeDirectStreamingResponse(
 					}
 					p.finalizeStreamingLog(logCtx, p.countStreamedTextTokens(tokenizerModelID, loop.body),
 						withDeepSeekToolUsage(loop.lastChunk, loop.usage),
-						"openai", resp.StatusCode, false)
+						"openai", resp.StatusCode, false, deepSeekNativeCapableFor(modelID, realModelID, cred))
 				}
 				streamCompleted = true
 			}
@@ -5062,7 +5082,7 @@ func (p *Proxy) prepareDirectBufferedResponse(
 	// For error responses (4xx/5xx) pass the provider body through unchanged.
 	// nativeResponses path skips this step — provider→Responses API conversion
 	// happens further down via provResponses.ResponseTo().
-	tokenUsageOptions := tokenUsageExtractionOptionsForResponse(cred, resp.Header)
+	tokenUsageOptions := tokenUsageExtractionOptionsForResponse(modelID, realModelID, cred, resp.Header)
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 && !prepared.nativeResponses && conv != nil && !conv.IsPassthrough() {
 		convertedBody, convErr := conv.ResponseTo([]byte(decodedBody))
 		if convErr != nil {

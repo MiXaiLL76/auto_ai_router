@@ -37,10 +37,13 @@ func TestOpenAIStreamUsageExtractor_DeepSeekNativeUsageRequiresTrustedRoute(t *t
 		require.NotNil(t, info)
 		assert.Equal(t, 3, info.WebSearchRequests, "a different provider's response must never have its real search count zeroed")
 		assert.False(t, info.DeepSeekToolUsageReported)
-		// The raw DeepSeek-shaped counters still pass through for observability
-		// (they are not billed on their own and never were), only the billed
-		// web_search_requests decision is gated.
-		assert.Equal(t, 2, info.DeepSeekSearchCalls)
+		// A Qodo-flagged High finding on PR #553: the raw DeepSeek-shaped
+		// counters used to pass through even on an untrusted route, and
+		// finalizeStreamingLogParsed zeroed WebSearchRequests whenever ANY of
+		// them was positive - regardless of DeepSeekToolUsageReported. A raw
+		// counter reaching 0 here is what closes that gap: it must not be
+		// relied on to "look native" for finalization or spend metadata.
+		assert.Zero(t, info.DeepSeekSearchCalls, "untrusted: the raw native-tool counter must not pass through either")
 	})
 
 	t.Run("trusted DeepSeek-native route: the free native tool absorbs the search, billed count is zero", func(t *testing.T) {
@@ -51,6 +54,60 @@ func TestOpenAIStreamUsageExtractor_DeepSeekNativeUsageRequiresTrustedRoute(t *t
 		assert.True(t, info.DeepSeekToolUsageReported)
 		assert.Equal(t, 2, info.DeepSeekSearchCalls)
 	})
+}
+
+// A Qodo-flagged High finding on PR #553's own fix: the trustDeepSeekNativeUsage
+// gate only changed the stream extractor's own ExtractUsage result - the
+// billing path merged a SEPARATE converter-level decode of the same chunk
+// (converter.ExtractTokenUsageWithOptions, via extractTokenUsageFromPayloads)
+// that independently recognized the DeepSeek-native shape and zeroed
+// WebSearchRequests, bypassing the gate entirely. This is the end-to-end
+// regression test Qodo's own recommended fix asked for: a complete stream
+// from a credential that is not DeepSeek-native-capable at all (no
+// deepseek_tools, not a DeepSeek flash model), whose response nonetheless
+// carries a DeepSeek-native-shaped usage object (server_tool_use.tool_search)
+// alongside a real, paid web_search_requests count - the kind of payload a
+// misbehaving or merely similarly-shaped upstream could send. The final
+// logged TokenUsage.WebSearchRequests must be the real paid count, never
+// zeroed by the native-tool shape alone.
+func TestDeepSeekShapedUsageOnNonDeepSeekCredentialBillsSearchAsPaid(t *testing.T) {
+	streamBody := "data: " + `{"id":"chatcmpl-x","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"answer"}}]}` + "\n\n" +
+		"data: " + `{"id":"chatcmpl-x","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"web_search_requests":3,"server_tool_use":{"tool_search":2}}}` + "\n\n" +
+		"data: [DONE]\n\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(streamBody))
+	}))
+	defer server.Close()
+
+	// Deliberately NOT DeepSeek-native-capable: no deepseek_tools opt-in, and
+	// not a DeepSeek flash model - deepSeekNativeCapableFor must be false.
+	cred := config.CredentialConfig{
+		Name: "other-provider", Type: config.ProviderTypeOpenAI, BaseURL: server.URL,
+		APIKey: "k", RPM: 100, TPM: 100000,
+	}
+	prx := NewTestProxyBuilder().WithCredentials(cred).WithMasterKey("master-key").Build()
+	dbStub := &stubLiteLLMManager{}
+	prx.LiteLLMDB = dbStub
+	prx.modelManager = models.New(prx.logger, 50, []config.ModelRPMConfig{{
+		Name: "gpt-5.2", Model: "gpt-5.2", Credential: cred.Name,
+	}})
+	prx.modelManager.LoadModelsFromConfig([]config.CredentialConfig{cred})
+	prx.priceRegistry = models.NewModelPriceRegistry()
+	prx.priceRegistry.Update(map[string]*models.ModelPrice{"gpt-5.2": {InputCostPerToken: 1e-6, OutputCostPerToken: 2e-6}})
+
+	body := `{"model":"gpt-5.2","messages":[{"role":"user","content":"hi"}],"stream":true}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer master-key")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	prx.ProxyRequest(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	require.Len(t, dbStub.loggedEntries, 1)
+	searchCalls, webSearches := deepSeekNativeCountsFromMetadata(t, dbStub.loggedEntries[0].Metadata)
+	assert.Equal(t, 3, webSearches, "an untrusted route's real paid search count must reach the spend log, not be zeroed by the native-tool shape")
+	assert.Zero(t, searchCalls, "an untrusted route must not report the raw native-tool counter either")
 }
 
 // deepSeekNativeFake is a fake DeepSeek that answers a request declaring its

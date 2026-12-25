@@ -315,3 +315,199 @@ func TestRetryBudgetDeclineOnExhaustedPoolStill402s(t *testing.T) {
 	assert.Zero(t, zaiHits.Load(), "neither Z.AI candidate's own request must ever be sent")
 	assert.Zero(t, zai2Hits.Load())
 }
+
+// A Qodo-flagged Confirmed finding (PR #553 review): skipping a
+// budget-rejected candidate used to `continue` the OUTER attempt loop,
+// consuming one of the limited maxProviderRetries slots per skip. A run of
+// SEVERAL budget-rejected candidates could then exhaust every attempt before
+// the cascade ever reached an affordable one still deeper in the pool, even
+// though the pool itself was not exhausted - turning an affordable request
+// into a spurious 402. This is the audit's own acceptance test for that
+// specific regression: two budget-insufficient candidates (not just one, as
+// in TestRetryBudgetDeclineFallsThroughToCheaperCandidate above) followed by
+// an affordable third, with maxProviderRetries tight enough (2) that the old
+// per-skip attempt consumption would have exhausted the cascade on the second
+// decline - before it ever got to try the affordable candidate.
+func TestRetryBudgetDeclineFallsThroughPastTwoRejectedCandidates(t *testing.T) {
+	addr := os.Getenv("VALKEY_ADDR")
+	if addr == "" {
+		t.Skip("requires disposable Redis")
+	}
+	client, err := ratelimit.NewValkeyClient(config.RedisConfig{InitAddresses: []string{addr}, ForceSingleClient: true})
+	require.NoError(t, err)
+	defer client.Close()
+
+	var firstHits, zaiHits, zai2Hits, fourthHits atomic.Int32
+	reasoning := strings.Repeat("previous history ", 500)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var req struct{ Messages []map[string]any }
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&req)) || !assert.Len(t, req.Messages, 3) {
+			w.WriteHeader(400)
+			return
+		}
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/first/"):
+			firstHits.Add(1)
+			w.WriteHeader(503)
+			_, _ = w.Write([]byte(`{"error":{"message":"overloaded"}}`))
+		case strings.HasPrefix(r.URL.Path, "/api/paas/v4b/"):
+			// A second Z.AI-hosted credential: also budget-insufficient on
+			// retry (history-reasoning inflation), so the fix must skip past
+			// BOTH Z.AI candidates, not just one.
+			zai2Hits.Add(1)
+			_, _ = w.Write([]byte(`{"id":"chat_3","model":"glm-5.4","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1020,"completion_tokens":1,"total_tokens":1021}}`))
+		case strings.HasPrefix(r.URL.Path, "/api/paas/v4/"):
+			zaiHits.Add(1)
+			_, _ = w.Write([]byte(`{"id":"chat_2","model":"glm-5.4","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1020,"completion_tokens":1,"total_tokens":1021}}`))
+		default:
+			// The fourth, affordable candidate: no history-reasoning
+			// inflation penalty, so its retry-time top-up fits the budget.
+			fourthHits.Add(1)
+			_, _ = w.Write([]byte(`{"id":"chat_4","model":"glm-5.4","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1020,"completion_tokens":1,"total_tokens":1021}}`))
+		}
+	}))
+	defer server.Close()
+	target, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	first := directDenylistCredential("first", "https://example.test/first/v1")
+	zai := directDenylistCredential("zai", "https://api.z.ai/api/paas/v4/")
+	zai2 := directDenylistCredential("zai2", "https://api.z.ai/api/paas/v4b/")
+	fourth := directDenylistCredential("fourth", "https://example.test/fourth/v1")
+	first.Priority, zai.Priority, zai2.Priority, fourth.Priority = 1, 2, 3, 4
+	creds := []config.CredentialConfig{first, zai, zai2, fourth}
+
+	// Tight enough to cover the first attempt and the fourth candidate's
+	// small top-up, but not either Z.AI candidate's history-reasoning-inflated one.
+	limit := 50.0
+	info := &dbmodels.TokenInfo{Token: "hash-two-rejected", UserID: "test-user", OrganizationID: "org-1", DirectOrganizationID: "org-1", MaxBudget: &limit}
+	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{"token": info}}
+	var rows []config.ModelRPMConfig
+	for _, c := range creds {
+		rows = append(rows, config.ModelRPMConfig{Name: "glm-5.4", Credential: c.Name})
+	}
+	mm := routermodels.New(testhelpers.NewTestLogger(), 100, rows)
+	mm.LoadModelsFromConfig(creds)
+	mm.SetCredentials(creds)
+	p := NewTestProxyBuilder().WithCredentials(creds...).WithMasterKey("master-key").WithModelManager(mm).Build()
+	p.LiteLLMDB = db
+	// Exactly two attempt slots (plus the initial try): under the pre-fix
+	// behavior, skipping zai then zai2 would each consume one, exhausting the
+	// cascade before the fourth candidate was ever reached.
+	p.maxProviderRetries = 2
+	p.client = &http.Client{Transport: rewriteHostTransport{target: target}}
+	p.tiktokenEnabled = true
+	p.budgetReservationEnabled = true
+	p.budgetReserver = budget.New(client, "review553-two-rejected:"+t.TempDir(), time.Minute)
+	setTestModelPrice(p, "glm-5.4", &routermodels.ModelPrice{InputCostPerToken: 1, OutputCostPerToken: 1})
+	payload := `{"model":"glm-5.4","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ok","thinking_blocks":[{"type":"thinking","thinking":"` + reasoning + `"}]},{"role":"user","content":"next"}],"max_tokens":10}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer token")
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	p.ProxyRequest(w, req)
+	t.Logf("first=%d zai=%d zai2=%d fourth=%d status=%d body=%s",
+		firstHits.Load(), zaiHits.Load(), zai2Hits.Load(), fourthHits.Load(), w.Code, w.Body.String())
+	assert.Equal(t, 200, w.Code, "the fourth, affordable candidate must still be reached despite two prior budget-rejected candidates")
+	assert.EqualValues(t, 1, firstHits.Load())
+	assert.Zero(t, zaiHits.Load(), "Z.AI's own request must never be sent once its top-up is refused")
+	assert.Zero(t, zai2Hits.Load(), "the second Z.AI candidate's own request must never be sent either")
+	assert.EqualValues(t, 1, fourthHits.Load(), "the fourth, affordable candidate must have served the request")
+}
+
+// A Qodo-flagged Medium finding (PR #553 review): a prior budget decline
+// must not mask a genuine rate-limit exhaustion of the remaining pool with
+// the wrong status. A candidate that is budget-insufficient on retry,
+// followed by every other remaining candidate being RPM-saturated (not
+// unaffordable), must answer 429 with Retry-After - not 402, which would
+// blame the budget for an outage that is really a rate limit the model
+// recovers from on its own once the window rolls over.
+func TestRetryBudgetDeclineDoesNotMaskRateLimitExhaustion(t *testing.T) {
+	addr := os.Getenv("VALKEY_ADDR")
+	if addr == "" {
+		t.Skip("requires disposable Redis")
+	}
+	client, err := ratelimit.NewValkeyClient(config.RedisConfig{InitAddresses: []string{addr}, ForceSingleClient: true})
+	require.NoError(t, err)
+	defer client.Close()
+
+	var firstHits, zaiHits, limitedHits atomic.Int32
+	reasoning := strings.Repeat("previous history ", 500)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/first/") {
+			firstHits.Add(1)
+			// A transport-level failure (no HTTP response at all), like
+			// retry_rate_limited_test.go's hijackAndClose: with a real
+			// response to fall back on, the cascade deliberately prefers
+			// relaying it over synthesizing a 429 (see nextCrossTypeRetryCredential's
+			// own doc comment on that). Only with nothing to relay does
+			// whether the exhaustion was budget or rate-limit actually decide
+			// the status code - which is what this test is about.
+			hijackAndClose(w)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		var req struct{ Messages []map[string]any }
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&req)) || !assert.Len(t, req.Messages, 3) {
+			w.WriteHeader(400)
+			return
+		}
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/limited/"):
+			limitedHits.Add(1)
+			_, _ = w.Write([]byte(`{"id":"chat_3","model":"glm-5.4","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1020,"completion_tokens":1,"total_tokens":1021}}`))
+		default:
+			zaiHits.Add(1)
+			_, _ = w.Write([]byte(`{"id":"chat_2","model":"glm-5.4","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1020,"completion_tokens":1,"total_tokens":1021}}`))
+		}
+	}))
+	defer server.Close()
+	target, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	first := directDenylistCredential("first", "https://example.test/first/v1")
+	zai := directDenylistCredential("zai", "https://api.z.ai/api/paas/v4/")
+	limited := directDenylistCredential("limited", "https://example.test/limited/v1")
+	limited.RPM = 1
+	first.Priority, zai.Priority, limited.Priority = 1, 2, 3
+	creds := []config.CredentialConfig{first, zai, limited}
+
+	limit := 50.0
+	info := &dbmodels.TokenInfo{Token: "hash-rate-limit-mask", UserID: "test-user", OrganizationID: "org-1", DirectOrganizationID: "org-1", MaxBudget: &limit}
+	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{"token": info}}
+	var rows []config.ModelRPMConfig
+	for _, c := range creds {
+		rows = append(rows, config.ModelRPMConfig{Name: "glm-5.4", Credential: c.Name})
+	}
+	mm := routermodels.New(testhelpers.NewTestLogger(), 100, rows)
+	mm.LoadModelsFromConfig(creds)
+	mm.SetCredentials(creds)
+	p := NewTestProxyBuilder().WithCredentials(creds...).WithMasterKey("master-key").WithModelManager(mm).Build()
+	p.LiteLLMDB = db
+	p.maxProviderRetries = 2
+	p.client = &http.Client{Transport: rewriteHostTransport{target: target}}
+	p.tiktokenEnabled = true
+	p.budgetReservationEnabled = true
+	p.budgetReserver = budget.New(client, "review553-ratelimit-mask:"+t.TempDir(), time.Minute)
+	setTestModelPrice(p, "glm-5.4", &routermodels.ModelPrice{InputCostPerToken: 1, OutputCostPerToken: 1})
+
+	// Exhaust "limited"'s only RPM slot before the request, so by the time the
+	// cascade reaches it on retry, the balancer reports it (and so the whole
+	// remaining pool) as rate limited, not merely untried.
+	require.True(t, p.rateLimiter.TryAllowAll("limited", "glm-5.4"))
+
+	payload := `{"model":"glm-5.4","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ok","thinking_blocks":[{"type":"thinking","thinking":"` + reasoning + `"}]},{"role":"user","content":"next"}],"max_tokens":10}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer token")
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	p.ProxyRequest(w, req)
+	t.Logf("first=%d zai=%d limited=%d status=%d body=%s",
+		firstHits.Load(), zaiHits.Load(), limitedHits.Load(), w.Code, w.Body.String())
+	assert.Equal(t, http.StatusTooManyRequests, w.Code,
+		"a rate-limited remaining pool must answer 429, not 402, even after a prior budget decline: body: %s", w.Body.String())
+	assert.NotEmpty(t, w.Header().Get("Retry-After"))
+	assert.Zero(t, zaiHits.Load(), "Z.AI's own request must never be sent once its top-up is refused")
+	assert.Zero(t, limitedHits.Load(), "the rate-limited candidate's own request must never be sent")
+}

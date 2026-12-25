@@ -713,6 +713,14 @@ type TokenUsageExtractionOptions struct {
 	// didn't already supply a 5m/1h split.
 	CacheWriteTTLHeader5mTokens int
 	CacheWriteTTLHeader1hTokens int
+	// TrustDeepSeekNativeUsage gates whether a response shaped like DeepSeek's
+	// native server-tool usage (deepseek_web_search / deepseek_read_url) is
+	// trusted to zero out the paid web_search_requests fallback. Callers set
+	// this only for a credential confirmed DeepSeek-native-capable
+	// (deepSeekNativeCapableFor) - otherwise any upstream/proxy response that
+	// merely has the same shape could free-ride on a route that never ran
+	// DeepSeek's native tools, zeroing out real paid searches.
+	TrustDeepSeekNativeUsage bool
 }
 
 // ExtractTokenUsage parses token usage from an OpenAI-format JSON response body.
@@ -1044,13 +1052,20 @@ func tokenUsageFromShape(resp *tokenUsageResponseShape, opts TokenUsageExtractio
 	// read their counters and mark the usage as DeepSeek-tool reported. When
 	// those tools ran, the provider's citations (url_citation) must not be
 	// counted as a paid web_search_requests by the fallback: they are the
-	// native tools' citations, free.
-	deepSeekSearch, deepSeekFetch, deepSeekImageSearch, deepSeekReported := resp.Usage.deepSeekNativeToolUsage()
-	if !deepSeekReported && nested != nil {
-		deepSeekSearch, deepSeekFetch, deepSeekImageSearch, deepSeekReported = nested.deepSeekNativeToolUsage()
+	// native tools' citations, free. Trusted only for a credential confirmed
+	// DeepSeek-native-capable (opts.TrustDeepSeekNativeUsage) - otherwise a
+	// response merely shaped like DeepSeek's native-tool usage would zero out
+	// real paid web_search_requests on a route that never ran those tools.
+	var deepSeekSearch, deepSeekFetch, deepSeekImageSearch int
+	var deepSeekReported, deepSeekNativePresent bool
+	if opts.TrustDeepSeekNativeUsage {
+		deepSeekSearch, deepSeekFetch, deepSeekImageSearch, deepSeekReported = resp.Usage.deepSeekNativeToolUsage()
+		if !deepSeekReported && nested != nil {
+			deepSeekSearch, deepSeekFetch, deepSeekImageSearch, deepSeekReported = nested.deepSeekNativeToolUsage()
+		}
+		deepSeekNativePresent = deepSeekReported ||
+			hasDeepSeekServerToolCalls(resp.Choices, resp.Output, resp.Response.Output)
 	}
-	deepSeekNativePresent := deepSeekReported ||
-		hasDeepSeekServerToolCalls(resp.Choices, resp.Output, resp.Response.Output)
 	webSearchRequests := webSearchRequestsFromExtractedResponseWithNative(
 		usageRequests, nestedUsageRequests,
 		resp.Choices, resp.Output, resp.Response.Output, resp.WebSearch,

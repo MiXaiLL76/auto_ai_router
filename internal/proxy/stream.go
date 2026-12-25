@@ -359,11 +359,28 @@ func (o *openAIStreamUsageExtractor) chatCompletionUsageInfo(usage *chatCompleti
 		CachedOutputTokens:       usage.CompletionTokensDetails.CachedTokens,
 		WebSearchRequests: deepSeekWebSearchRequests(usage.ServerToolUse.WebSearchRequests, usage.WebSearchRequests, usage.ToolUsageExtensions.WebSearchRequests(), toolUsage.WebSearchCalls,
 			o.trustDeepSeekNativeUsage && deepSeekStreamNative(usage.ServerToolUse.ToolSearch, usage.ServerToolUse.ToolFetch, usage.ServerToolUse.ToolImageSearch)),
-		DeepSeekSearchCalls:       usage.ServerToolUse.ToolSearch,
-		DeepSeekFetchCalls:        usage.ServerToolUse.ToolFetch,
-		DeepSeekImageSearchCalls:  usage.ServerToolUse.ToolImageSearch,
+		// A Qodo-flagged High finding: these raw counters must not pass
+		// through untrusted - finalizeStreamingLogParsed zeroes the paid
+		// WebSearchRequests whenever any of them is positive, regardless of
+		// DeepSeekToolUsageReported, so an untrusted route's raw counters
+		// leaking through would reopen exactly the gap trustDeepSeekNativeUsage
+		// exists to close.
+		DeepSeekSearchCalls:       o.deepSeekRawToolCallsIfTrusted(usage.ServerToolUse.ToolSearch),
+		DeepSeekFetchCalls:        o.deepSeekRawToolCallsIfTrusted(usage.ServerToolUse.ToolFetch),
+		DeepSeekImageSearchCalls:  o.deepSeekRawToolCallsIfTrusted(usage.ServerToolUse.ToolImageSearch),
 		DeepSeekToolUsageReported: o.trustDeepSeekNativeUsage && deepSeekStreamNative(usage.ServerToolUse.ToolSearch, usage.ServerToolUse.ToolFetch, usage.ServerToolUse.ToolImageSearch),
 	}
+}
+
+// deepSeekRawToolCallsIfTrusted returns a DeepSeek native-tool call counter
+// only on a route confirmed DeepSeek-native-capable; it is 0 otherwise so
+// that an untrusted route's raw counter can never trip finalizeStreamingLogParsed's
+// "any raw counter positive" fallback into treating a paid search as free.
+func (o *openAIStreamUsageExtractor) deepSeekRawToolCallsIfTrusted(calls int) int {
+	if !o.trustDeepSeekNativeUsage {
+		return 0
+	}
+	return calls
 }
 
 // deepSeekStreamNative reports whether a usage object carries DeepSeek's native
@@ -499,11 +516,13 @@ func (o *openAIStreamUsageExtractor) responsesAPIUsageInfo(
 		AcceptedPredictionTokens:  usage.OutputTokensDetails.AcceptedPredictionTokens,
 		RejectedPredictionTokens:  usage.OutputTokensDetails.RejectedPredictionTokens,
 		CachedOutputTokens:        usage.OutputTokensDetails.CachedTokens,
-		WebSearchRequests:         webSearchRequests,
-		DeepSeekSearchCalls:       usage.ServerToolUse.ToolSearch,
-		DeepSeekFetchCalls:        usage.ServerToolUse.ToolFetch,
-		DeepSeekImageSearchCalls:  usage.ServerToolUse.ToolImageSearch,
-		DeepSeekToolUsageReported: deepSeekStreamNative(usage.ServerToolUse.ToolSearch, usage.ServerToolUse.ToolFetch, usage.ServerToolUse.ToolImageSearch),
+		WebSearchRequests: webSearchRequests,
+		// See chatCompletionUsageInfo's identical gating and its doc comment
+		// on why these raw counters must not pass through untrusted.
+		DeepSeekSearchCalls:       o.deepSeekRawToolCallsIfTrusted(usage.ServerToolUse.ToolSearch),
+		DeepSeekFetchCalls:        o.deepSeekRawToolCallsIfTrusted(usage.ServerToolUse.ToolFetch),
+		DeepSeekImageSearchCalls:  o.deepSeekRawToolCallsIfTrusted(usage.ServerToolUse.ToolImageSearch),
+		DeepSeekToolUsageReported: o.trustDeepSeekNativeUsage && deepSeekStreamNative(usage.ServerToolUse.ToolSearch, usage.ServerToolUse.ToolFetch, usage.ServerToolUse.ToolImageSearch),
 	}
 }
 
@@ -730,28 +749,28 @@ func splitSSEPayloads(chunk []byte, dst [][]byte) [][]byte {
 // getStreamUsageExtractor returns the appropriate usage extractor for a provider.
 // This factory method ensures all providers use the correct parsing logic.
 // If the provider is unknown, defaults to OpenAI extractor (most compatible fallback).
-func getStreamUsageExtractor(providerName string) StreamUsageExtractor {
+func getStreamUsageExtractor(providerName string, trustDeepSeekNativeUsage bool) StreamUsageExtractor {
 	switch strings.ToLower(strings.TrimSpace(providerName)) {
 	case "openai":
-		return &openAIStreamUsageExtractor{}
+		return &openAIStreamUsageExtractor{trustDeepSeekNativeUsage: trustDeepSeekNativeUsage}
 	case "anthropic":
 		// Anthropic streaming goes through handleTransformedStreaming which converts
 		// chunks to OpenAI format, so we use OpenAI extractor for the transformed response
-		return &openAIStreamUsageExtractor{audioInputAlreadyExcludesCachedAudio: true}
+		return &openAIStreamUsageExtractor{audioInputAlreadyExcludesCachedAudio: true, trustDeepSeekNativeUsage: trustDeepSeekNativeUsage}
 	case "vertex ai":
 		// Vertex AI transforms to OpenAI format during streaming,
 		// so we use OpenAI extractor for the transformed response
-		return &openAIStreamUsageExtractor{audioInputAlreadyExcludesCachedAudio: true}
+		return &openAIStreamUsageExtractor{audioInputAlreadyExcludesCachedAudio: true, trustDeepSeekNativeUsage: trustDeepSeekNativeUsage}
 	case "bedrock":
 		// Bedrock transforms to OpenAI format during streaming (via Anthropic converter),
 		// so we use OpenAI extractor for the transformed response
-		return &openAIStreamUsageExtractor{audioInputAlreadyExcludesCachedAudio: true}
+		return &openAIStreamUsageExtractor{audioInputAlreadyExcludesCachedAudio: true, trustDeepSeekNativeUsage: trustDeepSeekNativeUsage}
 	case "native_responses":
 		// Native Responses converters emit billing-normalized usage.
-		return &openAIStreamUsageExtractor{audioInputAlreadyExcludesCachedAudio: true}
+		return &openAIStreamUsageExtractor{audioInputAlreadyExcludesCachedAudio: true, trustDeepSeekNativeUsage: trustDeepSeekNativeUsage}
 	default:
 		// Fallback: try OpenAI format first (most common)
-		return &openAIStreamUsageExtractor{}
+		return &openAIStreamUsageExtractor{trustDeepSeekNativeUsage: trustDeepSeekNativeUsage}
 	}
 }
 
@@ -759,10 +778,13 @@ func getStreamUsageExtractor(providerName string) StreamUsageExtractor {
 // stream, honouring the audio-usage contract: when the provider's audio input
 // already excludes cached audio, the OpenAI extractor must not subtract it
 // again. Shared so the finalizer and the proxy-like writer cannot disagree.
-func streamUsageExtractorFor(providerName string, audioInputAlreadyExcludesCachedAudio bool) StreamUsageExtractor {
-	extractor := getStreamUsageExtractor(providerName)
+// trustDeepSeekNativeUsage narrows deepSeekStreamNative's effect to the one
+// credential/model combination it can actually be true for - see
+// deepSeekNativeCapableFor and the extractor field's own doc comment.
+func streamUsageExtractorFor(providerName string, audioInputAlreadyExcludesCachedAudio, trustDeepSeekNativeUsage bool) StreamUsageExtractor {
+	extractor := getStreamUsageExtractor(providerName, trustDeepSeekNativeUsage)
 	if audioInputAlreadyExcludesCachedAudio {
-		return &openAIStreamUsageExtractor{audioInputAlreadyExcludesCachedAudio: true}
+		return &openAIStreamUsageExtractor{audioInputAlreadyExcludesCachedAudio: true, trustDeepSeekNativeUsage: trustDeepSeekNativeUsage}
 	}
 	return extractor
 }
@@ -837,7 +859,7 @@ func (p *Proxy) handleVertexStreaming(w http.ResponseWriter, resp *http.Response
 	transformer := func(r io.Reader, _ string, w io.Writer) error {
 		return conv.StreamTo(r, w)
 	}
-	return p.handleTransformedStreaming(w, resp, credName, modelID, "Vertex AI", transformer, logCtx, false)
+	return p.handleTransformedStreaming(w, resp, credName, modelID, "Vertex AI", transformer, logCtx, false, false)
 }
 
 func (p *Proxy) handleAnthropicCompatibleStreaming(w http.ResponseWriter, resp *http.Response, cred *config.CredentialConfig, modelID, displayModelID string, providerType config.ProviderType, providerLabel string, logCtx *RequestLogContext) error {
@@ -852,7 +874,7 @@ func (p *Proxy) handleAnthropicCompatibleStreaming(w http.ResponseWriter, resp *
 		r = promanutils.NewSanitizingSSEReader(r, displayModelID)
 		return conv.StreamTo(r, w)
 	}
-	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, providerLabel, transformer, logCtx, false)
+	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, providerLabel, transformer, logCtx, false, false)
 }
 
 func (p *Proxy) handleBedrockStreaming(w http.ResponseWriter, resp *http.Response, credName, modelID, displayModelID string, logCtx *RequestLogContext) error {
@@ -860,7 +882,7 @@ func (p *Proxy) handleBedrockStreaming(w http.ResponseWriter, resp *http.Respons
 	transformer := func(r io.Reader, _ string, w io.Writer) error {
 		return conv.StreamTo(r, w)
 	}
-	return p.handleTransformedStreaming(w, resp, credName, modelID, "Bedrock", transformer, logCtx, false)
+	return p.handleTransformedStreaming(w, resp, credName, modelID, "Bedrock", transformer, logCtx, false, false)
 }
 
 type tokenCapturingWriter struct {
@@ -961,6 +983,7 @@ func (p *Proxy) handleTransformedStreaming(
 	transformFunc streamTransformer,
 	logCtx *RequestLogContext,
 	watchStops bool,
+	trustDeepSeekNativeUsage bool,
 ) error {
 	p.logger.DebugContext(respCtx(resp), "Starting streaming response", "provider", providerName, "credential", credName)
 
@@ -973,7 +996,10 @@ func (p *Proxy) handleTransformedStreaming(
 	// Field presence is read from the usage frame itself: the merged TokenUsage
 	// holds values only, and the converter turns an all-zero usage into no
 	// TokenUsage at all, so neither can say "the provider reported zero".
-	usageExtractor := getStreamUsageExtractor(providerName)
+	// trustDeepSeekNativeUsage narrows deepSeekStreamNative's effect to the
+	// one credential/model combination it can actually be true for - see
+	// deepSeekNativeCapableFor and the extractor field's own doc comment.
+	usageExtractor := getStreamUsageExtractor(providerName, trustDeepSeekNativeUsage)
 
 	// This billing extraction re-parses the already-converted (provider →
 	// Responses/Messages/Chat SSE) output bytes, which for Kimi/Moonshot never
@@ -983,6 +1009,7 @@ func (p *Proxy) handleTransformedStreaming(
 	billingTokenUsageOpts := converter.TokenUsageExtractionOptions{
 		CacheWriteTTLHeader5mTokens: cacheWrite5m,
 		CacheWriteTTLHeader1hTokens: cacheWrite1h,
+		TrustDeepSeekNativeUsage:    trustDeepSeekNativeUsage,
 	}
 
 	// Capture last chunk for usage extraction (Solution 3: Hybrid approach)
@@ -1103,7 +1130,7 @@ func (p *Proxy) handleTransformedStreaming(
 			err = resolveCapturedProviderStreamError(logCtx, resp.StatusCode, err, rawProviderStreamError, outputStreamError)
 		}
 		markStreamFailure(logCtx, err)
-		p.finalizeStreamingLog(logCtx, completion.TokenCount(), lastChunk, providerName, resp.StatusCode, true)
+		p.finalizeStreamingLog(logCtx, completion.TokenCount(), lastChunk, providerName, resp.StatusCode, true, trustDeepSeekNativeUsage)
 		return err
 	}
 	wg.Wait()
@@ -1137,7 +1164,7 @@ func (p *Proxy) handleTransformedStreaming(
 		p.logger.DebugContext(respCtx(resp), "Streaming token usage recorded", "credential", credName, "model", modelID, "tokens", totalTokens)
 	}
 
-	p.finalizeStreamingLog(logCtx, completion.TokenCount(), lastChunk, providerName, resp.StatusCode, true)
+	p.finalizeStreamingLog(logCtx, completion.TokenCount(), lastChunk, providerName, resp.StatusCode, true, trustDeepSeekNativeUsage)
 
 	if streamErr == nil {
 		p.logger.DebugContext(respCtx(resp), "Streaming response completed", "provider", providerName, "credential", credName)
@@ -1168,6 +1195,7 @@ func (p *Proxy) handleStreamingWithTokens(w http.ResponseWriter, resp *http.Resp
 		AudioInputIncludesCachedAudio: true,
 		CacheWriteTTLHeader5mTokens:   cacheWrite5m,
 		CacheWriteTTLHeader1hTokens:   cacheWrite1h,
+		TrustDeepSeekNativeUsage:      trustDeepSeekNativeUsage,
 	}
 
 	// Capture last chunk for usage extraction (Solution 3: Hybrid approach)
@@ -1283,7 +1311,7 @@ func (p *Proxy) handleStreamingWithTokens(w http.ResponseWriter, resp *http.Resp
 			err = resolveCapturedProviderStreamError(logCtx, resp.StatusCode, err, providerStreamError)
 		}
 		markStreamFailure(logCtx, err)
-		p.finalizeStreamingLog(logCtx, completion.TokenCount(), lastChunk, "openai", resp.StatusCode, false)
+		p.finalizeStreamingLog(logCtx, completion.TokenCount(), lastChunk, "openai", resp.StatusCode, false, trustDeepSeekNativeUsage)
 		return err
 	}
 
@@ -1318,7 +1346,7 @@ func (p *Proxy) handleStreamingWithTokens(w http.ResponseWriter, resp *http.Resp
 		p.logger.DebugContext(respCtx(resp), "Streaming token usage recorded", "credential", credName, "model", modelID, "tokens", totalTokens)
 	}
 
-	p.finalizeStreamingLog(logCtx, completion.TokenCount(), lastChunk, "openai", resp.StatusCode, false)
+	p.finalizeStreamingLog(logCtx, completion.TokenCount(), lastChunk, "openai", resp.StatusCode, false, trustDeepSeekNativeUsage)
 
 	if streamErr == nil {
 		p.logger.DebugContext(respCtx(resp), "Streaming response completed", "credential", credName)
@@ -1338,8 +1366,8 @@ func (logCtx *RequestLogContext) rememberLastUsageFrame(info *StreamUsageInfo, a
 
 // finalizeStreamingLog extracts usage info from the last streaming chunk and logs spend to LiteLLM DB.
 // fallbackCompletion is the local estimate of generated tokens.
-func (p *Proxy) finalizeStreamingLog(logCtx *RequestLogContext, fallbackCompletion int, lastChunk []byte, providerName string, statusCode int, audioInputAlreadyExcludesCachedAudio bool) {
-	p.finalizeStreamingLogParsed(logCtx, fallbackCompletion, lastChunk, nil, providerName, statusCode, audioInputAlreadyExcludesCachedAudio)
+func (p *Proxy) finalizeStreamingLog(logCtx *RequestLogContext, fallbackCompletion int, lastChunk []byte, providerName string, statusCode int, audioInputAlreadyExcludesCachedAudio bool, trustDeepSeekNativeUsage bool) {
+	p.finalizeStreamingLogParsed(logCtx, fallbackCompletion, lastChunk, nil, providerName, statusCode, audioInputAlreadyExcludesCachedAudio, trustDeepSeekNativeUsage)
 }
 
 // finalChunkParse is what finalizeStreamingLog reads from its last chunk,
@@ -1353,7 +1381,7 @@ type finalChunkParse struct {
 // finalizeStreamingLogParsed is finalizeStreamingLog with lastChunk already
 // parsed when parsed is not nil; lastChunk then only serves the error message
 // of a failed (HTTP >= 400) stream.
-func (p *Proxy) finalizeStreamingLogParsed(logCtx *RequestLogContext, fallbackCompletion int, lastChunk []byte, parsed *finalChunkParse, providerName string, statusCode int, audioInputAlreadyExcludesCachedAudio bool) {
+func (p *Proxy) finalizeStreamingLogParsed(logCtx *RequestLogContext, fallbackCompletion int, lastChunk []byte, parsed *finalChunkParse, providerName string, statusCode int, audioInputAlreadyExcludesCachedAudio bool, trustDeepSeekNativeUsage bool) {
 	if logCtx == nil || logCtx.Logged {
 		return
 	}
@@ -1372,7 +1400,7 @@ func (p *Proxy) finalizeStreamingLogParsed(logCtx *RequestLogContext, fallbackCo
 	// usage — so the lastChunk extractor below never sees one, and providerUsage used to
 	// be false for every Messages stream, normal or empty. The per-field rules live in
 	// resolveStreamUsage, shared with the proxy-like writer.
-	extractor := streamUsageExtractorFor(providerName, audioInputAlreadyExcludesCachedAudio)
+	extractor := streamUsageExtractorFor(providerName, audioInputAlreadyExcludesCachedAudio, trustDeepSeekNativeUsage)
 
 	// presenceInfo is the provider's LAST usage frame, read for field presence only.
 	// That frame is not necessarily the stream's last data chunk (Anthropic closes
@@ -1444,7 +1472,7 @@ func (p *Proxy) finalizeStreamingLogParsed(logCtx *RequestLogContext, fallbackCo
 		if usageInfo.CacheCreation12hTokens > 0 {
 			logCtx.TokenUsage.CacheCreation12hTokens = usageInfo.CacheCreation12hTokens
 		}
-		if usageInfo.DeepSeekToolUsageReported || usageInfo.DeepSeekSearchCalls > 0 || usageInfo.DeepSeekFetchCalls > 0 || usageInfo.DeepSeekImageSearchCalls > 0 {
+		if trustDeepSeekNativeUsage && (usageInfo.DeepSeekToolUsageReported || usageInfo.DeepSeekSearchCalls > 0 || usageInfo.DeepSeekFetchCalls > 0 || usageInfo.DeepSeekImageSearchCalls > 0) {
 			logCtx.TokenUsage.DeepSeekSearchCalls = usageInfo.DeepSeekSearchCalls
 			logCtx.TokenUsage.DeepSeekFetchCalls = usageInfo.DeepSeekFetchCalls
 			logCtx.TokenUsage.DeepSeekImageSearchCalls = usageInfo.DeepSeekImageSearchCalls
@@ -2219,7 +2247,7 @@ func (p *Proxy) handleResponsesAPIStreaming(
 		if conv.IsPassthrough() {
 			p.logger.DebugContext(respCtx(resp), "Responses API streaming: passthrough mode (Chat Completions SSE → Responses SSE)",
 				"model", modelID, "provider", cred.Type)
-			usageOptions := tokenUsageExtractionOptionsForResponse(cred, resp.Header)
+			usageOptions := tokenUsageExtractionOptionsForResponse(modelID, converterModelID, cred, resp.Header)
 			return responses.TransformChatStreamToResponsesWithMetaAndUsage(
 				r, w, publicModel, reqMeta, usageOptions.AudioInputIncludesCachedAudio,
 				usageOptions.CacheWriteTTLHeader5mTokens, usageOptions.CacheWriteTTLHeader1hTokens, onComplete,
@@ -2268,7 +2296,7 @@ func (p *Proxy) handleResponsesAPIStreaming(
 		return transformErr
 	}
 
-	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, string(cred.Type), transformer, logCtx, conv.IsPassthrough())
+	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, string(cred.Type), transformer, logCtx, conv.IsPassthrough(), deepSeekNativeCapableFor(modelID, converterModelID, cred))
 }
 
 func (p *Proxy) handleMessagesAPIStreaming(
@@ -2281,17 +2309,17 @@ func (p *Proxy) handleMessagesAPIStreaming(
 	passthrough bool,
 ) error {
 	publicModel := clientVisibleResponseModel(logCtx, modelID)
+	converterModelID := modelID
+	if logCtx != nil && logCtx.RealModelID != "" {
+		converterModelID = logCtx.RealModelID
+	}
 	if passthrough {
 		// Already a Messages API stream: relay it rather than round-trip it through
 		// Chat Completions, which loses thinking signatures and other blocks.
 		transformer := func(reader io.Reader, _ string, writer io.Writer) error {
 			return anthropicconv.PassthroughMessagesStream(reader, writer, publicModel)
 		}
-		return p.handleTransformedStreaming(w, resp, cred.Name, modelID, "messages", transformer, logCtx, true)
-	}
-	converterModelID := modelID
-	if logCtx != nil && logCtx.RealModelID != "" {
-		converterModelID = logCtx.RealModelID
+		return p.handleTransformedStreaming(w, resp, cred.Name, modelID, "messages", transformer, logCtx, true, deepSeekNativeCapableFor(modelID, converterModelID, cred))
 	}
 	conv := converter.New(cred.EffectiveProviderType(), converter.RequestMode{
 		ModelID:        converterModelID,
@@ -2328,7 +2356,7 @@ func (p *Proxy) handleMessagesAPIStreaming(
 		}
 		return providerErr
 	}
-	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, "messages", transformer, logCtx, conv.IsPassthrough())
+	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, "messages", transformer, logCtx, conv.IsPassthrough(), deepSeekNativeCapableFor(modelID, converterModelID, cred))
 }
 
 // handleChatFromResponsesStreaming handles a responses_only model's streaming
@@ -2348,10 +2376,14 @@ func (p *Proxy) handleChatFromResponsesStreaming(
 	logCtx *RequestLogContext,
 ) error {
 	publicModel := clientVisibleResponseModel(logCtx, modelID)
+	realModelID := modelID
+	if logCtx != nil && logCtx.RealModelID != "" {
+		realModelID = logCtx.RealModelID
+	}
 	transformer := func(reader io.Reader, _ string, writer io.Writer) error {
 		return responses.TransformResponsesStreamToChat(reader, publicModel, writer)
 	}
-	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, "chat_from_responses", transformer, logCtx, true)
+	return p.handleTransformedStreaming(w, resp, cred.Name, modelID, "chat_from_responses", transformer, logCtx, true, deepSeekNativeCapableFor(modelID, realModelID, cred))
 }
 
 // handleNativeResponsesStreaming handles Responses API streaming via the Phase 4
@@ -2367,13 +2399,19 @@ func (p *Proxy) handleNativeResponsesStreaming(
 	meta *responses.ResponsesMetadata,
 ) error {
 	credName := ""
+	var cred *config.CredentialConfig
 	if logCtx.Credential != nil {
-		credName = logCtx.Credential.Name
+		cred = logCtx.Credential
+		credName = cred.Name
+	}
+	realModelID := modelID
+	if logCtx.RealModelID != "" {
+		realModelID = logCtx.RealModelID
 	}
 	transformer := func(r io.Reader, _ string, ww io.Writer) error {
 		return provResponses.StreamTo(r, ww, clientVisibleResponseModel(logCtx, modelID), meta, onComplete)
 	}
-	return p.handleTransformedStreaming(w, resp, credName, modelID, "native_responses", transformer, logCtx, true)
+	return p.handleTransformedStreaming(w, resp, credName, modelID, "native_responses", transformer, logCtx, true, deepSeekNativeCapableFor(modelID, realModelID, cred))
 }
 
 // handlePassthroughResponsesStreaming handles Responses API streaming for codex models
@@ -2551,7 +2589,7 @@ func (p *Proxy) handlePassthroughResponsesStreaming(
 				}
 			}
 			completedEventPayload = payload
-			completedEventParse = event.finalChunkParse(payload, audioInputAlreadyExcludesCachedAudio)
+			completedEventParse = event.finalChunkParse(payload, audioInputAlreadyExcludesCachedAudio, tokenUsageOptions.TrustDeepSeekNativeUsage)
 			if onComplete != nil {
 				if response, ok := decodeTerminalResponse(payload); ok {
 					onComplete(response)
@@ -2583,7 +2621,7 @@ func (p *Proxy) handlePassthroughResponsesStreaming(
 			err = resolveCapturedProviderStreamError(logCtx, resp.StatusCode, err, providerStreamError)
 		}
 		markStreamFailure(logCtx, err)
-		p.finalizeStreamingLogParsed(logCtx, completion.TokenCount(), finalChunk, finalParse, "openai", resp.StatusCode, audioInputAlreadyExcludesCachedAudio)
+		p.finalizeStreamingLogParsed(logCtx, completion.TokenCount(), finalChunk, finalParse, "openai", resp.StatusCode, audioInputAlreadyExcludesCachedAudio, tokenUsageOptions.TrustDeepSeekNativeUsage)
 		return err
 	}
 
@@ -2622,6 +2660,6 @@ func (p *Proxy) handlePassthroughResponsesStreaming(
 		finalChunk, finalParse = completedEventPayload, completedEventParse
 	}
 
-	p.finalizeStreamingLogParsed(logCtx, completion.TokenCount(), finalChunk, finalParse, "openai", resp.StatusCode, audioInputAlreadyExcludesCachedAudio)
+	p.finalizeStreamingLogParsed(logCtx, completion.TokenCount(), finalChunk, finalParse, "openai", resp.StatusCode, audioInputAlreadyExcludesCachedAudio, tokenUsageOptions.TrustDeepSeekNativeUsage)
 	return streamErr
 }

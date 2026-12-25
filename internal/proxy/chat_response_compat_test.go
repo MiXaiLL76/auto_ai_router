@@ -311,7 +311,7 @@ func TestFinalizeStreamingLogKeepsExplicitZeroProviderUsage(t *testing.T) {
 	}
 	lastChunk := []byte(`data: {"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0}}`)
 
-	prx.finalizeStreamingLog(logCtx, 456, lastChunk, "openai", http.StatusOK, false)
+	prx.finalizeStreamingLog(logCtx, 456, lastChunk, "openai", http.StatusOK, false, false)
 
 	require.NotNil(t, logCtx.TokenUsage)
 	assert.Zero(t, logCtx.TokenUsage.PromptTokens)

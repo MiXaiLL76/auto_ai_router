@@ -438,7 +438,7 @@ func TestTransformedStreamCost(t *testing.T) {
 			Body:       io.NopCloser(strings.NewReader(upstream)),
 			Request:    request,
 		}
-		_ = prx.handleTransformedStreaming(w, resp, "converted", "test-model", "converted", transform, logCtx, false)
+		_ = prx.handleTransformedStreaming(w, resp, "converted", "test-model", "converted", transform, logCtx, false, false)
 		if compat != nil {
 			require.NoError(t, compat.Close())
 		}
