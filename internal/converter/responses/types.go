@@ -10,9 +10,9 @@ import (
 
 // Request represents an OpenAI Responses API request.
 type Request struct {
-	Model                string            `json:"model"`
-	Input                interface{}       `json:"input"`                  // string | []InputItem
-	Instructions         interface{}       `json:"instructions,omitempty"` // string | nil
+	Model        string      `json:"model"`
+	Input        interface{} `json:"input"`                  // string | []InputItem
+	Instructions interface{} `json:"instructions,omitempty"` // string | nil
 	// MediaResolution is the Gemini request-level media resolution override
 	// (low/medium/high): generationConfig.mediaResolution, the same field Chat
 	// and Images accept. Only models whose profile supports it act on it.
