@@ -424,8 +424,9 @@ func (p *Proxy) handleSimulatedNonStream(
 						lastBudgetDecline = nil
 						break
 					}
+					// triedCreds only, not attemptedCreds - see proxy.go's
+					// identical comment on its sibling budget-skip loops.
 					triedCreds[nextCred.Name] = true
-					attemptedCreds[nextCred.Name] = true
 					lastBudgetDecline = &decline
 					nextCred, nextReq, ready, rateLimited, prepFault = p.nextRetryCredential(
 						r, logCtx, modelID, cred, prepared, streaming, attempt, triedCreds, attemptedCreds,

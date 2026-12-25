@@ -795,6 +795,8 @@ func (s *nativeWSSession) finish(turn *nativeWSTurn, event, clientEvent []byte, 
 	// Each turn is relayed as the provider sent it, so its terminal event is
 	// what says how the answer ended.
 	turn.log.stops().ObservePayload(event)
+	// trustDeepSeekNativeUsage: false - the native WebSocket path is OpenAI/
+	// Codex realtime passthrough, never a DeepSeek-native-capable credential.
 	s.proxy.finalizeStreamingLog(turn.log, turn.accumulator.TokenCount(), chunk, "openai", status, false, false)
 	keyStatus := status
 	if outcome == "client_aborted" {

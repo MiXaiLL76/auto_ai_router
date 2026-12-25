@@ -511,3 +511,99 @@ func TestRetryBudgetDeclineDoesNotMaskRateLimitExhaustion(t *testing.T) {
 	assert.Zero(t, zaiHits.Load(), "Z.AI's own request must never be sent once its top-up is refused")
 	assert.Zero(t, limitedHits.Load(), "the rate-limited candidate's own request must never be sent")
 }
+
+// A colleague's review of PR #553 found a bug the earlier fixes introduced:
+// the inner budget-skip loop marked a never-dispatched, budget-rejected
+// candidate as attemptedCreds, not just triedCreds. attemptedCreds is the
+// balancer's own history of credentials a request was actually SENT to --
+// hasTriedPriorityCredential (internal/balancer/roundrobin.go) reads it to
+// decide whether this retry chain has already cascaded through a real
+// priority tier, and narrows straight to the unprioritized pool once it has.
+//
+// The failing shape: the currently failed credential is itself unprioritized
+// (priority 0, e.g. a general pool credential), while the retry pool has a
+// budget-insufficient priority-tier candidate (Z.AI, inflated by preserved
+// history reasoning) followed by an affordable one in the SAME priority tier.
+// Marking the rejected Z.AI candidate as "attempted" made the balancer think
+// this chain had already cascaded through the priority tier, so the next
+// lookup skipped straight to the unprioritized pool -- never finding the
+// affordable candidate still sitting, untried, in the priority tier -- and
+// the request 402'd instead of succeeding. Without the attemptedCreds marking
+// (triedCreds alone already excludes the candidate from re-selection), the
+// cascade correctly keeps searching the priority tier and reaches it.
+func TestRetryBudgetDeclineReachesPriorityTierCandidateFromUnprioritizedCurrent(t *testing.T) {
+	addr := os.Getenv("VALKEY_ADDR")
+	if addr == "" {
+		t.Skip("requires disposable Redis")
+	}
+	client, err := ratelimit.NewValkeyClient(config.RedisConfig{InitAddresses: []string{addr}, ForceSingleClient: true})
+	require.NoError(t, err)
+	defer client.Close()
+
+	var firstHits, zaiHits, goodHits atomic.Int32
+	reasoning := strings.Repeat("previous history ", 500)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var req struct{ Messages []map[string]any }
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&req)) || !assert.Len(t, req.Messages, 3) {
+			w.WriteHeader(400)
+			return
+		}
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/first/"):
+			firstHits.Add(1)
+			w.WriteHeader(503)
+			_, _ = w.Write([]byte(`{"error":{"message":"overloaded"}}`))
+		case strings.HasPrefix(r.URL.Path, "/good/"):
+			goodHits.Add(1)
+			_, _ = w.Write([]byte(`{"id":"chat_3","model":"glm-5.4","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1020,"completion_tokens":1,"total_tokens":1021}}`))
+		default:
+			zaiHits.Add(1)
+			_, _ = w.Write([]byte(`{"id":"chat_2","model":"glm-5.4","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1020,"completion_tokens":1,"total_tokens":1021}}`))
+		}
+	}))
+	defer server.Close()
+	target, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	first := directDenylistCredential("first", "https://example.test/first/v1")
+	zai := directDenylistCredential("zai", "https://api.z.ai/api/paas/v4/")
+	good := directDenylistCredential("good", "https://example.test/good/v1")
+	// first stays unprioritized (Priority 0, its zero value) - the shape the
+	// existing fallthrough tests never exercised (they all set every
+	// credential's Priority >= 1). zai and good share a real priority tier.
+	zai.Priority, good.Priority = 1, 1
+	creds := []config.CredentialConfig{first, zai, good}
+
+	limit := 50.0
+	info := &dbmodels.TokenInfo{Token: "hash-priority-tier", UserID: "test-user", OrganizationID: "org-1", DirectOrganizationID: "org-1", MaxBudget: &limit}
+	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{"token": info}}
+	var rows []config.ModelRPMConfig
+	for _, c := range creds {
+		rows = append(rows, config.ModelRPMConfig{Name: "glm-5.4", Credential: c.Name})
+	}
+	mm := routermodels.New(testhelpers.NewTestLogger(), 100, rows)
+	mm.LoadModelsFromConfig(creds)
+	mm.SetCredentials(creds)
+	p := NewTestProxyBuilder().WithCredentials(creds...).WithMasterKey("master-key").WithModelManager(mm).Build()
+	p.LiteLLMDB = db
+	p.maxProviderRetries = 2
+	p.client = &http.Client{Transport: rewriteHostTransport{target: target}}
+	p.tiktokenEnabled = true
+	p.budgetReservationEnabled = true
+	p.budgetReserver = budget.New(client, "review553-priority-tier:"+t.TempDir(), time.Minute)
+	setTestModelPrice(p, "glm-5.4", &routermodels.ModelPrice{InputCostPerToken: 1, OutputCostPerToken: 1})
+	payload := `{"model":"glm-5.4","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ok","thinking_blocks":[{"type":"thinking","thinking":"` + reasoning + `"}]},{"role":"user","content":"next"}],"max_tokens":10}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer token")
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	p.ProxyRequest(w, req)
+	t.Logf("first=%d zai=%d good=%d status=%d body=%s",
+		firstHits.Load(), zaiHits.Load(), goodHits.Load(), w.Code, w.Body.String())
+	assert.Equal(t, http.StatusOK, w.Code,
+		"the affordable priority-tier candidate must still be reached from an unprioritized current credential: body: %s", w.Body.String())
+	assert.EqualValues(t, 1, firstHits.Load())
+	assert.Zero(t, zaiHits.Load(), "Z.AI's own request must never be sent once its top-up is refused")
+	assert.EqualValues(t, 1, goodHits.Load(), "the affordable priority-tier candidate must have served the request")
+}

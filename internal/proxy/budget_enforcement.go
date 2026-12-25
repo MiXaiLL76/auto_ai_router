@@ -462,7 +462,6 @@ type budgetRetryDecline struct {
 	entityKey string
 	level     dbmodels.BudgetLevel
 	window    string
-	reserved  float64
 	needed    float64
 }
 
@@ -560,7 +559,6 @@ func (p *Proxy) budgetCoversRetry(
 				entityKey: entity.key,
 				level:     level.level,
 				window:    level.window,
-				reserved:  entity.amount,
 				needed:    needed,
 			}
 		}

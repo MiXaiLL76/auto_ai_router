@@ -694,6 +694,12 @@ func (c *ProviderConverter) IsPassthrough() bool {
 
 // UsageFromResponse extracts token usage from an OpenAI-format response body.
 // Should be called after ResponseTo() so the body is always in OpenAI format.
+//
+// Unused in production as of this writing (tests only) - always extracts
+// with TrustDeepSeekNativeUsage false. A future production caller feeding it
+// a DeepSeek-native-capable credential's response would need
+// ExtractTokenUsageWithOptions directly, with that trust decision threaded
+// in (see deepSeekNativeCapableFor), not this method as it stands.
 func (c *ProviderConverter) UsageFromResponse(body []byte) *TokenUsage {
 	if c.IsPassthrough() {
 		return ExtractTokenUsage(body)

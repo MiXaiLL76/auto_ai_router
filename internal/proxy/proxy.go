@@ -3119,8 +3119,18 @@ dispatch:
 							lastBudgetDecline = nil
 							break
 						}
+						// triedCreds only, not attemptedCreds: this candidate was
+						// never actually dispatched to (rejected before the
+						// request left), and attemptedCreds is the balancer's
+						// history of real attempts - hasTriedPriorityCredential
+						// reads it to decide whether this chain has already
+						// cascaded through a real priority tier. Marking a
+						// budget-skipped priority-tier candidate as attempted
+						// made the balancer narrow straight to the unprioritized
+						// pool on the next lookup, skipping other untried
+						// priority-tier candidates entirely - a confirmed bug a
+						// colleague's review caught with a live repro.
 						triedCreds[nextCred.Name] = true
-						attemptedCreds[nextCred.Name] = true
 						lastBudgetDecline = &decline
 						nextCred, nextReq, ok, rateLimited, prepFault = p.nextCrossTypeRetryCredential(r, prepared, logCtx, cred, triedCreds, attemptedCreds, attempt, true)
 						if prepFault != nil {
@@ -3789,8 +3799,9 @@ dispatch:
 						lastBudgetDecline = nil
 						break
 					}
+					// triedCreds only, not attemptedCreds - see the sibling
+					// proxy-like dispatch branch's identical comment above.
 					triedCreds[nextCred.Name] = true
-					attemptedCreds[nextCred.Name] = true
 					lastBudgetDecline = &decline
 					nextCred, nextReq, ok, retryRateLimited, prepFault = p.nextCrossTypeRetryCredential(r, prepared, logCtx, cred, triedCreds, attemptedCreds, attempt, len(embedFanOutReplies.byInput) == 0)
 					if prepFault != nil {
