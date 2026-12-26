@@ -3052,3 +3052,27 @@ func TestNextRetry_UnprioritizedOnly_SkipsHigherProxyTier(t *testing.T) {
 	assert.Nil(t, cred)
 	assert.ErrorIs(t, err, ErrNoCredentialsAvailable)
 }
+
+// A review of the lease mechanism found that the fallback-current branch of
+// NextRetryForModelExcludingScopedLease did not thread the lease through, so
+// a budget-rejected candidate selected there still wasted its RPM slot
+// (regression from the previous ReleaseLast). The lease must be returned on
+// that branch too.
+func TestNextRetryFallbackCurrentReturnsTheRPMLease(t *testing.T) {
+	f2b := fail2ban.New(3, 0, []int{500})
+	rl := ratelimit.New()
+
+	fallback := config.CredentialConfig{Name: "fallback", Type: config.ProviderTypeOpenAI, APIKey: "k", BaseURL: "http://fallback.example", RPM: 10, TPM: 10000, IsFallback: true}
+	other := config.CredentialConfig{Name: "other", Type: config.ProviderTypeOpenAI, APIKey: "k", BaseURL: "http://other.example", RPM: 10, TPM: 10000}
+	bal := New([]config.CredentialConfig{fallback, other}, f2b, rl)
+
+	cred, lease, err := bal.NextRetryForModelExcludingScopedLease("m", &fallback, map[string]bool{"fallback": true}, map[string]bool{"fallback": true}, scope.AdminContext())
+	require.NoError(t, err)
+	require.NotNil(t, cred)
+	assert.Equal(t, "other", cred.Name)
+	assert.False(t, lease.IsZero(), "the fallback-current branch must return the lease of the RPM record it made")
+	assert.Equal(t, 1, rl.GetCurrentRPM("other"))
+
+	rl.ReleaseLease(lease)
+	assert.Equal(t, 0, rl.GetCurrentRPM("other"), "releasing the returned lease must undo the slot")
+}

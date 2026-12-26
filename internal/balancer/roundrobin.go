@@ -835,8 +835,9 @@ func (r *RoundRobin) NextRetryForModelExcludingScopedLease(modelID string, curre
 		return nil, ratelimit.RPMLease{}, ErrNoCredentialsAvailable
 	}
 	if current.IsFallback {
-		cred, err := r.nextExcludingScoped(modelID, false, false, current.Type, exclude, visibility, nil)
-		return cred, ratelimit.RPMLease{}, err
+		var fallbackLease ratelimit.RPMLease
+		cred, err := r.nextExcludingScoped(modelID, false, false, current.Type, exclude, visibility, &fallbackLease)
+		return cred, fallbackLease, err
 	}
 	// No same-type-only step for an unprioritized current credential: nextPriorityRetry
 	// already is "every credential with an explicit priority tier, lowest tier first, any
