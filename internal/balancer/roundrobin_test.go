@@ -1977,7 +1977,7 @@ func TestSelectPriorityGroupCandidate_ConcurrentRateLimitRaceCascadesToNextGroup
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			victimCred, victimFound, _ = r.selectPriorityGroupCandidate("", candidates, keyBase, r.primaryPriorityBase, scope.AdminContext())
+			victimCred, victimFound, _ = r.selectPriorityGroupCandidate("", candidates, keyBase, r.primaryPriorityBase, scope.AdminContext(), nil)
 		}()
 		go func() {
 			defer wg.Done()

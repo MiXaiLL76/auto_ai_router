@@ -108,7 +108,7 @@ func (p *Proxy) attemptSimulatedNonStream(
 		Stops:               logCtx.stops(),
 	})
 	providerLabel := streamingProviderLabel(cred, prepared.convertedMessages)
-	tokenUsageOptions := tokenUsageExtractionOptionsForResponse(cred, resp.Header)
+	tokenUsageOptions := tokenUsageExtractionOptionsForResponse(modelID, converterModelID, cred, resp.Header)
 
 	pr, pw := io.Pipe()
 	defer func() { _ = pr.Close() }()
@@ -348,6 +348,10 @@ func (p *Proxy) handleSimulatedNonStream(
 	// the outcome is a 429 with a Retry-After, not a 502.
 	var rateLimitExhausted bool
 	var result simulatedNonStreamAttemptResult
+	// lastBudgetDecline is non-nil only right after budgetCoversRetry refused
+	// a candidate and the pool was not yet known to be exhausted - see its
+	// sibling declaration in proxy.go's retry loops.
+	var lastBudgetDecline *budgetRetryDecline
 	// attemptNumber is the number of the attempt being read: the one the
 	// caller sent the first response on, and the one each retry began. The
 	// outcome of the attempt is reported for it, and the 429's kind is put on
@@ -404,6 +408,39 @@ func (p *Proxy) handleSimulatedNonStream(
 				writeClientRequestFault(w, logCtx, prepFault)
 				return
 			}
+			if !p.strictBudgetRetryDecline {
+				// A Qodo-flagged Confirmed finding: skipping a budget-rejected
+				// candidate by `continue`-ing the outer attempt loop consumed
+				// one of the limited attempt slots per skip, so a string of
+				// budget-rejected candidates could exhaust maxProviderRetries
+				// before ever reaching an affordable one deeper in the pool,
+				// even though the pool itself was not exhausted. Candidate
+				// selection now loops here, within this same retry
+				// opportunity, until it finds an affordable candidate or the
+				// pool itself runs out - neither consumes an attempt slot.
+				for ready {
+					budgetOK, decline := p.budgetCoversRetry(r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body, nextReq.billingPrice)
+					if budgetOK {
+						lastBudgetDecline = nil
+						break
+					}
+					// The balancer's own selection already consumed nextCred's
+					// RPM/TPM slot atomically - see proxy.go's identical
+					// comment on its sibling budget-skip loops.
+					p.rateLimiter.ReleaseLease(nextReq.rpmLease)
+					// triedCreds only, not attemptedCreds - see proxy.go's
+					// identical comment on its sibling budget-skip loops.
+					triedCreds[nextCred.Name] = true
+					lastBudgetDecline = &decline
+					nextCred, nextReq, ready, rateLimited, prepFault = p.nextRetryCredential(
+						r, logCtx, modelID, cred, prepared, streaming, attempt, triedCreds, attemptedCreds,
+					)
+					if prepFault != nil {
+						writeClientRequestFault(w, logCtx, prepFault)
+						return
+					}
+				}
+			}
 			if !ready {
 				// Every candidate was rate limited (not "no candidate at
 				// all"): remember it so the outcome is a 429 with a
@@ -413,6 +450,15 @@ func (p *Proxy) handleSimulatedNonStream(
 				} else {
 					// Nothing follows the last attempt: its outcome is the request's.
 					logCtx.StreamOutcome = lastOutcome
+				}
+				// A Qodo-flagged Medium finding: a prior budget decline must
+				// not mask a genuine rate-limit exhaustion (the pool's
+				// remaining candidates are RPM/TPM-saturated, not
+				// unaffordable) with the wrong status - only decline for
+				// budget when that is actually why nothing is left.
+				if !p.strictBudgetRetryDecline && !rateLimited && lastBudgetDecline != nil {
+					p.declineRetryForBudget(w, r, logCtx, *lastBudgetDecline)
+					return
 				}
 				break
 			}
@@ -427,8 +473,14 @@ func (p *Proxy) handleSimulatedNonStream(
 			r.URL.Path = nextReq.path
 			prepared.useCredential(cred, nextReq)
 			logCtx.RealModelID = realModelID
-			if !p.adjustReservationForRetry(w, r, logCtx, cred, modelID, realModelID, requestBody) {
-				return
+			// Applied only now that this candidate is actually being used -
+			// see credentialPreparedRequest's doc comment and proxy.go's
+			// identical useRetryCredential closure.
+			logCtx.setBillingPrice(nextReq.billingPriceModelID, nextReq.billingPrice, nextReq.billingPriceWindow)
+			if p.strictBudgetRetryDecline {
+				if !p.adjustReservationForRetry(w, r, logCtx, cred, modelID, realModelID, requestBody) {
+					return
+				}
 			}
 			retryReason := simulatedRetryReason(result.httpStatus, result.emptyStream)
 			httputil.AttemptsFrom(r.Context()).Next(httputil.AttemptRetry, string(retryReason))
@@ -701,7 +753,7 @@ func (p *Proxy) finishSimulatedNonStream(
 	// provider for being broken. The same model answers normally once the
 	// limit window rolls over.
 	if rateLimitExhausted {
-		p.writeSimulatedRateLimited(w, r, logCtx, cred, modelID, providerLabel, targetURL, completionEstimate, lastChunk, !tokenUsageOptions.AudioInputIncludesCachedAudio)
+		p.writeSimulatedRateLimited(w, r, logCtx, cred, modelID, providerLabel, targetURL, completionEstimate, lastChunk, !tokenUsageOptions.AudioInputIncludesCachedAudio, tokenUsageOptions.TrustDeepSeekNativeUsage)
 		return
 	}
 
@@ -733,7 +785,7 @@ func (p *Proxy) finishSimulatedNonStream(
 		logCtx.TargetURL = targetURL
 		clientBody, _, _ := clientResponseBodyForCredential(result.httpStatus, result.httpBody, cred, modelID, logCtx.RequestID)
 		logCtx.ClientResponseBody = string(clientBody)
-		p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, result.httpStatus, !tokenUsageOptions.AudioInputIncludesCachedAudio)
+		p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, result.httpStatus, !tokenUsageOptions.AudioInputIncludesCachedAudio, tokenUsageOptions.TrustDeepSeekNativeUsage)
 		// A surfaced 429 must carry a Retry-After header, exactly as the main
 		// loop's final-error path does (ensureRetryAfterOn429): a client told to
 		// back off with no hint will otherwise hammer the pool immediately.
@@ -764,7 +816,7 @@ func (p *Proxy) finishSimulatedNonStream(
 		logCtx.ErrorMsg = "Client disconnected before a response was received"
 		logCtx.ErrorOrigin = ErrorOriginClientCanceled
 		logCtx.TargetURL = targetURL
-		p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, StatusClientClosedRequest, !tokenUsageOptions.AudioInputIncludesCachedAudio)
+		p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, StatusClientClosedRequest, !tokenUsageOptions.AudioInputIncludesCachedAudio, tokenUsageOptions.TrustDeepSeekNativeUsage)
 		logCtx.Status = "failure"
 		logCtx.HTTPStatus = StatusClientClosedRequest
 		WriteErrorClientClosed(w, logCtx.ErrorMsg)
@@ -781,7 +833,7 @@ func (p *Proxy) finishSimulatedNonStream(
 			"error", result.streamErr, "request_id", logCtx.RequestID)
 		p.setPromptTokensEstimate(logCtx, requestBody, realModelID)
 		failureStatus := simulatedFailureStatus(result.streamErr)
-		p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, failureStatus, !tokenUsageOptions.AudioInputIncludesCachedAudio)
+		p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, failureStatus, !tokenUsageOptions.AudioInputIncludesCachedAudio, tokenUsageOptions.TrustDeepSeekNativeUsage)
 		p.writeSimulatedError(w, cred, logCtx, failureStatus, targetURL)
 		return
 	}
@@ -907,7 +959,7 @@ func (p *Proxy) finishSimulatedNonStream(
 	// request's usage, and it read the last chunk's figures -- which carry
 	// only the last step's, while the loop's steps are separate upstream
 	// requests the client was charged for).
-	p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, resp.StatusCode, audioInputAlreadyExcludesCachedAudio)
+	p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, resp.StatusCode, audioInputAlreadyExcludesCachedAudio, tokenUsageOptions.TrustDeepSeekNativeUsage)
 
 	logCtx.RequestCompleted = true
 
@@ -938,7 +990,11 @@ func (p *Proxy) attemptSimulatedNativeNonStream(
 	logCtx *RequestLogContext,
 ) simulatedNonStreamAttemptResult {
 	publicModel := clientVisibleResponseModel(logCtx, modelID)
-	tokenUsageOptions := tokenUsageExtractionOptionsForResponse(cred, resp.Header)
+	realModelID := modelID
+	if logCtx != nil && logCtx.RealModelID != "" {
+		realModelID = logCtx.RealModelID
+	}
+	tokenUsageOptions := tokenUsageExtractionOptionsForResponse(modelID, realModelID, cred, resp.Header)
 	providerLabel := "native_responses"
 
 	pr, pw := io.Pipe()
@@ -1120,7 +1176,7 @@ func (p *Proxy) finishSimulatedNativeNonStream(
 		markStreamFailure(logCtx, streamErr)
 		p.setPromptTokensEstimate(logCtx, requestBody, realModelID)
 		failureStatus := simulatedFailureStatus(streamErr)
-		p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, failureStatus, true)
+		p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, failureStatus, true, deepSeekNativeCapableFor(modelID, realModelID, cred))
 		p.writeSimulatedError(w, cred, logCtx, failureStatus, targetURL)
 		return
 	}
@@ -1151,7 +1207,7 @@ func (p *Proxy) finishSimulatedNativeNonStream(
 	}
 
 	p.setPromptTokensEstimate(logCtx, requestBody, realModelID)
-	p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, resp.StatusCode, true)
+	p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, resp.StatusCode, true, deepSeekNativeCapableFor(modelID, realModelID, cred))
 
 	logCtx.RequestCompleted = true
 
@@ -1172,7 +1228,11 @@ func (p *Proxy) attemptSimulatedPassthroughNonStream(
 	modelID string,
 	logCtx *RequestLogContext,
 ) simulatedNonStreamAttemptResult {
-	tokenUsageOptions := tokenUsageExtractionOptionsForResponse(cred, resp.Header)
+	realModelID := modelID
+	if logCtx != nil && logCtx.RealModelID != "" {
+		realModelID = logCtx.RealModelID
+	}
+	tokenUsageOptions := tokenUsageExtractionOptionsForResponse(modelID, realModelID, cred, resp.Header)
 
 	var totalTokens int
 	completion := p.newCompletionTokenAccumulator(modelID, logCtx)
@@ -1225,7 +1285,7 @@ func (p *Proxy) attemptSimulatedPassthroughNonStream(
 			}
 			sawTerminal = true
 			completedEvent = bytes.Clone(jsonData) // line is only valid during this call
-			completedEventParse = event.finalChunkParse(completedEvent, true)
+			completedEventParse = event.finalChunkParse(completedEvent, true, tokenUsageOptions.TrustDeepSeekNativeUsage)
 			finalBody = terminalResponseJSON(completedEvent)
 		})
 	})
@@ -1348,7 +1408,7 @@ func (p *Proxy) finishSimulatedPassthroughNonStream(
 		logCtx.outputChars = outputCharsFromBody(finalBody, endpointFromLogContext(logCtx))
 	}
 	p.setPromptTokensEstimate(logCtx, requestBody, realModelID)
-	p.finalizeStreamingLogParsed(logCtx, completionEstimate, finalChunk, finalParse, "openai", resp.StatusCode, true)
+	p.finalizeStreamingLogParsed(logCtx, completionEstimate, finalChunk, finalParse, "openai", resp.StatusCode, true, deepSeekNativeCapableFor(modelID, realModelID, cred))
 
 	logCtx.RequestCompleted = true
 
@@ -1529,6 +1589,7 @@ func (p *Proxy) writeSimulatedRateLimited(
 	completionEstimate int,
 	lastChunk []byte,
 	audioInputAlreadyExcludesCachedAudio bool,
+	trustDeepSeekNativeUsage bool,
 ) {
 	p.logger.WarnContext(r.Context(), "All credentials for this model are rate limited",
 		"credential", cred.Name, "provider", providerLabel, "model", modelID,
@@ -1536,7 +1597,7 @@ func (p *Proxy) writeSimulatedRateLimited(
 	logCtx.ErrorMsg = "All credentials for this model are currently rate limited"
 	logCtx.ErrorOrigin = ErrorOriginAllCredentialsRateLimited
 	logCtx.TargetURL = targetURL
-	p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, http.StatusTooManyRequests, audioInputAlreadyExcludesCachedAudio)
+	p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, http.StatusTooManyRequests, audioInputAlreadyExcludesCachedAudio, trustDeepSeekNativeUsage)
 	logCtx.Status = "failure"
 	logCtx.HTTPStatus = http.StatusTooManyRequests
 	// Always tell the client when to come back: without a Retry-After it has

@@ -90,43 +90,44 @@ func createTestBalancer(baseURL string) (*balancer.RoundRobin, *ratelimit.RPMLim
 
 // TestProxyConfig holds configuration for building a test proxy instance.
 type TestProxyConfig struct {
-	Credentials            []config.CredentialConfig
-	Logger                 *slog.Logger
-	Balancer               *balancer.RoundRobin
-	RateLimiter            *ratelimit.RPMLimiter
-	Metrics                *monitoring.Metrics
-	TokenManager           *auth.VertexTokenManager
-	ModelManager           *models.Manager
-	MasterKey              string
-	MaxBodySizeMB          int
-	ResponseBodyMultiplier int
-	RequestTimeout         time.Duration
-	ResponseHeaderTimeout  time.Duration
-	FirstTokenTimeout      time.Duration
-	CommitDeadline         time.Duration
-	AttemptReserve         time.Duration
-	Version                string
-	Commit                 string
-	ServiceName            string
-	SessionStickyEnabled   bool
-	SessionStoreTTL        time.Duration
-	MaxProviderRetries     int
-	MaxFallbackAttempts    int
-	Retry                  config.RetryConfig
-	DrainUpstreamOnAbort   bool
-	ForceStreamForTTFT     bool
-	ResponseCostInBody     bool
-	TiktokenEnabled        bool
-	ResponseHeaderMode     config.ResponseHeaderMode
-	CredentialNameAsTeamID bool
-	OrganizationPolicies   *models.OrganizationPolicyRegistry
-	PriceProfileStore      *models.PriceProfileStore
-	ModelCatalogStore      *models.ModelCatalogStore
-	RolloutStore           *models.RolloutStore
-	VisionFallback         config.VisionFallbackConfig
-	LoopGate               config.LoopGateConfig
-	RouterResponseLog      kafkalog.RouterResponseManager
-	RouterResponseRedact   bool
+	Credentials              []config.CredentialConfig
+	Logger                   *slog.Logger
+	Balancer                 *balancer.RoundRobin
+	RateLimiter              *ratelimit.RPMLimiter
+	Metrics                  *monitoring.Metrics
+	TokenManager             *auth.VertexTokenManager
+	ModelManager             *models.Manager
+	MasterKey                string
+	MaxBodySizeMB            int
+	ResponseBodyMultiplier   int
+	RequestTimeout           time.Duration
+	ResponseHeaderTimeout    time.Duration
+	FirstTokenTimeout        time.Duration
+	CommitDeadline           time.Duration
+	AttemptReserve           time.Duration
+	Version                  string
+	Commit                   string
+	ServiceName              string
+	SessionStickyEnabled     bool
+	SessionStoreTTL          time.Duration
+	MaxProviderRetries       int
+	MaxFallbackAttempts      int
+	Retry                    config.RetryConfig
+	DrainUpstreamOnAbort     bool
+	ForceStreamForTTFT       bool
+	StrictBudgetRetryDecline bool
+	ResponseCostInBody       bool
+	TiktokenEnabled          bool
+	ResponseHeaderMode       config.ResponseHeaderMode
+	CredentialNameAsTeamID   bool
+	OrganizationPolicies     *models.OrganizationPolicyRegistry
+	PriceProfileStore        *models.PriceProfileStore
+	ModelCatalogStore        *models.ModelCatalogStore
+	RolloutStore             *models.RolloutStore
+	VisionFallback           config.VisionFallbackConfig
+	LoopGate                 config.LoopGateConfig
+	RouterResponseLog        kafkalog.RouterResponseManager
+	RouterResponseRedact     bool
 }
 
 // NewTestProxyBuilder creates a builder with default configuration.
@@ -339,6 +340,14 @@ func (b *TestProxyBuilder) WithForceStreamForTTFT(v bool) *TestProxyBuilder {
 	return b
 }
 
+// WithStrictBudgetRetryDecline enables or disables strict_budget_retry_decline:
+// when true, a retry candidate's extra budget reservation failing declines the
+// whole request (402) immediately instead of trying the rest of the pool first.
+func (b *TestProxyBuilder) WithStrictBudgetRetryDecline(v bool) *TestProxyBuilder {
+	b.config.StrictBudgetRetryDecline = v
+	return b
+}
+
 // WithResponseCostInBody enables or disables the response_cost_in_body toggle:
 // every client response of the text endpoints gets the billed cost as usage.cost.
 func (b *TestProxyBuilder) WithResponseCostInBody(v bool) *TestProxyBuilder {
@@ -385,42 +394,43 @@ func (b *TestProxyBuilder) Build() *Proxy {
 		b.config.Balancer = balancer.New(b.config.Credentials, f2b, b.config.RateLimiter)
 	}
 	prx := New(&Config{
-		Balancer:               b.config.Balancer,
-		Logger:                 b.config.Logger,
-		MaxBodySizeMB:          b.config.MaxBodySizeMB,
-		ResponseBodyMultiplier: b.config.ResponseBodyMultiplier,
-		RequestTimeout:         b.config.RequestTimeout,
-		ResponseHeaderTimeout:  b.config.ResponseHeaderTimeout,
-		FirstTokenTimeout:      b.config.FirstTokenTimeout,
-		CommitDeadline:         b.config.CommitDeadline,
-		AttemptReserve:         b.config.AttemptReserve,
-		Metrics:                b.config.Metrics,
-		MasterKey:              b.config.MasterKey,
-		RateLimiter:            b.config.RateLimiter,
-		TokenManager:           b.config.TokenManager,
-		ModelManager:           b.config.ModelManager,
-		Version:                b.config.Version,
-		Commit:                 b.config.Commit,
-		ServiceName:            b.config.ServiceName,
-		SessionStickyEnabled:   b.config.SessionStickyEnabled,
-		SessionStoreTTL:        b.config.SessionStoreTTL,
-		MaxProviderRetries:     b.config.MaxProviderRetries,
-		MaxFallbackAttempts:    b.config.MaxFallbackAttempts,
-		Retry:                  b.config.Retry,
-		DrainUpstreamOnAbort:   b.config.DrainUpstreamOnAbort,
-		ForceStreamForTTFT:     b.config.ForceStreamForTTFT,
-		ResponseCostInBody:     b.config.ResponseCostInBody,
-		TiktokenEnabled:        b.config.TiktokenEnabled,
-		ResponseHeaderMode:     b.config.ResponseHeaderMode,
-		CredentialNameAsTeamID: b.config.CredentialNameAsTeamID,
-		OrganizationPolicies:   b.config.OrganizationPolicies,
-		PriceProfileStore:      b.config.PriceProfileStore,
-		ModelCatalogStore:      b.config.ModelCatalogStore,
-		RolloutStore:           b.config.RolloutStore,
-		VisionFallback:         b.config.VisionFallback,
-		LoopGate:               b.config.LoopGate,
-		RouterResponseLog:      b.config.RouterResponseLog,
-		RouterResponseRedact:   b.config.RouterResponseRedact,
+		Balancer:                 b.config.Balancer,
+		Logger:                   b.config.Logger,
+		MaxBodySizeMB:            b.config.MaxBodySizeMB,
+		ResponseBodyMultiplier:   b.config.ResponseBodyMultiplier,
+		RequestTimeout:           b.config.RequestTimeout,
+		ResponseHeaderTimeout:    b.config.ResponseHeaderTimeout,
+		FirstTokenTimeout:        b.config.FirstTokenTimeout,
+		CommitDeadline:           b.config.CommitDeadline,
+		AttemptReserve:           b.config.AttemptReserve,
+		Metrics:                  b.config.Metrics,
+		MasterKey:                b.config.MasterKey,
+		RateLimiter:              b.config.RateLimiter,
+		TokenManager:             b.config.TokenManager,
+		ModelManager:             b.config.ModelManager,
+		Version:                  b.config.Version,
+		Commit:                   b.config.Commit,
+		ServiceName:              b.config.ServiceName,
+		SessionStickyEnabled:     b.config.SessionStickyEnabled,
+		SessionStoreTTL:          b.config.SessionStoreTTL,
+		MaxProviderRetries:       b.config.MaxProviderRetries,
+		MaxFallbackAttempts:      b.config.MaxFallbackAttempts,
+		Retry:                    b.config.Retry,
+		DrainUpstreamOnAbort:     b.config.DrainUpstreamOnAbort,
+		ForceStreamForTTFT:       b.config.ForceStreamForTTFT,
+		StrictBudgetRetryDecline: b.config.StrictBudgetRetryDecline,
+		ResponseCostInBody:       b.config.ResponseCostInBody,
+		TiktokenEnabled:          b.config.TiktokenEnabled,
+		ResponseHeaderMode:       b.config.ResponseHeaderMode,
+		CredentialNameAsTeamID:   b.config.CredentialNameAsTeamID,
+		OrganizationPolicies:     b.config.OrganizationPolicies,
+		PriceProfileStore:        b.config.PriceProfileStore,
+		ModelCatalogStore:        b.config.ModelCatalogStore,
+		RolloutStore:             b.config.RolloutStore,
+		VisionFallback:           b.config.VisionFallback,
+		LoopGate:                 b.config.LoopGate,
+		RouterResponseLog:        b.config.RouterResponseLog,
+		RouterResponseRedact:     b.config.RouterResponseRedact,
 	})
 	// No streamingClient collapse needed here: attemptClient already returns
 	// prx.client itself whenever the effective ResponseHeaderTimeout is <= 0,

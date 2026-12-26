@@ -382,7 +382,7 @@ func TestFinalizeStreamingLog_EstimatorNeverInvokedWhenProviderSendsUsage(t *tes
 	}
 	lastChunk := []byte(`data: {"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":10,"total_tokens":60}}`)
 
-	prx.finalizeStreamingLog(logCtx, 0, lastChunk, "openai", http.StatusOK, false)
+	prx.finalizeStreamingLog(logCtx, 0, lastChunk, "openai", http.StatusOK, false, false)
 
 	assert.Equal(t, 0, calls, "estimator closure must never be invoked when the provider sent real usage")
 	assert.Equal(t, 50, logCtx.TokenUsage.PromptTokens)
@@ -404,7 +404,7 @@ func TestFinalizeStreamingLog_EstimatorInvokedOnceWhenProviderOmitsUsage(t *test
 		TokenUsage: &converter.TokenUsage{},
 	}
 
-	prx.finalizeStreamingLog(logCtx, 5, nil, "openai", http.StatusOK, false)
+	prx.finalizeStreamingLog(logCtx, 5, nil, "openai", http.StatusOK, false, false)
 
 	assert.Equal(t, 1, calls)
 	assert.Equal(t, 77, logCtx.TokenUsage.PromptTokens)

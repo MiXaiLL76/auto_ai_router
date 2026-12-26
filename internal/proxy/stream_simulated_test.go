@@ -510,14 +510,14 @@ func TestFinalizeStreamingLogArgument_UsesClassifiedFailureStatus(t *testing.T) 
 	// What handleSimulatedNonStream (and its two siblings) must now pass as
 	// finalizeStreamingLog's statusCode argument for a transport failure --
 	// simulatedFailureStatus's own result, not resp.StatusCode.
-	prx.finalizeStreamingLog(logCtx, 0, nil, "openai", simulatedFailureStatus(context.DeadlineExceeded), false)
+	prx.finalizeStreamingLog(logCtx, 0, nil, "openai", simulatedFailureStatus(context.DeadlineExceeded), false, false)
 	assert.Equal(t, http.StatusGatewayTimeout, logCtx.HTTPStatus, "a timeout-shaped failure must bake 504 into the spend log")
 
 	logCtx2 := &RequestLogContext{
 		Request:       httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
 		StreamOutcome: "stream_error",
 	}
-	prx.finalizeStreamingLog(logCtx2, 0, nil, "openai", simulatedFailureStatus(io.ErrUnexpectedEOF), false)
+	prx.finalizeStreamingLog(logCtx2, 0, nil, "openai", simulatedFailureStatus(io.ErrUnexpectedEOF), false, false)
 	assert.Equal(t, http.StatusBadGateway, logCtx2.HTTPStatus, "a plain connection-drop failure must bake 502 into the spend log")
 }
 

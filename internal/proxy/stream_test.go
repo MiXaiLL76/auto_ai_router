@@ -85,7 +85,7 @@ func TestHandleStreamingWithTokens(t *testing.T) {
 	w := httptest.NewRecorder()
 
 	// Вызываем handleStreamingWithTokens напрямую
-	err = prx.handleStreamingWithTokens(w, resp, credName, modelID, nil)
+	err = prx.handleStreamingWithTokens(w, resp, credName, modelID, nil, false)
 	require.NoError(t, err, "handleStreamingWithTokens не должен возвращать ошибку")
 
 	// Проверяем результат в ResponseRecorder
@@ -166,7 +166,7 @@ func TestHandleStreamingWithTokens_NoUsageChunk(t *testing.T) {
 	defer func() { _ = resp.Body.Close() }()
 
 	w := httptest.NewRecorder()
-	err = prx.handleStreamingWithTokens(w, resp, credName, modelID, nil)
+	err = prx.handleStreamingWithTokens(w, resp, credName, modelID, nil, false)
 	require.NoError(t, err, "handleStreamingWithTokens не должен возвращать ошибку")
 
 	// "hello" + " world" считаются через tokenizer модели.
@@ -234,7 +234,7 @@ func TestHandleStreamingWithTokens_MultipleChunks(t *testing.T) {
 	defer func() { _ = resp.Body.Close() }()
 
 	w := httptest.NewRecorder()
-	err = prx.handleStreamingWithTokens(w, resp, credName, modelID, nil)
+	err = prx.handleStreamingWithTokens(w, resp, credName, modelID, nil, false)
 	require.NoError(t, err, "handleStreamingWithTokens не должен возвращать ошибку")
 
 	// Проверяем что токены были просуммированы: 10 + 5 = 15
@@ -295,7 +295,7 @@ func TestHandleStreamingWithTokens_WithoutModelID(t *testing.T) {
 	w := httptest.NewRecorder()
 
 	// Это не должно упасть даже с пустым modelID
-	err = prx.handleStreamingWithTokens(w, resp, credName, modelID, nil)
+	err = prx.handleStreamingWithTokens(w, resp, credName, modelID, nil, false)
 	require.NoError(t, err, "handleStreamingWithTokens не должен возвращать ошибку")
 
 	// Проверяем что credential-level tokens были добавлены
@@ -357,7 +357,7 @@ func TestHandleStreamingWithTokens_LoggingToLiteLLMDB(t *testing.T) {
 	}
 
 	// handleStreamingWithTokens должен логировать в LiteLLM DB
-	err = prx.handleStreamingWithTokens(w, resp, "test-cred", "gpt-4o-mini", logCtx)
+	err = prx.handleStreamingWithTokens(w, resp, "test-cred", "gpt-4o-mini", logCtx, false)
 	require.NoError(t, err, "handleStreamingWithTokens не должен возвращать ошибку")
 
 	// Проверяем что logCtx был помечен как залогированный
@@ -877,7 +877,7 @@ func TestGetStreamUsageExtractor(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			extractor := getStreamUsageExtractor(tt.providerName)
+			extractor := getStreamUsageExtractor(tt.providerName, false)
 			assert.NotNil(t, extractor, "extractor should not be nil")
 			// Type checking is implicit through the tests above
 		})
@@ -1001,7 +1001,7 @@ func TestHandleStreamingWithTokens_HybridApproach(t *testing.T) {
 		TokenUsage:             &converter.TokenUsage{},
 	}
 
-	err = prx.handleStreamingWithTokens(w, resp, "test-cred", "gpt-4o-mini", logCtx)
+	err = prx.handleStreamingWithTokens(w, resp, "test-cred", "gpt-4o-mini", logCtx, false)
 	require.NoError(t, err)
 
 	// Verify hybrid approach results
@@ -1068,7 +1068,7 @@ func TestHandleStreamingWithTokens_WithDoneAndUsage(t *testing.T) {
 		Request: httptest.NewRequest("POST", "/v1/chat/completions", nil),
 	}
 
-	err = prx.handleStreamingWithTokens(w, resp, "test", "gpt-4o-mini", logCtx)
+	err = prx.handleStreamingWithTokens(w, resp, "test", "gpt-4o-mini", logCtx, false)
 	require.NoError(t, err)
 
 	assert.True(t, logCtx.Logged, "logCtx should be marked as logged")
@@ -1131,7 +1131,7 @@ func TestHandleStreamingWithTokens_CombinedUsageAndDone(t *testing.T) {
 		Request: httptest.NewRequest("POST", "/v1/chat/completions", nil),
 	}
 
-	err = prx.handleStreamingWithTokens(w, resp, "test", "gpt-4o-mini", logCtx)
+	err = prx.handleStreamingWithTokens(w, resp, "test", "gpt-4o-mini", logCtx, false)
 	require.NoError(t, err)
 
 	assert.True(t, logCtx.Logged, "logCtx should be marked as logged")
@@ -1197,7 +1197,7 @@ func TestHandleStreamingWithTokens_PartialZeroUsage_FallsBackForMissingField(t *
 		Request: httptest.NewRequest("POST", "/v1/chat/completions", nil),
 	}
 
-	err = prx.handleStreamingWithTokens(w, resp, "test", "gpt-4o-mini", logCtx)
+	err = prx.handleStreamingWithTokens(w, resp, "test", "gpt-4o-mini", logCtx, false)
 	require.NoError(t, err)
 
 	assert.True(t, logCtx.Logged, "logCtx should be marked as logged")
@@ -1265,7 +1265,7 @@ func TestHandleStreamingWithTokens_LegitimateZeroCompletion_NotOverwritten(t *te
 		Request: httptest.NewRequest("POST", "/v1/chat/completions", nil),
 	}
 
-	err = prx.handleStreamingWithTokens(w, resp, "test", "gpt-4o-mini", logCtx)
+	err = prx.handleStreamingWithTokens(w, resp, "test", "gpt-4o-mini", logCtx, false)
 	require.NoError(t, err)
 
 	assert.True(t, logCtx.Logged, "logCtx should be marked as logged")

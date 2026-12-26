@@ -39,7 +39,7 @@ func TestStreamingHandlersDetectFragmentedTerminalErrorsAcrossReads(t *testing.T
 		{
 			name: "direct passthrough observes raw provider frames",
 			run: func(p *Proxy, w http.ResponseWriter, resp *http.Response, logCtx *RequestLogContext) error {
-				return p.handleStreamingWithTokens(w, resp, "direct-openai", "gpt-4o-mini", logCtx)
+				return p.handleStreamingWithTokens(w, resp, "direct-openai", "gpt-4o-mini", logCtx, false)
 			},
 			input:      terminalChunks,
 			wantBody:   strings.Join(terminalChunks, ""),
@@ -57,7 +57,7 @@ func TestStreamingHandlersDetectFragmentedTerminalErrorsAcrossReads(t *testing.T
 					_, err := io.WriteString(output, normalOutput)
 					return err
 				}
-				return p.handleTransformedStreaming(w, resp, "direct-anthropic", "claude", "Anthropic", transformer, logCtx, false)
+				return p.handleTransformedStreaming(w, resp, "direct-anthropic", "claude", "Anthropic", transformer, logCtx, false, false)
 			},
 			input:      terminalChunks,
 			wantBody:   normalOutput,
@@ -78,7 +78,7 @@ func TestStreamingHandlersDetectFragmentedTerminalErrorsAcrossReads(t *testing.T
 					}
 					return nil
 				}
-				return p.handleTransformedStreaming(w, resp, "direct-converted", "gpt-4o-mini", "converted", transformer, logCtx, false)
+				return p.handleTransformedStreaming(w, resp, "direct-converted", "gpt-4o-mini", "converted", transformer, logCtx, false, false)
 			},
 			input:      []string{"data: [DONE]\n\n"},
 			wantBody:   strings.Join(outputErrorChunks, ""),
@@ -165,7 +165,7 @@ func TestEarlyStreamErrorBodyCarriesRequestIDFromLogContext(t *testing.T) {
 	}
 	w := httptest.NewRecorder()
 
-	err := prx.handleStreamingWithTokens(w, resp, "direct-openai", "gpt-4o-mini", logCtx)
+	err := prx.handleStreamingWithTokens(w, resp, "direct-openai", "gpt-4o-mini", logCtx, false)
 
 	var terminalErr proxyProviderStreamError
 	require.ErrorAs(t, err, &terminalErr)

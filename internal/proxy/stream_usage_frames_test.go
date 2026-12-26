@@ -19,7 +19,7 @@ func TestStreamingUsageInLargeImageFrame(t *testing.T) {
 	resp := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body))}
 	logCtx := &RequestLogContext{RequestID: "image-usage", Credential: &config.CredentialConfig{Name: "test", Type: config.ProviderTypeProxy}}
 	recorder := httptest.NewRecorder()
-	require.NoError(t, prx.handleStreamingWithTokens(recorder, resp, "test", "google/gemini-2.5-flash-image", logCtx))
+	require.NoError(t, prx.handleStreamingWithTokens(recorder, resp, "test", "google/gemini-2.5-flash-image", logCtx, false))
 	require.Contains(t, recorder.Body.String(), image)
 	require.NotNil(t, logCtx.TokenUsage)
 	require.Equal(t, 14, logCtx.TokenUsage.PromptTokens)
