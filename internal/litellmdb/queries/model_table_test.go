@@ -60,6 +60,9 @@ func TestGenericLiteLLMParams_MalformedRouteFieldsStayUnset(t *testing.T) {
 		"air_weight": {},
 		"air_service_tier": 7,
 		"air_supports_vision": "yes",
+		"air_supports_audio_input": "yes",
+		"air_supports_video_client": 1,
+		"air_supports_video_server": [],
 		"air_websocket_responses": [],
 		"air_drain_upstream_on_abort": "sometimes"
 	}`), &p)
@@ -69,6 +72,9 @@ func TestGenericLiteLLMParams_MalformedRouteFieldsStayUnset(t *testing.T) {
 	assert.Nil(t, p.AirWeight)
 	assert.Nil(t, p.AirServiceTier)
 	assert.Nil(t, p.AirSupportsVision)
+	assert.Nil(t, p.AirSupportsAudioInput)
+	assert.Nil(t, p.AirSupportsVideoClient)
+	assert.Nil(t, p.AirSupportsVideoServer)
 	assert.Nil(t, p.AirWebSocketResponses)
 	assert.Nil(t, p.AirDrainOnAbort)
 	if assert.NotNil(t, p.RPM) {
@@ -126,6 +132,9 @@ func TestGenericLiteLLMParams_RouteFieldShapes(t *testing.T) {
 		"air_weight": 20.0,
 		"air_service_tier": "priority",
 		"air_supports_vision": false,
+		"air_supports_audio_input": true,
+		"air_supports_video_client": false,
+		"air_supports_video_server": true,
 		"air_websocket_responses": null
 	}`), &p))
 
@@ -137,5 +146,11 @@ func TestGenericLiteLLMParams_RouteFieldShapes(t *testing.T) {
 	assert.Equal(t, "priority", *p.AirServiceTier)
 	require.NotNil(t, p.AirSupportsVision)
 	assert.False(t, *p.AirSupportsVision)
+	require.NotNil(t, p.AirSupportsAudioInput)
+	assert.True(t, *p.AirSupportsAudioInput)
+	require.NotNil(t, p.AirSupportsVideoClient)
+	assert.False(t, *p.AirSupportsVideoClient)
+	require.NotNil(t, p.AirSupportsVideoServer)
+	assert.True(t, *p.AirSupportsVideoServer)
 	assert.Nil(t, p.AirWebSocketResponses, "null stays unset")
 }

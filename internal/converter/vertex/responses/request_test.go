@@ -713,3 +713,39 @@ func TestResponsesRequestToVertex_ParallelFunctionCallsShareModelTurn(t *testing
 	assert.Equal(t, "user", req.Contents[2].Role)
 	assert.Len(t, req.Contents[2].Parts, 2)
 }
+
+func TestResponsesRequestToVertex_VideoItemsRejected(t *testing.T) {
+	for _, item := range []string{
+		`{"type":"input_video_reference","video_id":"vid_1","execution":"client"}`,
+		`{"type":"video_metadata_call","call_id":"c1","execution":"client","video_id":"vid_1"}`,
+		`{"type":"video_metadata_call_output","call_id":"c1","execution":"client","output":{"duration_seconds":6}}`,
+		`{"type":"video_read_call","call_id":"c2","execution":"client","video_id":"vid_1"}`,
+		`{"type":"video_read_call_output","call_id":"c2","execution":"client","output":[{"type":"input_text","text":"frame"}]}`,
+	} {
+		body := `{"model":"gemini-2.0-flash","input":[` + item + `]}`
+		_, err := ResponsesRequestToVertex([]byte(body), "gemini-2.0-flash")
+		var validationErr *converterutil.RequestValidationError
+		require.ErrorAs(t, err, &validationErr, item)
+	}
+}
+
+func TestResponsesRequestToVertex_VideoReadToolRejected(t *testing.T) {
+	body := `{"model":"gemini-2.0-flash","input":"what is in the clip?","tools":[{"type":"video_read","execution":"client"}]}`
+	_, err := ResponsesRequestToVertex([]byte(body), "gemini-2.0-flash")
+	var validationErr *converterutil.RequestValidationError
+	require.ErrorAs(t, err, &validationErr)
+	assert.Contains(t, err.Error(), "video_read")
+}
+
+func TestResponsesRequestToVertex_TopLevelInputAudioItem(t *testing.T) {
+	body := `{"model":"gemini-2.0-flash","input":[{"type":"input_audio","audio_url":"data:audio/wav;base64,UWtGVFk="}]}`
+	out, err := ResponsesRequestToVertex([]byte(body), "gemini-2.0-flash")
+	require.NoError(t, err)
+	var parsed map[string]interface{}
+	require.NoError(t, json.Unmarshal(out, &parsed))
+	contents := parsed["contents"].([]interface{})
+	require.Len(t, contents, 1)
+	parts := contents[0].(map[string]interface{})["parts"].([]interface{})
+	inline := parts[0].(map[string]interface{})["inlineData"].(map[string]interface{})
+	assert.Equal(t, "audio/wav", inline["mimeType"])
+}

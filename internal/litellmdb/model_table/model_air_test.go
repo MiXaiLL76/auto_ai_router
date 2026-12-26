@@ -37,6 +37,9 @@ func TestApplyAirModelParams(t *testing.T) {
 		AirPassthroughMessages:   &yes,
 		AirWebSocketResponses:    &yes,
 		AirSupportsVision:        &no,
+		AirSupportsAudioInput:    &yes,
+		AirSupportsVideoClient:   &no,
+		AirSupportsVideoServer:   &yes,
 		AirDrainOnAbort:          &yes,
 		AirReasoningEffortMap:    map[string]string{"high": "medium", "default": "low"},
 	}))
@@ -62,6 +65,15 @@ func TestApplyAirModelParams(t *testing.T) {
 	assert.True(t, cfg.WebSocketResponses)
 	if assert.NotNil(t, cfg.SupportsVision) {
 		assert.False(t, *cfg.SupportsVision)
+	}
+	if assert.NotNil(t, cfg.SupportsAudioInput) {
+		assert.True(t, *cfg.SupportsAudioInput)
+	}
+	if assert.NotNil(t, cfg.SupportsVideoClient) {
+		assert.False(t, *cfg.SupportsVideoClient)
+	}
+	if assert.NotNil(t, cfg.SupportsVideoServer) {
+		assert.True(t, *cfg.SupportsVideoServer)
 	}
 	assert.True(t, cfg.DrainUpstreamOnAbort)
 	assert.True(t, cfg.DrainUpstreamOnAbortSet)

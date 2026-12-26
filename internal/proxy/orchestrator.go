@@ -432,6 +432,41 @@ func (p *Proxy) orchestrateRequest(
 		return nil, false
 	}
 
+	// Media capabilities (audio input, client/server-mode video): a request
+	// that carries such media must not reach a credential of the model that
+	// declared the capability false. Excluded credentials are added to the
+	// routing exclusions and to the request-only sticky exclusions (like
+	// reasoning-only ones): they stay out on retries, and a session bound to
+	// one of them is held rather than rebound. When no permitted credential
+	// accepts the media, or the request needs server-mode video (the router
+	// has no /v1/files), the request is refused with 400 here, before any
+	// provider is called and before a rate-limit slot is taken.
+	mediaExcluded, ok := p.applyMediaRouting(w, logCtx, mediaRoutingRequest{
+		modelID:             modelID,
+		realModelID:         baseRealModelID,
+		needs:               detectMediaNeeds(baseBody),
+		permanentExclusions: routingExclusions,
+		isResponsesAPI:      isResponsesAPI,
+		body:                baseBody,
+	})
+	if !ok {
+		return nil, false
+	}
+	for name := range mediaExcluded {
+		if routingExclusions == nil {
+			routingExclusions = make(map[string]bool)
+		}
+		if reasoningExcluded == nil {
+			reasoningExcluded = make(map[string]bool)
+		}
+		routingExclusions[name] = true
+		reasoningExcluded[name] = true
+		triedCreds[name] = true
+	}
+	if len(mediaExcluded) > 0 {
+		r = r.WithContext(SetTried(r.Context(), triedCreds))
+	}
+
 	// Images sent to a model configured with supports_vision: false are handled once
 	// per request on the base body, before a credential is picked, so a rejected
 	// request never takes a rate-limit slot and no slot is held while images are

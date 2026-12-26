@@ -851,3 +851,48 @@ func TestVisionFallback_WriteDeadlineAroundDescribe(t *testing.T) {
 	prx.applyVisionFallback(w, req, body, "glm", visionFormatChat)
 	assert.Empty(t, w.deadlines)
 }
+
+// A request that needs media no credential accepts is refused with the media
+// 400 before the vision fallback runs, so no describe call reaches the
+// provider and the body is not rewritten first.
+func TestMediaRouting_RefusesBeforeVisionFallbackDescribe(t *testing.T) {
+	u := &visionUpstream{}
+	upstream := newVisionUpstream(t, u)
+	logger := testhelpers.NewTestLogger()
+	cred := config.CredentialConfig{
+		Name: "-node", Type: config.ProviderTypeVLLM, BaseURL: upstream.URL, RPM: 100, TPM: 1000000,
+	}
+	noVision, vision := false, true
+	manager := routermodels.New(logger, 100, []config.ModelRPMConfig{
+		{Name: "glm", Credential: cred.Name, RPM: -1, TPM: -1, SupportsVision: &noVision, SupportsAudioInput: &noVision},
+		{Name: "qwen-vl", Credential: cred.Name, RPM: -1, TPM: -1, SupportsVision: &vision},
+	})
+	manager.LoadModelsFromConfig([]config.CredentialConfig{cred})
+	manager.SetCredentials([]config.CredentialConfig{cred})
+
+	builder := NewTestProxyBuilder().WithCredentials(cred).WithMasterKey("master-key")
+	builder.config.ModelManager = manager
+	fallback := describeFallback()
+	builder.config.VisionFallback = fallback
+	prx := builder.Build()
+	db := newVLLMTestDB()
+	prx.LiteLLMDB = db
+	prices := routermodels.NewModelPriceRegistry()
+	prices.MergeDB(map[string]*routermodels.ModelPrice{
+		"glm":     {InputCostPerToken: 1e-7, OutputCostPerToken: 1e-6},
+		"qwen-vl": {InputCostPerToken: 1e-7, OutputCostPerToken: 1e-6},
+	})
+	prx.priceRegistry = prices
+
+	w := sendVisionRequest(t, prx, "/v1/chat/completions", `{"model":"glm","messages":[
+		{"role":"user","content":[
+			{"type":"text","text":"что на записи?"},
+			{"type":"image_url","image_url":{"url":"`+visionTestImage+`"}},
+			{"type":"input_audio","input_audio":{"data":"QkFTRTY0","format":"wav"}}
+		]}]}`)
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "Model glm: no credential accepts audio input")
+
+	_, bodies := u.snapshot()
+	assert.Empty(t, bodies, "the vision describe call must not run for a request already refused by media routing")
+}

@@ -531,6 +531,9 @@ type Manager struct {
 	staticModelLoopGates               credScoped[*config.LoopGateOverride]
 	staticModelPassthroughResponses    credScoped[*bool]
 	staticModelPassthroughMessages     credScoped[*bool]
+	staticModelAudioInputSupport       credScoped[*bool]
+	staticModelVideoClientSupport      credScoped[*bool]
+	staticModelVideoServerSupport      credScoped[*bool]
 	staticModelWebSocketResponses      map[string]bool
 	dynamicModelWeights                map[string]map[string]int                          // model ID -> credential -> weight learned from upstream /health
 	dynamicModelPriorities             map[string]map[string]int                          // model ID -> credential -> priority learned from upstream /health (scalar; MIN of live tiers when tiers exist)
@@ -569,6 +572,9 @@ type Manager struct {
 	modelDrainTimeouts                 credScoped[time.Duration]              // alias -> credential ("" = every credential) -> drain_timeout from config.yaml
 	modelCommitDeadlines               credScoped[time.Duration]              // alias -> credential ("" = every credential) -> commit_deadline from config.yaml
 	modelAttemptReserves               credScoped[time.Duration]              // alias -> credential ("" = every credential) -> attempt_reserve from config.yaml
+	modelAudioInputSupport             credScoped[*bool]                      // alias -> credential -> supports_audio_input (nil = not stated)
+	modelVideoClientSupport            credScoped[*bool]                      // alias -> credential -> supports_video_client (nil = not stated)
+	modelVideoServerSupport            credScoped[*bool]                      // alias -> credential -> supports_video_server (nil = not stated)
 	staticVisionSupport                map[string]bool                        // model name -> supports_vision from config.yaml
 	modelVisionSupport                 map[string]bool                        // model name -> effective supports_vision (static + DB model_info)
 	credentialMappingsReady            bool                                   // true after static/DB credential mappings have been initialized
@@ -600,6 +606,9 @@ type modelOverrides struct {
 	attemptReserves        credScoped[time.Duration]
 	passthroughResponses   credScoped[*bool]
 	passthroughMessages    credScoped[*bool]
+	audioInputSupport      credScoped[*bool]
+	videoClientSupport     credScoped[*bool]
+	videoServerSupport     credScoped[*bool]
 	// Not credScoped - see modelWebSocketResponses's own comment on the Manager struct.
 	webSocketResponses map[string]bool
 }
@@ -650,6 +659,18 @@ func applyModelOverrides(o modelOverrides, model config.ModelRPMConfig) {
 	}
 	if model.PassthroughMessages != nil {
 		o.passthroughMessages.set(model.Name, model.Credential, model.PassthroughMessages)
+	}
+	// Media capabilities are per (model, credential), never folded onto the model
+	// name: one credential of an alias can accept audio or video while another
+	// (e.g. an Azure deployment of the same model) does not.
+	if model.SupportsAudioInput != nil {
+		o.audioInputSupport.set(model.Name, model.Credential, model.SupportsAudioInput)
+	}
+	if model.SupportsVideoClient != nil {
+		o.videoClientSupport.set(model.Name, model.Credential, model.SupportsVideoClient)
+	}
+	if model.SupportsVideoServer != nil {
+		o.videoServerSupport.set(model.Name, model.Credential, model.SupportsVideoServer)
 	}
 	// Not credential-scoped - see modelWebSocketResponses's own comment: true if any credential of the
 	// alias ever states it, since the one call site (proxy_websocket.go) decides before a credential is
@@ -714,6 +735,9 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 		modelWebSocketResponses:           make(map[string]bool),
 		modelPassthroughResponses:         make(credScoped[*bool]),
 		modelPassthroughMessages:          make(credScoped[*bool]),
+		modelAudioInputSupport:            make(credScoped[*bool]),
+		modelVideoClientSupport:           make(credScoped[*bool]),
+		modelVideoServerSupport:           make(credScoped[*bool]),
 		modelResponsesOnly:                make(map[string]bool),
 		modelResponsesOnlyPerCred:         make(map[string]map[string]bool),
 		staticModelResponsesOnly:          make(map[string]bool),
@@ -730,6 +754,9 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 		staticModelLoopGates:              make(credScoped[*config.LoopGateOverride]),
 		staticModelPassthroughResponses:   make(credScoped[*bool]),
 		staticModelPassthroughMessages:    make(credScoped[*bool]),
+		staticModelAudioInputSupport:      make(credScoped[*bool]),
+		staticModelVideoClientSupport:     make(credScoped[*bool]),
+		staticModelVideoServerSupport:     make(credScoped[*bool]),
 		staticModelWebSocketResponses:     make(map[string]bool),
 		staticModelResponsesOnlyPerCred:   make(map[string]map[string]bool),
 		dynamicModelWeights:               make(map[string]map[string]int),
@@ -761,6 +788,9 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 		attemptReserves:        m.modelAttemptReserves,
 		passthroughResponses:   m.modelPassthroughResponses,
 		passthroughMessages:    m.modelPassthroughMessages,
+		audioInputSupport:      m.modelAudioInputSupport,
+		videoClientSupport:     m.modelVideoClientSupport,
+		videoServerSupport:     m.modelVideoServerSupport,
 		webSocketResponses:     m.modelWebSocketResponses,
 	}
 	if len(staticModels) > 0 {
@@ -854,6 +884,9 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 	m.staticModelLoopGates = copyOverrides(m.modelLoopGates)
 	m.staticModelPassthroughResponses = copyOverrides(m.modelPassthroughResponses)
 	m.staticModelPassthroughMessages = copyOverrides(m.modelPassthroughMessages)
+	m.staticModelAudioInputSupport = copyOverrides(m.modelAudioInputSupport)
+	m.staticModelVideoClientSupport = copyOverrides(m.modelVideoClientSupport)
+	m.staticModelVideoServerSupport = copyOverrides(m.modelVideoServerSupport)
 	m.staticModelWebSocketResponses = maps.Clone(m.modelWebSocketResponses)
 
 	return m
@@ -928,6 +961,34 @@ func (m *Manager) SupportsVision(modelID string) (supported, known bool) {
 	defer m.mu.RUnlock()
 	supported, known = m.modelVisionSupport[modelID]
 	return supported, known
+}
+
+// GetSupportsAudioInput returns the supports_audio_input flag of the (alias,
+// credential) pair. nil means the pair never declared it and requests that carry
+// audio are routed to the credential as before; false excludes the credential
+// from such requests.
+func (m *Manager) GetSupportsAudioInput(alias, credential string) *bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.modelAudioInputSupport.get(alias, credential)
+}
+
+// GetSupportsVideoClient returns the supports_video_client flag of the (alias,
+// credential) pair (nil = not stated; false excludes the credential from
+// client-mode video requests).
+func (m *Manager) GetSupportsVideoClient(alias, credential string) *bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.modelVideoClientSupport.get(alias, credential)
+}
+
+// GetSupportsVideoServer returns the supports_video_server flag of the (alias,
+// credential) pair (nil = not stated; false excludes the credential from
+// server-mode video requests).
+func (m *Manager) GetSupportsVideoServer(alias, credential string) *bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.modelVideoServerSupport.get(alias, credential)
 }
 
 // GetServiceTier returns the tier configured for this exact model and credential.
@@ -1980,6 +2041,9 @@ func (m *Manager) UpdateDBModels(dbModels []config.ModelRPMConfig, staticCreds [
 		attemptReserves:        copyOverrides(m.staticModelAttemptReserves),
 		passthroughResponses:   copyOverrides(m.staticModelPassthroughResponses),
 		passthroughMessages:    copyOverrides(m.staticModelPassthroughMessages),
+		audioInputSupport:      copyOverrides(m.staticModelAudioInputSupport),
+		videoClientSupport:     copyOverrides(m.staticModelVideoClientSupport),
+		videoServerSupport:     copyOverrides(m.staticModelVideoServerSupport),
 		webSocketResponses:     maps.Clone(m.staticModelWebSocketResponses),
 	}
 	for _, dm := range dbModels {
@@ -2011,6 +2075,9 @@ func (m *Manager) UpdateDBModels(dbModels []config.ModelRPMConfig, staticCreds [
 	m.modelLoopGates = newOverrides.loopGates
 	m.modelPassthroughResponses = newOverrides.passthroughResponses
 	m.modelPassthroughMessages = newOverrides.passthroughMessages
+	m.modelAudioInputSupport = newOverrides.audioInputSupport
+	m.modelVideoClientSupport = newOverrides.videoClientSupport
+	m.modelVideoServerSupport = newOverrides.videoServerSupport
 	m.modelWebSocketResponses = newOverrides.webSocketResponses
 
 	// 4. Rebuild ALL credential↔model mappings from the merged modelLimits.

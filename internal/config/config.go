@@ -353,6 +353,21 @@ type ModelRPMConfig struct {
 	// From the database it is read from LiteLLM's model_info.supports_vision.
 	SupportsVision *bool `yaml:"supports_vision,omitempty"`
 
+	// SupportsAudioInput, SupportsVideoClient and SupportsVideoServer are
+	// per (model, credential) media capabilities. nil = unknown: requests are
+	// routed to the credential as before. false = the credential is excluded
+	// from routing for a request that needs that capability (audio input,
+	// client-mode video via video_read/input_video_reference, server-mode video
+	// via video_read execution: server). true = the credential accepts it; the
+	// other credentials of the same alias are unaffected, so an alias can keep
+	// one audio-capable route beside a text-only one. From the database the
+	// values come from the catalog's air_supports_audio_input /
+	// air_supports_video_client / air_supports_video_server keys in
+	// LiteLLM_ProxyModelTable.litellm_params.
+	SupportsAudioInput  *bool `yaml:"supports_audio_input,omitempty"`
+	SupportsVideoClient *bool `yaml:"supports_video_client,omitempty"`
+	SupportsVideoServer *bool `yaml:"supports_video_server,omitempty"`
+
 	// LoopGate overrides the loop_gate settings for this model (on its
 	// credential, or on every credential when the entry has none). Wins over
 	// the credential's loop_gate block.
@@ -389,6 +404,9 @@ func (m *ModelRPMConfig) UnmarshalYAML(value *yaml.Node) error {
 		ResponsesOnly         string              `yaml:"responses_only,omitempty"`
 		ReasoningEffortMap    *ReasoningEffortMap `yaml:"reasoning_effort_map,omitempty"`
 		SupportsVision        string              `yaml:"supports_vision,omitempty"`
+		SupportsAudioInput    string              `yaml:"supports_audio_input,omitempty"`
+		SupportsVideoClient   string              `yaml:"supports_video_client,omitempty"`
+		SupportsVideoServer   string              `yaml:"supports_video_server,omitempty"`
 		LoopGate              *LoopGateOverride   `yaml:"loop_gate,omitempty"`
 	}
 
@@ -467,6 +485,15 @@ func (m *ModelRPMConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if m.SupportsVision, err = parseOptionalBool(temp.SupportsVision, "supports_vision for model '"+m.Name+"'"); err != nil {
+		return err
+	}
+	if m.SupportsAudioInput, err = parseOptionalBool(temp.SupportsAudioInput, "supports_audio_input for model '"+m.Name+"'"); err != nil {
+		return err
+	}
+	if m.SupportsVideoClient, err = parseOptionalBool(temp.SupportsVideoClient, "supports_video_client for model '"+m.Name+"'"); err != nil {
+		return err
+	}
+	if m.SupportsVideoServer, err = parseOptionalBool(temp.SupportsVideoServer, "supports_video_server for model '"+m.Name+"'"); err != nil {
 		return err
 	}
 

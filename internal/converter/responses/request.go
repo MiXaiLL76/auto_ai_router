@@ -104,21 +104,31 @@ func PrependOutputToInput(body []byte, output []OutputItem) ([]byte, error) {
 	if len(output) == 0 {
 		return body, nil
 	}
-	var raw map[string]interface{}
+	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return body, err
 	}
 
 	// Build input items from previous output
-	prevItems := outputToInputItems(output)
-
-	// Ensure current input is an array
-	currentItems, err := inputToArray(raw["input"])
+	prevItems, err := outputToInputJSON(output)
 	if err != nil {
 		return body, fmt.Errorf("PrependOutputToInput: %w", err)
 	}
 
-	raw["input"] = append(prevItems, currentItems...)
+	// Ensure current input is an array
+	currentItems, err := inputRawToArray(raw["input"])
+	if err != nil {
+		return body, fmt.Errorf("PrependOutputToInput: %w", err)
+	}
+
+	combined := make([]json.RawMessage, 0, len(prevItems)+len(currentItems))
+	combined = append(combined, prevItems...)
+	combined = append(combined, currentItems...)
+	encoded, err := json.Marshal(combined)
+	if err != nil {
+		return body, err
+	}
+	raw["input"] = encoded
 	result, err := json.Marshal(raw)
 	if err != nil {
 		return body, err
@@ -127,14 +137,20 @@ func PrependOutputToInput(body []byte, output []OutputItem) ([]byte, error) {
 }
 
 // ExtractInputArray returns the "input" field of a Responses API request body as a
-// normalised JSON array (even if the original value was a plain string).
+// normalised JSON array (even if the original value was a plain string). The
+// elements are kept as the client sent them, so history items (including the
+// video_* items) are stored without being reshaped.
 // Returns nil on any parse error or if the field is absent.
 func ExtractInputArray(body []byte) json.RawMessage {
-	var raw map[string]interface{}
+	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil
 	}
-	arr, err := inputToArray(raw["input"])
+	inputRaw, ok := raw["input"]
+	if !ok {
+		return nil
+	}
+	arr, err := inputRawToArray(inputRaw)
 	if err != nil {
 		return nil
 	}
@@ -156,35 +172,50 @@ func ExtractInputArray(body []byte) json.RawMessage {
 //
 // The body is returned unmodified on any parse error.
 func PrependHistoryToInput(body []byte, accumulatedInput json.RawMessage, output []OutputItem) ([]byte, error) {
-	var raw map[string]interface{}
+	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return body, err
 	}
+	if _, ok := raw["input"]; !ok {
+		return body, fmt.Errorf("PrependHistoryToInput: missing input field")
+	}
 
-	var historyItems []interface{}
+	var historyItems []json.RawMessage
 
-	// Previous turns' accumulated context.
+	// Previous turns' accumulated context: replayed as the stored JSON, element
+	// by element, without decoding the conversation (it can hold large audio
+	// and video history items).
 	if len(accumulatedInput) > 0 {
-		var prevItems []interface{}
-		if err := json.Unmarshal(accumulatedInput, &prevItems); err == nil {
+		if prevItems, ok := jsonArrayElements(accumulatedInput); ok {
 			historyItems = append(historyItems, prevItems...)
 		}
 	}
 
 	// Previous response output converted to input format.
-	historyItems = append(historyItems, outputToInputItems(output)...)
+	outputItems, err := outputToInputJSON(output)
+	if err != nil {
+		return body, fmt.Errorf("PrependHistoryToInput: %w", err)
+	}
+	historyItems = append(historyItems, outputItems...)
 
 	if len(historyItems) == 0 {
 		return body, nil
 	}
 
 	// Ensure current input is an array.
-	currentItems, err := inputToArray(raw["input"])
+	currentItems, err := inputRawToArray(raw["input"])
 	if err != nil {
 		return body, fmt.Errorf("PrependHistoryToInput: %w", err)
 	}
 
-	raw["input"] = append(historyItems, currentItems...)
+	combined := make([]json.RawMessage, 0, len(historyItems)+len(currentItems))
+	combined = append(combined, historyItems...)
+	combined = append(combined, currentItems...)
+	encoded, err := json.Marshal(combined)
+	if err != nil {
+		return body, err
+	}
+	raw["input"] = encoded
 	result, err := json.Marshal(raw)
 	if err != nil {
 		return body, err
@@ -192,24 +223,72 @@ func PrependHistoryToInput(body []byte, accumulatedInput json.RawMessage, output
 	return result, nil
 }
 
-// inputToArray coerces any valid "input" value to []interface{}.
-func inputToArray(input interface{}) ([]interface{}, error) {
-	if input == nil {
+// jsonArrayElements returns the raw elements of a JSON array, or ok=false when
+// raw is not an array.
+func jsonArrayElements(raw json.RawMessage) ([]json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil, false
+	}
+	var elements []json.RawMessage
+	if err := json.Unmarshal(trimmed, &elements); err != nil {
+		return nil, false
+	}
+	return elements, true
+}
+
+// inputRawToArray coerces any valid "input" value to raw array elements: a
+// string becomes a one-element user message, an object becomes a one-element
+// array, and an array is returned element by element unmodified.
+func inputRawToArray(raw json.RawMessage) ([]json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil, fmt.Errorf("missing input field")
 	}
-	if s, ok := input.(string); ok {
-		return []interface{}{
-			map[string]interface{}{"role": "user", "content": s},
-		}, nil
-	}
-	switch v := input.(type) {
-	case []interface{}:
-		return v, nil
-	case map[string]interface{}:
-		return []interface{}{v}, nil
+	switch trimmed[0] {
+	case '[':
+		elements, ok := jsonArrayElements(trimmed)
+		if !ok {
+			return nil, fmt.Errorf("unsupported input type")
+		}
+		return elements, nil
+	case '{':
+		return []json.RawMessage{trimmed}, nil
+	case '"':
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return nil, fmt.Errorf("unsupported input type")
+		}
+		message, err := json.Marshal(map[string]interface{}{
+			"role": "user", "content": s,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return []json.RawMessage{message}, nil
 	default:
 		return nil, fmt.Errorf("unsupported input type")
 	}
+}
+
+// outputToInputJSON is outputToInputItems as raw JSON elements: items this
+// package models are built the same way, and an unmodelled item (video_*,
+// future tool items) is replayed as the exact JSON the provider returned.
+func outputToInputJSON(output []OutputItem) ([]json.RawMessage, error) {
+	items := outputToInputItems(output)
+	out := make([]json.RawMessage, 0, len(items))
+	for _, item := range items {
+		if raw, ok := item.(json.RawMessage); ok {
+			out = append(out, raw)
+			continue
+		}
+		encoded, err := json.Marshal(item)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, encoded)
+	}
+	return out, nil
 }
 
 // outputToInputItems converts Responses API output items to input array items
@@ -449,6 +528,18 @@ func outputToInputItems(output []OutputItem) []interface{} {
 				compItem["encrypted_content"] = item.EncryptedContent
 			}
 			items = append(items, compItem)
+
+		default:
+			// A type this package does not model (video_metadata_call,
+			// video_read_call, their *_output forms, future tool items): pass
+			// the item through exactly as the provider returned it, every
+			// field included. All output items in the history are replayed on
+			// the next turn, and a dropped or reshaped one breaks a response
+			// chain (video calls refer to video_id / call_id of the turn that
+			// produced them).
+			if raw, ok := item.rawItem(); ok {
+				items = append(items, raw)
+			}
 		}
 	}
 	return items
@@ -469,6 +560,8 @@ func outputToInputItems(output []OutputItem) []interface{} {
 //  7. reasoning items missing a valid "summary" list → recovered from a
 //     non-standard "content" field; given an empty list if they only carry
 //     encrypted_content; dropped only if nothing usable remains.
+//  8. input_audio content parts in the older flat {data, format} form →
+//     {audio_url: "data:<mime>;base64,<data>"} (the current Responses shape).
 //
 // The body is scanned, not decoded. Every rule above reads a small top-level
 // field or individual input items of two types; those are decoded, changed by
@@ -633,27 +726,196 @@ func normalizeCodexInput(inputRaw []byte) (out []byte, changed, ok bool) {
 		if !typeOK {
 			return nil, false, false
 		}
-		if itemType != "compaction" && itemType != "reasoning" {
-			kept = append(kept, item)
-			continue
-		}
-		replacement, drop, touched, itemOK := normalizeCodexInputItem(item, itemType)
-		if !itemOK {
-			return nil, false, false
-		}
-		if !touched {
-			kept = append(kept, item)
-			continue
-		}
-		changed = true
-		if !drop {
+		switch itemType {
+		case "compaction", "reasoning":
+			replacement, drop, touched, itemOK := normalizeCodexInputItem(item, itemType)
+			if !itemOK {
+				return nil, false, false
+			}
+			if !touched {
+				kept = append(kept, item)
+				continue
+			}
+			changed = true
+			if !drop {
+				kept = append(kept, replacement)
+			}
+		case "input_audio":
+			// Rule 8 also covers a legacy top-level audio item
+			// ({"type":"input_audio","input_audio":{data,format}}).
+			replacement, touched, itemOK := normalizeCodexAudioItem(item)
+			if !itemOK {
+				return nil, false, false
+			}
+			if !touched {
+				kept = append(kept, item)
+				continue
+			}
+			changed = true
 			kept = append(kept, replacement)
+		case "message", "":
+			// Rule 8: an input_audio content part in the older flat form
+			// ({data, format}) becomes the audio_url data URL form. A message
+			// item may omit its "type" and carry only role/content.
+			replacement, touched, itemOK := normalizeCodexAudioMessageItem(item)
+			if !itemOK {
+				return nil, false, false
+			}
+			if !touched {
+				kept = append(kept, item)
+				continue
+			}
+			changed = true
+			kept = append(kept, replacement)
+		default:
+			kept = append(kept, item)
 		}
 	}
 	if !changed {
 		return nil, false, true
 	}
 	return jsonscan.JoinArray(kept), true, true
+}
+
+// normalizeCodexAudioMessageItem applies rule 8 to one input message item: its
+// content array's input_audio parts are rewritten from the older flat
+// {data, format} shape into {audio_url: "data:<mime>;base64,<data>"} when they
+// carry a data/format pair and no audio_url. The item is rewritten only when a
+// part actually changes (untouched parts keep their bytes); ok=false means the
+// item did not decode (the caller decodes the whole body instead).
+func normalizeCodexAudioMessageItem(item []byte) (replacement []byte, touched, ok bool) {
+	if !bytes.Contains(item, []byte("input_audio")) && !jsonscan.HasEscapedASCII(item) {
+		return nil, false, true
+	}
+	top, scanned := jsonscan.ScanTop(item)
+	if !scanned {
+		return nil, false, false
+	}
+	contentRaw, has := top.Raw("content")
+	if !has || len(contentRaw) == 0 || contentRaw[0] != '[' {
+		return nil, false, true
+	}
+	parts, types, arrOK := jsonscan.ScanArrayMembers(contentRaw, "type")
+	if !arrOK {
+		return nil, false, false
+	}
+	out := make([][]byte, len(parts))
+	changed := false
+	for i, part := range parts {
+		out[i] = part
+		partType, typeOK := codexItemType(types[i])
+		if !typeOK {
+			return nil, false, false
+		}
+		if partType != "input_audio" {
+			continue
+		}
+		if !bytes.Contains(part, []byte("data")) && !jsonscan.HasEscapedASCII(part) {
+			continue
+		}
+		var partMap map[string]interface{}
+		if err := json.Unmarshal(part, &partMap); err != nil {
+			return nil, false, false
+		}
+		if !normalizeAudioPartMap(partMap) {
+			continue
+		}
+		encoded, err := json.Marshal(partMap)
+		if err != nil {
+			return nil, false, false
+		}
+		out[i] = encoded
+		changed = true
+	}
+	if !changed {
+		return nil, false, true
+	}
+	return top.Rewrite(jsonscan.Edit{Name: "content", Raw: jsonscan.JoinArray(out)}), true, true
+}
+
+// normalizeAudioPartMap rewrites an input_audio content part in place from
+// {data, format} to {audio_url}. It reports whether the part was changed. A
+// part that already carries audio_url, or lacks a data/format pair, is left
+// alone -- an unrecognised format is left for the provider to judge rather
+// than dropped here.
+func normalizeAudioPartMap(partMap map[string]interface{}) bool {
+	partType, _ := partMap["type"].(string)
+	if partType != "input_audio" {
+		return false
+	}
+	if _, hasURL := partMap["audio_url"]; hasURL {
+		return false
+	}
+	var data, format string
+	if nested, ok := partMap["input_audio"].(map[string]interface{}); ok {
+		// The SDK/older nested shape: {"type":"input_audio","input_audio":{data,format}}.
+		data, _ = nested["data"].(string)
+		format, _ = nested["format"].(string)
+	} else {
+		data, _ = partMap["data"].(string)
+		format, _ = partMap["format"].(string)
+	}
+	if data == "" || format == "" {
+		return false
+	}
+	mime, ok := audioInputMIME(format)
+	if !ok {
+		return false
+	}
+	delete(partMap, "data")
+	delete(partMap, "format")
+	delete(partMap, "input_audio")
+	partMap["audio_url"] = "data:" + mime + ";base64," + data
+	return true
+}
+
+// normalizeCodexAudioItem applies rule 8 to a top-level input_audio item,
+// whose legacy nested shape is {input_audio:{data, format}}.
+func normalizeCodexAudioItem(item []byte) (replacement []byte, touched, ok bool) {
+	if !bytes.Contains(item, []byte("input_audio")) && !jsonscan.HasEscapedASCII(item) {
+		return nil, false, true
+	}
+	var partMap map[string]interface{}
+	if err := json.Unmarshal(item, &partMap); err != nil {
+		return nil, false, false
+	}
+	if !normalizeAudioPartMap(partMap) {
+		return nil, false, true
+	}
+	encoded, err := json.Marshal(partMap)
+	if err != nil {
+		return nil, false, false
+	}
+	return encoded, true, true
+}
+
+// normalizeCodexInputAudio applies rule 8 by whole-body decode: message items'
+// input_audio parts in the flat or nested form become the audio_url form, and
+// so does a legacy top-level input_audio item.
+func normalizeCodexInputAudio(raw map[string]interface{}) {
+	inputArr, ok := raw["input"].([]interface{})
+	if !ok {
+		return
+	}
+	for _, item := range inputArr {
+		itemMap, ok := item.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if itemMap["type"] == "input_audio" {
+			normalizeAudioPartMap(itemMap)
+			continue
+		}
+		content, ok := itemMap["content"].([]interface{})
+		if !ok {
+			continue
+		}
+		for _, part := range content {
+			if partMap, ok := part.(map[string]interface{}); ok {
+				normalizeAudioPartMap(partMap)
+			}
+		}
+	}
 }
 
 // codexItemType returns the string an item's raw "type" value decodes to, ""
@@ -933,6 +1195,9 @@ func prepareCodexPassthroughDecode(body []byte, prevEntryHandled bool) []byte {
 		}
 	}
 
+	// 8. Normalize input_audio parts: older flat {data, format} → audio_url.
+	normalizeCodexInputAudio(raw)
+
 	result, err := json.Marshal(raw)
 	if err != nil {
 		return body
@@ -1192,6 +1457,31 @@ func (c *inputMessageConverter) addItem(itemMap map[string]interface{}) error {
 			})
 			c.flushAssistantTurn()
 		}
+
+	case "input_audio":
+		// A legacy top-level audio item ({"type":"input_audio", ...}) is a user
+		// audio message; carry it as a user message content part so conversion
+		// handles it instead of dropping it in addMessage (it has no role).
+		c.endAssistantTurn()
+		msg, err := convertMessage(map[string]interface{}{
+			"role":    "user",
+			"content": []interface{}{itemMap},
+		})
+		if err != nil {
+			return err
+		}
+		c.messages = append(c.messages, msg)
+
+	case "input_video_reference", "video_metadata_call", "video_metadata_call_output", "video_read_call", "video_read_call_output":
+		// Video input and video history items exist only in the Responses API;
+		// skipping them here would silently drop the video the conversation
+		// refers to. Refuse instead, like the video content parts below.
+		c.endAssistantTurn()
+		return errVideoToolNotSupportedInChat(itemType, itemType)
+
+	case "video_url", "input_video":
+		c.endAssistantTurn()
+		return errVideoNotSupportedInChat()
 
 	case "compaction":
 		// A compaction item carries an encrypted_content summary of prior context.
@@ -1524,14 +1814,45 @@ func convertContentParts(parts []interface{}) ([]interface{}, error) {
 			result = append(result, map[string]interface{}{"type": "file", "file": file})
 
 		case "input_audio":
+			// The Responses form is {"type":"input_audio","audio_url":"data:<mime>;base64,<data>"};
+			// the older flat {data, format} form is still accepted. Chat
+			// Completions wants {"type":"input_audio","input_audio":{data,format}}.
+			if audioURL, _ := partMap["audio_url"].(string); audioURL != "" {
+				data, format, ok := audioURLToChatAudio(audioURL)
+				if !ok {
+					return nil, converterutil.NewRequestValidationError(
+						"input_audio.audio_url",
+						fmt.Sprintf("audio_url must be a base64 data URL of type %s", strings.Join(audioInputMIMETypesList(), ", ")),
+					)
+				}
+				result = append(result, map[string]interface{}{
+					"type": "input_audio",
+					"input_audio": map[string]interface{}{
+						"data":   data,
+						"format": format,
+					},
+				})
+				continue
+			}
+			// The flat {data, format} and the older nested {input_audio:{data,
+			// format}} shapes both map straight across to Chat Completions.
+			data, format := partMap["data"], partMap["format"]
+			if nested, ok := partMap["input_audio"].(map[string]interface{}); ok {
+				data, format = nested["data"], nested["format"]
+			}
 			entry := map[string]interface{}{
 				"type": "input_audio",
 				"input_audio": map[string]interface{}{
-					"data":   partMap["data"],
-					"format": partMap["format"],
+					"data":   data,
+					"format": format,
 				},
 			}
 			result = append(result, entry)
+
+		case "input_video_reference":
+			return nil, errVideoToolNotSupportedInChat("input_video_reference", "input_video_reference")
+		case "video_url", "input_video", "video":
+			return nil, errVideoNotSupportedInChat()
 
 		default:
 			// skip unknown content part types silently.
@@ -1602,6 +1923,12 @@ func convertToolsForModel(raw map[string]interface{}, allowDeepSeekNative bool) 
 		toolType, _ := toolMap["type"].(string)
 
 		if toolType != "function" {
+			if toolType == "video_read" {
+				// Chat Completions has no video_read tool; skipping it would
+				// forward the conversation without the video context the
+				// request asked to read.
+				return errVideoToolNotSupportedInChat("tools", "video_read")
+			}
 			if allowDeepSeekNative && openai.IsDeepSeekNativeTool(toolType) {
 				// DeepSeek's own server tools travel to Chat as the same type;
 				// the provider runs them inside the request.

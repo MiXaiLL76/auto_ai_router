@@ -975,3 +975,19 @@ func TestResponsesRequestToAnthropic_UnreachableImageURL(t *testing.T) {
 	assert.NotContains(t, err.Error(), "image-host.invalid")
 	assert.NotContains(t, err.Error(), "http://")
 }
+
+func TestResponsesRequestToAnthropic_MediaRejected(t *testing.T) {
+	cases := map[string]string{
+		"audio content part":   `{"model":"claude-opus-4-5","input":[{"role":"user","content":[{"type":"input_audio","audio_url":"data:audio/wav;base64,UWtGVFk="}]}]}`,
+		"video content part":   `{"model":"claude-opus-4-5","input":[{"role":"user","content":[{"type":"input_video_reference","video_id":"vid_1","execution":"client"}]}]}`,
+		"video_url part":       `{"model":"claude-opus-4-5","input":[{"role":"user","content":[{"type":"video_url","video_url":{"url":"https://example.com/a.mp4"}}]}]}`,
+		"top-level audio item": `{"model":"claude-opus-4-5","input":[{"type":"input_audio","audio_url":"data:audio/wav;base64,UWtGVFk="}]}`,
+		"video history item":   `{"model":"claude-opus-4-5","input":[{"type":"video_read_call","call_id":"c1","execution":"client","video_id":"vid_1"}]}`,
+		"video_read tool":      `{"model":"claude-opus-4-5","input":"clip?","tools":[{"type":"video_read","execution":"client"}]}`,
+	}
+	for name, body := range cases {
+		_, err := ResponsesRequestToAnthropic([]byte(body), "claude-opus-4-5", nil)
+		var validationErr *converterutil.RequestValidationError
+		require.ErrorAs(t, err, &validationErr, name)
+	}
+}

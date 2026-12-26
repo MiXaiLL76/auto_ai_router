@@ -252,6 +252,19 @@ func inputToContents(input interface{}, model string) ([]*genai.Content, error) 
 				},
 			})
 
+		case "input_audio":
+			flushToolParts()
+			parts, err := convertInputAudioPart(itemMap)
+			if err != nil {
+				return nil, err
+			}
+			contents = append(contents, &genai.Content{Role: "user", Parts: parts})
+
+		case "input_video_reference", "video_url", "input_video",
+			"video_metadata_call", "video_metadata_call_output",
+			"video_read_call", "video_read_call_output":
+			return nil, errVideoNotSupportedOnVertex(itemType)
+
 		case "reasoning":
 			// Dropped. Gemini keeps reasoning continuity through thoughtSignature
 			// (carried on function calls), not through past thought text, and

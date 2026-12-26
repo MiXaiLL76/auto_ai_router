@@ -101,7 +101,10 @@ func buildAnthropicRequest(req *responses.Request, model string, budget *convert
 
 	// Tools
 	if len(req.Tools) > 0 {
-		tools, betas := responsesToolsToAnthropic(req.Tools)
+		tools, betas, err := responsesToolsToAnthropic(req.Tools)
+		if err != nil {
+			return nil, err
+		}
 		if len(tools) > 0 {
 			ar.Tools = tools
 		}
@@ -277,6 +280,14 @@ func inputToAnthropicMessages(input interface{}, budget *converterutil.ImageFetc
 					Content:   resultContent,
 				}},
 			})
+
+		case "input_audio":
+			return nil, converterutil.NewRequestValidationError("input_audio", "input_audio is not supported by Anthropic")
+
+		case "input_video_reference", "video_url", "input_video",
+			"video_metadata_call", "video_metadata_call_output",
+			"video_read_call", "video_read_call_output":
+			return nil, converterutil.NewRequestValidationError(itemType, "video input is not supported on the Anthropic route")
 
 		case "reasoning":
 			// Include reasoning as a thinking block in an assistant message.
