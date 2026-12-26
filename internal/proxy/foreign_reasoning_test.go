@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -248,6 +249,63 @@ func TestForeignItemIDRefusalRetriesWithoutIDs(t *testing.T) {
 	}
 }
 
+func TestForeignFileIDRefusalIsNotRetried(t *testing.T) {
+	upstream := &recordingUpstream{answer: func(_ string, w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"message":"Invalid 'input[1].content[0].file_id': 'file-1'. Expected an ID that begins with 'assistant'.","type":"invalid_request_error"}}`)
+	}}
+	server := upstream.server(t)
+	defer server.Close()
+
+	prx := NewTestProxyBuilder().WithCredentials(config.CredentialConfig{
+		Name: "primary", Type: config.ProviderTypeOpenAI, BaseURL: server.URL, APIKey: "key", RPM: 100, TPM: 100000,
+	}).WithMaxProviderRetries(3).Build()
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, newRequestHeadersClientRequest("/v1/responses", foreignReasoningRequest))
+
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Len(t, upstream.received(), 1)
+}
+
+func TestChatConvertedToResponsesRetriesWithoutForeignReasoning(t *testing.T) {
+	const request = `{"model":"gpt-5-pro","messages":[` +
+		`{"role":"user","content":"hi"},` +
+		`{"role":"assistant","content":null,"thinking_blocks":[{"type":"responses_reasoning","id":"rs_1","encrypted_content":"AAA"}],` +
+		`"tool_calls":[{"id":"call_1","type":"function","function":{"name":"f","arguments":"{}"}}]},` +
+		`{"role":"tool","tool_call_id":"call_1","content":"ok"}]}`
+	upstream := &recordingUpstream{answer: func(body string, w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(body, `"reasoning"`) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, foreignReasoningRejection)
+			return
+		}
+		_, _ = io.WriteString(w, `{"id":"resp_2","object":"response","status":"completed","model":"gpt-5-pro",`+
+			`"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}],`+
+			`"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`)
+	}}
+	server := upstream.server(t)
+	defer server.Close()
+
+	credential := config.CredentialConfig{Name: "provider", Type: config.ProviderTypeOpenAI, BaseURL: server.URL, APIKey: "key", RPM: -1, TPM: -1}
+	prx := NewTestProxyBuilder().WithCredentials(credential).WithMaxProviderRetries(3).Build()
+	prx.modelManager = models.New(prx.logger, 50, []config.ModelRPMConfig{
+		{Name: "gpt-5-pro", ResponsesOnly: true, Credential: credential.Name, RPM: -1, TPM: -1},
+	})
+	prx.modelManager.LoadModelsFromConfig([]config.CredentialConfig{credential})
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, newRequestHeadersClientRequest("/v1/chat/completions", request))
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	got := upstream.received()
+	require.Len(t, got, 2)
+	assert.Contains(t, got[0], `"encrypted_content":"AAA"`)
+	assert.NotContains(t, got[1], "AAA")
+	assert.NotContains(t, got[1], "rs_1")
+	assert.Contains(t, got[1], `"call_id":"call_1"`)
+}
+
 func TestForeignReasoningRetryAmongSameTierPeers(t *testing.T) {
 	first := &recordingUpstream{answer: rejectReasoning}
 	firstServer := first.server(t)
@@ -280,33 +338,37 @@ func TestDropForeignReasoningByAccountKind(t *testing.T) {
 	peer := &config.CredentialConfig{Name: "a", Type: config.ProviderTypeAIR}
 	cases := []struct {
 		name                      string
-		owner                     string // "" = not a Responses request
+		owner                     string
+		chat                      bool // the client sent a chat body
 		refused                   bool
 		cred                      *config.CredentialConfig
-		passthrough               bool
+		passthrough, converted    bool
 		dropsBody, dropsProxyBody bool
 	}{
-		{"conversation's account", "a", false, direct, true, false, false},
-		{"another account", "x", false, direct, true, true, false},
-		{"conversation's account after a refusal", "a", true, direct, true, true, false},
-		{"converted request", "x", false, direct, false, false, false},
-		{"conversation's proxy", "a", false, proxy, true, false, false},
-		{"another proxy", "x", false, proxy, false, false, true},
-		{"conversation's proxy after a refusal", "a", true, proxy, false, false, true},
-		{"AIR peer", "x", true, peer, true, false, false},
-		{"not a Responses request", "", false, direct, true, false, false},
+		{"conversation's account", "a", false, false, direct, true, false, false, false},
+		{"another account", "x", false, false, direct, true, false, true, false},
+		{"conversation's account after a refusal", "a", false, true, direct, true, false, true, false},
+		{"request converted for the provider", "x", false, false, direct, false, false, false, false},
+		{"conversation's proxy", "a", false, false, proxy, true, false, false, false},
+		{"another proxy", "x", false, false, proxy, false, false, false, true},
+		{"conversation's proxy after a refusal", "a", false, true, proxy, false, false, false, true},
+		{"AIR peer", "x", false, true, peer, true, false, false, false},
+		{"chat converted to Responses, conversation's account", "a", true, false, direct, false, true, false, false},
+		{"chat converted to Responses, another account", "x", true, false, direct, false, true, true, false},
+		{"chat converted to Responses, after a refusal", "a", true, true, direct, false, true, true, false},
+		{"chat sent to a proxy", "x", true, false, proxy, false, false, false, false},
+		{"chat sent to a provider", "x", true, false, direct, false, false, false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			r := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-			if tc.owner != "" {
-				r = withReasoningRoute(r, tc.owner)
-				reasoningRouteFrom(r.Context()).refused = tc.refused
-			}
+			r = withReasoningRoute(r, tc.owner, !tc.chat)
+			reasoningRouteFrom(r.Context()).refused = tc.refused
 			req := credentialPreparedRequest{
 				body:                 []byte(foreignReasoningRequest),
 				proxyBody:            []byte(foreignReasoningRequest),
 				passthroughResponses: tc.passthrough,
+				convertedToResponses: tc.converted,
 			}
 			req.dropForeignReasoning(r.Context(), tc.cred, false)
 			for _, got := range []struct {

@@ -15,21 +15,24 @@ var foreignHistoryRefusals = [][]byte{
 	[]byte(`"invalid_encrypted_content"`),
 	[]byte("`reasoning_text` in the thinking mode must be passed back"),
 	[]byte("created under a different Azure OpenAI resource"),
-	[]byte("Expected an ID that begins with"),
+	[]byte(".id': "),
 	[]byte("without its required 'reasoning' item"),
 	[]byte("Item with id 'rs_"),
 }
 
 // reasoningRoute: only owner gets the conversation's encrypted reasoning, and nobody once it is refused.
+// responses: the client sent a Responses body; cleanable: an account was sent a body the cleanup applies to.
 type reasoningRoute struct {
-	owner   string
-	refused bool
+	owner     string
+	responses bool
+	cleanable bool
+	refused   bool
 }
 
 type reasoningRouteKey struct{}
 
-func withReasoningRoute(r *http.Request, owner string) *http.Request {
-	return r.WithContext(context.WithValue(r.Context(), reasoningRouteKey{}, &reasoningRoute{owner: owner}))
+func withReasoningRoute(r *http.Request, owner string, responses bool) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), reasoningRouteKey{}, &reasoningRoute{owner: owner, responses: responses}))
 }
 
 func reasoningRouteFrom(ctx context.Context) *reasoningRoute {
@@ -48,21 +51,34 @@ func conversationOwner(preferredCredentialName string, logCtx *RequestLogContext
 	return chosen
 }
 
-// dropForeignReasoning cleans the Responses body cred is sent: the proxy body for a proxy, the passthrough body for a provider.
+// dropForeignReasoning cleans the Responses body cred is sent: the client's for a proxy,
+// the passthrough or converted one for a provider.
 func (req *credentialPreparedRequest) dropForeignReasoning(ctx context.Context, cred *config.CredentialConfig, deepSeek bool) {
 	switch {
 	case cred.IsProxyLike():
-		req.proxyBody = withoutForeignReasoning(ctx, cred, req.proxyBody, deepSeek)
-	case req.passthroughResponses:
+		req.proxyBody = clientBodyWithoutForeignReasoning(ctx, cred, req.proxyBody, deepSeek)
+	case req.passthroughResponses || req.convertedToResponses:
 		req.body = withoutForeignReasoning(ctx, cred, req.body, deepSeek)
 	}
+}
+
+// clientBodyWithoutForeignReasoning is withoutForeignReasoning for the body the client sent, a Responses one only on /v1/responses.
+func clientBodyWithoutForeignReasoning(ctx context.Context, cred *config.CredentialConfig, body []byte, deepSeek bool) []byte {
+	if route := reasoningRouteFrom(ctx); route == nil || !route.responses {
+		return body
+	}
+	return withoutForeignReasoning(ctx, cred, body, deepSeek)
 }
 
 // withoutForeignReasoning returns the Responses body cred may receive; the conversation's account and an AIR peer get it whole.
 // DeepSeek asks another account for the reasoning text of the tool calls instead, so it is filled in.
 func withoutForeignReasoning(ctx context.Context, cred *config.CredentialConfig, body []byte, deepSeek bool) []byte {
 	route := reasoningRouteFrom(ctx)
-	if route == nil || cred.Type == config.ProviderTypeAIR || (route.owner == cred.Name && !route.refused) {
+	if route == nil {
+		return body
+	}
+	route.cleanable = true
+	if cred.Type == config.ProviderTypeAIR || (route.owner == cred.Name && !route.refused) {
 		return body
 	}
 	body = responses.DropReasoningHistory(body)
@@ -77,7 +93,7 @@ func withoutForeignReasoning(ctx context.Context, cred *config.CredentialConfig,
 // and one a proxy sends inside a stream is not retried at all.
 func retryAfterForeignReasoning(r *http.Request, cred *config.CredentialConfig, statusCode int, body []byte, triedCreds map[string]bool) bool {
 	route := reasoningRouteFrom(r.Context())
-	if route == nil || route.refused || statusCode < http.StatusBadRequest {
+	if route == nil || route.refused || !route.cleanable || statusCode < http.StatusBadRequest {
 		return false
 	}
 	if !slices.ContainsFunc(foreignHistoryRefusals, func(refusal []byte) bool { return bytes.Contains(body, refusal) }) {
