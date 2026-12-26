@@ -58,7 +58,30 @@ type geminiModelProfile struct {
 	// only on the first function call of each model turn.
 	prefixBoundSignatures bool
 	// prefixMismatchBehavior is sent only for models that support it.
-	prefixMismatchBehavior string
+	prefixMismatchBehavior  string
+	rejectsMaxOutputTokens  bool
+	rejectsTextOnlyResponse bool
+	skipsForceStreamTTFT    bool
+	// Exact matches on the previous grid keep their price tier when the model changes.
+	legacyImageProfile        *geminiImageProfile
+	exactImageSizePassthrough bool
+	// exactSizeMinArea, exactSizeMaxArea and exactSizeMaxRatio bound an exact
+	// image_size passthrough (see exactImageSizePassthrough): width*height
+	// must fall in [exactSizeMinArea, exactSizeMaxArea] with an aspect ratio
+	// no more extreme than exactSizeMaxRatio:1 or 1:exactSizeMaxRatio. Each
+	// model that sets exactImageSizePassthrough must set its own bounds here
+	// instead of sharing another model's.
+	exactSizeMinArea            int
+	exactSizeMaxArea            int
+	exactSizeMaxRatio           int
+	coversRequestedImageSize    bool
+	supportsImageOutputOptions  bool
+	limitsConcurrentGenerations bool
+	// supportsMediaResolution: the model accepts the media_resolution request
+	// parameter and the per-image image_url.media_resolution override.
+	supportsMediaResolution bool
+	// maxMaskPixels limits an inline mask's width*height; 0: not checked.
+	maxMaskPixels int
 }
 
 var geminiModelProfiles = []geminiModelProfile{
@@ -77,6 +100,35 @@ var geminiModelProfiles = []geminiModelProfile{
 		rejectsSamplingParams: true,
 		maxInputImages:        14,
 		unbilledSearchContext: true,
+	},
+	{
+		// Nano Banana 3: checked live on the Gemini API and Vertex, 2026-12-11.
+		id:              "gemini-nano-banana-3",
+		imageGeneration: true,
+		image:           geminiImageProfile{ratios: nanoBanana3ImageRatios, resolutions: nanoBanana3ImageResolutions},
+		thinkingLevels: []genai.ThinkingLevel{
+			genai.ThinkingLevelMinimal,
+			genai.ThinkingLevelMedium,
+			genai.ThinkingLevelHigh,
+		},
+		defaultThinkingLevel:        genai.ThinkingLevelMedium,
+		rejectsSamplingParams:       true,
+		rejectsMaxOutputTokens:      true,
+		rejectsTextOnlyResponse:     true,
+		skipsForceStreamTTFT:        true,
+		singleCandidate:             true,
+		maxInputImages:              14,
+		unbilledSearchContext:       true,
+		legacyImageProfile:          &nanoBanana2_1ImageProfile,
+		exactImageSizePassthrough:   true,
+		exactSizeMinArea:            nanoBanana3ExactSizeMinArea,
+		exactSizeMaxArea:            nanoBanana3ExactSizeMaxArea,
+		exactSizeMaxRatio:           nanoBanana3ExactSizeMaxRatio,
+		coversRequestedImageSize:    true,
+		supportsImageOutputOptions:  true,
+		limitsConcurrentGenerations: true,
+		supportsMediaResolution:     true,
+		maxMaskPixels:               2048 * 2048,
 	},
 	{
 		// Gemini 4 Argon. Its name passes the Gemini 2.5 budget checks and a Gemini 3
@@ -171,13 +223,51 @@ var geminiModelProfiles = []geminiModelProfile{
 	},
 }
 
-// lookupGeminiModelProfile returns the profile for model, or nil. Provider prefixes
-// ("google/", "publishers/google/models/") are ignored.
-func lookupGeminiModelProfile(model string) *geminiModelProfile {
+// Strip provider paths such as google/ or publishers/google/models/.
+func geminiModelName(model string) string {
 	name := strings.ToLower(strings.TrimSpace(model))
-	if i := strings.LastIndex(name, "/"); i >= 0 {
-		name = name[i+1:]
+	return name[strings.LastIndexByte(name, '/')+1:]
+}
+
+// Per-image and request-level media_resolution are opt-in per model profile: only
+// the models this feature was verified against (Nano Banana 3) accept the field.
+// No version-string fallback: another model with a similar name must never gain a
+// new validation rule or a new outbound wire field from a heuristic.
+func SupportsPartMediaResolution(model string) bool {
+	p := lookupGeminiModelProfile(model)
+	return p != nil && p.supportsMediaResolution
+}
+
+// defaultMaskPixelBudget is the inline mask pixel budget for a model profile
+// that tags images with reference-type roles (hasImageOptions, the only way
+// applyImageReferenceType is ever reached with a mask) but does not set its
+// own maxMaskPixels: such a profile still decodes a client-supplied PNG mask
+// into memory, so a missing maxMaskPixels must never silently mean unchecked.
+const defaultMaskPixelBudget = 2048 * 2048
+
+// MaxMaskPixels is the inline mask pixel budget of model: the profile's own
+// value when it sets one, defaultMaskPixelBudget when the profile supports
+// image reference-type tagging but didn't set one, 0 (unchecked) only for a
+// model that cannot reach mask conversion at all.
+func MaxMaskPixels(model string) int {
+	return lookupGeminiModelProfile(model).maskPixelBudget()
+}
+
+// maskPixelBudget is MaxMaskPixels' logic on the profile itself, factored out
+// so it can be unit-tested against a synthetic profile without registering one
+// in geminiModelProfiles.
+func (p *geminiModelProfile) maskPixelBudget() int {
+	if p == nil || !p.hasImageOptions() {
+		return 0
 	}
+	if p.maxMaskPixels > 0 {
+		return p.maxMaskPixels
+	}
+	return defaultMaskPixelBudget
+}
+
+func lookupGeminiModelProfile(model string) *geminiModelProfile {
+	name := geminiModelName(model)
 	if name == "" {
 		return nil
 	}
@@ -207,6 +297,14 @@ func matchesGeminiModelID(name, id string) bool {
 // hasThinkingLevels reports whether the profile pins the model's thinking levels.
 func (p *geminiModelProfile) hasThinkingLevels() bool {
 	return p != nil && len(p.thinkingLevels) > 0
+}
+
+func (p *geminiModelProfile) hasImageOptions() bool {
+	return p != nil && p.supportsImageOutputOptions
+}
+
+func (p *geminiModelProfile) hasMediaResolution() bool {
+	return p != nil && p.supportsMediaResolution
 }
 
 // thinkingLevel resolves a level or effort name to the highest supported level not

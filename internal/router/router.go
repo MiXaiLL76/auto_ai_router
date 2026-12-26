@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/limit"
 	"github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/mixaill76/auto_ai_router/internal/proxy"
 	"github.com/mixaill76/auto_ai_router/internal/proxy/webui"
@@ -22,7 +23,7 @@ type Router struct {
 	appConfig           *config.Config
 	logger              *slog.Logger
 	isReady             atomic.Bool
-	inFlight            inFlightLimit
+	inFlight            limit.InFlight
 	videoHandler        http.Handler
 	yandexSearchHandler http.Handler
 }
@@ -128,7 +129,7 @@ func New(p *proxy.Proxy, modelManager *models.Manager, monitoringConfig *config.
 		logger:           logger,
 	}
 	if appConfig != nil {
-		r.inFlight.max = int64(appConfig.Server.MaxInFlightRequests)
+		r.inFlight.Max = int64(appConfig.Server.MaxInFlightRequests)
 	}
 	return r
 }
@@ -141,11 +142,11 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	normalizePublicPath(req)
 	if isAPIPath(req.URL.Path) && req.URL.Path != r.monitoringConfig.HealthCheckPath {
-		if !r.inFlight.acquire() {
+		if !r.inFlight.Acquire() {
 			writeShed(w)
 			return
 		}
-		defer r.inFlight.release()
+		defer r.inFlight.Release()
 	}
 
 	// Recover from handler panics so they land in our logging system at ERROR

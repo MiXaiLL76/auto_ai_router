@@ -144,18 +144,28 @@ func ImageRequestToOpenAIChatRequest(openAIBody []byte) ([]byte, error) {
 }
 
 func imageRequestToOpenAIChatRequest(openAIBody []byte, providerModel string) ([]byte, error) {
-	var body struct {
-		openai.OpenAIImageRequest
-		geminiImageExtras
-	}
+	var body imageRequest
 	if err := json.Unmarshal(openAIBody, &body); err != nil {
 		return nil, converterutil.RequestJSONValidationError(err)
 	}
-	imageReq, extras := body.OpenAIImageRequest, body.geminiImageExtras
-
-	if strings.TrimSpace(imageReq.Prompt) == "" {
+	if strings.TrimSpace(body.Prompt) == "" {
 		return nil, imageValidationError("prompt", "Missing required parameter", "missing_required_parameter")
 	}
+	chat, err := body.chatRequest(providerModel)
+	if err != nil {
+		return nil, err
+	}
+	chat.Messages = []openai.OpenAIMessage{{Role: "user", Content: body.Prompt}}
+	return json.Marshal(chat)
+}
+
+type imageRequest struct {
+	openai.OpenAIImageRequest
+	geminiImageExtras
+}
+
+func (body *imageRequest) chatRequest(providerModel string) (*openai.OpenAIRequest, error) {
+	imageReq := &body.OpenAIImageRequest
 	if imageReq.N != nil && *imageReq.N <= 0 {
 		return nil, converterutil.NewInvalidValueError("n")
 	}
@@ -175,12 +185,6 @@ func imageRequestToOpenAIChatRequest(openAIBody []byte, providerModel string) ([
 		Model:       imageReq.Model,
 		Temperature: imageReq.Temperature,
 		TopP:        imageReq.TopP,
-		Messages: []openai.OpenAIMessage{
-			{
-				Role:    "user",
-				Content: imageReq.Prompt,
-			},
-		},
 		ExtraBody: map[string]interface{}{
 			"generation_config": genConfig,
 		},
@@ -195,11 +199,23 @@ func imageRequestToOpenAIChatRequest(openAIBody []byte, providerModel string) ([
 		n := clampImageCount(*imageReq.N)
 		chatReq.N = &n
 	}
-	if err := extras.applyTo(&chatReq, providerModel); err != nil {
+	if err := body.applyTo(&chatReq, providerModel); err != nil {
 		return nil, err
 	}
-
-	return json.Marshal(chatReq)
+	if lookupGeminiModelProfile(providerModel).hasImageOptions() {
+		if explicit := parseTopLevelImageConfig(&chatReq, providerModel); explicit != nil {
+			if _, _, exact := parseExactGeminiImageSize(explicit.ImageSize); exact {
+				// Explicit dimensions replace both the ratio and the tier inferred from size.
+				delete(genConfig, "image_config")
+			}
+		}
+		imageOptions{
+			Background:        imageReq.Background,
+			OutputFormat:      imageReq.OutputFormat,
+			OutputCompression: imageReq.OutputCompression,
+		}.applyTo(&chatReq)
+	}
+	return &chatReq, nil
 }
 
 // geminiImageExtras are the Gemini parameters every images endpoint accepts and hands
@@ -220,6 +236,8 @@ type geminiImageExtras struct {
 	ThinkingLevel      json.RawMessage `json:"thinking_level"`
 	ThinkingLevelCamel json.RawMessage `json:"thinkingLevel"`
 	ReasoningEffort    json.RawMessage `json:"reasoning_effort"`
+	Task               json.RawMessage `json:"task"`
+	MediaResolution    json.RawMessage `json:"media_resolution"`
 
 	fromForm bool // read from multipart form fields
 }
@@ -243,6 +261,8 @@ func geminiImageExtrasFromFields(fields map[string]string) geminiImageExtras {
 		ThinkingLevel:      rawJSON("thinking_level"),
 		ThinkingLevelCamel: rawJSON("thinkingLevel"),
 		ReasoningEffort:    rawJSON("reasoning_effort"),
+		Task:               rawJSON("task"),
+		MediaResolution:    rawJSON("media_resolution"),
 	}
 }
 
@@ -257,6 +277,10 @@ func (e geminiImageExtras) applyTo(chatReq *openai.OpenAIRequest, model string) 
 	chatReq.AspectRatio = p.stringField("aspectRatio", e.AspectRatioCamel)
 	chatReq.ImageSizeSnake = p.stringField("image_size", e.ImageSize)
 	chatReq.ImageSize = p.stringField("imageSize", e.ImageSizeCamel)
+	if profile.hasImageOptions() {
+		imageOptions{Task: p.stringField("task", e.Task)}.applyTo(chatReq)
+		chatReq.MediaResolution = p.stringField("media_resolution", e.MediaResolution)
+	}
 	if profile.hasThinkingLevels() {
 		chatReq.ThinkingLevel = p.stringField("thinking_level", e.ThinkingLevel)
 		chatReq.ThinkingLevelCamel = p.stringField("thinkingLevel", e.ThinkingLevelCamel)
@@ -338,8 +362,7 @@ func imageEditRequestToOpenAIChatRequest(openAIBody []byte, contentType, provide
 
 	reader := multipart.NewReader(bytes.NewReader(openAIBody), boundary)
 	fields := make(map[string]string)
-	contentBlocks := make([]map[string]interface{}, 0)
-	maskBlocks := make([]map[string]interface{}, 0)
+	var images, masks []*openai.ImageURL
 
 	for {
 		part, err := reader.NextPart()
@@ -370,18 +393,12 @@ func imageEditRequestToOpenAIChatRequest(openAIBody []byte, contentType, provide
 			return nil, imageValidationError(formName, "Invalid image data", "invalid_image")
 		}
 
-		block := map[string]interface{}{
-			"type": "image_url",
-			"image_url": map[string]interface{}{
-				"url": "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(data),
-			},
-		}
-
+		image := &openai.ImageURL{URL: "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(data)}
 		switch formName {
 		case "image", "images", "image[]":
-			contentBlocks = append(contentBlocks, block)
+			images = append(images, image)
 		case "mask":
-			maskBlocks = append(maskBlocks, block)
+			masks = append(masks, image)
 		}
 	}
 
@@ -389,71 +406,43 @@ func imageEditRequestToOpenAIChatRequest(openAIBody []byte, contentType, provide
 	if model == "" {
 		return nil, imageValidationError("model", "Missing required parameter", "missing_required_parameter")
 	}
-	prompt := strings.TrimSpace(fields["prompt"])
-	if prompt == "" {
-		return nil, imageValidationError("prompt", "Missing required parameter", "missing_required_parameter")
-	}
-
-	if len(contentBlocks) == 0 {
-		return nil, imageValidationError("image", "Missing required parameter", "missing_required_parameter")
-	}
-
-	messageBlocks := make([]map[string]interface{}, 0, 1+len(contentBlocks)+len(maskBlocks))
-	messageBlocks = append(messageBlocks, map[string]interface{}{
-		"type": "text",
-		"text": prompt,
-	})
-	messageBlocks = append(messageBlocks, contentBlocks...)
-	if len(maskBlocks) > 0 {
-		messageBlocks = append(messageBlocks, map[string]interface{}{
-			"type": "text",
-			"text": "Use the provided mask image to constrain the edit.",
-		})
-		messageBlocks = append(messageBlocks, maskBlocks...)
-	}
-
-	genConfig := map[string]interface{}{
-		"response_modalities": []string{"IMAGE"},
-	}
 	if providerModel == "" {
 		providerModel = model
 	}
-	if err := applyGeminiImageSize(genConfig, providerModel, fields["size"]); err != nil {
-		return nil, err
+	body := imageRequest{
+		OpenAIImageRequest: openai.OpenAIImageRequest{
+			Model: model, Prompt: fields["prompt"], Size: fields["size"],
+			Background: fields["background"], OutputFormat: fields["output_format"],
+		},
+		geminiImageExtras: geminiImageExtrasFromFields(fields),
 	}
-
-	chatReq := openai.OpenAIRequest{
-		Model: model,
-		Messages: []openai.OpenAIMessage{
-			{
-				Role:    "user",
-				Content: messageBlocks,
-			},
-		},
-		ExtraBody: map[string]interface{}{
-			"generation_config": genConfig,
-		},
+	if raw := fields["output_compression"]; raw != "" && lookupGeminiModelProfile(providerModel).hasImageOptions() {
+		compression, err := strconv.Atoi(raw)
+		if err != nil {
+			return nil, converterutil.NewInvalidTypeError("output_compression")
+		}
+		body.OutputCompression = &compression
 	}
 	if rawSeed := strings.TrimSpace(fields["seed"]); rawSeed != "" {
 		seed, err := strconv.ParseInt(rawSeed, 10, 32)
 		if err != nil {
 			return nil, converterutil.NewInvalidValueError("seed")
 		}
-		chatReq.Seed = &seed
+		body.Seed = &seed
 	}
 	if rawTemperature := strings.TrimSpace(fields["temperature"]); rawTemperature != "" {
 		temperature, err := parseImageEditFloat(rawTemperature, "temperature")
 		if err != nil {
 			return nil, err
 		}
-		chatReq.Temperature = &temperature
+		body.Temperature = &temperature
 	}
 	if rawTopP := strings.TrimSpace(fields["top_p"]); rawTopP != "" {
 		topP, err := parseImageEditFloat(rawTopP, "top_p")
 		if err != nil {
 			return nil, err
 		}
-		chatReq.TopP = &topP
+		body.TopP = &topP
 	}
 	if rawN := strings.TrimSpace(fields["n"]); rawN != "" {
 		n, err := strconv.Atoi(rawN)
@@ -463,14 +452,54 @@ func imageEditRequestToOpenAIChatRequest(openAIBody []byte, contentType, provide
 		if n <= 0 {
 			return nil, converterutil.NewInvalidValueError("n")
 		}
-		n = clampImageCount(n)
-		chatReq.N = &n
+		body.N = &n
 	}
-	if err := geminiImageExtrasFromFields(fields).applyTo(&chatReq, providerModel); err != nil {
+	return body.editRequest(providerModel, images, masks)
+}
+
+// JSON and multipart edits must generate the same image roles and prompt.
+func (body *imageRequest) editRequest(model string, images, masks []*openai.ImageURL) ([]byte, error) {
+	if model == "" {
+		model = body.Model
+	}
+	chat, err := body.chatRequest(model)
+	if err != nil {
 		return nil, err
 	}
-
-	return json.Marshal(chatReq)
+	if len(images) == 0 {
+		return nil, imageValidationError("image", "Missing required parameter", "missing_required_parameter")
+	}
+	cfg := resolveChatImageConfig(&genai.GenerationConfig{}, chat, model)
+	upscale := cfg != nil && strings.EqualFold(string(cfg.Task), string(genai.ImageTaskUpscale))
+	blocks := make([]openai.ContentBlock, 0, len(images)+len(masks)+2)
+	if !upscale {
+		if strings.TrimSpace(body.Prompt) == "" {
+			return nil, imageValidationError("prompt", "Missing required parameter", "missing_required_parameter")
+		}
+		blocks = append(blocks, openai.ContentBlock{Type: "text", Text: body.Prompt})
+	}
+	tagged := len(masks) > 0 && lookupGeminiModelProfile(model).hasImageOptions()
+	if tagged {
+		if len(masks) != 1 {
+			return nil, imageValidationError("mask", "Only one mask is supported", "invalid_mask")
+		}
+		if cfg != nil && (cfg.Task != "" || strings.EqualFold(cfg.ImageSize, "4K") || strings.EqualFold(cfg.ImageSize, "8K")) {
+			return nil, imageValidationError("mask", "A mask cannot be combined with task, 4K or 8K", "invalid_mask")
+		}
+		images[0].ReferenceType = string(genai.ImageReferenceTypeBaseImage)
+		masks[0].ReferenceType = string(genai.ImageReferenceTypeMask)
+	}
+	for _, img := range images {
+		blocks = append(blocks, openai.ContentBlock{Type: "image_url", ImageURL: img})
+	}
+	if len(masks) > 0 && !tagged {
+		blocks = append(blocks, openai.ContentBlock{Type: "text", Text: "Use the provided mask image to constrain the edit."})
+	}
+	for _, mask := range masks {
+		blocks = append(blocks, openai.ContentBlock{Type: "image_url", ImageURL: mask})
+	}
+	chat.Messages = []openai.OpenAIMessage{{Role: "user", Content: blocks}}
+	return json.Marshal(chat)
 }
 
 // VertexChatResponseToOpenAIImage converts Vertex AI chat response with image to OpenAI image format
@@ -493,7 +522,9 @@ func VertexChatResponseToOpenAIImageWithModel(vertexBody []byte, model string) (
 		Model:   model,
 	}
 
-	// Extract images from candidates
+	// Extract images from candidates. A part that is neither a thought image
+	// nor inline image data — toolCall, toolResponse (MEDIA_PROCESSING), text —
+	// is silently skipped: this loop only ever acts on InlineData.
 	for _, candidate := range vertexResp.Candidates {
 		if candidate.Content != nil && candidate.Content.Parts != nil {
 			for _, part := range candidate.Content.Parts {
@@ -506,19 +537,48 @@ func VertexChatResponseToOpenAIImageWithModel(vertexBody []byte, model string) (
 					// Encode binary image data to base64
 					b64Data := base64.StdEncoding.EncodeToString(part.InlineData.Data)
 					imageData := openai.OpenAIImageData{
-						B64JSON: b64Data,
+						B64JSON:   b64Data,
+						MediaType: part.InlineData.MIMEType,
 					}
 					openAIResp.Data = append(openAIResp.Data, imageData)
 				}
 			}
 		}
 	}
+	openAIResp.OutputFormat = ImageOutputFormat(commonImageMediaType(openAIResp.Data))
 
 	if vertexResp.UsageMetadata != nil {
 		openAIResp.Usage = convertVertexUsageToImageUsage(vertexResp.UsageMetadata, len(openAIResp.Data))
 	}
 
 	return json.Marshal(openAIResp)
+}
+
+// ImageOutputFormat converts the per-image MIME type to the OpenAI output_format enum.
+func ImageOutputFormat(mimeType string) string {
+	format := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(mimeType)), "image/")
+	switch format {
+	case "jpg":
+		return "jpeg"
+	case "svg+xml":
+		return "svg"
+	default:
+		return format
+	}
+}
+
+// Mixed outputs (such as an SVG and a PNG preview) have no shared format.
+func commonImageMediaType(data []openai.OpenAIImageData) string {
+	if len(data) == 0 || data[0].MediaType == "" {
+		return ""
+	}
+	mediaType := data[0].MediaType
+	for _, image := range data[1:] {
+		if image.MediaType != mediaType {
+			return ""
+		}
+	}
+	return mediaType
 }
 
 // convertVertexUsageToImageUsage maps Vertex UsageMetadata to the OpenAI images API usage format.

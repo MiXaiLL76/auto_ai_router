@@ -1117,6 +1117,8 @@ type ServerConfig struct {
 	CredentialNameAsTeamID     bool                  `yaml:"credential_name_as_team_id"`        // Use provider credential name as team_id when auth has no team_id (default: false)
 	ProxyHealthTimeout         time.Duration         `yaml:"proxy_health_timeout"`              // Timeout for fetching /health from remote proxy credentials (default: 15s)
 	ResponseHeaders            ResponseHeadersConfig `yaml:"response_headers"`
+	// MaxConcurrentImageGenerations limits large image requests per pod (default 1, 0 disables the limit).
+	MaxConcurrentImageGenerations int `yaml:"max_concurrent_image_generations"`
 	// MirrorCacheWriteTokens mirrors a cache write reported only under a
 	// provider's own naming (Anthropic-type credentials' cache_creation_tokens,
 	// Requesty's caching_tokens) into cache_write_tokens and the Alibaba-spelled
@@ -1247,6 +1249,8 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 		MirrorCacheWriteTokens     string                `yaml:"mirror_cache_write_tokens"`
 		DeepSeekTools              DeepSeekToolsConfig   `yaml:"deepseek_tools,omitempty"`
 		MoonshotTools              MoonshotToolsConfig   `yaml:"moonshot_tools,omitempty"`
+
+		MaxConcurrentImageGenerations string `yaml:"max_concurrent_image_generations"`
 	}
 
 	var temp tempConfig
@@ -1295,6 +1299,9 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if s.MaxInFlightRequests, err = parseField(temp.MaxInFlightRequests, 0, strconv.Atoi, "max_in_flight_requests"); err != nil {
+		return err
+	}
+	if s.MaxConcurrentImageGenerations, err = parseField(temp.MaxConcurrentImageGenerations, 1, strconv.Atoi, "max_concurrent_image_generations"); err != nil {
 		return err
 	}
 

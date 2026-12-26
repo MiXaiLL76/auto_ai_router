@@ -10,9 +10,13 @@ import (
 
 // Request represents an OpenAI Responses API request.
 type Request struct {
-	Model                string            `json:"model"`
-	Input                interface{}       `json:"input"`                  // string | []InputItem
-	Instructions         interface{}       `json:"instructions,omitempty"` // string | nil
+	Model        string      `json:"model"`
+	Input        interface{} `json:"input"`                  // string | []InputItem
+	Instructions interface{} `json:"instructions,omitempty"` // string | nil
+	// MediaResolution is the Gemini request-level media resolution override
+	// (low/medium/high): generationConfig.mediaResolution, the same field Chat
+	// and Images accept. Only models whose profile supports it act on it.
+	MediaResolution      string            `json:"media_resolution,omitempty"`
 	MaxOutputTokens      *int              `json:"max_output_tokens,omitempty"`
 	MaxToolCalls         *int              `json:"max_tool_calls,omitempty"`
 	Temperature          *float64          `json:"temperature,omitempty"`
@@ -215,6 +219,14 @@ type Tool struct {
 	// image_generation: "1024x1536", "auto", ... Untyped, so that a value of another
 	// type fails no request; only the Gemini route reads it (a string).
 	Size interface{} `json:"size,omitempty"`
+	// image_generation, Nano Banana 3 only: background (auto/opaque/transparent),
+	// output_format (png/jpeg), output_compression (0-100, JPEG on Vertex only)
+	// and task (upscale/svg_layering, Gemini-only, no OpenAI equivalent). Untyped
+	// for the same reason as Size; only the Gemini route reads them.
+	Background        interface{} `json:"background,omitempty"`
+	OutputFormat      interface{} `json:"output_format,omitempty"`
+	OutputCompression interface{} `json:"output_compression,omitempty"`
+	Task              interface{} `json:"task,omitempty"`
 
 	// mcp
 	ServerLabel     string      `json:"server_label,omitempty"`

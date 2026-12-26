@@ -270,3 +270,69 @@ func TestTransformVertexStreamToResponses_SkipsThoughtImages(t *testing.T) {
 	}
 	assert.Equal(t, []string{"ZmluYWw="}, images, "only the final image is a result")
 }
+
+func TestResponsesNanoBanana3Compression(t *testing.T) {
+	const model = "gemini-nano-banana-3"
+	const body = `{"input":"cat","tools":[{"type":"image_generation","output_format":"jpeg","output_compression":`
+	for _, bad := range []string{"-0.1", "100.9", `"90"`} {
+		_, err := ResponsesRequestToVertexForCredential([]byte(body+bad+"}]}"), model, true)
+		require.ErrorContains(t, err, "output_compression")
+	}
+	out, err := ResponsesRequestToVertexForCredential([]byte(body+"0}]}"), model, true)
+	require.NoError(t, err)
+	assert.Contains(t, string(out), `"compressionQuality":0`)
+}
+
+func TestResponsesNanoBanana3MediaResolution(t *testing.T) {
+	const model = "gemini-nano-banana-3"
+	const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+	request := func(t *testing.T, body string) map[string]interface{} {
+		t.Helper()
+		out, err := ResponsesRequestToVertex([]byte(body), model)
+		require.NoError(t, err)
+		var req map[string]interface{}
+		require.NoError(t, json.Unmarshal(out, &req))
+		return req
+	}
+	partMediaResolution := func(t *testing.T, req map[string]interface{}) (string, bool) {
+		t.Helper()
+		contents, _ := req["contents"].([]interface{})
+		require.NotEmpty(t, contents)
+		parts, _ := contents[0].(map[string]interface{})["parts"].([]interface{})
+		for _, p := range parts {
+			if mr, ok := p.(map[string]interface{})["mediaResolution"].(map[string]interface{}); ok {
+				return mr["level"].(string), true
+			}
+		}
+		return "", false
+	}
+
+	t.Run("request level", func(t *testing.T) {
+		req := request(t, `{"model":"`+model+`","input":"Draw a banana","media_resolution":"high"}`)
+		cfg := req["generationConfig"].(map[string]interface{})
+		assert.Equal(t, "MEDIA_RESOLUTION_HIGH", cfg["mediaResolution"])
+	})
+	t.Run("unknown request level is 400", func(t *testing.T) {
+		_, err := ResponsesRequestToVertex([]byte(`{"model":"`+model+`","input":"Draw a banana","media_resolution":"ultra"}`), model)
+		testhelpers.RequireValidationError(t, err, "media_resolution", "invalid_value")
+	})
+	t.Run("per-image, including ultra_high", func(t *testing.T) {
+		body := fmt.Sprintf(`{"model":%q,"input":[{"role":"user","content":[
+			{"type":"input_text","text":"Describe"},
+			{"type":"input_image","image_url":{"url":%q,"media_resolution":"ultra_high"}}
+		]}]}`, model, png)
+		req := request(t, body)
+		level, ok := partMediaResolution(t, req)
+		require.True(t, ok, "an input image accepts its own media_resolution")
+		assert.Equal(t, "MEDIA_RESOLUTION_ULTRA_HIGH", level)
+	})
+	t.Run("per-image override is dropped for a model without it", func(t *testing.T) {
+		body := fmt.Sprintf(`{"model":"gemini-nano-banana-2.1","input":[{"role":"user","content":[
+			{"type":"input_text","text":"Describe"},
+			{"type":"input_image","image_url":{"url":%q,"media_resolution":"ultra_high"}}
+		]}]}`, png)
+		out, err := ResponsesRequestToVertex([]byte(body), "gemini-nano-banana-2.1")
+		require.NoError(t, err)
+		assert.NotContains(t, string(out), "mediaResolution")
+	})
+}

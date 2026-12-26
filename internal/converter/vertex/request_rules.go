@@ -53,6 +53,9 @@ func validateChatRequest(req *openai.OpenAIRequest, model string) error {
 			}
 		}
 	}
+	if err := validateMediaResolution(req, profile); err != nil {
+		return err
+	}
 	if req.MaxCompletionTokens != nil {
 		return ValidateMaxOutputTokens(model, "max_completion_tokens", req.MaxCompletionTokens)
 	}
@@ -115,6 +118,33 @@ func minimalThinkingError(profile *geminiModelProfile) error {
 		Code:    "unsupported_value",
 		Message: "Thinking level minimal is not supported by this model; use " + profile.thinkingLevelChoices() + " (thinking cannot be turned off, low is the lowest level)",
 	}
+}
+
+func textOnlyResponseError() error {
+	return &converterutil.RequestValidationError{
+		Param:   "modalities",
+		Code:    "unsupported_value",
+		Message: "This model only generates images; response modalities must include image, not text alone",
+	}
+}
+
+// validateMediaResolution rejects a request-level media_resolution that is
+// neither empty nor one of low/medium/high, for the models whose profile asks
+// for the parameter. Checked here, before anything goes upstream, rather than
+// inside buildGenerationConfig, which has no error return and silently drops
+// what it does not recognize for every other model.
+func validateMediaResolution(req *openai.OpenAIRequest, profile *geminiModelProfile) error {
+	if !profile.hasMediaResolution() {
+		return nil
+	}
+	value := resolveMediaResolution(req)
+	if value == "" {
+		return nil
+	}
+	if _, ok := mediaResolutionLevels[mediaResolutionKey(value)]; !ok {
+		return unsupportedImageConfigError("media_resolution", value, []string{"low", "medium", "high"})
+	}
+	return nil
 }
 
 func singleCandidateError(param string) error {

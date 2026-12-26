@@ -10,7 +10,12 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genai"
 )
+
+func convertContentToParts(content any) ([]*genai.Part, error) {
+	return convertContentParts(content, "", false)
+}
 
 func TestConvertContentToParts_InputAudioOversizedReturns413(t *testing.T) {
 	withMaxBase64Size(t, 16)

@@ -3,7 +3,9 @@ package vertex
 import (
 	"fmt"
 	"math"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	converterutil "github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
@@ -91,6 +93,76 @@ var gemini31FlashImageRatios = []geminiImageRatio{
 	},
 }
 
+// nanoBanana3ImageRatios is Nano Banana 3's own grid: checked live on the Gemini
+// API and Vertex, 2026-12-11. 1K is the baseline; 2K is not a uniform ×2 of 1K for
+// every ratio (Google's own figures), so the ratios where it differs carry 2K/4K/8K
+// as explicit overrides — 4K and 8K are a confirmed ×2 and ×4 of 2K, not of 1K.
+var nanoBanana3ImageRatios = []geminiImageRatio{
+	{value: "1:1", ratioWidth: 1, ratioHeight: 1, resolution1KWidth: 1024, resolution1KHeight: 1024},
+	{value: "1:4", ratioWidth: 1, ratioHeight: 4, resolution1KWidth: 512, resolution1KHeight: 2048},
+	{value: "1:8", ratioWidth: 1, ratioHeight: 8, resolution1KWidth: 352, resolution1KHeight: 2816},
+	{value: "2:3", ratioWidth: 2, ratioHeight: 3, resolution1KWidth: 832, resolution1KHeight: 1248},
+	{value: "3:2", ratioWidth: 3, ratioHeight: 2, resolution1KWidth: 1248, resolution1KHeight: 832},
+	{
+		value: "3:4", ratioWidth: 3, ratioHeight: 4, resolution1KWidth: 864, resolution1KHeight: 1152,
+		resolutionOverrides: map[string]geminiImageDimensions{
+			"2K": {width: 1752, height: 2336},
+			"4K": {width: 3504, height: 4672},
+			"8K": {width: 7008, height: 9344},
+		},
+	},
+	{value: "4:1", ratioWidth: 4, ratioHeight: 1, resolution1KWidth: 2048, resolution1KHeight: 512},
+	{
+		value: "4:3", ratioWidth: 4, ratioHeight: 3, resolution1KWidth: 1152, resolution1KHeight: 864,
+		resolutionOverrides: map[string]geminiImageDimensions{
+			"2K": {width: 2336, height: 1752},
+			"4K": {width: 4672, height: 3504},
+			"8K": {width: 9344, height: 7008},
+		},
+	},
+	{
+		value: "4:5", ratioWidth: 4, ratioHeight: 5, resolution1KWidth: 895, resolution1KHeight: 1120,
+		resolutionOverrides: map[string]geminiImageDimensions{
+			"2K": {width: 1817, height: 2272},
+			"4K": {width: 3634, height: 4544},
+			"8K": {width: 7268, height: 9088},
+		},
+	},
+	{
+		value: "5:4", ratioWidth: 5, ratioHeight: 4, resolution1KWidth: 1120, resolution1KHeight: 895,
+		resolutionOverrides: map[string]geminiImageDimensions{
+			"2K": {width: 2272, height: 1817},
+			"4K": {width: 4544, height: 3634},
+			"8K": {width: 9088, height: 7268},
+		},
+	},
+	{value: "8:1", ratioWidth: 8, ratioHeight: 1, resolution1KWidth: 2816, resolution1KHeight: 352},
+	{
+		value: "9:16", ratioWidth: 9, ratioHeight: 16, resolution1KWidth: 756, resolution1KHeight: 1344,
+		resolutionOverrides: map[string]geminiImageDimensions{
+			"2K": {width: 1530, height: 2720},
+			"4K": {width: 3060, height: 5440},
+			"8K": {width: 6120, height: 10880},
+		},
+	},
+	{
+		value: "16:9", ratioWidth: 16, ratioHeight: 9, resolution1KWidth: 1344, resolution1KHeight: 756,
+		resolutionOverrides: map[string]geminiImageDimensions{
+			"2K": {width: 2720, height: 1530},
+			"4K": {width: 5440, height: 3060},
+			"8K": {width: 10880, height: 6120},
+		},
+	},
+	{
+		value: "21:9", ratioWidth: 21, ratioHeight: 9, resolution1KWidth: 1493, resolution1KHeight: 640,
+		resolutionOverrides: map[string]geminiImageDimensions{
+			"2K": {width: 3061, height: 1312},
+			"4K": {width: 6122, height: 2624},
+			"8K": {width: 12244, height: 5248},
+		},
+	},
+}
+
 var (
 	fixed1KImageResolutions = []geminiImageResolution{{scale: 1}}
 	oneKImageResolutions    = []geminiImageResolution{{value: "1K", scale: 1}}
@@ -105,6 +177,34 @@ var (
 		{value: "2K", scale: 2},
 		{value: "4K", scale: 4},
 	}
+	// nanoBanana3ImageResolutions must stay ascending by size: resolution selection
+	// for this model (smallestCoveringGeminiImageResolution) relies on the order to
+	// pick the smallest preset that covers a requested size, clamping to the last
+	// (8K) when none does.
+	nanoBanana3ImageResolutions = []geminiImageResolution{
+		{value: "1K", scale: 1},
+		{value: "2K", scale: 2},
+		{value: "4K", scale: 4},
+		{value: "8K", scale: 8},
+	}
+)
+
+// nanoBanana2_1ImageProfile is Nano Banana 2.1's own grid, used only as a second
+// exact-match source for Nano Banana 3's OpenAI size mapping (rule 1): a size that
+// lands exactly on one of 2.1's own (ratio, resolution) pairs keeps the same price
+// tier moving from 2.1 to 3, even though Nano Banana 3's own pixels for that tier
+// differ. Not used for anything else.
+var nanoBanana2_1ImageProfile = geminiImageProfile{ratios: gemini31FlashImageRatios, resolutions: gemini3ImageResolutions}
+
+// Custom dimensions on Nano Banana 3 span 0.25–4 megapixels and ratios from 1:8 to 8:1.
+// These are Nano Banana 3's own bounds, set on its model profile
+// (exactSizeMinArea/exactSizeMaxArea/exactSizeMaxRatio); withinExactImageSizeBounds
+// itself takes the profile so a future model with exactImageSizePassthrough set
+// supplies its own bounds instead of inheriting these.
+const (
+	nanoBanana3ExactSizeMinArea  = 512 * 512
+	nanoBanana3ExactSizeMaxArea  = 2048 * 2048
+	nanoBanana3ExactSizeMaxRatio = 8
 )
 
 func geminiImageProfileForModel(model string) geminiImageProfile {
@@ -135,20 +235,64 @@ func mapGeminiImageSize(model, size string) (*geminiImageConfig, error) {
 		return nil, err
 	}
 
+	modelProfile := lookupGeminiModelProfile(model)
 	profile := geminiImageProfileForModel(model)
 	if !ratioOnly {
 		if config, ok := exactGeminiImageConfig(profile, width, height); ok {
 			return config, nil
+		}
+		if modelProfile != nil && modelProfile.legacyImageProfile != nil {
+			if config, ok := exactGeminiImageConfig(*modelProfile.legacyImageProfile, width, height); ok {
+				return config, nil
+			}
+		}
+		if modelProfile != nil && modelProfile.exactImageSizePassthrough && withinExactImageSizeBounds(modelProfile, width, height) {
+			return &geminiImageConfig{imageSize: fmt.Sprintf("%dx%d", width, height)}, nil
 		}
 	}
 
 	ratio := nearestGeminiImageRatio(profile.ratios, width, height)
 	resolution := defaultGeminiImageResolution(profile.resolutions)
 	if !ratioOnly {
-		resolution = nearestGeminiImageResolution(profile.resolutions, ratio, width, height)
+		if modelProfile != nil && modelProfile.coversRequestedImageSize {
+			resolution = smallestCoveringGeminiImageResolution(profile.resolutions, ratio, width, height)
+		} else {
+			resolution = nearestGeminiImageResolution(profile.resolutions, ratio, width, height)
+		}
 	}
 
 	return &geminiImageConfig{aspectRatio: ratio.value, imageSize: resolution.value}, nil
+}
+
+// withinExactImageSizeBounds reports whether width x height is inside profile's
+// own exact pixel size passthrough bounds (exactSizeMinArea/exactSizeMaxArea/
+// exactSizeMaxRatio) — each model with exactImageSizePassthrough set carries its
+// own bounds, so this never falls back to another model's numbers.
+func withinExactImageSizeBounds(profile *geminiModelProfile, width, height int) bool {
+	if profile == nil || width <= 0 || height <= 0 || width > profile.exactSizeMaxArea/height {
+		return false
+	}
+	maxRatio := profile.exactSizeMaxRatio
+	return width*height >= profile.exactSizeMinArea && width <= maxRatio*height && height <= maxRatio*width
+}
+
+// smallestCoveringGeminiImageResolution returns the smallest resolution in
+// resolutions (kept ascending by size) whose dimensions for ratio are not smaller
+// than width x height on either side, 3% tolerance; the largest resolution when
+// none covers it (a request bigger than the top preset clamps to that preset).
+func smallestCoveringGeminiImageResolution(
+	resolutions []geminiImageResolution,
+	ratio geminiImageRatio,
+	width, height int,
+) geminiImageResolution {
+	const tolerance = 0.97
+	for _, resolution := range resolutions {
+		dims := ratio.dimensions(resolution)
+		if float64(dims.width) >= float64(width)*tolerance && float64(dims.height) >= float64(height)*tolerance {
+			return resolution
+		}
+	}
+	return resolutions[len(resolutions)-1]
 }
 
 // dimensions is the image size the model returns for ratio at resolution: the 1K
@@ -237,13 +381,37 @@ func nearestGeminiImageResolution(
 
 // validateGeminiImageConfig upper-cases imageSize ("2k" → "2K") and, for a profiled
 // model, rejects an aspectRatio / imageSize outside its grid before Google does.
+// A model whose profile allows exact pixel size passthrough (Nano Banana 3) may
+// instead carry imageSize as a literal "<width>x<height>" within bounds; that form
+// is left as given (not upper-cased) and may not be combined with aspectRatio,
+// matching what Google itself rejects.
 func validateGeminiImageConfig(model string, imageConfig *genai.ImageConfig) error {
 	if imageConfig == nil {
 		return nil
 	}
 	imageConfig.AspectRatio = strings.TrimSpace(imageConfig.AspectRatio)
-	imageConfig.ImageSize = strings.ToUpper(strings.TrimSpace(imageConfig.ImageSize))
+	trimmedSize := strings.TrimSpace(imageConfig.ImageSize)
 	profile := lookupGeminiModelProfile(model)
+
+	if err := validateImageOutputOptions(profile, imageConfig); err != nil {
+		return err
+	}
+
+	if profile != nil && profile.exactImageSizePassthrough {
+		if width, height, ok := parseExactGeminiImageSize(trimmedSize); ok {
+			if imageConfig.AspectRatio != "" {
+				return exactImageSizeError(trimmedSize, "an exact image_size may not be combined with aspect_ratio")
+			}
+			if !withinExactImageSizeBounds(profile, width, height) {
+				return exactImageSizeError(trimmedSize, fmt.Sprintf(
+					"an exact image_size must be between %d and %d pixels in area with an aspect ratio between 1:%d and %d:1",
+					profile.exactSizeMinArea, profile.exactSizeMaxArea, profile.exactSizeMaxRatio, profile.exactSizeMaxRatio))
+			}
+			imageConfig.ImageSize = fmt.Sprintf("%dx%d", width, height)
+			return nil
+		}
+	}
+	imageConfig.ImageSize = strings.ToUpper(trimmedSize)
 	if profile == nil || !profile.imageGeneration {
 		return nil
 	}
@@ -255,6 +423,57 @@ func validateGeminiImageConfig(model string, imageConfig *genai.ImageConfig) err
 	}
 	return nil
 }
+
+// validateImageOutputOptions normalizes and validates Background and Task —
+// set only by parseImageConfig, and only for a model whose profile says it
+// supports them (see geminiModelProfile.supportsImageOutputOptions) — against
+// Google's own enum values. Runs before any image-size branch so it applies
+// regardless of which one the request takes.
+func validateImageOutputOptions(profile *geminiModelProfile, imageConfig *genai.ImageConfig) error {
+	if !profile.hasImageOptions() {
+		// Not advertised for this model: never validated, never forwarded.
+		imageConfig.Background, imageConfig.Task = "", ""
+		return nil
+	}
+	if imageConfig.Background != "" {
+		normalized := genai.Background(strings.ToUpper(string(imageConfig.Background)))
+		if !slices.Contains(validGeminiBackgrounds, normalized) {
+			return unsupportedImageConfigError("background", string(imageConfig.Background), []string{"auto", "opaque", "transparent"})
+		}
+		imageConfig.Background = normalized
+	}
+	if imageConfig.Task != "" {
+		normalized := genai.ImageTask(strings.ToUpper(string(imageConfig.Task)))
+		if !slices.Contains(validGeminiImageTasks, normalized) {
+			return unsupportedImageConfigError("task", string(imageConfig.Task), []string{"upscale", "svg_layering"})
+		}
+		imageConfig.Task = normalized
+	}
+	return nil
+}
+
+var (
+	validGeminiBackgrounds = []genai.Background{genai.BackgroundAuto, genai.BackgroundOpaque, genai.BackgroundTransparent}
+	validGeminiImageTasks  = []genai.ImageTask{genai.ImageTaskUpscale, genai.ImageTaskSvgLayering}
+)
+
+// parseExactGeminiImageSize parses a literal "<width>x<height>" image size (the
+// pixel-passthrough form), case-insensitively on the separator. ok is false for
+// anything else, including the grid preset names ("1K", "2K", ...).
+func parseExactGeminiImageSize(size string) (width, height int, ok bool) {
+	m := exactImageSizePattern.FindStringSubmatch(strings.ToLower(size))
+	if m == nil {
+		return 0, 0, false
+	}
+	width, errW := strconv.Atoi(m[1])
+	height, errH := strconv.Atoi(m[2])
+	if errW != nil || errH != nil || width <= 0 || height <= 0 {
+		return 0, 0, false
+	}
+	return width, height, true
+}
+
+var exactImageSizePattern = regexp.MustCompile(`^(\d+)x(\d+)$`)
 
 func (p geminiImageProfile) ratioValues() []string {
 	values := make([]string, 0, len(p.ratios))
@@ -272,6 +491,10 @@ func (p geminiImageProfile) resolutionValues() []string {
 		}
 	}
 	return values
+}
+
+func exactImageSizeError(value, reason string) error {
+	return imageValidationError("image_size", fmt.Sprintf("Invalid image_size %q: %s", value, reason), "invalid_value")
 }
 
 func unsupportedImageConfigError(param, value string, supported []string) error {
@@ -305,7 +528,12 @@ func applyGeminiImageSize(genConfig map[string]interface{}, model, size string) 
 		return nil
 	}
 
-	imageConfig := map[string]interface{}{"aspectRatio": config.aspectRatio}
+	// An exact pixel size (Nano Banana 3) carries no aspectRatio at all: Google
+	// rejects the two together, even an empty aspectRatio string.
+	imageConfig := map[string]interface{}{}
+	if config.aspectRatio != "" {
+		imageConfig["aspectRatio"] = config.aspectRatio
+	}
 	if config.imageSize != "" {
 		imageConfig["imageSize"] = config.imageSize
 	}

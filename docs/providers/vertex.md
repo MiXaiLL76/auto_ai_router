@@ -547,6 +547,78 @@ Image output is billed by the image tokens each route reports: 1K = 1,120 and 2K
 
 The router also supports the dedicated Imagen API endpoint for image generation models.
 
+#### Gemini Nano Banana 3
+
+`gemini-nano-banana-3` supports up to 14 reference images. It uses the same search and thinking
+settings as 2.1 (`MINIMAL`, `MEDIUM` or `HIGH`, default `MEDIUM`). AIR drops sampling parameters,
+`max_tokens` and `max_completion_tokens`. It returns HTTP 400 for `n > 1` or text-only output.
+
+**Choosing a size**
+
+AIR resolves the OpenAI `size` in this order.
+
+1. An exact match on the [Nano Banana 3 grid](https://docs.cloud.google.com/gemini/platform/models/capabilities/image-generation)
+   or the 2.1 grid selects its aspect ratio and tier. For example, `1264x848` keeps the 2.1 tier
+   (`3:2` at `1K`) and produces `1248x832` on Nano Banana 3.
+2. AIR forwards other dimensions such as `1536x1024` unchanged when the area is 262,144 to
+   4,194,304 pixels and the aspect ratio is between `1:8` and `8:1`, inclusive.
+3. Otherwise AIR picks the closest aspect ratio and the smallest preset covering both dimensions
+   with 3% tolerance. The largest preset is `8K`. For example, `3840x2160` maps to `16:9` at `4K`.
+
+Set `image_size` to `1K` (default), `2K`, `4K`, `8K` or explicit pixel dimensions. Explicit
+dimensions outside the bounds in step 2 or combined with `aspect_ratio` return HTTP 400.
+Supported preset ratios are `1:1`, `1:4`, `1:8`, `2:3`, `3:2`, `3:4`, `4:1`, `4:3`, `4:5`, `5:4`,
+`8:1`, `9:16`, `16:9` and `21:9`.
+
+**Image options**
+
+Chat and Images requests accept these options at the top level or in `image_config`
+(`imageConfig`). For Responses, set them on the `image_generation` tool.
+
+- `background` accepts `auto`, `opaque` and `transparent`. A transparent background requires
+  PNG. Omit `output_format` or set it to `png`.
+- `output_format` accepts `png` and `jpeg`. With JPEG, `output_compression` accepts integers
+  from 0 to 100. Vertex receives the quality in `imageConfig.imageOutputOptions` with MIME type
+  `image/jpeg`. The Gemini API receives the format only.
+- `task` accepts `svg_layering` or `upscale`. For [upscaling](https://docs.cloud.google.com/gemini/platform/models/capabilities/upscale-images)
+  use `/v1/images/edits` with a source image and `image_size` set to `2K`, `4K` or `8K`.
+  Omit the prompt and aspect ratio. The model preserves the input proportions.
+
+**Editing with a mask**
+
+For [masked edits](https://docs.cloud.google.com/gemini/platform/models/capabilities/mask-edit-images),
+supply one PNG mask matching the first input image. AIR marks that image as `BASE_IMAGE` and the
+mask as `MASK`. Without a mask it sends neither tag. Masks cannot be combined with `task`, `4K` or `8K`.
+
+AIR checks the PNG header before decoding an inline mask. The limit is 4,194,304 pixels
+(width × height), so both `2048x2048` and `2720x1530` fit. Larger masks return HTTP 400.
+
+AIR converts inline PNG masks with transparency to grayscale. Pixels at or below 50% opacity turn
+white (edit), and the rest turn black (keep). Opaque PNGs and remote masks must already use
+white for edits and black for preserved regions.
+
+**Input resolution and output format**
+
+Chat, Images and Responses requests accept `media_resolution` (`low`, `medium`, `high`). Chat also
+accepts it in `extra_body.generation_config`. Both short names and Google enum names such as
+`MEDIA_RESOLUTION_HIGH` work regardless of case. Only Nano Banana 3 accepts it; every other model
+ignores it and never fails on an unknown value.
+
+Nano Banana 3 also accepts a per-image override on each Chat `image_url` object, a JSON edit image
+object and a Responses `input_image` object. Only this per-image setting accepts `ultra_high`.
+OpenAI `detail` has no effect on resolution.
+
+Each Images API item includes `media_type` (for example, `image/png`). When all images share a
+format, the response also includes `output_format` (`png`, `jpeg` or `svg`). Mixed responses such as
+an SVG and its PNG preview omit that field.
+
+**Concurrency**
+
+AIR skips `force_stream_for_ttft` for this model to avoid buffering an extra copy of large images.
+`server.max_concurrent_image_generations` limits simultaneous requests per pod. It defaults to `1`.
+Set `0` to disable the limit. The first attempt that uses this model takes a slot until the request
+ends, including retries. If no slot is free, AIR returns HTTP 429 with `Retry-After: 1`.
+
 ### Embeddings
 
 `/v1/embeddings` works with `vertex-ai` and `gemini` credentials. Text-only models (`gemini-embedding-001`, `text-embedding-*`) take the usual OpenAI input: a string or an array of strings.

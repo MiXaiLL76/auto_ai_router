@@ -10,8 +10,13 @@ import (
 	"google.golang.org/genai"
 )
 
-// OpenAIToVertex converts OpenAI format request to Vertex AI format.
-func OpenAIToVertex(openAIBody []byte, isImageGeneration bool, isImageEdit bool, model, contentType string) ([]byte, error) {
+// OpenAIToVertex defaults to the Gemini API feature set.
+func OpenAIToVertex(body []byte, generate, edit bool, model, contentType string) ([]byte, error) {
+	return OpenAIToVertexForCredential(body, generate, edit, model, contentType, false)
+}
+
+// OpenAIToVertexForCredential enables Vertex-only options such as JPEG quality.
+func OpenAIToVertexForCredential(openAIBody []byte, isImageGeneration, isImageEdit bool, model, contentType string, isVertex bool) ([]byte, error) {
 	var req openai.OpenAIRequest
 
 	if isImageGeneration || isImageEdit {
@@ -37,9 +42,18 @@ func OpenAIToVertex(openAIBody []byte, isImageGeneration bool, isImageEdit bool,
 		}
 	}
 
-	if err := json.Unmarshal(openAIBody, &req); err != nil {
+	var options imageOptions
+	var target any = &req
+	if lookupGeminiModelProfile(model).hasImageOptions() {
+		target = &struct {
+			*openai.OpenAIRequest
+			*imageOptions
+		}{&req, &options}
+	}
+	if err := json.Unmarshal(openAIBody, target); err != nil {
 		return nil, converterutil.RequestJSONValidationError(err)
 	}
+	options.applyTo(&req)
 	if err := validateChatRequest(&req, model); err != nil {
 		return nil, err
 	}
@@ -70,7 +84,11 @@ func OpenAIToVertex(openAIBody []byte, isImageGeneration bool, isImageEdit bool,
 	}
 
 	// Generation config
-	vertexReq.GenerationConfig = buildGenerationConfig(&req, model)
+	var err error
+	vertexReq.GenerationConfig, err = buildGenerationConfigForCredential(&req, model, isVertex)
+	if err != nil {
+		return nil, err
+	}
 	if vertexReq.GenerationConfig != nil {
 		if err := validateGeminiImageConfig(model, vertexReq.GenerationConfig.ImageConfig); err != nil {
 			return nil, err
@@ -164,7 +182,7 @@ func OpenAIToVertex(openAIBody []byte, isImageGeneration bool, isImageEdit bool,
 				parts = append(parts, signedChatParts(text, msg.ProviderSpecificFields.ThoughtSignatures)...)
 			} else if msg.Content != nil {
 				if s, ok := msg.Content.(string); !ok || s != "" {
-					contentParts, err := convertContentToParts(msg.Content)
+					contentParts, err := convertContentParts(msg.Content, model, isImageEdit)
 					if err != nil {
 						return nil, err
 					}
