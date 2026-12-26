@@ -62,9 +62,15 @@ var legacyPublicPathAliases = map[string]string{
 	"/images/generations": "/v1/images/generations",
 	"/messages":           "/v1/messages",
 	"/models":             "/v1/models",
+	"/realtime":           "/v1/realtime",
 	"/responses":          "/v1/responses",
 	"/systemone":          "/v1/systemone",
 }
+
+// realtimePath is the endpoint of a realtime session: a long-lived
+// WebSocket connection with a realtime model (see
+// internal/proxy/realtime.go).
+const realtimePath = "/v1/realtime"
 
 func canonicalPublicPath(path string) string {
 	canonicalPath := strings.TrimSuffix(path, "/")
@@ -92,6 +98,11 @@ func publicPathAllowedMethod(req *http.Request) (string, bool) {
 		return http.MethodGet, true
 	}
 	if path == "/v1/responses" && req.Method == http.MethodGet && strings.EqualFold(req.Header.Get("Upgrade"), "websocket") {
+		return http.MethodGet, true
+	}
+	// A realtime session is opened with a WebSocket upgrade; only GET is
+	// allowed on the path.
+	if path == realtimePath {
 		return http.MethodGet, true
 	}
 	if path == "/v1/responses/compact" {
@@ -276,6 +287,15 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	// Handle WebSocket upgrade on /v1/responses
 	if req.URL.Path == "/v1/responses" && strings.EqualFold(req.Header.Get("Upgrade"), "websocket") {
 		r.proxy.HandleWebSocketResponses(w, req)
+		return
+	}
+
+	// Handle GET /v1/realtime -- a realtime session with a realtime model
+	// (live speech translation). The handler itself refuses a request that
+	// is not a WebSocket upgrade, so a plain GET gets a readable error
+	// instead of a 404.
+	if req.URL.Path == realtimePath && req.Method == http.MethodGet {
+		r.proxy.HandleRealtimeWebSocket(w, req)
 		return
 	}
 

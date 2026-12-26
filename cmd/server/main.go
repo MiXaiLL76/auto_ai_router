@@ -659,6 +659,11 @@ func main() {
 	log.Info("Waiting for in-flight requests", "timeout", cfg.Server.ShutdownTimeout)
 	drainHTTP(log, server, cancelRequests, cfg.Server.ShutdownTimeout, requestCancelGrace)
 
+	// Realtime sessions are hijacked connections: http.Server.Shutdown does
+	// not wait for them, so they are closed here -- before the spend sinks
+	// are drained, so the money of the last segment still reaches them.
+	prx.CloseRealtimeSessions(realtimeSessionShutdownGrace)
+
 	if pprofServer != nil {
 		pprofCtx, pprofCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := pprofServer.Shutdown(pprofCtx); err != nil {
@@ -814,6 +819,12 @@ func bindOrExit(log *slog.Logger, what string, port int) net.Listener {
 // reading the provider for up to proxy.StreamDrainTimeout to capture its real
 // usage, so the grace has to outlast that.
 const requestCancelGrace = proxy.StreamDrainTimeout + 5*time.Second
+
+// realtimeSessionShutdownGrace is how long the realtime sessions get to
+// close and to book their last usage before the process stops waiting for
+// them. It has to outlast the provider's own finish handshake, or the last
+// segment of a session that was running during the rollout is lost.
+const realtimeSessionShutdownGrace = 30 * time.Second
 
 // sinkShutdownTimeout bounds how long each spend/raw-body sink gets to flush
 // its queue on stop.

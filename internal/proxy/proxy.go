@@ -908,6 +908,21 @@ type accountEventReporter interface {
 	Report(credential, provider, model string, statusCode int, retryAfterSeconds int, reason string, providerStatusCode int, throttleKind string)
 }
 
+// budgetReservation is the part of the budget reservation the proxy uses.
+//
+// It is an interface so a test can observe what the router reserves and
+// releases without a Redis: the real implementation is
+// *budget.Reserver, and the proxy only ever reserves an estimate and
+// reconciles it against the real cost.
+type budgetReservation interface {
+	// TryReserve reserves estimatedCost on the entity and reports whether
+	// the reservation stays within maxBudget.
+	TryReserve(ctx context.Context, entity string, dbSpend, estimatedCost, maxBudget float64) (bool, error)
+	// Reconcile adjusts a reserved amount by delta (negative when the
+	// reservation is given back).
+	Reconcile(ctx context.Context, entity string, delta float64) error
+}
+
 // accountEventReporterFrom returns a nil interface when the publisher is
 // disabled. Assigning a nil *accountevents.Publisher straight into the
 // interface field would produce a NON-nil interface holding a nil pointer,
@@ -1029,22 +1044,33 @@ type Proxy struct {
 	// moonshotToolsClients holds one client per distinct destination, so the
 	// router's calls to Moonshot reuse the connections between the requests
 	// instead of paying a fresh handshake each time.
-	moonshotToolsClients             *toolhttp.Cache
-	responseStore                    responsestore.Store // Optional: Responses API store (bbolt or Redis)
-	imagePolicyCache                 imagePolicyCacheStore
-	sessionStore                     sessionBindingStore // Optional: session-sticky credential routing
-	stickyAutoCacheCtrl              bool                // Auto-inject Anthropic cache_control when session is active
-	stickyPromptHash                 bool                // Bind cache_control requests without a session marker by prompt prefix hash
-	drainUpstreamOnAbort             bool                // Keep reading upstream after client disconnect to get real usage chunk
-	drainTimeout                     time.Duration       // How long a drain may keep reading upstream after a client disconnect; resolved per model/credential, StreamDrainTimeout when unset
-	forceStreamForTTFT               bool                // Force stream:true upstream for non-streaming chat requests and reassemble the response back to non-stream JSON (TTFT on every request)
-	responseCostInBody               bool                // Add usage.cost to every client response of the text endpoints
-	tiktokenEnabled                  bool                // Local tiktoken-based prompt/completion token fallback estimation
+	moonshotToolsClients *toolhttp.Cache
+	responseStore        responsestore.Store // Optional: Responses API store (bbolt or Redis)
+	imagePolicyCache     imagePolicyCacheStore
+	sessionStore         sessionBindingStore      // Optional: session-sticky credential routing
+	realtimeSessions     *realtimeSessionRegistry // Live realtime sessions (GET /v1/realtime)
+	// realtimeBudgetInterval is how often a running realtime session
+	// re-reserves budget for the next interval of usage. The default is
+	// realtimeBudgetInterval; a test shortens it to see the budget paths
+	// without waiting for a minute.
+	realtimeBudgetInterval time.Duration
+	// realtimeCloseGrace is how long the router waits for the provider's
+	// last events after the client went away. The default is
+	// realtimeCloseGrace; a test shortens it to see the shutdown paths
+	// without waiting for the whole grace.
+	realtimeCloseGrace               time.Duration
+	stickyAutoCacheCtrl              bool          // Auto-inject Anthropic cache_control when session is active
+	stickyPromptHash                 bool          // Bind cache_control requests without a session marker by prompt prefix hash
+	drainUpstreamOnAbort             bool          // Keep reading upstream after client disconnect to get real usage chunk
+	drainTimeout                     time.Duration // How long a drain may keep reading upstream after client disconnect; resolved per model/credential, StreamDrainTimeout when unset
+	forceStreamForTTFT               bool          // Force stream:true upstream for non-streaming chat requests and reassemble the response back to non-stream JSON (TTFT on every request)
+	responseCostInBody               bool          // Add usage.cost to every client response of the text endpoints
+	tiktokenEnabled                  bool          // Local tiktoken-based prompt/completion token fallback estimation
 	strictAllTeamModelsACL           bool
 	responseHeaderMode               config.ResponseHeaderMode
 	credentialNameAsTeamID           bool
 	bedrockDailyQuota                *bedrockDailyQuotaTracker
-	budgetReserver                   *budget.Reserver
+	budgetReserver                   budgetReservation
 	keyRateLimiter                   *ratelimit.RPMLimiter
 	budgetReservationEnabled         bool
 	keyRateLimitsEnabled             bool
@@ -1184,6 +1210,9 @@ func New(cfg *Config) *Proxy {
 		responseStore:                    cfg.ResponseStore,
 		imagePolicyCache:                 imagePolicyCache,
 		sessionStore:                     sessionStore,
+		realtimeSessions:                 newRealtimeSessionRegistry(cfg.Metrics),
+		realtimeBudgetInterval:           realtimeBudgetInterval,
+		realtimeCloseGrace:               realtimeCloseGrace,
 		stickyAutoCacheCtrl:              cfg.SessionStickyAutoCacheCtrl,
 		stickyPromptHash:                 cfg.SessionStickyPromptHash,
 		drainUpstreamOnAbort:             cfg.DrainUpstreamOnAbort,
@@ -1194,7 +1223,6 @@ func New(cfg *Config) *Proxy {
 		responseHeaderMode:               cfg.ResponseHeaderMode,
 		credentialNameAsTeamID:           cfg.CredentialNameAsTeamID,
 		bedrockDailyQuota:                newBedrockDailyQuotaTracker(),
-		budgetReserver:                   cfg.BudgetReserver,
 		keyRateLimiter:                   cfg.KeyRateLimiter,
 		budgetReservationEnabled:         cfg.BudgetReservationEnabled,
 		keyRateLimitsEnabled:             cfg.KeyRateLimitsEnabled,
@@ -1223,6 +1251,11 @@ func New(cfg *Config) *Proxy {
 	// on by default costs nothing on every other request. An explicit false
 	// is the kill-switch, for a provider outage or a runaway cost.
 	p.deepSeekToolsEnabled = cfg.DeepSeekTools.Enabled == nil || *cfg.DeepSeekTools.Enabled
+	// The budget reservation is only set when there is one: an interface
+	// holding a nil pointer would look like a working reservation.
+	if cfg.BudgetReserver != nil {
+		p.budgetReserver = cfg.BudgetReserver
+	}
 	if p.deepSeekToolsTimeout <= 0 {
 		p.deepSeekToolsTimeout = config.DefaultDeepSeekToolsRequestTimeout
 	}

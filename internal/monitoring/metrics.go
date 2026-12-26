@@ -698,6 +698,49 @@ var (
 		},
 		[]string{"eligibility"},
 	)
+
+	// RealtimeSessionsActive counts the realtime sessions (GET /v1/realtime)
+	// that are open right now, per credential and model.
+	RealtimeSessionsActive = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "auto_ai_router_realtime_sessions_active",
+			Help: "Realtime sessions currently open, by credential and model",
+		},
+		[]string{"credential", "model"},
+	)
+
+	// RealtimeSessionsTotal counts the finished realtime sessions by their
+	// outcome: why the session ended (client_closed, upstream_closed,
+	// session_timeout, budget_exceeded, server_shutdown, session_limit).
+	RealtimeSessionsTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "auto_ai_router_realtime_sessions_total",
+			Help: "Realtime sessions finished, by credential, model and outcome",
+		},
+		[]string{"credential", "model", "outcome"},
+	)
+
+	// RealtimeSessionDurationSeconds measures how long a realtime session
+	// lasted. The distribution is wide by nature: a session runs until the
+	// client leaves or the provider closes it.
+	RealtimeSessionDurationSeconds = promauto.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name:    "auto_ai_router_realtime_session_duration_seconds",
+			Help:    "Duration of a realtime session in seconds",
+			Buckets: []float64{5, 10, 30, 60, 120, 300, 600, 900, 1200, 1800},
+		},
+		[]string{"model"},
+	)
+
+	// RealtimeHandshakeErrorsTotal counts the failed upstream handshakes of
+	// realtime sessions, per credential.
+	RealtimeHandshakeErrorsTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "auto_ai_router_realtime_handshake_errors_total",
+			Help: "Failed realtime upstream WebSocket handshakes, by credential",
+		},
+		[]string{"credential"},
+	)
 )
 
 // SpendSnapshot contains instantaneous spend writer state. Loss/error
@@ -995,6 +1038,53 @@ func (m *Metrics) RecordPromptHashRequest(model string, cachedTokens, cacheWrite
 		cache = "none"
 	}
 	PromptHashRequestsTotal.WithLabelValues(model, cache).Inc()
+}
+
+// RecordRealtimeSession records one finished realtime session and its
+// outcome.
+func (m *Metrics) RecordRealtimeSession(credential, model, outcome string) {
+	if !m.isEnabled() {
+		return
+	}
+	if outcome == "" {
+		outcome = "unknown"
+	}
+	RealtimeSessionsTotal.WithLabelValues(credential, model, outcome).Inc()
+}
+
+// RecordRealtimeSessionDuration records how long a realtime session lasted.
+func (m *Metrics) RecordRealtimeSessionDuration(model string, duration time.Duration) {
+	if !m.isEnabled() {
+		return
+	}
+	RealtimeSessionDurationSeconds.WithLabelValues(model).Observe(duration.Seconds())
+}
+
+// RecordRealtimeSessionOpened counts a realtime session that just started.
+// The gauge is what tells an operator how close a credential is to its
+// realtime_session_limit.
+func (m *Metrics) RecordRealtimeSessionOpened(credential, model string) {
+	if !m.isEnabled() {
+		return
+	}
+	RealtimeSessionsActive.WithLabelValues(credential, model).Inc()
+}
+
+// RecordRealtimeSessionClosed counts a realtime session that just ended.
+func (m *Metrics) RecordRealtimeSessionClosed(credential, model string) {
+	if !m.isEnabled() {
+		return
+	}
+	RealtimeSessionsActive.WithLabelValues(credential, model).Dec()
+}
+
+// RecordRealtimeHandshakeError records a failed realtime upstream
+// handshake.
+func (m *Metrics) RecordRealtimeHandshakeError(credential string) {
+	if !m.isEnabled() {
+		return
+	}
+	RealtimeHandshakeErrorsTotal.WithLabelValues(credential).Inc()
 }
 
 // RecordRedisConnectionError records a Redis connection error.
