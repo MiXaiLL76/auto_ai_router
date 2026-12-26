@@ -258,6 +258,16 @@ func decodeAirPriceVersion(raw json.RawMessage) (AirPriceVersion, error) {
 // row: a catalog field this router doesn't know about (a typo, or one
 // account-service added before the router learned to read it) must be
 // reported, not silently dropped from the decoded result.
+//
+// client_model_ids is required. The payload is applied wholesale
+// (ApplyDBModelCatalog), and a nil client_model_ids means "not configured":
+// the deny-all boundary would be lifted and every backend model id would
+// become routable to ordinary keys. An omitted or null field -- which in the
+// DB catalog can only be a writer bug, since both routers always set it --
+// is therefore rejected here, the same way a bad sha256 is: the version is
+// not used and the error is reported. An explicit empty list ([]) is valid
+// and stays a deny-all boundary. The two alias maps are left optional: a
+// missing one just means no aliases, it cannot widen the client surface.
 func decodeAirVersionedCatalog(raw json.RawMessage) (AirModelCatalogVersion, error) {
 	var versioned queries.AirVersionedPayload
 	if err := json.Unmarshal(raw, &versioned); err != nil {
@@ -271,6 +281,12 @@ func decodeAirVersionedCatalog(raw json.RawMessage) (AirModelCatalogVersion, err
 	var payload queries.AirModelCatalogPayload
 	if err := strictUnmarshal(json.RawMessage(versioned.Payload), &payload); err != nil {
 		return AirModelCatalogVersion{}, fmt.Errorf("invalid catalog payload: %w", err)
+	}
+	// A missing key and an explicit null both decode to a nil slice, while []
+	// decodes to a non-nil empty slice: nil is exactly the "not configured"
+	// case that would lift the boundary, and it is what must be rejected.
+	if payload.ClientModelIDs == nil {
+		return AirModelCatalogVersion{}, fmt.Errorf("invalid catalog payload: \"client_model_ids\" is required (use [] for deny-all)")
 	}
 	return AirModelCatalogVersion{SHA256: got, AirModelCatalogPayload: payload}, nil
 }

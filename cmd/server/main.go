@@ -484,6 +484,17 @@ func main() {
 		if err := litellmDBManager.FetchMasterKey(bgCtx, cfg.Server.MasterKey); err != nil {
 			log.Warn("Failed to fetch master key from LiteLLM DB.", "error", err)
 		}
+		if cfg.LiteLLMDB.SyncConfig {
+			// A DB-only organization (air_org_policy), price profile or catalog
+			// must be in effect for the first request after a restart, not only
+			// after the sync loop's first tick (db_model_sync_interval, 1m by
+			// default): the readiness probe passes below only after this sync.
+			// The load_db_models half already has applyInitialDBModelTable; the
+			// air_* half had no startup equivalent.
+			applyInitialAirConfig(bgCtx, log, litellmDBManager, modelManager, priceProfileStore,
+				modelCatalogStore, rolloutStore, orgPolicyStore, organizationPolicies,
+				prx.SetOrganizationPolicies, cfg)
+		}
 		if cfg.LiteLLMDB.LoadLitellmDBModels || cfg.LiteLLMDB.SyncConfig {
 			startDBModelTableSyncLoop(bgCtx, log, litellmDBManager, staticCreds,
 				bal, modelManager, rateLimiter, priceRegistry, priceProfileStore, modelCatalogStore, rolloutStore,
@@ -769,11 +780,7 @@ func airConfigProxyStores(
 // policy load is a fatal startup misconfiguration, before any background work
 // worth draining exists.
 func loadOrganizationPoliciesOrExit(log *slog.Logger, cfg *config.Config, modelManager *models.Manager) *models.OrganizationPolicyRegistry {
-	policies, err := models.LoadOrganizationPolicies(cfg.OrganizationPolicies, modelManager, models.OrganizationPolicyLoadOptions{
-		LiteLLMDBEnabled:      cfg.LiteLLMDB.Enabled,
-		LiteLLMDBRequired:     cfg.LiteLLMDB.IsRequired,
-		DisableSpendLogsWrite: cfg.LiteLLMDB.DisableSpendLogsWrite,
-	})
+	policies, err := models.LoadOrganizationPolicies(cfg.OrganizationPolicies, modelManager, orgPolicyLoadOptions(cfg))
 	if err != nil {
 		log.Error("Failed to load organization policies", "error", err)
 		os.Exit(1)
@@ -1140,12 +1147,10 @@ func syncDBModelTable(
 		syncDBModels(ctx, log, dbManager, staticCreds, bal, modelManager, rateLimiter, priceRegistry, cfg)
 	}
 	if cfg.LiteLLMDB.SyncConfig {
-		syncAirConfig(ctx, log, dbManager, modelManager, priceProfileStore, modelCatalogStore, rolloutStore,
-			orgPolicyStore, staticOrgPolicies, setOrganizationPolicies, models.OrganizationPolicyLoadOptions{
-				LiteLLMDBEnabled:      cfg.LiteLLMDB.Enabled,
-				LiteLLMDBRequired:     cfg.LiteLLMDB.IsRequired,
-				DisableSpendLogsWrite: cfg.LiteLLMDB.DisableSpendLogsWrite,
-			})
+		// The error is already logged inside syncAirConfig; the loop's next
+		// tick retries it, same as a failed startup sync.
+		_ = syncAirConfig(ctx, log, dbManager, modelManager, priceProfileStore, modelCatalogStore, rolloutStore,
+			orgPolicyStore, staticOrgPolicies, setOrganizationPolicies, orgPolicyLoadOptions(cfg))
 	}
 }
 
@@ -1229,6 +1234,114 @@ func syncDBModels(
 	)
 }
 
+// Retry budget for the startup air_* sync (see applyInitialAirConfig): a brief
+// cold-start blip (DB not reachable yet, DNS/CNI race) is retried instead of
+// leaving the router on file policies for a full db_model_sync_interval.
+const (
+	airConfigInitialSyncAttempts  = 4
+	airConfigInitialSyncBaseDelay = 500 * time.Millisecond
+	airConfigInitialSyncMaxDelay  = 2 * time.Second
+)
+
+// airConfigInitialSyncBound caps wall-clock time of the startup sync. It is the
+// same 30s that syncAirConfig gives a single fetch, so a slow-but-working fetch
+// is not cut earlier than it was before the retry existed -- the retry only adds
+// time when an attempt fails fast. A var so the stalled-fetch regression test
+// can shorten it.
+var airConfigInitialSyncBound = 30 * time.Second
+
+// airConfigInitialSyncSleep waits between startup sync attempts, honoring the
+// overall startup deadline (ctx) so a cancellation ends the wait at once. It is
+// swapped in tests to keep the retry-budget tests instant.
+var airConfigInitialSyncSleep = func(ctx context.Context, d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
+}
+
+// applyInitialAirConfig runs the first air_* config sync synchronously at
+// startup when litellm_db.sync_config is on. startDBModelTableSyncLoop's ticker
+// fires only after db_model_sync_interval (1m by default), so without this call
+// an organization configured only in the DB (air_org_policy) has no policy of
+// its own until that first tick: requests from it are admitted without its
+// model allowlist, credential denylist or custom pricing enforced, and DB price
+// profiles/catalog are not applied either. The call happens before the HTTP
+// server is bound, so the readiness probe only passes once the first sync
+// finished -- the same condition a tick runs under.
+//
+// A fetch failure is retried with exponential backoff within a bounded budget
+// (airConfigInitialSyncAttempts / airConfigInitialSyncBound): a transient
+// startup hiccup is recovered before the listener opens. If every attempt
+// fails, the error is logged and startup continues on config.yaml policies and
+// the static baseline -- same as a failed tick -- and the regular sync loop
+// keeps retrying every db_model_sync_interval. is_required=true already makes
+// a DB that is down at this point fatal earlier, in initializeLiteLLMDB.
+func applyInitialAirConfig(
+	ctx context.Context,
+	log *slog.Logger,
+	dbManager litellmdb.Manager,
+	modelManager *models.Manager,
+	priceProfileStore *models.PriceProfileStore,
+	modelCatalogStore *models.ModelCatalogStore,
+	rolloutStore *models.RolloutStore,
+	orgPolicyStore *models.OrganizationPolicyStore,
+	staticOrgPolicies *models.OrganizationPolicyRegistry,
+	setOrganizationPolicies func(*models.OrganizationPolicyRegistry),
+	cfg *config.Config,
+) {
+	if !cfg.LiteLLMDB.SyncConfig {
+		return
+	}
+	opts := orgPolicyLoadOptions(cfg)
+	// The overall bound is a context deadline, not a between-attempts check:
+	// syncAirConfig derives each fetch's timeout from the context it is given,
+	// so a stalled fetch cannot run for its own 30s past the bound -- the first
+	// attempt and every retry are cut off at the same deadline.
+	boundCtx, cancel := context.WithTimeout(ctx, airConfigInitialSyncBound)
+	defer cancel()
+	sync := func() error {
+		return syncAirConfig(boundCtx, log, dbManager, modelManager, priceProfileStore, modelCatalogStore, rolloutStore,
+			orgPolicyStore, staticOrgPolicies, setOrganizationPolicies, opts)
+	}
+
+	delay := airConfigInitialSyncBaseDelay
+	var err error
+	attempts := 0
+	for attempt := 1; attempt <= airConfigInitialSyncAttempts; attempt++ {
+		if attempt > 1 && boundCtx.Err() != nil {
+			log.Warn("Air config initial sync retry budget exhausted",
+				"attempt", attempt, "max_attempts", airConfigInitialSyncAttempts)
+			break
+		}
+		attempts = attempt
+		if err = sync(); err == nil {
+			return
+		}
+		if attempt == airConfigInitialSyncAttempts || boundCtx.Err() != nil {
+			break
+		}
+		// The sleep already returns early on boundCtx.Done(), so the deadline
+		// needs no separate clamp here.
+		airConfigInitialSyncSleep(boundCtx, delay)
+		delay = min(delay*2, airConfigInitialSyncMaxDelay)
+	}
+	log.Error("Air config initial sync failed; serving with config.yaml policies until the sync loop retries",
+		"error", err, "attempts", attempts)
+}
+
+// orgPolicyLoadOptions is the litellm_db prerequisite set BuildDBOrganizationPolicies
+// reads: the same flags LoadOrganizationPolicies was given for config.yaml.
+func orgPolicyLoadOptions(cfg *config.Config) models.OrganizationPolicyLoadOptions {
+	return models.OrganizationPolicyLoadOptions{
+		LiteLLMDBEnabled:      cfg.LiteLLMDB.Enabled,
+		LiteLLMDBRequired:     cfg.LiteLLMDB.IsRequired,
+		DisableSpendLogsWrite: cfg.LiteLLMDB.DisableSpendLogsWrite,
+	}
+}
+
 // syncAirConfig reads this router's air_* rows from LiteLLM_Config and
 // applies the price profiles, the model catalog and the rollout stages to
 // priceProfileStore, modelCatalogStore and rolloutStore, then consults
@@ -1274,10 +1387,11 @@ func syncAirConfig(
 	staticOrgPolicies *models.OrganizationPolicyRegistry,
 	setOrganizationPolicies func(*models.OrganizationPolicyRegistry),
 	orgPolicyOpts models.OrganizationPolicyLoadOptions,
-) {
+) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Error("Panic in air config sync", "panic", r)
+			err = fmt.Errorf("air config sync panicked: %v", r)
 		}
 	}()
 
@@ -1287,7 +1401,7 @@ func syncAirConfig(
 	rows, err := dbManager.FetchAirConfig(fetchCtx)
 	if err != nil {
 		log.Warn("Air config sync: fetch failed", "error", err)
-		return
+		return err
 	}
 	for _, rowErr := range rows.Errors {
 		log.Warn("Air config sync: ignoring a row", "error", rowErr)
@@ -1357,6 +1471,14 @@ func syncAirConfig(
 			// real version is available.
 			log.Warn("Air config sync: catalog rollout is full but no usable DB catalog has loaded yet, keeping config.yaml in effect")
 			modelManager.ClearDBModelCatalogOverride()
+		} else if currentCatalog.ClientModelIDs == nil {
+			// The decoder rejects a payload without client_model_ids, so
+			// this only guards a catalog that reached the store another
+			// way: nil means "not configured", which would lift the
+			// deny-all boundary -- the same fail-open the decoder prevents.
+			log.Warn("Air config sync: DB catalog has no client_model_ids, keeping config.yaml's client surface",
+				"catalog_version", currentCatalog.Version)
+			modelManager.ClearDBModelCatalogOverride()
 		} else {
 			modelManager.ApplyDBModelCatalog(currentCatalog)
 		}
@@ -1382,6 +1504,7 @@ func syncAirConfig(
 		"catalog_rollout_mode", rows.Rollout.Catalog.Mode,
 		"errors", len(rows.Errors),
 	)
+	return nil
 }
 
 // logUnroutableDBCredentials names the rows of this sync that cannot build a request: every converter but Vertex's
