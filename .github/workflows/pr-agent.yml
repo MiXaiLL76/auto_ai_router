@@ -21,7 +21,9 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       !github.event.pull_request.draft
     runs-on: baremetal-mixaill
-    timeout-minutes: 20
+    # Keep above OPENCODE__TIMEOUT_SECONDS so the engine reports its own
+    # timeout instead of the runner cancelling the job mid-review.
+    timeout-minutes: 30
     env:
       PR_AGENT_IMAGE: ghcr.io/mixaill76/open-pr-agent:latest
     steps:
@@ -65,7 +67,7 @@ jobs:
             --mount type=bind,source=/etc/ssl/certs,target=/etc/ssl/certs,readonly
             -e PR_AGENT_LLM_BASE_URL -e PR_AGENT_LLM_API_KEY -e PR_AGENT_MODEL
             -e PR_AGENT_USE_CODE_REVIEW_SKILL
-            -e OPENCODE__TIMEOUT_SECONDS=1200
+            -e OPENCODE__TIMEOUT_SECONDS=1500
             -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
             -e NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
             -e HTTP_PROXY -e HTTPS_PROXY -e NO_PROXY -e ALL_PROXY

@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/queries"
@@ -182,6 +184,55 @@ func TestBuildAirConfig_UnrecognizedRowIsReportedNotFatal(t *testing.T) {
 	require.Len(t, result.Errors, 1)
 	assert.ErrorContains(t, result.Errors[0], "air_something_unknown")
 	assert.Equal(t, "off", result.Rollout.Prices.Mode)
+}
+
+// TestBuildAirConfig_ModelCatalogRequiresClientModelIDs: a catalog payload
+// that omits client_model_ids (or sets it to null) must be rejected, not
+// applied. ApplyDBModelCatalog is wholesale and a nil boundary reads as "not
+// configured", which would lift config.yaml's deny-all client_model_ids
+// boundary and expose every backend model id. In the DB catalog the field is
+// always set, so an omitted one is a writer bug, rejected like a bad sha256.
+func TestBuildAirConfig_ModelCatalogRequiresClientModelIDs(t *testing.T) {
+	cases := map[string]string{
+		"omitted": `{"model_alias":{"gpt-4":"openai/gpt-4"},"accepted_model_alias":{}}`,
+		"null":    `{"model_alias":{"gpt-4":"openai/gpt-4"},"accepted_model_alias":{},"client_model_ids":null}`,
+	}
+	for name, payload := range cases {
+		t.Run(name, func(t *testing.T) {
+			rows := []queries.AirConfigRow{
+				{ParamName: "air_model_catalog:v1", ParamValue: versionedRow(payload)},
+				{ParamName: "air_model_catalog", ParamValue: json.RawMessage(`{"current_version":"v1"}`)},
+			}
+			result := buildAirConfig(rows)
+			assert.Empty(t, result.ModelCatalog, "a payload without client_model_ids must not be usable")
+			assert.Empty(t, result.CatalogVersion, "the pointer must not resolve to a rejected version")
+			joined := fmt.Sprint(result.Errors)
+			assert.ErrorContains(t, errors.New(joined), "client_model_ids")
+		})
+	}
+}
+
+// TestBuildAirConfig_ModelCatalogClientModelIDsOnlyIsEnough: only
+// client_model_ids is mandatory. A payload without the two alias maps is a
+// valid catalog (no aliases) and must decode, and an explicit empty list is
+// a valid deny-all boundary -- not "not configured".
+func TestBuildAirConfig_ModelCatalogClientModelIDsOnlyIsEnough(t *testing.T) {
+	for name, payload := range map[string]string{
+		"aliases omitted, ids present": `{"client_model_ids":["gpt-4"]}`,
+		"empty list is deny-all":       `{"client_model_ids":[]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			rows := []queries.AirConfigRow{
+				{ParamName: "air_model_catalog:v1", ParamValue: versionedRow(payload)},
+				{ParamName: "air_model_catalog", ParamValue: json.RawMessage(`{"current_version":"v1"}`)},
+			}
+			result := buildAirConfig(rows)
+			require.Empty(t, result.Errors)
+			assert.Equal(t, "v1", result.CatalogVersion)
+			require.Contains(t, result.ModelCatalog, "v1")
+			assert.NotNil(t, result.ModelCatalog["v1"].ClientModelIDs, "a decoded catalog must carry a client_model_ids slice, non-nil even when empty")
+		})
+	}
 }
 
 func TestBuildAirConfig_ModelCatalogRejectsUnknownField(t *testing.T) {
