@@ -605,6 +605,20 @@ func TestRetryOnAnotherGeminiAccountDropsThoughtSignature(t *testing.T) {
 	assert.Contains(t, got[0], placeholderThoughtSignature)
 }
 
+func TestForeignRefusalRetryFollowsTheBodySent(t *testing.T) {
+	r := withReasoningRoute(httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil), "a", false)
+	route := reasoningRouteFrom(r.Context())
+	provider := &config.CredentialConfig{Name: "a", Type: config.ProviderTypeOpenAI}
+	converted := credentialPreparedRequest{body: []byte(foreignReasoningRequest), convertedToResponses: true}
+	converted.cleanForeignHistory(r.Context(), provider, false)
+	assert.True(t, route.cleanable)
+
+	chat := credentialPreparedRequest{body: []byte(`{"messages":[]}`), proxyBody: []byte(`{"messages":[]}`)}
+	chat.cleanForeignHistory(r.Context(), &config.CredentialConfig{Name: "b", Type: config.ProviderTypeProxy}, false)
+	assert.False(t, route.cleanable)
+	assert.False(t, retryAfterForeignReasoning(r, provider, http.StatusBadRequest, []byte(foreignReasoningRejection), map[string]bool{}))
+}
+
 func TestWithoutForeignSignaturesByAccount(t *testing.T) {
 	cases := []struct {
 		name    string

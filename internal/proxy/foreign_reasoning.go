@@ -60,6 +60,9 @@ func conversationOwner(preferredCredentialName string, logCtx *RequestLogContext
 // cleanForeignHistory leaves in the body cred is sent only the history cred can read: Responses reasoning in the
 // client's body for a proxy and in the passthrough or converted one for a provider, Gemini signatures elsewhere.
 func (req *credentialPreparedRequest) cleanForeignHistory(ctx context.Context, cred *config.CredentialConfig, deepSeek bool) {
+	if route := reasoningRouteFrom(ctx); route != nil {
+		route.cleanable = false
+	}
 	switch {
 	case cred.IsProxyLike():
 		req.proxyBody = clientBodyWithoutForeignReasoning(ctx, cred, req.proxyBody, deepSeek)
