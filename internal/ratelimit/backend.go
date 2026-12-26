@@ -3,6 +3,32 @@ package ratelimit
 
 import "context"
 
+// RPMLease identifies the exact RPM records one successful tryAllowAll made,
+// so a caller that consumed a slot and then decided not to use it can release
+// exactly those records. Without the lease, a release could only guess (the
+// newest entry in the window), and under concurrent requests on the same key
+// that guess can hit another request's record instead of this caller's.
+//
+// The fields are backend-specific and opaque to callers: a lease is only ever
+// handed back to the backend that issued it, through releaseRPM.
+type RPMLease struct {
+	valid bool
+
+	credKey  string
+	modelKey string
+
+	// Local backend: the one-second bucket each record landed in.
+	credSec  int64
+	modelSec int64
+
+	// Redis backend: the ZSET member each record was added as.
+	credMember  string
+	modelMember string
+}
+
+// IsZero reports whether the lease was never issued (a no-op release).
+func (l RPMLease) IsZero() bool { return !l.valid }
+
 // counterBackend is the pluggable storage layer for RPM/TPM sliding-window counters.
 // All implementations must be safe for concurrent use.
 //
@@ -29,19 +55,19 @@ type counterBackend interface {
 	currentTPM(ctx context.Context, key string) int
 
 	// tryAllowAll atomically checks credential RPM+TPM and, if modelKey != "",
-	// model RPM+TPM. Records credential and model RPM only when all checks pass.
+	// model RPM+TPM. Records credential and model RPM only when all checks pass,
+	// and returns a lease identifying those exact records.
 	// limit == -1 means unlimited for any individual limit.
-	tryAllowAll(ctx context.Context, credKey string, credRPM, credTPM int, modelKey string, modelRPM, modelTPM int) bool
+	tryAllowAll(ctx context.Context, credKey string, credRPM, credTPM int, modelKey string, modelRPM, modelTPM int) (bool, RPMLease)
 
-	// releaseLastRPM undoes the RPM recording a successful tryAllowAll just made
-	// for credKey (and modelKey, if non-empty): the caller selected a candidate
-	// to actually use it, then decided not to (e.g. a retry candidate the
-	// balancer already selected and recorded, but a budget check rejected
-	// before any request was sent). Best-effort: if the moment has passed (the
-	// window already rolled past the matching record), there may be nothing
-	// left to correctly attribute the release to, so a backend may no-op rather
-	// than risk releasing an unrelated, later recording.
-	releaseLastRPM(ctx context.Context, credKey, modelKey string)
+	// releaseRPM undoes exactly the RPM records lease identifies (see RPMLease):
+	// the caller selected a candidate to actually use it, then decided not to
+	// (e.g. a retry candidate the balancer already selected and recorded, but a
+	// budget check rejected before any request was sent). Removing the exact
+	// records is what makes the release safe under concurrent requests on the
+	// same key: a "newest entry" release could remove another request's record.
+	// Best-effort: an already-expired record is simply gone, nothing to undo.
+	releaseRPM(ctx context.Context, lease RPMLease)
 
 	// setCurrentUsage overwrites the sliding-window counters to reflect the given
 	// current RPM and TPM values. Used to sync state from remote proxies.

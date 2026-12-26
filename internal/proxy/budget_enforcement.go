@@ -14,6 +14,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter"
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
+	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
 )
 
 type reservedEntity struct {
@@ -447,7 +448,10 @@ func (p *Proxy) adjustReservationForRetry(
 	modelID, realModelID string,
 	body []byte,
 ) bool {
-	ok, decline := p.budgetCoversRetry(r, logCtx, cred, modelID, realModelID, body)
+	// logCtx already carries this candidate's price here: the legacy path calls
+	// adjustReservationForRetry only after useRetryCredential applied it. nil
+	// lets budgetCoversRetry fall back to logCtx's cached price.
+	ok, decline := p.budgetCoversRetry(r, logCtx, cred, modelID, realModelID, body, nil)
 	if ok {
 		return true
 	}
@@ -489,6 +493,7 @@ func (p *Proxy) budgetCoversRetry(
 	cred *config.CredentialConfig,
 	modelID, realModelID string,
 	body []byte,
+	candidatePrice *routermodels.ModelPrice,
 ) (bool, budgetRetryDecline) {
 	if logCtx == nil || logCtx.TokenInfo == nil || logCtx.Scope.Admin {
 		return true, budgetRetryDecline{}
@@ -500,9 +505,18 @@ func (p *Proxy) budgetCoversRetry(
 	if publicModelID == "" {
 		publicModelID = modelID
 	}
-	// Price and token count as the retry route sees them; the resolution is
-	// already cached on logCtx by nextCrossTypeRetryCredential.
-	_, modelPrice := p.resolveBillingPrice(logCtx, publicModelID, modelID, realModelID)
+	// The candidate's own price, carried on its credentialPreparedRequest by
+	// nextCrossTypeRetryCredential/nextRetryCredential. resolveBillingPrice
+	// below is NOT usable here: it caches the first route's price on logCtx
+	// (billingPriceResolved), and the candidate's price is only written into
+	// logCtx once it is actually used - so resolving through it would price
+	// the retry by the PREVIOUS route's tariff (a dearer candidate passed a
+	// check it should have failed). nil falls back to logCtx's cached price
+	// for callers (the legacy strict path) that already applied it.
+	modelPrice := candidatePrice
+	if modelPrice == nil {
+		_, modelPrice = p.resolveBillingPrice(logCtx, publicModelID, modelID, realModelID)
+	}
 	if modelPrice == nil {
 		return true, budgetRetryDecline{}
 	}
@@ -514,7 +528,9 @@ func (p *Proxy) budgetCoversRetry(
 	if costs == nil {
 		return true, budgetRetryDecline{}
 	}
-	logCtx.applyCostMargin(costs)
+	// Margin as the CANDIDATE route sees it (its provider and real model), not
+	// the previous route's: see applyCostMarginFor.
+	logCtx.applyCostMarginFor(cred, realModelID, costs)
 	needed := costs.TotalCost
 
 	reserved := make(map[string]float64, len(logCtx.reservedEntities))

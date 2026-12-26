@@ -315,7 +315,7 @@ func TestRedisBackend_Integration_TryAllowAll_AllPass(t *testing.T) {
 	ctx := context.Background()
 
 	// Use production-format keys: "c:" prefix for creds, "m:cred:model" for models.
-	allowed := b.tryAllowAll(ctx, "c:cred1", 10, 10000, "m:cred1:model1", 5, 5000)
+	allowed, _ := b.tryAllowAll(ctx, "c:cred1", 10, 10000, "m:cred1:model1", 5, 5000)
 	assert.True(t, allowed)
 	// tryAllowAll and currentRPM use the same rpmKey() — counters must be visible.
 	assert.Equal(t, 1, b.currentRPM(ctx, "c:cred1"), "cred RPM must be recorded")
@@ -330,7 +330,7 @@ func TestRedisBackend_Integration_TryAllowAll_CredRPMExhausted(t *testing.T) {
 	b.tryAllowRPM(ctx, "c:cred1", 2)
 	b.tryAllowRPM(ctx, "c:cred1", 2)
 
-	allowed := b.tryAllowAll(ctx, "c:cred1", 2, -1, "m:cred1:model1", 10, -1)
+	allowed, _ := b.tryAllowAll(ctx, "c:cred1", 2, -1, "m:cred1:model1", 10, -1)
 	assert.False(t, allowed)
 	// Model RPM must not have been recorded (check failed before record).
 	assert.Equal(t, 0, b.currentRPM(ctx, "m:cred1:model1"))
@@ -344,7 +344,7 @@ func TestRedisBackend_Integration_TryAllowAll_ModelRPMExhausted(t *testing.T) {
 	b.tryAllowRPM(ctx, "m:cred1:model1", 2)
 	b.tryAllowRPM(ctx, "m:cred1:model1", 2)
 
-	allowed := b.tryAllowAll(ctx, "c:cred1", 10, -1, "m:cred1:model1", 2, -1)
+	allowed, _ := b.tryAllowAll(ctx, "c:cred1", 10, -1, "m:cred1:model1", 2, -1)
 	assert.False(t, allowed)
 	// Cred RPM must NOT have been recorded (atomic check-and-record).
 	assert.Equal(t, 0, b.currentRPM(ctx, "c:cred1"))
@@ -355,7 +355,7 @@ func TestRedisBackend_Integration_TryAllowAll_NoModel(t *testing.T) {
 	ctx := context.Background()
 
 	// Empty modelKey means no model checks.
-	allowed := b.tryAllowAll(ctx, "c:cred1", 10, -1, "", -1, -1)
+	allowed, _ := b.tryAllowAll(ctx, "c:cred1", 10, -1, "", -1, -1)
 	assert.True(t, allowed)
 	assert.Equal(t, 1, b.currentRPM(ctx, "c:cred1"))
 }
@@ -367,7 +367,7 @@ func TestRedisBackend_Integration_TryAllowAll_CredTPMExhausted(t *testing.T) {
 	// Fill cred TPM; consumeTokens and tryAllowAll share the same tpmKey().
 	b.consumeTokens(ctx, "c:cred1", 1000)
 
-	allowed := b.tryAllowAll(ctx, "c:cred1", 10, 1000, "", -1, -1)
+	allowed, _ := b.tryAllowAll(ctx, "c:cred1", 10, 1000, "", -1, -1)
 	assert.False(t, allowed, "cred TPM at limit must block")
 	// RPM must not have been recorded.
 	assert.Equal(t, 0, b.currentRPM(ctx, "c:cred1"))
@@ -382,14 +382,16 @@ func TestRedisBackend_Integration_TryAllowAll_ConsumeTokensVisible(t *testing.T)
 	assert.Equal(t, 500, b.currentTPM(ctx, "c:cred1"))
 
 	// 500 < 1000 limit → allowed.
-	assert.True(t, b.tryAllowAll(ctx, "c:cred1", 10, 1000, "", -1, -1))
+	allowed, _ := b.tryAllowAll(ctx, "c:cred1", 10, 1000, "", -1, -1)
+	assert.True(t, allowed)
 
 	// Consume remaining budget.
 	b.consumeTokens(ctx, "c:cred1", 500)
 	assert.Equal(t, 1000, b.currentTPM(ctx, "c:cred1"))
 
 	// At limit → rejected.
-	assert.False(t, b.tryAllowAll(ctx, "c:cred1", 10, 1000, "", -1, -1))
+	allowed, _ = b.tryAllowAll(ctx, "c:cred1", 10, 1000, "", -1, -1)
+	assert.False(t, allowed)
 }
 
 func TestRedisBackend_Integration_CurrentRPM_Empty(t *testing.T) {
@@ -488,7 +490,8 @@ func TestRedisBackend_Integration_ScriptsSurviveScriptFlush(t *testing.T) {
 	b.consumeTokens(ctx, key, 7)
 	assert.Equal(t, 2, b.currentRPM(ctx, key))
 	assert.Equal(t, 7, b.currentTPM(ctx, key))
-	assert.True(t, b.tryAllowAll(ctx, key+":c", -1, -1, key+":m", -1, -1))
+	allowed, _ := b.tryAllowAll(ctx, key+":c", -1, -1, key+":m", -1, -1)
+	assert.True(t, allowed)
 }
 
 func TestRedisBackend_Integration_HotPathUsesEvalsha(t *testing.T) {
@@ -557,4 +560,76 @@ func TestNewRedisBackend_Integration_CustomTTL(t *testing.T) {
 
 	assert.Equal(t, 300, b.keyTTL)
 	assert.Equal(t, 2*time.Second, b.commandTimeout)
+}
+
+// A review of PR #553 found that releasing a budget-rejected candidate's RPM
+// slot removed the NEWEST entry in the sliding window (ZREVRANGE 0 0), not
+// the one that caller actually recorded. Under concurrent requests on the
+// same key that deletes another request's record. The release now takes the
+// lease tryAllowAll returned (the exact ZSET member), so it removes exactly
+// this caller's entry.
+func TestRedisBackend_Integration_ReleaseRPMRemovesOnlyItsOwnRecord(t *testing.T) {
+	b := redisBackendForTest(t, "test:release-own:"+t.TempDir()+":")
+	ctx := context.Background()
+
+	// Request A and request B both take a slot on the same credential.
+	okA, leaseA := b.tryAllowAll(ctx, "c:cred1", 10, -1, "", -1, -1)
+	require.True(t, okA)
+	okB, _ := b.tryAllowAll(ctx, "c:cred1", 10, -1, "", -1, -1)
+	require.True(t, okB)
+	require.Equal(t, 2, b.currentRPM(ctx, "c:cred1"))
+
+	// A decides not to use its slot and releases its lease. B's record must
+	// survive: the window must show 1, not 0.
+	b.releaseRPM(ctx, leaseA)
+	assert.Equal(t, 1, b.currentRPM(ctx, "c:cred1"),
+		"releasing A's lease must remove only A's record, not B's")
+}
+
+// The same guarantee for the model-level RPM key: a candidate with a
+// model-level limit records into two ZSETs, and the lease must cover both.
+func TestRedisBackend_Integration_ReleaseRPMRemovesCredAndModelRecords(t *testing.T) {
+	b := redisBackendForTest(t, "test:release-both:"+t.TempDir()+":")
+	ctx := context.Background()
+
+	ok, lease := b.tryAllowAll(ctx, "c:cred1", 10, -1, "m:cred1:model1", 10, -1)
+	require.True(t, ok)
+	require.Equal(t, 1, b.currentRPM(ctx, "c:cred1"))
+	require.Equal(t, 1, b.currentRPM(ctx, "m:cred1:model1"))
+
+	b.releaseRPM(ctx, lease)
+	assert.Equal(t, 0, b.currentRPM(ctx, "c:cred1"))
+	assert.Equal(t, 0, b.currentRPM(ctx, "m:cred1:model1"))
+}
+
+// Concurrent releases of DIFFERENT requests' leases on the same key must each
+// remove only their own record: a "newest entry" release could strip a record
+// another in-flight request is still relying on. Run many pairs and assert the
+// window always keeps the records whose leases were NOT released.
+func TestRedisBackend_Integration_ConcurrentReleaseKeepsOtherRequestsRecords(t *testing.T) {
+	b := redisBackendForTest(t, "test:release-concurrent:"+t.TempDir()+":")
+	ctx := context.Background()
+
+	const total = 20
+	leases := make([]RPMLease, 0, total)
+	for i := 0; i < total; i++ {
+		ok, lease := b.tryAllowAll(ctx, "c:cred1", 100, -1, "", -1, -1)
+		require.True(t, ok)
+		leases = append(leases, lease)
+	}
+	require.Equal(t, total, b.currentRPM(ctx, "c:cred1"))
+
+	// Release the first half concurrently; the second half must survive.
+	done := make(chan struct{}, total/2)
+	for i := 0; i < total/2; i++ {
+		go func(l RPMLease) {
+			b.releaseRPM(ctx, l)
+			done <- struct{}{}
+		}(leases[i])
+	}
+	for i := 0; i < total/2; i++ {
+		<-done
+	}
+	assert.Equal(t, total/2, b.currentRPM(ctx, "c:cred1"),
+		"each release must remove exactly its own record, leaving the rest intact")
 }

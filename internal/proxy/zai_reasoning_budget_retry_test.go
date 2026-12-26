@@ -616,7 +616,8 @@ func TestRetryBudgetDeclineReachesPriorityTierCandidateFromUnprioritizedCurrent(
 // yet kept the RPM slot it consumed at selection for the rest of the sliding
 // window: real capacity wasted on zero provider calls. Reproduced here
 // against live Valkey with a credential whose RPM=1, confirming its slot is
-// released (p.rateLimiter.ReleaseLast) when budgetCoversRetry rejects it.
+// released (p.rateLimiter.ReleaseLease of the lease the balancer returned) when
+// budgetCoversRetry rejects it.
 func TestRetryBudgetSkipDoesNotWasteTheCandidatesRPMSlot(t *testing.T) {
 	addr := os.Getenv("VALKEY_ADDR")
 	if addr == "" {

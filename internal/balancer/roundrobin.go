@@ -365,23 +365,23 @@ func (r *RoundRobin) NextFallbackProxyForModel(modelID string) (*config.Credenti
 }
 
 func (r *RoundRobin) NextForModelScoped(modelID string, visibility scope.Context) (*config.CredentialConfig, error) {
-	return r.nextScoped(modelID, false, false, visibility)
+	return r.nextScoped(modelID, false, false, visibility, nil)
 }
 
 func (r *RoundRobin) NextFallbackForModelScoped(modelID string, visibility scope.Context) (*config.CredentialConfig, error) {
-	return r.nextScoped(modelID, true, false, visibility)
+	return r.nextScoped(modelID, true, false, visibility, nil)
 }
 
 func (r *RoundRobin) NextFallbackForModelExcludingScoped(modelID string, exclude map[string]bool, visibility scope.Context) (*config.CredentialConfig, error) {
-	return r.nextExcludingScoped(modelID, true, false, "", exclude, visibility)
+	return r.nextExcludingScoped(modelID, true, false, "", exclude, visibility, nil)
 }
 
 func (r *RoundRobin) NextFallbackProxyForModelScoped(modelID string, visibility scope.Context) (*config.CredentialConfig, error) {
-	return r.nextScoped(modelID, true, true, visibility)
+	return r.nextScoped(modelID, true, true, visibility, nil)
 }
 
 func (r *RoundRobin) NextFallbackProxyForModelExcludingScoped(modelID string, exclude map[string]bool, visibility scope.Context) (*config.CredentialConfig, error) {
-	return r.nextExcludingScoped(modelID, true, true, "", exclude, visibility)
+	return r.nextExcludingScoped(modelID, true, true, "", exclude, visibility, nil)
 }
 
 // NextSpecific tries to return a specific credential by name without advancing the
@@ -426,8 +426,8 @@ func (r *RoundRobin) NextSpecificScoped(credentialName, modelID string, visibili
 	return cred, nil
 }
 
-func (r *RoundRobin) nextScoped(modelID string, allowOnlyFallback, allowOnlyProxy bool, visibility scope.Context) (*config.CredentialConfig, error) {
-	return r.nextExcludingScoped(modelID, allowOnlyFallback, allowOnlyProxy, "", nil, visibility)
+func (r *RoundRobin) nextScoped(modelID string, allowOnlyFallback, allowOnlyProxy bool, visibility scope.Context, lease *ratelimit.RPMLease) (*config.CredentialConfig, error) {
+	return r.nextExcludingScoped(modelID, allowOnlyFallback, allowOnlyProxy, "", nil, visibility, lease)
 }
 
 // nextExcluding is the core credential selection logic with optional exclude set.
@@ -439,7 +439,7 @@ func (r *RoundRobin) nextScoped(modelID string, allowOnlyFallback, allowOnlyProx
 //  2. Drop banned candidates, then pick by smooth weighted round-robin per selection cycle
 //     (grouped by the explicit priority: field for the primary pool — see selectPriorityGroupCandidate).
 //  3. Commit the highest-priority candidate that passes its rate limits.
-func (r *RoundRobin) nextExcludingScoped(modelID string, allowOnlyFallback, allowOnlyProxy bool, requiredType config.ProviderType, exclude map[string]bool, visibility scope.Context) (*config.CredentialConfig, error) {
+func (r *RoundRobin) nextExcludingScoped(modelID string, allowOnlyFallback, allowOnlyProxy bool, requiredType config.ProviderType, exclude map[string]bool, visibility scope.Context, lease *ratelimit.RPMLease) (*config.CredentialConfig, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -499,7 +499,7 @@ func (r *RoundRobin) nextExcludingScoped(modelID string, allowOnlyFallback, allo
 	if allowOnlyFallback || allowOnlyProxy {
 		key := withOverrideKey(r.schedKeyFor(modelID, allowOnlyFallback, allowOnlyProxy, requiredType, hasActiveExclusion(exclude), candidateCycleKey(candidates)), visibility)
 		live, rateLimitHit := r.liveCandidates(modelID, candidates)
-		return r.selectWeightedLiveCandidate(modelID, live, key, rateLimitHit, visibility)
+		return r.selectWeightedLiveCandidate(modelID, live, key, rateLimitHit, visibility, lease)
 	}
 
 	// Primary pool: cascade through primaryPriority() groups (ascending; credentials
@@ -515,7 +515,7 @@ func (r *RoundRobin) nextExcludingScoped(modelID string, allowOnlyFallback, allo
 	priorityOf := func(cred *config.CredentialConfig, modelID string) int {
 		return r.primaryPriorityWithOverrides(cred, modelID, visibility)
 	}
-	cred, found, rateLimitHit := r.selectPriorityGroupCandidate(modelID, candidates, keyBase, priorityOf, visibility)
+	cred, found, rateLimitHit := r.selectPriorityGroupCandidate(modelID, candidates, keyBase, priorityOf, visibility, lease)
 	if found {
 		return cred, nil
 	}
@@ -703,7 +703,7 @@ func (r *RoundRobin) tierHasHeadroom(credentialName, modelID string, tc *tierCan
 	return true
 }
 
-func (r *RoundRobin) selectWeightedLiveCandidate(modelID string, live []candidateEntry, key schedKey, rateLimitHit bool, visibility scope.Context) (*config.CredentialConfig, error) {
+func (r *RoundRobin) selectWeightedLiveCandidate(modelID string, live []candidateEntry, key schedKey, rateLimitHit bool, visibility scope.Context, lease *ratelimit.RPMLease) (*config.CredentialConfig, error) {
 	if len(live) == 0 {
 		if rateLimitHit {
 			return nil, ErrRateLimitExceeded
@@ -729,13 +729,22 @@ func (r *RoundRobin) selectWeightedLiveCandidate(modelID string, live []candidat
 	})
 
 	// Phase 3: Commit the highest-priority candidate that passes its rate limits.
-	// TryAllowAll atomically checks credential + model RPM/TPM and records usage only on
-	// success, preventing TOCTOU races after the non-recording precheck above.
+	// TryAllowAllLease atomically checks credential + model RPM/TPM and records usage
+	// only on success, preventing TOCTOU races after the non-recording precheck above.
+	// It also returns the lease identifying the records it made, so a caller that
+	// decides not to use this candidate (a retry candidate rejected by a later budget
+	// check) can release exactly those records instead of guessing which entry in the
+	// sliding window is "newest" - which under concurrent requests on the same key
+	// could remove another request's record.
 	for _, c := range live {
-		if !r.rateLimiter.TryAllowAll(c.cred.Name, modelID) {
+		allowed, l := r.rateLimiter.TryAllowAllLease(c.cred.Name, modelID)
+		if !allowed {
 			monitoring.CredentialSelectionRejected.WithLabelValues("rate_limit").Inc()
 			rateLimitHit = true
 			continue
+		}
+		if lease != nil {
+			*lease = l
 		}
 		state.commit(c.cred.Name, total)
 		return c.cred, nil
@@ -789,7 +798,7 @@ func (r *RoundRobin) NextForModelExcluding(modelID string, exclude map[string]bo
 }
 
 func (r *RoundRobin) NextForModelExcludingScoped(modelID string, exclude map[string]bool, visibility scope.Context) (*config.CredentialConfig, error) {
-	return r.nextExcludingScoped(modelID, false, false, "", exclude, visibility)
+	return r.nextExcludingScoped(modelID, false, false, "", exclude, visibility, nil)
 }
 
 // NextSameTypeForModelExcluding returns the next available non-fallback credential of the
@@ -800,20 +809,34 @@ func (r *RoundRobin) NextSameTypeForModelExcluding(modelID string, credType conf
 }
 
 func (r *RoundRobin) NextSameTypeForModelExcludingScoped(modelID string, credType config.ProviderType, exclude map[string]bool, visibility scope.Context) (*config.CredentialConfig, error) {
-	return r.nextExcludingScoped(modelID, false, false, credType, exclude, visibility)
+	return r.nextExcludingScoped(modelID, false, false, credType, exclude, visibility, nil)
 }
 
 func (r *RoundRobin) NextRetryForModelExcluding(modelID string, current *config.CredentialConfig, exclude, attempted map[string]bool) (*config.CredentialConfig, error) {
-	return r.NextRetryForModelExcludingScoped(modelID, current, exclude, attempted, scope.AdminContext())
+	cred, _, err := r.NextRetryForModelExcludingScopedLease(modelID, current, exclude, attempted, scope.AdminContext())
+	return cred, err
 }
 
 // Exclusions restrict selection. Only dispatched attempts advance retry history.
 func (r *RoundRobin) NextRetryForModelExcludingScoped(modelID string, current *config.CredentialConfig, exclude, attempted map[string]bool, visibility scope.Context) (*config.CredentialConfig, error) {
+	cred, _, err := r.NextRetryForModelExcludingScopedLease(modelID, current, exclude, attempted, visibility)
+	return cred, err
+}
+
+// NextRetryForModelExcludingScopedLease is NextRetryForModelExcludingScoped
+// that also returns the lease identifying the RPM records the selection just
+// made (see ratelimit.RPMLease). The caller must keep it until it knows the
+// candidate will actually be used, and release it via ReleaseLease if a later
+// check (the retry-time budget check) rejects the candidate before any request
+// is sent - releasing exactly these records, not whichever entry in the
+// sliding window happens to be newest.
+func (r *RoundRobin) NextRetryForModelExcludingScopedLease(modelID string, current *config.CredentialConfig, exclude, attempted map[string]bool, visibility scope.Context) (*config.CredentialConfig, ratelimit.RPMLease, error) {
 	if current == nil {
-		return nil, ErrNoCredentialsAvailable
+		return nil, ratelimit.RPMLease{}, ErrNoCredentialsAvailable
 	}
 	if current.IsFallback {
-		return r.NextSameTypeForModelExcludingScoped(modelID, current.Type, exclude, visibility)
+		cred, err := r.nextExcludingScoped(modelID, false, false, current.Type, exclude, visibility, nil)
+		return cred, ratelimit.RPMLease{}, err
 	}
 	// No same-type-only step for an unprioritized current credential: nextPriorityRetry
 	// already is "every credential with an explicit priority tier, lowest tier first, any
@@ -835,8 +858,10 @@ func (r *RoundRobin) NextRetryForModelExcludingScoped(modelID string, current *c
 	if !learned {
 		currentPriority = r.effectivePriorityWithOverrides(current, modelID, visibility)
 	}
+	var lease ratelimit.RPMLease
 	if currentPriority <= 0 && r.hasTriedPriorityCredential(modelID, attempted, visibility) {
-		return r.nextUnprioritizedRetry(modelID, exclude, visibility)
+		cred, err := r.nextUnprioritizedRetry(modelID, exclude, visibility, &lease)
+		return cred, lease, err
 	}
 	// The second one: a tier learned from an upstream's /health ranks that upstream's own
 	// credentials and does not show which tiers this chain has been through (a sticky
@@ -845,19 +870,20 @@ func (r *RoundRobin) NextRetryForModelExcludingScoped(modelID string, current *c
 	if learned {
 		currentPriority = 0
 	}
-	return r.nextPriorityRetry(modelID, currentPriority, exclude, attempted, visibility)
+	cred, err := r.nextPriorityRetry(modelID, currentPriority, exclude, attempted, visibility, &lease)
+	return cred, lease, err
 }
 
-func (r *RoundRobin) nextPriorityRetry(modelID string, minPriority int, exclude, attempted map[string]bool, visibility scope.Context) (*config.CredentialConfig, error) {
+func (r *RoundRobin) nextPriorityRetry(modelID string, minPriority int, exclude, attempted map[string]bool, visibility scope.Context, lease *ratelimit.RPMLease) (*config.CredentialConfig, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	priorityCandidates, unprioritizedCandidates := r.splitPriorityRetryCandidatesLocked(modelID, minPriority, exclude, visibility)
-	cred, found, priorityRateLimitHit := r.selectPriorityRetryCandidateLocked(modelID, priorityCandidates, visibility)
+	cred, found, priorityRateLimitHit := r.selectPriorityRetryCandidateLocked(modelID, priorityCandidates, visibility, lease)
 	if found {
 		return cred, nil
 	}
-	cred, err := r.selectUnprioritizedRetryCandidateLocked(modelID, unprioritizedCandidates, priorityRateLimitHit, visibility)
+	cred, err := r.selectUnprioritizedRetryCandidateLocked(modelID, unprioritizedCandidates, priorityRateLimitHit, visibility, lease)
 	if err == nil {
 		return cred, nil
 	}
@@ -932,12 +958,12 @@ func (r *RoundRobin) attemptedCredentialRateLimitedLocked(modelID string, attemp
 // already dispatched to a real priority-tiered credential — see NextRetryForModelExcludingScoped —
 // so a later unprioritized node doesn't pick up some other, unrelated priority tier that
 // was never part of this chain's own cascade.
-func (r *RoundRobin) nextUnprioritizedRetry(modelID string, exclude map[string]bool, visibility scope.Context) (*config.CredentialConfig, error) {
+func (r *RoundRobin) nextUnprioritizedRetry(modelID string, exclude map[string]bool, visibility scope.Context, lease *ratelimit.RPMLease) (*config.CredentialConfig, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	_, candidates := r.splitRetryCandidatesLocked(modelID, 1, true, exclude, visibility)
-	return r.selectUnprioritizedRetryCandidateLocked(modelID, candidates, false, visibility)
+	return r.selectUnprioritizedRetryCandidateLocked(modelID, candidates, false, visibility, lease)
 }
 
 func (r *RoundRobin) splitPriorityRetryCandidatesLocked(modelID string, minPriority int, exclude map[string]bool, visibility scope.Context) ([]candidateEntry, []candidateEntry) {
@@ -1144,7 +1170,7 @@ func (r *RoundRobin) hasModel(credentialName, modelID string, visibility scope.C
 // Returns (cred, found, rateLimitHit). found is true only on a successful pick; when every
 // group is fully down, found is false and the caller decides between ErrRateLimitExceeded
 // and ErrNoCredentialsAvailable using rateLimitHit.
-func (r *RoundRobin) selectPriorityGroupCandidate(modelID string, candidates []candidateEntry, keyBase schedKey, priorityOf func(*config.CredentialConfig, string) int, visibility scope.Context) (*config.CredentialConfig, bool, bool) {
+func (r *RoundRobin) selectPriorityGroupCandidate(modelID string, candidates []candidateEntry, keyBase schedKey, priorityOf func(*config.CredentialConfig, string) int, visibility scope.Context, lease *ratelimit.RPMLease) (*config.CredentialConfig, bool, bool) {
 	if len(candidates) == 0 {
 		return nil, false, false
 	}
@@ -1189,7 +1215,7 @@ func (r *RoundRobin) selectPriorityGroupCandidate(modelID string, candidates []c
 		if overrideKey != "" {
 			key.scopeKey += "\x00ov:" + overrideKey
 		}
-		cred, err := r.selectWeightedLiveCandidate(modelID, live, key, groupRateLimitHit, visibility)
+		cred, err := r.selectWeightedLiveCandidate(modelID, live, key, groupRateLimitHit, visibility, lease)
 		if err == nil {
 			return cred, true, rateLimitHit
 		}
@@ -1209,15 +1235,15 @@ func (r *RoundRobin) selectPriorityGroupCandidate(modelID string, candidates []c
 	return nil, false, rateLimitHit
 }
 
-func (r *RoundRobin) selectPriorityRetryCandidateLocked(modelID string, candidates []candidateEntry, visibility scope.Context) (*config.CredentialConfig, bool, bool) {
+func (r *RoundRobin) selectPriorityRetryCandidateLocked(modelID string, candidates []candidateEntry, visibility scope.Context, lease *ratelimit.RPMLease) (*config.CredentialConfig, bool, bool) {
 	keyBase := r.schedKeyFor(modelID, false, false, "", true, "")
 	priorityOf := func(cred *config.CredentialConfig, modelID string) int {
 		return r.effectivePriorityWithOverrides(cred, modelID, visibility)
 	}
-	return r.selectPriorityGroupCandidate(modelID, candidates, keyBase, priorityOf, visibility)
+	return r.selectPriorityGroupCandidate(modelID, candidates, keyBase, priorityOf, visibility, lease)
 }
 
-func (r *RoundRobin) selectUnprioritizedRetryCandidateLocked(modelID string, candidates []candidateEntry, priorRateLimitHit bool, visibility scope.Context) (*config.CredentialConfig, error) {
+func (r *RoundRobin) selectUnprioritizedRetryCandidateLocked(modelID string, candidates []candidateEntry, priorRateLimitHit bool, visibility scope.Context, lease *ratelimit.RPMLease) (*config.CredentialConfig, error) {
 	if len(candidates) == 0 {
 		if priorRateLimitHit {
 			return nil, ErrRateLimitExceeded
@@ -1236,7 +1262,7 @@ func (r *RoundRobin) selectUnprioritizedRetryCandidateLocked(modelID string, can
 
 	key := withOverrideKey(r.schedKeyFor(modelID, false, false, "", true, candidateCycleKey(candidates)), visibility)
 	key.priority = -1
-	return r.selectWeightedLiveCandidate(modelID, live, key, rateLimitHit, visibility)
+	return r.selectWeightedLiveCandidate(modelID, live, key, rateLimitHit, visibility, lease)
 }
 
 // credentialRateLimited reports whether the credential is currently over its

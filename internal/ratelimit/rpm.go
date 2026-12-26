@@ -361,14 +361,31 @@ func (r *RPMLimiter) GetCurrentModelTPMCtx(ctx context.Context, credentialName, 
 // Records credential and model RPM if all checks pass. Returns true if allowed.
 // modelName may be empty to skip model-level checks.
 func (r *RPMLimiter) TryAllowAll(credentialName, modelName string) bool {
-	return r.TryAllowAllCtx(context.Background(), credentialName, modelName)
+	ok, _ := r.TryAllowAllLease(credentialName, modelName)
+	return ok
 }
 
 // TryAllowAllCtx atomically checks credential RPM, credential TPM, model RPM, and model TPM.
 func (r *RPMLimiter) TryAllowAllCtx(ctx context.Context, credentialName, modelName string) bool {
+	ok, _ := r.TryAllowAllLeaseCtx(ctx, credentialName, modelName)
+	return ok
+}
+
+// TryAllowAllLease is TryAllowAllCtx that also returns the lease identifying
+// the RPM records it just made (see RPMLease). A caller that may later decide
+// not to use the slot it just consumed (a retry candidate the balancer
+// selected, then a budget check rejected before any request was sent) must
+// keep this lease and pass it to ReleaseLease, so the release removes exactly
+// this caller's record instead of guessing which one is "newest".
+func (r *RPMLimiter) TryAllowAllLease(credentialName, modelName string) (bool, RPMLease) {
+	return r.TryAllowAllLeaseCtx(context.Background(), credentialName, modelName)
+}
+
+// TryAllowAllLeaseCtx is TryAllowAllLease with an explicit context.
+func (r *RPMLimiter) TryAllowAllLeaseCtx(ctx context.Context, credentialName, modelName string) (bool, RPMLease) {
 	credCfg := r.getCredentialConfig(credentialName)
 	if credCfg == nil {
-		return false
+		return false, RPMLease{}
 	}
 
 	modelRPM := -1
@@ -397,38 +414,31 @@ func (r *RPMLimiter) TryAllowAllCtx(ctx context.Context, credentialName, modelNa
 	)
 }
 
-// ReleaseLast undoes the RPM recording a prior successful TryAllowAll made
-// for credentialName (and modelName, if it has its own configured RPM/TPM
-// limit): a retry candidate the balancer already selected - consuming its RPM
-// slot as part of that selection - can still be rejected by a later check
-// (budgetCoversRetry) before any request actually reaches it. Without this,
-// that wasted slot stays consumed for the rest of the sliding window even
-// though the candidate never served a single request - the real-traffic
-// capacity a client with that candidate's RPM limit in production would
-// otherwise have had for up to a minute.
+// ReleaseLease undoes exactly the RPM records lease identifies: the caller
+// consumed a slot via TryAllowAllLease and then decided not to use it (a retry
+// candidate the balancer already selected and recorded, but a budget check
+// rejected before any request was sent). Without this, that wasted slot stays
+// consumed for the rest of the sliding window even though the candidate never
+// served a single request.
 //
-// Call it as soon as the decision not to use the candidate is made, from the
-// same request that consumed it: see localReleaseRequest's doc comment on why
-// the release can only correctly undo a still-current record.
-func (r *RPMLimiter) ReleaseLast(credentialName, modelName string) {
-	r.ReleaseLastCtx(context.Background(), credentialName, modelName)
+// Removing the exact records (not "the newest entry") is what makes the
+// release safe under concurrent requests on the same key: a newest-entry
+// release could remove another request's record instead of this caller's.
+func (r *RPMLimiter) ReleaseLease(lease RPMLease) {
+	r.ReleaseLeaseCtx(context.Background(), lease)
 }
 
-// ReleaseLastCtx is ReleaseLast with an explicit context.
-func (r *RPMLimiter) ReleaseLastCtx(ctx context.Context, credentialName, modelName string) {
-	if r.getCredentialConfig(credentialName) == nil {
+// ReleaseLeaseCtx is ReleaseLease with an explicit context.
+func (r *RPMLimiter) ReleaseLeaseCtx(ctx context.Context, lease RPMLease) {
+	if lease.IsZero() {
 		return
-	}
-	mKey := ""
-	if modelName != "" && r.getModelConfig(credentialName, modelName) != nil {
-		mKey = modelCounterKey(credentialName, modelName)
 	}
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, defaultContextTimeout)
 		defer cancel()
 	}
-	r.backend.releaseLastRPM(ctx, credKey(credentialName), mKey)
+	r.backend.releaseRPM(ctx, lease)
 }
 
 // SetCredentialCurrentUsage overwrites the sliding-window counters for a credential.

@@ -25,6 +25,7 @@ type asyncOpKind uint8
 const (
 	opRPM asyncOpKind = iota
 	opTPM
+	opReleaseRPM
 )
 
 type asyncOp struct {
@@ -176,6 +177,16 @@ func (h *HybridBackend) writeWorker() {
 					Arg(nowStr).Arg(windowStr).
 					Arg(strconv.Itoa(op.tokens)).
 					Arg(ttlStr).
+					Build())
+			case opReleaseRPM:
+				// Remove exactly the member this instance recorded for the
+				// candidate it decided not to use (see RPMLease). Single-key
+				// EVAL: the cred and model ZSETs are different keys, and the
+				// hybrid remote write is per-key anyway.
+				cmds = append(cmds, h.remote.client.B().Eval().
+					Script(luaReleaseRPM).Numkeys(1).
+					Key(h.remote.rpmKey(op.key)).
+					Arg(op.member).
 					Build())
 			}
 		}
@@ -437,7 +448,7 @@ func (h *HybridBackend) tryAllowAll(
 	ctx context.Context,
 	credKey string, credRPM, credTPM int,
 	modelKey string, modelRPM, modelTPM int,
-) bool {
+) (bool, RPMLease) {
 	h.track(credKey)
 	now := nowMS()
 	credMember := uuid.New().String()
@@ -454,27 +465,37 @@ func (h *HybridBackend) tryAllowAll(
 		modelMember = uuid.New().String()
 	}
 
-	if !h.local.tryAllowAll(ctx, credKey, effCredRPM, effCredTPM, modelKey, effModelRPM, effModelTPM) {
-		return false
+	allowed, lease := h.local.tryAllowAll(ctx, credKey, effCredRPM, effCredTPM, modelKey, effModelRPM, effModelTPM)
+	if !allowed {
+		return false, RPMLease{}
 	}
 	h.enqueue(asyncOp{kind: opRPM, key: credKey, member: credMember, now: now})
 	if modelKey != "" {
 		h.enqueue(asyncOp{kind: opRPM, key: modelKey, member: modelMember, now: now})
 	}
-	return true
+	// The lease carries both halves: the local bucket record (released
+	// synchronously) and the remote member this instance enqueued (released
+	// asynchronously), so a release undoes exactly this caller's records.
+	lease.valid = true
+	lease.credMember = credMember
+	lease.modelMember = modelMember
+	return true, lease
 }
 
-// releaseLastRPM undoes the RPM recording tryAllowAll just made, on the local
-// backend only: local is what actually gates this instance's own decisions
-// (effectiveRPMLimit folds in the last-synced remote estimate, but the
-// enforcement check itself runs against local). The async remote enqueue
-// above already fired by the time a caller can know to release, so the
-// aggregated remote estimate is left transiently one request high for this
-// key until the next sync cycle folds it back out on its own — a brief,
-// self-correcting imprecision in cross-instance observability, not a stuck
-// local block of real capacity.
-func (h *HybridBackend) releaseLastRPM(ctx context.Context, credKey, modelKey string) {
-	h.local.releaseLastRPM(ctx, credKey, modelKey)
+// releaseRPM undoes exactly the RPM records lease identifies: the local record
+// synchronously (local is what gates this instance's own decisions) and the
+// remote member asynchronously through the same queue the record went through.
+// Removing the exact member — instead of whatever the newest entry happens to
+// be — is what makes this safe when several requests on the same key overlap.
+func (h *HybridBackend) releaseRPM(ctx context.Context, lease RPMLease) {
+	if lease.IsZero() {
+		return
+	}
+	h.local.releaseRPM(ctx, lease)
+	h.enqueue(asyncOp{kind: opReleaseRPM, key: lease.credKey, member: lease.credMember})
+	if lease.modelKey != "" {
+		h.enqueue(asyncOp{kind: opReleaseRPM, key: lease.modelKey, member: lease.modelMember})
+	}
 }
 
 // setCurrentUsage is forwarded to local backend only (used by proxy-credential sync).

@@ -25,6 +25,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/mixaill76/auto_ai_router/internal/moonshottools"
+	"github.com/mixaill76/auto_ai_router/internal/ratelimit"
 	"github.com/mixaill76/auto_ai_router/internal/responsestore"
 	"github.com/mixaill76/auto_ai_router/internal/scope"
 	"github.com/mixaill76/auto_ai_router/internal/security"
@@ -163,6 +164,13 @@ type credentialPreparedRequest struct {
 	billingPriceModelID string
 	billingPrice        *routermodels.ModelPrice
 	billingPriceWindow  string
+	// rpmLease identifies the RPM records the balancer made when it selected
+	// this candidate (see ratelimit.RPMLease). It travels with the candidate
+	// so a caller that rejects it before dispatch (budgetCoversRetry) can
+	// release exactly these records - never another request's record in the
+	// same sliding window, which a "newest entry" release could hit under
+	// concurrent requests on the same key.
+	rpmLease ratelimit.RPMLease
 	// cacheControlOutcome is anthropicconv.CacheControlOutcome ("none",
 	// "client_supplied", "router_injected"), or "" when this call site never
 	// ran InjectCacheControl at all (body wasn't Chat/Messages-shaped yet --

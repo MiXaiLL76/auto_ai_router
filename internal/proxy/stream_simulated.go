@@ -419,7 +419,7 @@ func (p *Proxy) handleSimulatedNonStream(
 				// opportunity, until it finds an affordable candidate or the
 				// pool itself runs out - neither consumes an attempt slot.
 				for ready {
-					budgetOK, decline := p.budgetCoversRetry(r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body)
+					budgetOK, decline := p.budgetCoversRetry(r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body, nextReq.billingPrice)
 					if budgetOK {
 						lastBudgetDecline = nil
 						break
@@ -427,7 +427,7 @@ func (p *Proxy) handleSimulatedNonStream(
 					// The balancer's own selection already consumed nextCred's
 					// RPM/TPM slot atomically - see proxy.go's identical
 					// comment on its sibling budget-skip loops.
-					p.rateLimiter.ReleaseLast(nextCred.Name, modelID)
+					p.rateLimiter.ReleaseLease(nextReq.rpmLease)
 					// triedCreds only, not attemptedCreds - see proxy.go's
 					// identical comment on its sibling budget-skip loops.
 					triedCreds[nextCred.Name] = true

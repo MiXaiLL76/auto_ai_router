@@ -350,7 +350,7 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 		}
 	}
 	for {
-		candidate, err := p.balancer.NextRetryForModelExcludingScoped(modelID, cred, exclude, attemptedCreds, logCtx.Scope)
+		candidate, lease, err := p.balancer.NextRetryForModelExcludingScopedLease(modelID, cred, exclude, attemptedCreds, logCtx.Scope)
 		if err != nil {
 			p.logger.DebugContext(r.Context(), "No more retry credentials available",
 				"model", modelID, "attempt", attempt, "error", err)
@@ -359,6 +359,7 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 		triedCreds[candidate.Name] = true
 		exclude[candidate.Name] = true
 		if reason, _ := unsupportedCredentialRequest(candidate, prepared.baseBody, modelID); reason != "" {
+			p.rateLimiter.ReleaseLease(lease)
 			continue
 		}
 		preparedRetry, prepErr := p.prepareRequestForCredential(
@@ -386,6 +387,7 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 					"model", modelID,
 					"attempt", attempt,
 					"error", prepErr)
+				p.rateLimiter.ReleaseLease(lease)
 				continue
 			}
 			if isClientRequestFault(prepErr) {
@@ -406,6 +408,7 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 				"model", modelID,
 				"attempt", attempt,
 				"error", prepErr)
+			p.rateLimiter.ReleaseLease(lease)
 			continue
 		}
 		publicModelID := logCtx.PublicModelID
@@ -421,6 +424,7 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 				"model", modelID,
 				"real_model", preparedRetry.realModelID,
 				"request_id", logCtx.RequestID)
+			p.rateLimiter.ReleaseLease(lease)
 			continue
 		}
 		// Carried on preparedRetry, not written into logCtx here: this
@@ -431,6 +435,7 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 		preparedRetry.billingPriceModelID = retryPriceModelID
 		preparedRetry.billingPrice = retryPrice
 		preparedRetry.billingPriceWindow = retryWindow
+		preparedRetry.rpmLease = lease
 		return candidate, preparedRetry, true, false, nil
 	}
 }
@@ -2097,7 +2102,7 @@ func (p *Proxy) nextRetryCredential(
 		exclude[proxyCred.Name] = true
 	}
 	for {
-		candidate, err := p.balancer.NextRetryForModelExcludingScoped(modelID, cred, exclude, attemptedCreds, logCtx.Scope)
+		candidate, lease, err := p.balancer.NextRetryForModelExcludingScopedLease(modelID, cred, exclude, attemptedCreds, logCtx.Scope)
 		if err != nil {
 			p.logger.DebugContext(r.Context(), "No more retry credentials available",
 				"model", modelID, "attempt", attempt, "error", err)
@@ -2127,6 +2132,7 @@ func (p *Proxy) nextRetryCredential(
 				"model", modelID,
 				"attempt", attempt,
 				"error", prepErr)
+			p.rateLimiter.ReleaseLease(lease)
 			continue
 		}
 		if prepErr != nil && isClientRequestFault(prepErr) {
@@ -2157,6 +2163,7 @@ func (p *Proxy) nextRetryCredential(
 					"model", modelID,
 					"real_model", preparedRetry.realModelID,
 					"request_id", logCtx.RequestID)
+				p.rateLimiter.ReleaseLease(lease)
 				continue
 			}
 			// Carried on preparedRetry, applied only once this candidate is
@@ -2165,6 +2172,7 @@ func (p *Proxy) nextRetryCredential(
 			preparedRetry.billingPriceModelID = retryPriceModelID
 			preparedRetry.billingPrice = retryPrice
 			preparedRetry.billingPriceWindow = retryWindow
+			preparedRetry.rpmLease = lease
 			return candidate, preparedRetry, true, false, nil
 		}
 		triedCreds[candidate.Name] = true
@@ -2175,6 +2183,7 @@ func (p *Proxy) nextRetryCredential(
 			"model", modelID,
 			"attempt", attempt,
 			"error", prepErr)
+		p.rateLimiter.ReleaseLease(lease)
 	}
 }
 
@@ -3131,7 +3140,7 @@ dispatch:
 					// opportunity, until it finds an affordable candidate or the
 					// pool itself runs out - neither consumes an attempt slot.
 					for ok {
-						budgetOK, decline := p.budgetCoversRetry(r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body)
+						budgetOK, decline := p.budgetCoversRetry(r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body, nextReq.billingPrice)
 						if budgetOK {
 							lastBudgetDecline = nil
 							break
@@ -3145,7 +3154,7 @@ dispatch:
 						// actually received a request: a third-party review
 						// reproduced this against live Valkey (a route with
 						// RPM=1 was reported exhausted after zero provider calls).
-						p.rateLimiter.ReleaseLast(nextCred.Name, modelID)
+						p.rateLimiter.ReleaseLease(nextReq.rpmLease)
 						// triedCreds only, not attemptedCreds: this candidate was
 						// never actually dispatched to (rejected before the
 						// request left), and attemptedCreds is the balancer's
@@ -3821,7 +3830,7 @@ dispatch:
 				// opportunity, until it finds an affordable candidate or the
 				// pool itself runs out - neither consumes an attempt slot.
 				for ok {
-					budgetOK, decline := p.budgetCoversRetry(r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body)
+					budgetOK, decline := p.budgetCoversRetry(r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body, nextReq.billingPrice)
 					if budgetOK {
 						lastBudgetDecline = nil
 						break
@@ -3829,7 +3838,7 @@ dispatch:
 					// The balancer's own selection already consumed nextCred's
 					// RPM/TPM slot atomically - see the sibling proxy-like
 					// dispatch branch's identical comment above.
-					p.rateLimiter.ReleaseLast(nextCred.Name, modelID)
+					p.rateLimiter.ReleaseLease(nextReq.rpmLease)
 					// triedCreds only, not attemptedCreds - see the sibling
 					// proxy-like dispatch branch's identical comment above.
 					triedCreds[nextCred.Name] = true

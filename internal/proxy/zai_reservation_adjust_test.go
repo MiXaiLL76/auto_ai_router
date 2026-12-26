@@ -187,3 +187,45 @@ func TestAdjustReservationRefusalReleasesTheTrackedAmount(t *testing.T) {
 
 	assert.InDelta(t, 0.0, prx.read(t, "token:refuse"), 1e-9, "nothing must stay reserved")
 }
+
+// A review of PR #553 found that the retry-time budget check priced the
+// CANDIDATE by the PREVIOUS route's tariff. budgetCoversRetry called
+// resolveBillingPrice, which returns the price cached on logCtx for the first
+// route (billingPriceResolved), while the candidate's own price is only
+// written into logCtx once the candidate is actually used - so a dearer
+// candidate passed a budget check it should have failed and was sent (200
+// instead of the expected 402).
+//
+// This locks the candidate-price path directly: the same request body, a
+// cheap first route and a 5x dearer candidate, with a budget that covers the
+// cheap route's estimate but not the candidate's - budgetCoversRetry must
+// refuse.
+func TestBudgetCoversRetryPricesTheCandidateNotThePreviousRoute(t *testing.T) {
+	prx := newReservationProxy(t)
+
+	logCtx := testLogCtx(t)
+	logCtx.TokenInfo = &dbmodels.TokenInfo{Token: "cand-price", MaxBudget: pointerTo(1000.0)}
+	first := &config.CredentialConfig{Name: "first", Type: config.ProviderTypeOpenAI}
+	logCtx.Credential = first
+	logCtx.ModelID = "model-a"
+	logCtx.RealModelID = "model-a"
+
+	w := httptest.NewRecorder()
+	request := httptest.NewRequest("POST", "/v1/chat/completions", nil)
+	body := []byte(`{"messages":[],"max_tokens":10}`)
+	// Reserve as the cheap first route: the price resolved and cached on logCtx
+	// is the cheap one (1 USD per token).
+	require.True(t, prx.enforceBudgetAndRateLimits(w, request, logCtx, "model-a", "model-a", body))
+	reserved := prx.read(t, "token:cand-price")
+	require.Greater(t, reserved, 0.0, "sanity: the cheap route reserved something")
+
+	// The candidate is 5x dearer. Its own price is NOT installed on logCtx yet
+	// (useRetryCredential has not run): exactly the state budgetCoversRetry
+	// sees. Set the cap just above what the cheap route already holds, so the
+	// cheap estimate still fits but the dearer candidate's does not: the check
+	// must refuse.
+	logCtx.TokenInfo.MaxBudget = pointerTo(reserved + 0.01)
+	candidatePrice := &routermodels.ModelPrice{InputCostPerToken: 5, OutputCostPerToken: 5}
+	budgetOK, _ := prx.budgetCoversRetry(request, logCtx, first, "model-a", "model-a", body, candidatePrice)
+	assert.False(t, budgetOK, "a dearer candidate must be priced by its own tariff, not the previous route's")
+}
