@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,20 +21,16 @@ import (
 
 const releaseBodySize = 16 << 20
 
-func releaseBodyRequest(path, token, peer string) *http.Request {
+func releaseBodyRequest(path, token, history string) *http.Request {
 	field := "messages"
 	if path == "/v1/responses" {
 		field = "input"
 	}
-	body := []byte(`{"model":"gpt-4o","stream":true,"max_tokens":10,"` + field + `":[{"role":"user","content":"` + strings.Repeat("x ", releaseBodySize/2) + `"}]}`)
+	body := []byte(`{"model":"gpt-4o","stream":true,"max_tokens":10,"` + field + `":[` + history + `{"role":"user","content":"` + strings.Repeat("x ", releaseBodySize/2) + `"}]}`)
 	req := httptest.NewRequest(http.MethodPost, path, &droppingReader{buf: body})
 	req.ContentLength = int64(len(body))
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
-	if peer != "" {
-		req.Header.Set(HeaderAIRProxyClient, "1")
-		req.Header.Set(HeaderAIRPromptTokens, peer)
-	}
 	return req
 }
 
@@ -59,13 +56,17 @@ func liveHeap() uint64 {
 
 func TestStreamingReleasesRequestBody(t *testing.T) {
 	const answerChunk, reasoningChunk = `"content":"hi"`, `"reasoning_content":"hm"`
+	// ProMan refuses it before anything is sent.
+	const serverToolTurn = `{"role":"user","content":"q"},{"role":"assistant","content":[{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"q"}}]},`
 	chat := []string{"/v1/chat/completions"}
 	all := []string{"/v1/chat/completions", "/v1/responses", "/v1/messages"}
 	for _, tc := range []struct {
 		name     string
 		credType config.ProviderType
 		token    string
-		peer     string // Air-Prompt-Tokens of a sending AIR peer
+		failing  config.ProviderType // a credential that answers 503 first, "c" is then the fallback
+		history  string              // messages before the large one
+		restart  bool                // the first attempt loops in its reasoning
 		off      bool
 		loopGate bool
 		delta    string
@@ -74,19 +75,29 @@ func TestStreamingReleasesRequestBody(t *testing.T) {
 	}{
 		{name: "client key to provider", credType: config.ProviderTypeOpenAI, token: "client-key", delta: answerChunk, paths: all},
 		{name: "client key to AIR peer", credType: config.ProviderTypeAIR, token: "client-key", delta: answerChunk, paths: all},
-		{name: "from AIR peer", credType: config.ProviderTypeOpenAI, token: "master-key", peer: "4000000", delta: answerChunk, paths: all},
+		{name: "fallback after provider", credType: config.ProviderTypeAIR, failing: config.ProviderTypeOpenAI, token: "client-key", delta: answerChunk, paths: all},
+		{name: "fallback after AIR peer", credType: config.ProviderTypeAIR, failing: config.ProviderTypeAIR, token: "client-key", delta: answerChunk, paths: all},
+		{name: "fallback for an unsupported request", credType: config.ProviderTypeAIR, failing: config.ProviderTypeProMan, history: serverToolTurn, token: "client-key", delta: answerChunk, paths: chat},
+		{name: "fallback, option off", credType: config.ProviderTypeAIR, failing: config.ProviderTypeOpenAI, token: "client-key", off: true, delta: answerChunk, paths: chat, held: true},
 		{name: "master key, nothing counted yet", credType: config.ProviderTypeOpenAI, token: "master-key", delta: answerChunk, paths: all},
 		{name: "loop gate, answer started", credType: config.ProviderTypeVLLM, token: "client-key", loopGate: true, delta: answerChunk, paths: chat},
+		{name: "loop gate, answer started after a restart", credType: config.ProviderTypeVLLM, token: "client-key", loopGate: true, restart: true, delta: answerChunk, paths: chat},
 		{name: "loop gate, still reasoning", credType: config.ProviderTypeVLLM, token: "client-key", loopGate: true, delta: reasoningChunk, paths: chat, held: true},
 		{name: "option off", credType: config.ProviderTypeOpenAI, token: "client-key", off: true, delta: answerChunk, paths: all, held: true},
 	} {
 		for _, path := range tc.paths {
 			t.Run(tc.name+" "+path, func(t *testing.T) {
 				credType := tc.credType
-				release := make(chan struct{})
+				release, answering := make(chan struct{}), make(chan struct{})
+				var requests atomic.Int32
 				upstream := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					_, _ = io.Copy(io.Discard, r.Body)
+					if requests.Add(1) == 1 && tc.restart {
+						writeLoopGateEndless(w, r, "looping")
+						return
+					}
 					w.Header().Set("Content-Type", "text/event-stream")
+					close(answering)
 					_, _ = io.WriteString(w, "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{"+tc.delta+"}}]}\n\n")
 					w.(http.Flusher).Flush()
 					<-release
@@ -95,7 +106,20 @@ func TestStreamingReleasesRequestBody(t *testing.T) {
 				defer upstream.Close()
 
 				credentials := []config.CredentialConfig{{Name: "c", Type: credType, BaseURL: upstream.URL, APIKey: "provider-key", RPM: 1000, TPM: 100000000}}
-				manager := routermodels.New(testhelpers.NewTestLogger(), 100, []config.ModelRPMConfig{{Name: "gpt-4o", Model: "gpt-4o", Credential: "c", RPM: 1000, TPM: 100000000}})
+				limits := []config.ModelRPMConfig{{Name: "gpt-4o", Model: "gpt-4o", Credential: "c", RPM: 1000, TPM: 100000000}}
+				var failed atomic.Int32
+				if tc.failing != "" {
+					failing := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						_, _ = io.Copy(io.Discard, r.Body)
+						failed.Add(1)
+						w.WriteHeader(http.StatusServiceUnavailable)
+					}))
+					defer failing.Close()
+					credentials[0].IsFallback = true
+					credentials = append(credentials, config.CredentialConfig{Name: "failing", Type: tc.failing, BaseURL: failing.URL, APIKey: "provider-key", RPM: 1000, TPM: 100000000})
+					limits = append(limits, config.ModelRPMConfig{Name: "gpt-4o", Model: "gpt-4o", Credential: "failing", RPM: 1000, TPM: 100000000})
+				}
+				manager := routermodels.New(testhelpers.NewTestLogger(), 100, limits)
 				manager.LoadModelsFromConfig(credentials)
 				builder := NewTestProxyBuilder().
 					WithCredentials(credentials...).
@@ -116,14 +140,15 @@ func TestStreamingReleasesRequestBody(t *testing.T) {
 				recorder := &firstWriteRecorder{ResponseRecorder: httptest.NewRecorder(), started: make(chan struct{})}
 				done := make(chan struct{})
 				go func() {
-					prx.ProxyRequest(recorder, releaseBodyRequest(path, tc.token, tc.peer))
+					prx.ProxyRequest(recorder, releaseBodyRequest(path, tc.token, tc.history))
 					close(done)
 				}()
 				select {
-				case <-recorder.started:
+				case <-answering:
 				case <-done:
 					t.Fatalf("no upstream request: %d %s", recorder.Code, recorder.Body.String())
 				}
+				<-recorder.started
 				during := liveHeap()
 				// The transport drops its reader just after the last byte is sent.
 				for i := 0; !tc.held && i < 50 && during > releaseBodySize; i++ {
@@ -135,6 +160,7 @@ func TestStreamingReleasesRequestBody(t *testing.T) {
 				after := liveHeap()
 
 				require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+				require.Equal(t, tc.failing != "" && tc.history == "", failed.Load() > 0, "the fallback answers after a failure")
 				t.Logf("live heap during the stream %d MB, after %d MB", during>>20, after>>20)
 				held := int64(during)-int64(after) > releaseBodySize/2
 				require.Equal(t, tc.held, held, "request body held while the response streams")

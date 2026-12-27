@@ -60,6 +60,7 @@ func (p *Proxy) resendToCredential(clientCtx context.Context, template *http.Req
 	req.Body = io.NopCloser(bytes.NewReader(body))
 	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
 	req.ContentLength = int64(len(body))
+	bodySent := p.releaseBodyAfterSend(req, body)
 	if cred.EffectiveProviderType() == config.ProviderTypeVertexAI {
 		token, err := p.tokenManager.GetToken(cred.Name, cred.CredentialsFile, cred.CredentialsJSON, cred.ProxyURL)
 		if err != nil {
@@ -89,6 +90,7 @@ func (p *Proxy) resendToCredential(clientCtx context.Context, template *http.Req
 	// the call, so the transport writes the round trip to it.
 	attempt := httputil.AttemptsFrom(req.Context()).Resend(cred.Name)
 	resp, err := p.client.Do(req) //nolint:gosec // G704: the URL of the attempt being resent, from the credential's configuration
+	bodySent()
 	if err != nil {
 		cancel()
 		if clientCtx.Err() != nil {

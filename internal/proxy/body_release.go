@@ -28,6 +28,17 @@ func (p *Proxy) releaseBodyAfterSend(req *http.Request, body []byte) (sent func(
 	return src.release
 }
 
+// takeFallbackBody returns proxyBody for TryFallbackProxy, the last one to send the request:
+// a body to release is dropped here, so that only the fallback holds it.
+func (p *Proxy) takeFallbackBody(prepared *orchestratedRequest, body, proxyBody *[]byte) []byte {
+	taken := *proxyBody
+	if p.releasesBody(taken) {
+		*body, *proxyBody = nil, nil
+		prepared.releaseBodies()
+	}
+	return taken
+}
+
 // releasableBody serves http.Request.GetBody until it is released.
 type releasableBody struct {
 	mu  sync.Mutex

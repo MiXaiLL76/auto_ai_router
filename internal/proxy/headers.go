@@ -74,7 +74,6 @@ func isInternalAIRRequestHeader(key string) bool {
 	return strings.EqualFold(key, HeaderAIRProxyClient) ||
 		strings.EqualFold(key, HeaderLegacyAIRProxyClient) ||
 		strings.EqualFold(key, HeaderAIRCredentialDenylist) ||
-		strings.EqualFold(key, HeaderAIRPromptTokens) ||
 		strings.EqualFold(key, HeaderAIRUsageAudioTokens)
 }
 

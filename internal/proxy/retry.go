@@ -546,6 +546,9 @@ func (p *Proxy) TryFallbackProxy(
 		lastProxyResp = proxyResp
 		// Streaming responses cannot be retried — write immediately.
 		if proxyResp.IsStreaming {
+			if logCtx != nil {
+				logCtx.bodyScan = nil
+			}
 			return p.writeFallbackResponse(w, r, proxyResp, fallbackCred, modelID, originalCredName, logCtx, start)
 		}
 

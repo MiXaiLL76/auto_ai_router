@@ -176,7 +176,6 @@ func (p *Proxy) orchestrateRequest(
 	markerPresent := credentialDenylistState(r.Context()).markerPresent
 	masterKeyAuthenticated := p.isMasterKey(logCtx.Token)
 	logCtx.IsProxyRequest = markerPresent && masterKeyAuthenticated
-	logCtx.adoptPeerPromptTokens(r.Header)
 	logCtx.costInBody = p.responseCostInBody && !logCtx.IsProxyRequest && isCostInBodyPath(r.URL.Path)
 	if markerPresent && !masterKeyAuthenticated {
 		p.logger.WarnContext(r.Context(), "Ignoring untrusted AIR proxy marker",

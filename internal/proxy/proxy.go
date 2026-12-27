@@ -188,7 +188,7 @@ func (p *Proxy) applyCredentialCompatibilityRouting(
 		cred,
 		http.StatusBadRequest,
 		RetryReasonServerErr,
-		prepared.proxyBody,
+		p.takeFallbackBody(prepared, &prepared.body, &prepared.proxyBody),
 		start,
 		logCtx,
 	)
@@ -748,7 +748,6 @@ type RequestLogContext struct {
 	promptTokensEstimateVal   int
 	promptTokensEstimateReady bool
 	promptCount               promptCount
-	peerPromptTokens          int // from a trusted AIR peer, see adoptPeerPromptTokens
 
 	// responseCostUSD/responseCostKnown carry the request's final billed cost out
 	// of the spend-log path so the response path can surface it as X-Total-Cost —
@@ -1874,7 +1873,6 @@ func (p *Proxy) executeProxyRequest(
 	proxyReq.Header.Set(HeaderAIRProxyClient, "1")
 	proxyReq.Header.Set(HeaderLegacyAIRProxyClient, "1")
 	setForwardedSessionHeader(proxyReq.Header, cred, logCtx)
-	setPromptTokensHeader(proxyReq.Header, cred, logCtx)
 	if carriesCredentialDenylist(cred) {
 		if err := setCredentialDenylistHeader(proxyReq.Header, effectiveCredentialDenylist(r.Context())); err != nil {
 			return nil, err
@@ -3191,7 +3189,8 @@ dispatch:
 			p.logger.InfoContext(r.Context(), "All retry credentials exhausted, attempting fallback proxy",
 				"credential", cred.Name, "model", modelID,
 				"last_status", fallbackStatus, "reason", retryReason)
-			success, fallbackReason := p.TryFallbackProxy(w, r, modelID, cred.Name, cred, fallbackStatus, retryReason, proxyBody, start, logCtx)
+			success, fallbackReason := p.TryFallbackProxy(w, r, modelID, cred.Name, cred, fallbackStatus, retryReason,
+				p.takeFallbackBody(prepared, &body, &proxyBody), start, logCtx)
 			if success {
 				return
 			}
@@ -4192,7 +4191,8 @@ dispatch:
 			"credential", cred.Name, "model", modelID,
 			"last_status", fallbackStatus, "reason", retryReason)
 		fallbackReq := requestWithPath(r, prepared.proxyPath)
-		success, fallbackReason := p.TryFallbackProxy(w, fallbackReq, modelID, cred.Name, cred, fallbackStatus, retryReason, proxyBody, start, logCtx)
+		success, fallbackReason := p.TryFallbackProxy(w, fallbackReq, modelID, cred.Name, cred, fallbackStatus, retryReason,
+			p.takeFallbackBody(prepared, &body, &proxyBody), start, logCtx)
 		if success {
 			if closeBody != nil {
 				closeBody()
