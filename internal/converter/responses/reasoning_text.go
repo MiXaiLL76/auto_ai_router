@@ -9,9 +9,8 @@ import (
 
 var placeholderReasoning = []byte(`{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":" "}]}`)
 
-// FillReasoningText gives every group of tool calls after the last user
-// message the non-empty reasoning_text DeepSeek's thinking mode requires of an
-// account that did not make the calls: the reasoning's summary text, else " ".
+// FillReasoningText opens every assistant turn that calls a tool after the last user message with the non-empty
+// reasoning_text DeepSeek's thinking mode requires of an account that did not make the calls: the summary text, else " ".
 func FillReasoningText(body []byte) []byte {
 	top, ok := jsonscan.ScanTop(body)
 	if !ok {
@@ -26,44 +25,56 @@ func FillReasoningText(body []byte) []byte {
 		return body
 	}
 	kinds := make([]string, len(items))
+	assistant := make([]bool, len(items))
 	loopStart := 0
 	for i := range items {
 		if kinds[i], ok = codexItemType(types[i]); !ok {
 			return body
 		}
-		if kinds[i] != "message" && kinds[i] != "" {
-			continue
-		}
-		if itemTop, scanned := jsonscan.ScanTop(items[i]); scanned {
-			raw, _ := itemTop.Raw("role")
-			if role, _ := jsonscan.String(raw); role == "user" {
-				loopStart = i + 1
+		switch kinds[i] {
+		case "reasoning", "function_call", "custom_tool_call":
+			assistant[i] = true
+		case "message", "":
+			if itemTop, scanned := jsonscan.ScanTop(items[i]); scanned {
+				raw, _ := itemTop.Raw("role")
+				switch role, _ := jsonscan.String(raw); role {
+				case "user":
+					loopStart = i + 1
+				case "assistant":
+					assistant[i] = true
+				}
 			}
 		}
 	}
 	out := make([][]byte, 0, len(items)+1)
 	out = append(out, items[:loopStart]...)
-	changed, covered, pending, turnStart := false, false, -1, loopStart
+	changed, covered, leading, opensWithReasoning, turnStart := false, false, false, false, -1
 	for i := loopStart; i < len(items); i++ {
+		if !assistant[i] {
+			turnStart = -1
+			out = append(out, items[i])
+			continue
+		}
+		if turnStart < 0 {
+			turnStart, covered, leading, opensWithReasoning = len(out), false, true, kinds[i] == "reasoning"
+		}
 		switch kinds[i] {
 		case "reasoning":
-			covered = hasReasoningText(items[i])
-			pending = len(out)
+			covered = covered || leading && hasReasoningText(items[i])
 		case "function_call", "custom_tool_call":
 			if !covered {
-				if pending >= 0 {
-					out[pending] = withReasoningText(out[pending])
+				if opensWithReasoning {
+					out[turnStart] = withReasoningText(out[turnStart])
 				} else {
 					out = append(out, nil)
 					copy(out[turnStart+1:], out[turnStart:])
 					out[turnStart] = placeholderReasoning
 				}
-				changed, covered = true, true
+				changed, covered, opensWithReasoning = true, true, true
 			}
-			pending = -1
-		case "message", "":
+			leading = false
 		default:
-			covered, pending, turnStart = false, -1, len(out)+1
+			leading = false
 		}
 		out = append(out, items[i])
 	}
