@@ -2593,7 +2593,7 @@ func (p *Proxy) sendToCredential(
 	}
 	if loopGateForced != nil {
 		loopGateForced.respawn = p.loopGateRespawner(r, proxyReq, requestBody, cred, modelID)
-		p.setPromptTokensEstimate(logCtx, body, realModelID)
+		p.setPromptTokensEstimateOfBody(logCtx, body, realModelID)
 	}
 
 	if p.logger.Enabled(context.Background(), slog.LevelDebug) {
