@@ -275,6 +275,7 @@ func (p *Proxy) estimateRequestTokens(logCtx *RequestLogContext, cred *config.Cr
 	raw, decoded := decodeRequestBody(promptBodyForEstimate(cred, realModelID, body))
 	if decoded {
 		promptTokens = estimatePromptTokensBySample(raw, realModelID)
+		p.rememberPromptCount(logCtx, cred, realModelID, body, promptTokens)
 	}
 	promptTokens = addNativeWSHistoryTokens(logCtx.Context(), promptTokens)
 	completionTokens = p.estimateCompletionTokensFromRaw(raw)

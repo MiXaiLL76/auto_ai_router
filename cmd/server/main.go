@@ -428,6 +428,7 @@ func main() {
 		ResponseCostInBody:           cfg.Server.ResponseCostInBody,
 		ResponseCompatibility:        cfg.Server.ResponseCompatibility,
 		TiktokenEnabled:              cfg.Server.TiktokenEnabled,
+		ReleaseRequestBody:           cfg.Server.ReleaseRequestBody,
 		StrictAllTeamModelsACL:       cfg.Server.StrictAllTeamModelsACL,
 		ResponseHeaderMode:           cfg.Server.ResponseHeaders.Mode,
 		CredentialNameAsTeamID:       cfg.Server.CredentialNameAsTeamID,

@@ -39,6 +39,10 @@ For one rolling-upgrade window, AIR sends and accepts both `Air-Proxy-Client` an
 
 Roll out upstream routers first, then downstream routers. Mixed-version chains remain billable because the explicit `type: air` contract covers an older upstream that does not yet return `Air-Usage-Audio-Tokens`.
 
+## Prompt Count
+
+With `server.release_request_body` on, AIR sends its prompt count of a request body of 64 KiB or more to `type: air` peers in `Air-Prompt-Tokens`. The peer uses it when the provider reports no usage, so it can free the body without counting the prompt itself. The header is read only from a trusted peer (marker and master key) and never reaches a provider. A peer that gets no count samples the prompt when the answer starts, so the option can be turned on in any order; downstream routers first saves that work.
+
 ## When to use `proxy`
 
 Use `type: proxy` for generic OpenAI-compatible APIs that are not Auto AI Router instances.

@@ -1113,6 +1113,7 @@ type ServerConfig struct {
 	ForceStreamForTTFT         bool                  `yaml:"force_stream_for_ttft"`             // Force `"stream": true` upstream for non-streaming chat-shaped requests and reassemble the response back into non-stream JSON so every request gets a measurable TTFT (default: false)
 	ResponseCostInBody         bool                  `yaml:"response_cost_in_body"`             // Add the request's billed cost as usage.cost to every client response of the text endpoints, for every key (default: false)
 	TiktokenEnabled            bool                  `yaml:"tiktoken_enabled"`                  // Enable local tiktoken-based prompt/completion token estimation as a fallback when a provider omits usage (default: true; disable if all configured providers always report usage)
+	ReleaseRequestBody         bool                  `yaml:"release_request_body"`              // Drop a request body of 64 KiB or more once the provider starts answering (default: false)
 	StrictAllTeamModelsACL     bool                  `yaml:"strict_all_team_models_acl"`        // Enforce key/team/user model ACLs (default: false)
 	CredentialNameAsTeamID     bool                  `yaml:"credential_name_as_team_id"`        // Use provider credential name as team_id when auth has no team_id (default: false)
 	ProxyHealthTimeout         time.Duration         `yaml:"proxy_health_timeout"`              // Timeout for fetching /health from remote proxy credentials (default: 15s)
@@ -1240,6 +1241,7 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 		ForceStreamForTTFT         string                `yaml:"force_stream_for_ttft"`
 		ResponseCostInBody         string                `yaml:"response_cost_in_body"`
 		TiktokenEnabled            string                `yaml:"tiktoken_enabled"`
+		ReleaseRequestBody         string                `yaml:"release_request_body"`
 		StrictAllTeamModelsACL     string                `yaml:"strict_all_team_models_acl"`
 		CredentialNameAsTeamID     string                `yaml:"credential_name_as_team_id"`
 		ProxyHealthTimeout         string                `yaml:"proxy_health_timeout"`
@@ -1386,6 +1388,9 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if s.TiktokenEnabled, err = parseField(temp.TiktokenEnabled, true, strconv.ParseBool, "tiktoken_enabled"); err != nil {
+		return err
+	}
+	if s.ReleaseRequestBody, err = parseField(temp.ReleaseRequestBody, false, strconv.ParseBool, "release_request_body"); err != nil {
 		return err
 	}
 	if s.StrictAllTeamModelsACL, err = parseField(temp.StrictAllTeamModelsACL, false, strconv.ParseBool, "strict_all_team_models_acl"); err != nil {
