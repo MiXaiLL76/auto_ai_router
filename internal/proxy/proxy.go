@@ -188,7 +188,7 @@ func (p *Proxy) applyCredentialCompatibilityRouting(
 		cred,
 		http.StatusBadRequest,
 		RetryReasonServerErr,
-		p.takeFallbackBody(prepared, &prepared.body, &prepared.proxyBody),
+		p.takeFallbackBody(prepared, &prepared.body, &prepared.proxyBody, http.StatusBadRequest),
 		start,
 		logCtx,
 	)
@@ -1835,6 +1835,7 @@ func (p *Proxy) executeProxyRequest(
 	if logCtx != nil {
 		logCtx.stops().Reset()
 		logCtx.errorCodeHint = ""
+		logCtx.loopGateRespawn = nil
 	}
 	// Create proxy request. The incoming request context carries the OTEL span,
 	// so the client span parents correctly and traceparent is propagated. By
@@ -3192,7 +3193,7 @@ dispatch:
 				"credential", cred.Name, "model", modelID,
 				"last_status", fallbackStatus, "reason", retryReason)
 			success, fallbackReason := p.TryFallbackProxy(w, r, modelID, cred.Name, cred, fallbackStatus, retryReason,
-				p.takeFallbackBody(prepared, &body, &proxyBody), start, logCtx)
+				p.takeFallbackBody(prepared, &body, &proxyBody, fallbackStatus), start, logCtx)
 			if success {
 				return
 			}
@@ -4194,7 +4195,7 @@ dispatch:
 			"last_status", fallbackStatus, "reason", retryReason)
 		fallbackReq := requestWithPath(r, prepared.proxyPath)
 		success, fallbackReason := p.TryFallbackProxy(w, fallbackReq, modelID, cred.Name, cred, fallbackStatus, retryReason,
-			p.takeFallbackBody(prepared, &body, &proxyBody), start, logCtx)
+			p.takeFallbackBody(prepared, &body, &proxyBody, fallbackStatus), start, logCtx)
 		if success {
 			if closeBody != nil {
 				closeBody()

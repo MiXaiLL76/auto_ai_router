@@ -29,10 +29,11 @@ func (p *Proxy) releaseBodyAfterSend(req *http.Request, body []byte) (sent func(
 }
 
 // takeFallbackBody returns proxyBody for TryFallbackProxy, the last one to send the request:
-// a body to release is dropped here, so that only the fallback holds it.
-func (p *Proxy) takeFallbackBody(prepared *orchestratedRequest, body, proxyBody *[]byte) []byte {
+// a body to release is dropped here, so that only the fallback holds it. A 2xx answer (status)
+// keeps it: without a fallback it is processed as a success, which may need the body.
+func (p *Proxy) takeFallbackBody(prepared *orchestratedRequest, body, proxyBody *[]byte, status int) []byte {
 	taken := *proxyBody
-	if p.releasesBody(taken) {
+	if p.releasesBody(taken) && status >= http.StatusBadRequest {
 		*body, *proxyBody = nil, nil
 		prepared.releaseBodies()
 	}

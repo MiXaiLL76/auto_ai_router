@@ -598,13 +598,23 @@ func (p *Proxy) setPromptTokensEstimate(logCtx *RequestLogContext, body []byte, 
 	// Re-armed for another attempt's body: the memoized value is stale.
 	logCtx.promptTokensEstimateReady = false
 	logCtx.promptTokensEstimateVal = 0
-	cred := logCtx.Credential
 	if tokens, ok := p.promptCountWithoutBody(logCtx, model, body); ok {
 		logCtx.promptTokensEstimateFn = func() int {
 			return addNativeWSHistoryTokens(logCtx.Context(), tokens)
 		}
 		return
 	}
+	p.setPromptTokensEstimateOfBody(logCtx, body, model)
+}
+
+// setPromptTokensEstimateOfBody is setPromptTokensEstimate for a caller that keeps body anyway.
+func (p *Proxy) setPromptTokensEstimateOfBody(logCtx *RequestLogContext, body []byte, model string) {
+	if logCtx == nil || !p.tiktokenEnabled {
+		return
+	}
+	logCtx.promptTokensEstimateReady = false
+	logCtx.promptTokensEstimateVal = 0
+	cred := logCtx.Credential
 	logCtx.promptTokensEstimateFn = func() int {
 		tokens := estimatePromptTokensForModel(promptBodyForEstimate(cred, model, body), model)
 		tokens = addNativeWSHistoryTokens(logCtx.Context(), tokens)

@@ -85,3 +85,14 @@ func TestReleaseBodyAfterSendLeavesRequestAlone(t *testing.T) {
 		})
 	}
 }
+
+func TestTakeFallbackBody(t *testing.T) {
+	for status, released := range map[int]bool{http.StatusOK: false, http.StatusServiceUnavailable: true} {
+		body := releaseTestBody()
+		own, proxyBody := body, body
+		prepared := &orchestratedRequest{body: body, proxyBody: body}
+		taken := releaseTestProxy(true).takeFallbackBody(prepared, &own, &proxyBody, status)
+		assert.Len(t, taken, len(body))
+		assert.Equal(t, released, own == nil && proxyBody == nil && prepared.body == nil && prepared.proxyBody == nil, status)
+	}
+}

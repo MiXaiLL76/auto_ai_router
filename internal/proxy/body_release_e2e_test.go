@@ -21,12 +21,16 @@ import (
 
 const releaseBodySize = 16 << 20
 
-func releaseBodyRequest(path, token, history string) *http.Request {
+func releaseBodyRequest(path, token, history string, image bool) *http.Request {
 	field := "messages"
 	if path == "/v1/responses" {
 		field = "input"
 	}
-	body := []byte(`{"model":"gpt-4o","stream":true,"max_tokens":10,"` + field + `":[` + history + `{"role":"user","content":"` + strings.Repeat("x ", releaseBodySize/2) + `"}]}`)
+	content := `"` + strings.Repeat("x ", releaseBodySize/2) + `"`
+	if image {
+		content = `[{"type":"image_url","image_url":{"url":"data:image/png;base64,` + strings.Repeat("AAAA", releaseBodySize/4) + `"}}]`
+	}
+	body := []byte(`{"model":"gpt-4o","stream":true,"max_tokens":10,"` + field + `":[` + history + `{"role":"user","content":` + content + `}]}`)
 	req := httptest.NewRequest(http.MethodPost, path, &droppingReader{buf: body})
 	req.ContentLength = int64(len(body))
 	req.Header.Set("Authorization", "Bearer "+token)
@@ -69,12 +73,15 @@ func TestStreamingReleasesRequestBody(t *testing.T) {
 		restart  bool                // the first attempt loops in its reasoning
 		off      bool
 		loopGate bool
+		image    bool
 		delta    string
 		paths    []string
 		held     bool
 	}{
 		{name: "client key to provider", credType: config.ProviderTypeOpenAI, token: "client-key", delta: answerChunk, paths: all},
 		{name: "client key to AIR peer", credType: config.ProviderTypeAIR, token: "client-key", delta: answerChunk, paths: all},
+		{name: "inline image", credType: config.ProviderTypeOpenAI, token: "client-key", image: true, delta: answerChunk, paths: chat},
+		{name: "fallback after a loop-gated provider", credType: config.ProviderTypeAIR, failing: config.ProviderTypeVLLM, loopGate: true, token: "client-key", delta: answerChunk, paths: chat},
 		{name: "fallback after provider", credType: config.ProviderTypeAIR, failing: config.ProviderTypeOpenAI, token: "client-key", delta: answerChunk, paths: all},
 		{name: "fallback after AIR peer", credType: config.ProviderTypeAIR, failing: config.ProviderTypeAIR, token: "client-key", delta: answerChunk, paths: all},
 		{name: "fallback for an unsupported request", credType: config.ProviderTypeAIR, failing: config.ProviderTypeProMan, history: serverToolTurn, token: "client-key", delta: answerChunk, paths: chat},
@@ -138,9 +145,10 @@ func TestStreamingReleasesRequestBody(t *testing.T) {
 				setTestModelPrice(prx, "gpt-4o", &routermodels.ModelPrice{InputCostPerToken: 0.000001, OutputCostPerToken: 0.000002})
 
 				recorder := &firstWriteRecorder{ResponseRecorder: httptest.NewRecorder(), started: make(chan struct{})}
+				before := liveHeap()
 				done := make(chan struct{})
 				go func() {
-					prx.ProxyRequest(recorder, releaseBodyRequest(path, tc.token, tc.history))
+					prx.ProxyRequest(recorder, releaseBodyRequest(path, tc.token, tc.history, tc.image))
 					close(done)
 				}()
 				select {
@@ -148,10 +156,15 @@ func TestStreamingReleasesRequestBody(t *testing.T) {
 				case <-done:
 					t.Fatalf("no upstream request: %d %s", recorder.Code, recorder.Body.String())
 				}
-				<-recorder.started
+				select {
+				case <-recorder.started:
+				case <-time.After(10 * time.Second):
+					close(release)
+					t.Fatal("the answer did not reach the client")
+				}
 				during := liveHeap()
 				// The transport drops its reader just after the last byte is sent.
-				for i := 0; !tc.held && i < 50 && during > releaseBodySize; i++ {
+				for i := 0; !tc.held && i < 50 && during > before+releaseBodySize/2; i++ {
 					time.Sleep(20 * time.Millisecond)
 					during = liveHeap()
 				}
