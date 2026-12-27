@@ -380,7 +380,7 @@ func (p *Proxy) describeVisionImage(r *http.Request, imageURL string) (string, e
 
 	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", bytes.NewReader(payload))
 	req.Header = r.Header.Clone()
-	for _, h := range []string{"Content-Length", "Content-Encoding", "Accept-Encoding", HeaderAIRProxyClient, HeaderLegacyAIRProxyClient} {
+	for _, h := range []string{"Content-Length", "Content-Encoding", "Accept-Encoding", HeaderAIRProxyClient, HeaderLegacyAIRProxyClient, HeaderAIRPromptTokens} {
 		req.Header.Del(h)
 	}
 	dropRepresentationIntegrityHeaders(req.Header)

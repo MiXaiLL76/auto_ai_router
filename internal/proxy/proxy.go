@@ -748,6 +748,7 @@ type RequestLogContext struct {
 	promptTokensEstimateVal   int
 	promptTokensEstimateReady bool
 	promptCount               promptCount
+	peerPromptTokens          int // from a trusted AIR peer, see adoptPeerPromptTokens
 
 	// responseCostUSD/responseCostKnown carry the request's final billed cost out
 	// of the spend-log path so the response path can surface it as X-Total-Cost —
@@ -1873,6 +1874,7 @@ func (p *Proxy) executeProxyRequest(
 	proxyReq.Header.Set(HeaderAIRProxyClient, "1")
 	proxyReq.Header.Set(HeaderLegacyAIRProxyClient, "1")
 	setForwardedSessionHeader(proxyReq.Header, cred, logCtx)
+	setPromptTokensHeader(proxyReq.Header, cred, logCtx)
 	if carriesCredentialDenylist(cred) {
 		if err := setCredentialDenylistHeader(proxyReq.Header, effectiveCredentialDenylist(r.Context())); err != nil {
 			return nil, err
