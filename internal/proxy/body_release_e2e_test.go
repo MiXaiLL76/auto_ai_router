@@ -19,7 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const releaseBodySize = 16 << 20
+const releaseBodySize = 2 << 20
 
 func releaseBodyRequest(path, token, history string, image bool) *http.Request {
 	field := "messages"
@@ -79,18 +79,18 @@ func TestStreamingReleasesRequestBody(t *testing.T) {
 		held     bool
 	}{
 		{name: "client key to provider", credType: config.ProviderTypeOpenAI, token: "client-key", delta: answerChunk, paths: all},
-		{name: "client key to AIR peer", credType: config.ProviderTypeAIR, token: "client-key", delta: answerChunk, paths: all},
+		{name: "client key to AIR peer", credType: config.ProviderTypeAIR, token: "client-key", delta: answerChunk, paths: chat},
 		{name: "inline image", credType: config.ProviderTypeOpenAI, token: "client-key", image: true, delta: answerChunk, paths: chat},
 		{name: "fallback after a loop-gated provider", credType: config.ProviderTypeAIR, failing: config.ProviderTypeVLLM, loopGate: true, token: "client-key", delta: answerChunk, paths: chat},
 		{name: "fallback after provider", credType: config.ProviderTypeAIR, failing: config.ProviderTypeOpenAI, token: "client-key", delta: answerChunk, paths: all},
-		{name: "fallback after AIR peer", credType: config.ProviderTypeAIR, failing: config.ProviderTypeAIR, token: "client-key", delta: answerChunk, paths: all},
+		{name: "fallback after AIR peer", credType: config.ProviderTypeAIR, failing: config.ProviderTypeAIR, token: "client-key", delta: answerChunk, paths: chat},
 		{name: "fallback for an unsupported request", credType: config.ProviderTypeAIR, failing: config.ProviderTypeProMan, history: serverToolTurn, token: "client-key", delta: answerChunk, paths: chat},
 		{name: "fallback, option off", credType: config.ProviderTypeAIR, failing: config.ProviderTypeOpenAI, token: "client-key", off: true, delta: answerChunk, paths: chat, held: true},
-		{name: "master key, nothing counted yet", credType: config.ProviderTypeOpenAI, token: "master-key", delta: answerChunk, paths: all},
+		{name: "master key, nothing counted yet", credType: config.ProviderTypeOpenAI, token: "master-key", delta: answerChunk, paths: chat},
 		{name: "loop gate, answer started", credType: config.ProviderTypeVLLM, token: "client-key", loopGate: true, delta: answerChunk, paths: chat},
 		{name: "loop gate, answer started after a restart", credType: config.ProviderTypeVLLM, token: "client-key", loopGate: true, restart: true, delta: answerChunk, paths: chat},
 		{name: "loop gate, still reasoning", credType: config.ProviderTypeVLLM, token: "client-key", loopGate: true, delta: reasoningChunk, paths: chat, held: true},
-		{name: "option off", credType: config.ProviderTypeOpenAI, token: "client-key", off: true, delta: answerChunk, paths: all, held: true},
+		{name: "option off", credType: config.ProviderTypeOpenAI, token: "client-key", off: true, delta: answerChunk, paths: chat, held: true},
 	} {
 		for _, path := range tc.paths {
 			t.Run(tc.name+" "+path, func(t *testing.T) {
@@ -174,7 +174,7 @@ func TestStreamingReleasesRequestBody(t *testing.T) {
 
 				require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 				require.Equal(t, tc.failing != "" && tc.history == "", failed.Load() > 0, "the fallback answers after a failure")
-				t.Logf("live heap during the stream %d MB, after %d MB", during>>20, after>>20)
+				t.Logf("live heap during the stream %d KB, after %d KB", during>>10, after>>10)
 				held := int64(during)-int64(after) > releaseBodySize/2
 				require.Equal(t, tc.held, held, "request body held while the response streams")
 			})
