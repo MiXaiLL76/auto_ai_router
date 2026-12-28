@@ -1114,6 +1114,7 @@ type ServerConfig struct {
 	ResponseCostInBody         bool                  `yaml:"response_cost_in_body"`             // Add the request's billed cost as usage.cost to every client response of the text endpoints, for every key (default: false)
 	TiktokenEnabled            bool                  `yaml:"tiktoken_enabled"`                  // Enable local tiktoken-based prompt/completion token estimation as a fallback when a provider omits usage (default: true; disable if all configured providers always report usage)
 	StrictAllTeamModelsACL     bool                  `yaml:"strict_all_team_models_acl"`        // Enforce key/team/user model ACLs (default: false)
+	StrictBudgetRetryDecline   bool                  `yaml:"strict_budget_retry_decline"`       // When true, decline the whole request (402) the instant a retry candidate's extra budget reservation fails, instead of skipping that candidate and trying the next one in the pool (legacy pre-#515-fix behavior; default: false — try the rest of the pool first, decline only once it is exhausted)
 	CredentialNameAsTeamID     bool                  `yaml:"credential_name_as_team_id"`        // Use provider credential name as team_id when auth has no team_id (default: false)
 	ProxyHealthTimeout         time.Duration         `yaml:"proxy_health_timeout"`              // Timeout for fetching /health from remote proxy credentials (default: 15s)
 	ResponseHeaders            ResponseHeadersConfig `yaml:"response_headers"`
@@ -1241,6 +1242,7 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 		ResponseCostInBody         string                `yaml:"response_cost_in_body"`
 		TiktokenEnabled            string                `yaml:"tiktoken_enabled"`
 		StrictAllTeamModelsACL     string                `yaml:"strict_all_team_models_acl"`
+		StrictBudgetRetryDecline   string                `yaml:"strict_budget_retry_decline"`
 		CredentialNameAsTeamID     string                `yaml:"credential_name_as_team_id"`
 		ProxyHealthTimeout         string                `yaml:"proxy_health_timeout"`
 		ResponseHeaders            ResponseHeadersConfig `yaml:"response_headers"`
@@ -1389,6 +1391,9 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if s.StrictAllTeamModelsACL, err = parseField(temp.StrictAllTeamModelsACL, false, strconv.ParseBool, "strict_all_team_models_acl"); err != nil {
+		return err
+	}
+	if s.StrictBudgetRetryDecline, err = parseField(temp.StrictBudgetRetryDecline, false, strconv.ParseBool, "strict_budget_retry_decline"); err != nil {
 		return err
 	}
 	if s.CredentialNameAsTeamID, err = parseField(temp.CredentialNameAsTeamID, false, strconv.ParseBool, "credential_name_as_team_id"); err != nil {

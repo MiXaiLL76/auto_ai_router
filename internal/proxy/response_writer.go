@@ -634,7 +634,7 @@ func (p *Proxy) writeProxyStreamingResponseWithTokens(
 	}
 	setSuccessfulSSEHeaders(w.Header(), resp.StatusCode)
 
-	usageExtractor := streamUsageExtractorFor("openai", !tokenUsageOptions.AudioInputIncludesCachedAudio)
+	usageExtractor := streamUsageExtractorFor("openai", !tokenUsageOptions.AudioInputIncludesCachedAudio, tokenUsageOptions.TrustDeepSeekNativeUsage)
 	lastUsage := &converter.TokenUsage{}
 	var lastUsageInfo *StreamUsageInfo
 	var lastUsageAnswerProgress int
