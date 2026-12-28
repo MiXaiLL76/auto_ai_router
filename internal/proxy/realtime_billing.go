@@ -331,34 +331,37 @@ func (s *realtimeSession) realtimeCost(usage *converter.TokenUsage) float64 {
 // in the spend logs.
 func (s *realtimeSession) newDeltaLogContext(usage *converter.TokenUsage, at time.Time) *RequestLogContext {
 	delta := &RequestLogContext{
-		RequestID:            requestid.New(),
-		EventID:              requestid.New(),
-		StartTime:            at,
-		Request:              s.request,
-		Token:                s.log.Token,
-		TokenInfo:            s.log.TokenInfo,
-		Scope:                s.log.Scope,
-		PublicModelID:        s.log.PublicModelID,
-		CanonicalModelID:     s.log.CanonicalModelID,
-		ModelID:              s.log.ModelID,
-		RealModelID:          s.log.RealModelID,
-		SessionID:            s.sessionID,
-		Credential:           s.credential,
-		ActualCredentialName: s.log.ActualCredentialName,
-		TargetURL:            s.targetURL,
-		TokenUsage:           usage,
-		Status:               "success",
-		HTTPStatus:           200,
-		StreamOutcome:        "completed",
-		ModelPrice:           s.log.ModelPrice,
-		PriceModelID:         s.log.PriceModelID,
-		OrganizationPolicy:   s.log.OrganizationPolicy,
+		RequestID:             requestid.New(),
+		EventID:               requestid.New(),
+		StartTime:             at,
+		Request:               s.request,
+		Token:                 s.log.Token,
+		TokenInfo:             s.log.TokenInfo,
+		Scope:                 s.log.Scope,
+		PublicModelID:         s.log.PublicModelID,
+		CanonicalModelID:      s.log.CanonicalModelID,
+		ModelID:               s.log.ModelID,
+		RealModelID:           s.log.RealModelID,
+		SessionID:             s.sessionID,
+		Credential:            s.credential,
+		ActualCredentialName:  s.log.ActualCredentialName,
+		TargetURL:             s.targetURL,
+		TokenUsage:            usage,
+		Status:                "success",
+		HTTPStatus:            200,
+		StreamOutcome:         "completed",
+		PublicAliasID:         s.log.PublicAliasID,
+		BillingProfileID:      s.log.BillingProfileID,
+		BillingProfileSHA256:  s.log.BillingProfileSHA256,
+		BillingOrganizationID: s.log.BillingOrganizationID,
+		BillingPriceSource:    s.log.BillingPriceSource,
+		BillingProfileVersion: s.log.BillingProfileVersion,
+		BillingPriceLive:      s.log.BillingPriceLive,
+		OrganizationPolicy:    s.log.OrganizationPolicy,
 	}
 	// The price was resolved once for the session; the rows of the session
 	// are billed from that very row.
-	delta.billingPriceResolved = true
-	delta.billingPriceModelID = s.log.PriceModelID
-	delta.billingPrice = s.log.ModelPrice
+	delta.setBillingPrice(s.log.PriceModelID, s.log.ModelPrice, s.log.PriceWindow)
 	// The key's TPM limit is charged by the session itself (see
 	// consumeRealtimeTokens), and only there. The spend row must not carry
 	// the TPM entities: the spend logger would charge the same tokens a

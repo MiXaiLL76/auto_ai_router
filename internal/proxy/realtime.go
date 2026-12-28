@@ -265,44 +265,50 @@ func (p *Proxy) prepareRealtimeSession(
 	}
 
 	publicModelID := requestedModel
-	modelID := requestedModel
-
-	// A trusted internal hop (LiteLLM -> AIR with the master key) may name
-	// an exact configured backend; ordinary keys may only use the exposed
-	// client model ids.
-	trustedInternal := p.isMasterKey(logCtx.Token)
-	trustedExact := trustedInternal && len(p.modelManager.GetCredentialsForModel(modelID)) > 0
-	if !trustedExact {
-		if !p.modelManager.IsClientModelIDRoutable(modelID) {
-			p.rejectRealtime(w, r, logCtx, http.StatusNotFound,
-				fmt.Sprintf("Model %s not found", requestedModel))
+	if logCtx.OrganizationPolicy.HasCustomPricing() {
+		if !p.admitCustomOrganizationModel(w, r, publicModelID, logCtx) {
 			return nil, false
 		}
-		canonical, isPublicAlias, err := p.modelManager.ResolvePublicModelAlias(modelID)
-		if err != nil {
-			p.rejectRealtime(w, r, logCtx, http.StatusNotFound,
-				fmt.Sprintf("Model %s not found", requestedModel))
+	} else {
+		modelID := requestedModel
+
+		// A trusted internal hop (LiteLLM -> AIR with the master key) may name
+		// an exact configured backend; ordinary keys may only use the exposed
+		// client model ids.
+		trustedInternal := p.isMasterKey(logCtx.Token)
+		trustedExact := trustedInternal && len(p.modelManager.GetCredentialsForModel(modelID)) > 0
+		if !trustedExact {
+			if !p.modelManager.IsClientModelIDRoutable(modelID) {
+				p.rejectRealtime(w, r, logCtx, http.StatusNotFound,
+					fmt.Sprintf("Model %s not found", requestedModel))
+				return nil, false
+			}
+			canonical, isPublicAlias, err := p.modelManager.ResolvePublicModelAlias(modelID)
+			if err != nil {
+				p.rejectRealtime(w, r, logCtx, http.StatusNotFound,
+					fmt.Sprintf("Model %s not found", requestedModel))
+				return nil, false
+			}
+			if isPublicAlias {
+				logCtx.PublicAliasID = modelID
+				modelID = canonical
+			}
+		}
+		if resolved, isAlias := p.modelManager.ResolveAlias(modelID); isAlias {
+			modelID = resolved
+		}
+
+		logCtx.PublicModelID = publicModelID
+		logCtx.CanonicalModelID = modelID
+		logCtx.ModelID = modelID
+
+		// Check the key against both the public and resolved names.
+		if !p.isAnyModelAllowedForToken(logCtx.TokenInfo, []string{publicModelID, modelID}) {
+			p.rejectRealtime(w, r, logCtx, http.StatusForbidden, "Model not allowed")
 			return nil, false
 		}
-		if isPublicAlias {
-			logCtx.PublicAliasID = modelID
-			modelID = canonical
-		}
 	}
-	if resolved, isAlias := p.modelManager.ResolveAlias(modelID); isAlias {
-		modelID = resolved
-	}
-
-	logCtx.PublicModelID = publicModelID
-	logCtx.CanonicalModelID = modelID
-	logCtx.ModelID = modelID
-
-	// The organization may restrict the model surface (model_allowlist).
-	if !p.isAnyModelAllowedForToken(logCtx.TokenInfo, []string{publicModelID, modelID}) {
-		p.rejectRealtime(w, r, logCtx, http.StatusForbidden, "Model not allowed")
-		return nil, false
-	}
-
+	modelID := logCtx.ModelID
 	protocol, ok := p.modelManager.RealtimeProtocol(modelID)
 	if !ok {
 		if p.modelManager.RealtimeProtocolConflict(modelID) {
@@ -577,11 +583,17 @@ func (p *Proxy) reserveRealtimeInterval(ctx context.Context, session *realtimeSe
 	if cost <= 0 {
 		return true
 	}
+	// Usage arriving during reconciliation belongs to the new interval.
+	// Only seed the backend with the spend already settled.
+	session.mu.Lock()
+	settled := session.totalActual - session.intervalActual
+	session.mu.Unlock()
+	var reservations []reservedEntity
 	for _, level := range budgetLevels(session.log.TokenInfo) {
 		if level.maxBudget == nil {
 			continue
 		}
-		allowed, err := p.budgetReserver.TryReserve(ctx, level.entity, level.dbSpend+session.totalActual, cost, *level.maxBudget)
+		allowed, err := p.budgetReserver.TryReserve(ctx, level.entity, level.dbSpend+settled, cost, *level.maxBudget)
 		if err != nil {
 			// Redis is unavailable: availability wins over the race
 			// hardening, exactly as on the HTTP path.
@@ -590,21 +602,20 @@ func (p *Proxy) reserveRealtimeInterval(ctx context.Context, session *realtimeSe
 			continue
 		}
 		if !allowed {
-			p.releaseRealtimeReservations(ctx, session)
+			p.releaseRealtimeReservations(ctx, reservations)
 			return false
 		}
-		session.reservedEntities = append(session.reservedEntities, reservedEntity{key: level.entity, amount: cost})
+		reservations = append(reservations, reservedEntity{key: level.entity, amount: cost})
 	}
+	session.mu.Lock()
+	session.reservedEntities = reservations
+	session.mu.Unlock()
 	return true
 }
 
 // releaseRealtimeReservations gives back the budget the session has
 // reserved but not spent: the session is over and will never bill it.
-func (p *Proxy) releaseRealtimeReservations(ctx context.Context, session *realtimeSession) {
-	session.mu.Lock()
-	entities := session.reservedEntities
-	session.reservedEntities = nil
-	session.mu.Unlock()
+func (p *Proxy) releaseRealtimeReservations(ctx context.Context, entities []reservedEntity) {
 	if p.budgetReserver == nil {
 		return
 	}
@@ -787,10 +798,7 @@ func (s *realtimeSession) stopRelays(relays *sync.WaitGroup, stopRelays context.
 // reserveNextInterval reserves the next interval of budget, keeping the
 // session open only when the budget allows it.
 func (s *realtimeSession) reserveNextInterval(ctx context.Context) bool {
-	s.mu.Lock()
-	s.intervalActual = 0
-	s.reservedEntities = nil
-	s.mu.Unlock()
+	// settleRealtimeInterval already reset the counter before doing I/O.
 	return s.proxy.reserveRealtimeInterval(ctx, s)
 }
 
@@ -800,7 +808,13 @@ func (s *realtimeSession) settleRealtimeInterval(ctx context.Context) {
 	s.mu.Lock()
 	entities := s.reservedEntities
 	actual := s.intervalActual
-	s.reservedEntities = nil
+	// Keep the previous levels with no outstanding reservation until
+	// renewal succeeds. If it fails, close still accounts for final usage
+	// received during reconciliation and the provider's shutdown.
+	s.reservedEntities = make([]reservedEntity, len(entities))
+	for i, entity := range entities {
+		s.reservedEntities[i].key = entity.key
+	}
 	s.intervalActual = 0
 	s.mu.Unlock()
 
@@ -935,7 +949,7 @@ func (s *realtimeSession) relayClientToUpstream(ctx context.Context) error {
 			}
 			body = patched
 			s.setupSent = true
-		} else if s.provider.setupModel != "" && kind == websocket.TextMessage && frameCarriesSetup(body) {
+		} else if s.provider.setupModel != "" && frameCarriesSetup(body) {
 			// A second setup would let the client change the model
 			// mid-session.
 			s.notifyClient("invalid_request", "The realtime setup message is only allowed once")
@@ -1032,9 +1046,7 @@ func (s *realtimeSession) relayUpstreamToClient(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if kind == websocket.TextMessage {
-			s.handleUpstreamFrame(body)
-		}
+		s.handleUpstreamFrame(body)
 		if err := s.writeClient(kind, body); err != nil {
 			// The client is gone, but the provider's last usage still has
 			// to be read: keep reading until the provider is done.
@@ -1056,13 +1068,11 @@ func (s *realtimeSession) continueUpstream(ctx context.Context) {
 	grace, cancel := context.WithTimeout(ctx, s.closeGrace())
 	defer cancel()
 	for {
-		kind, body, err := s.upstream.ReadMessage()
+		_, body, err := s.upstream.ReadMessage()
 		if err != nil {
 			return
 		}
-		if kind == websocket.TextMessage {
-			s.handleUpstreamFrame(body)
-		}
+		s.handleUpstreamFrame(body)
 		select {
 		case <-grace.Done():
 			return

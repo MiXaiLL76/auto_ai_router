@@ -191,6 +191,7 @@ func newRealtimeFixtureWithDuration(
 		},
 	})
 	manager.LoadModelsFromConfig([]config.CredentialConfig{cred})
+	manager.SetCredentials([]config.CredentialConfig{cred})
 
 	builder := NewTestProxyBuilder().
 		WithCredentials(cred).
