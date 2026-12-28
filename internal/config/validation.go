@@ -344,6 +344,9 @@ func (cred *CredentialConfig) validate(i int) error {
 	if cred.InlineImageURLs && cred.Type != ProviderTypeOpenAI {
 		return fmt.Errorf("credential %s: inline_image_urls is only supported for 'openai' type, got: %s", cred.Name, cred.Type)
 	}
+	if cred.ImageEditsViaGenerations && cred.Type != ProviderTypeOpenAI {
+		return fmt.Errorf("credential %s: image_edits_via_generations is only supported for 'openai' type, got: %s", cred.Name, cred.Type)
+	}
 	if cred.OpenAIProtocol && cred.Type != ProviderTypeCometAPI {
 		return fmt.Errorf("credential %s: openai_proto is only supported for 'cometapi' type, got: %s", cred.Name, cred.Type)
 	}

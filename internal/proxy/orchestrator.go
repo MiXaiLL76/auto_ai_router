@@ -312,6 +312,20 @@ func (p *Proxy) orchestrateRequest(
 		}
 		routingExclusions[name] = true
 	}
+	imageEditExcluded, ok := p.admitImageEdit(w, r, logCtx, modelID, body, routingExclusions)
+	if !ok {
+		return nil, false
+	}
+	for _, name := range imageEditExcluded {
+		if routingExclusions == nil {
+			routingExclusions = make(map[string]bool)
+		}
+		if reasoningExcluded == nil {
+			reasoningExcluded = make(map[string]bool)
+		}
+		routingExclusions[name] = true
+		reasoningExcluded[name] = true
+	}
 	if r.URL.Path == "/v1/messages" {
 		thinkingDisabled := anthropicconv.MessagesThinkingDisabled(bodyTop)
 		msgrExcluded := p.messagesReasoningExclusions(modelID, thinkingDisabled)

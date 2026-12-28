@@ -466,29 +466,30 @@ Each credential defines a connection to an LLM provider. See [Providers](../prov
 
 Common fields for all credentials:
 
-| Field                     | Type     | Description                                                                                                                                                                                                                          |
-| ------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `name`                    | string   | Unique credential identifier                                                                                                                                                                                                         |
-| `type`                    | string   | Provider type: `openai`, `anthropic`, `cometapi`, `vertex-ai`, `gemini`, `bedrock`, `vllm`, `proxy`                                                                                                                                  |
-| `proxy_url`               | string   | Optional outbound proxy URL for this credential (HTTP, HTTPS, SOCKS5)                                                                                                                                                                |
-| `request_headers`         | map      | Optional fixed headers for upstream requests of direct providers ([details](#fixed-upstream-request-headers))                                                                                                                        |
-| `response_headers`        | map      | Optional public headers returned to the caller ([details](#fixed-response-headers))                                                                                                                                                  |
-| `response_header_timeout` | duration | Optional cap on waiting for this provider's response headers on one streaming attempt ([details](#response-header-timeout)); fractional values such as `2.5s` are accepted; must not exceed `request_timeout`                        |
-| `attempt_timeout_ban`     | duration | Optional ban duration after a `response_header_timeout` miss (default `30s`; `-1s` disables the **local** ban -- with external ban decisions the health worker still decides on its own rules) ([details](#response-header-timeout)) |
-| `first_token_timeout`     | duration | Optional cap on time-to-first-token for streaming attempts ([details](#first-token-timeout)); `0` inherits, `-1s` opts out, must not exceed `request_timeout`                                                                        |
-| `commit_deadline`         | duration | Optional end-to-end budget from request arrival to the commit point, summed across every attempt ([details](#latency-deadline-commit)); `0` inherits, `-1s` opts out, must not exceed `request_timeout`                              |
-| `attempt_reserve`         | duration | Optional minimum `commit_deadline` that must remain before another retry attempt is started ([details](#latency-deadline-commit)); only meaningful with `commit_deadline`                                                            |
-| `rpm`                     | int      | Requests per minute limit (-1 = unlimited); a Vertex AI embeddings request counts each of its upstream calls                                                                                                                         |
-| `tpm`                     | int      | Tokens per minute limit (-1 = unlimited)                                                                                                                                                                                             |
-| `is_fallback`             | bool     | Use as fallback when primary credentials are exhausted                                                                                                                                                                               |
-| `reasoning_only`          | bool     | Route only requests that explicitly enable reasoning/thinking                                                                                                                                                                        |
-| `system_one`              | bool     | Serve only the native System One API, `POST /v1/systemone` ([details](#system-one-credentials))                                                                                                                                      |
-| `scopes`                  | list     | Optional client scopes allowed to use and see this credential                                                                                                                                                                        |
-| `denied_scopes`           | list     | Optional client scopes that must not use or see this credential                                                                                                                                                                      |
-| `forbidden_scopes`        | list     | Alias for `denied_scopes`                                                                                                                                                                                                            |
-| `inline_image_urls`       | bool     | For `openai` (default false), inline HTTP(S) images across Chat and Responses history. Attempts share `image_download` limits. On failure the next credential receives the original URLs.                                            |
-| `openai_proto`            | bool     | `cometapi` only: use CometAPI's OpenAI-compatible wire protocol ([details](../providers/cometapi.md#openai-protocol-mode))                                                                                                           |
-| `google_proto`            | bool     | `cometapi` only: use CometAPI's Google GenAI-compatible wire protocol ([details](../providers/cometapi.md#google-protocol-mode))                                                                                                     |
+| Field                         | Type     | Description                                                                                                                                                                                                                          |
+| ----------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `name`                        | string   | Unique credential identifier                                                                                                                                                                                                         |
+| `type`                        | string   | Provider type: `openai`, `anthropic`, `cometapi`, `vertex-ai`, `gemini`, `bedrock`, `vllm`, `proxy`                                                                                                                                  |
+| `proxy_url`                   | string   | Optional outbound proxy URL for this credential (HTTP, HTTPS, SOCKS5)                                                                                                                                                                |
+| `request_headers`             | map      | Optional fixed headers for upstream requests of direct providers ([details](#fixed-upstream-request-headers))                                                                                                                        |
+| `response_headers`            | map      | Optional public headers returned to the caller ([details](#fixed-response-headers))                                                                                                                                                  |
+| `response_header_timeout`     | duration | Optional cap on waiting for this provider's response headers on one streaming attempt ([details](#response-header-timeout)); fractional values such as `2.5s` are accepted; must not exceed `request_timeout`                        |
+| `attempt_timeout_ban`         | duration | Optional ban duration after a `response_header_timeout` miss (default `30s`; `-1s` disables the **local** ban -- with external ban decisions the health worker still decides on its own rules) ([details](#response-header-timeout)) |
+| `first_token_timeout`         | duration | Optional cap on time-to-first-token for streaming attempts ([details](#first-token-timeout)); `0` inherits, `-1s` opts out, must not exceed `request_timeout`                                                                        |
+| `commit_deadline`             | duration | Optional end-to-end budget from request arrival to the commit point, summed across every attempt ([details](#latency-deadline-commit)); `0` inherits, `-1s` opts out, must not exceed `request_timeout`                              |
+| `attempt_reserve`             | duration | Optional minimum `commit_deadline` that must remain before another retry attempt is started ([details](#latency-deadline-commit)); only meaningful with `commit_deadline`                                                            |
+| `rpm`                         | int      | Requests per minute limit (-1 = unlimited); a Vertex AI embeddings request counts each of its upstream calls                                                                                                                         |
+| `tpm`                         | int      | Tokens per minute limit (-1 = unlimited)                                                                                                                                                                                             |
+| `is_fallback`                 | bool     | Use as fallback when primary credentials are exhausted                                                                                                                                                                               |
+| `reasoning_only`              | bool     | Route only requests that explicitly enable reasoning/thinking                                                                                                                                                                        |
+| `system_one`                  | bool     | Serve only the native System One API, `POST /v1/systemone` ([details](#system-one-credentials))                                                                                                                                      |
+| `scopes`                      | list     | Optional client scopes allowed to use and see this credential                                                                                                                                                                        |
+| `denied_scopes`               | list     | Optional client scopes that must not use or see this credential                                                                                                                                                                      |
+| `forbidden_scopes`            | list     | Alias for `denied_scopes`                                                                                                                                                                                                            |
+| `inline_image_urls`           | bool     | For `openai` (default false), inline HTTP(S) images across Chat and Responses history. Attempts share `image_download` limits. On failure the next credential receives the original URLs.                                            |
+| `image_edits_via_generations` | bool     | For `openai` (default false), send image edits to `/v1/images/generations` ([details](#image-edits-through-imagesgenerations))                                                                                                       |
+| `openai_proto`                | bool     | `cometapi` only: use CometAPI's OpenAI-compatible wire protocol ([details](../providers/cometapi.md#openai-protocol-mode))                                                                                                           |
+| `google_proto`                | bool     | `cometapi` only: use CometAPI's Google GenAI-compatible wire protocol ([details](../providers/cometapi.md#google-protocol-mode))                                                                                                     |
 
 ### Outbound proxy per credential
 
@@ -581,6 +582,34 @@ AIR resolves `os.environ/VAR` when loading the configuration. If the variable is
 under the same name, including in allowlist and LiteLLM compatibility modes.
 Use public values because callers can read them. AIR validates names and values
 and reserves transport, body framing and router-managed headers.
+
+### Image edits through `/images/generations`
+
+Some OpenAI-compatible providers have no `/v1/images/edits`: they edit the images given in the `image` field of
+`/v1/images/generations`. A client that calls `images.edit` gets `404` from them. Set `image_edits_via_generations: true`
+on such a credential, and the router sends the edit there as JSON:
+
+```yaml
+credentials:
+  - name: "alibaba"
+    type: "openai"
+    api_key: "os.environ/ALIBABA_API_KEY"
+    base_url: "https://<workspace-id>.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
+    image_edits_via_generations: true
+```
+
+- Uploaded files become data URLs. Links are taken from a JSON edit (`images: [{"image_url": …}]`).
+- Other fields keep their names. Form values that are valid JSON (numbers, booleans, objects, arrays) are sent as such.
+  To set the type yourself, send the edit as JSON.
+- The edit is still logged and priced as an edit. The answer is the provider's own: some return a link unless the client
+  asks for `response_format=b64_json`.
+
+An edit with a mask, `stream: true`, an image given by `file_id`, a link in a form, a file in another form field, a
+repeated field, a field with brackets such as `options[max_images]` or `image[0]`, or no source image cannot be sent
+there. It goes to another credential of the model, without using this credential's limits. If there is none, the client
+gets `400` and no provider is called. Send a nested option as a JSON string instead: `options={"max_images": 3}`.
+
+The setting covers the whole credential. If only some models of an endpoint need it, use two credentials.
 
 ### Response header timeout
 

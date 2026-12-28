@@ -169,6 +169,7 @@ credentials:
   # Direct provider credentials
   - name: "openai_main"
     # inline_image_urls: true  # OpenAI on Bedrock: fetch HTTP(S) images under image_download limits for this attempt only.
+    # image_edits_via_generations: true  # Provider without /v1/images/edits that edits the "image" field of /v1/images/generations.
     # routing_id: route-01  # Optional neutral ID for LiteLLM allowed_cred metadata.
     type: "openai"
     api_key: "sk-proj-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"

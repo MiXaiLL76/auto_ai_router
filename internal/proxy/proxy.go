@@ -2360,10 +2360,11 @@ func (p *Proxy) sendToCredential(
 		// Use realModelID for URL construction and body conversion (provider-facing name).
 		// modelID (alias) is used for credential selection and rate limiting.
 		conv = converter.New(cred.EffectiveProviderType(), converter.RequestMode{
-			ImageBudget:       prepared.imageBudget,
-			IsImageGeneration: logCtx.IsImageGeneration,
-			IsImageEdit:       isImageEdit,
-			IsEmbeddings:      isEmbeddings,
+			ImageBudget:              prepared.imageBudget,
+			IsImageGeneration:        logCtx.IsImageGeneration,
+			IsImageEdit:              isImageEdit,
+			ImageEditsViaGenerations: cred.ImageEditsViaGenerations,
+			IsEmbeddings:             isEmbeddings,
 			// forcedChatNonStream: force_stream_for_ttft forced a non-streaming
 			// chat request to stream upstream. For Vertex/Gemini the streaming
 			// switch lives in the URL, not the body, so IsStreaming must be true
@@ -2440,6 +2441,9 @@ func (p *Proxy) sendToCredential(
 	if targetURL == "" {
 		baseURL := strings.TrimSuffix(cred.BaseURL, "/")
 		urlPath := r.URL.Path
+		if conv != nil && conv.SendsImageEditAsGeneration() {
+			urlPath = "/v1/images/generations"
+		}
 
 		// Strip version prefix from urlPath if baseURL already ends with a version.
 		// This prevents double-versioning like /v4/v1/... when baseURL contains /v4
@@ -2592,6 +2596,10 @@ func (p *Proxy) sendToCredential(
 
 	// Copy headers and set auth
 	copyHeadersSkipAuth(proxyReq, r)
+	if conv != nil && conv.SendsImageEditAsGeneration() {
+		// A digest of the client's body does not match the converted one.
+		dropRepresentationIntegrityHeaders(proxyReq.Header)
+	}
 	if cred.Type == config.ProviderTypeAnthropic {
 		// Client Origin would trigger Anthropic browser CORS authentication.
 		proxyReq.Header.Del("Origin")
