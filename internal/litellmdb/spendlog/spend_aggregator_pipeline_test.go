@@ -117,6 +117,11 @@ func TestVideoCallTypeUsesVideoDailyEndpoint(t *testing.T) {
 	assert.Equal(t, "/videos", dailyEndpoint("avideo_generation"))
 }
 
+func TestRerankCallTypeUsesRerankDailyEndpoint(t *testing.T) {
+	assert.Equal(t, "arerank", LiteLLMCallTypeForPath("/v1/rerank"))
+	assert.Equal(t, "/rerank", dailyEndpoint("arerank"))
+}
+
 func TestSystemOneCallTypeUsesSystemOneDailyEndpoint(t *testing.T) {
 	assert.Equal(t, "asystemone", LiteLLMCallTypeForPath("/v1/systemone"))
 	assert.Equal(t, "/systemone", dailyEndpoint("asystemone"))

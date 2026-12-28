@@ -50,6 +50,7 @@ var proxiedPublicPaths = map[string]struct{}{
 	"/v1/images/generations": {},
 	"/v1/images/edits":       {},
 	"/v1/messages":           {},
+	"/v1/rerank":             {},
 	"/v1/responses":          {},
 	"/v1/systemone":          {},
 }
@@ -64,6 +65,7 @@ var legacyPublicPathAliases = map[string]string{
 	"/messages":           "/v1/messages",
 	"/models":             "/v1/models",
 	"/realtime":           "/v1/realtime",
+	"/rerank":             "/v1/rerank",
 	"/responses":          "/v1/responses",
 	"/systemone":          "/v1/systemone",
 }
