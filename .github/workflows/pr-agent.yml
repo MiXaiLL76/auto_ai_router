@@ -4,30 +4,31 @@ on:
   pull_request:
     branches: [main, develop]
     types: [opened, reopened, synchronize, ready_for_review]
-  workflow_dispatch:
-    inputs:
-      pr_number:
-        description: Number of the fork pull request to review
-        required: true
-        type: string
+  workflow_run:
+    workflows: [PR Agent Fork Approval]
+    types: [completed]
 
 permissions:
+  actions: read
   contents: read
   issues: write
   pull-requests: write
 
 concurrency:
-  group: pr-agent-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.pr_number }}
+  group: pr-agent-${{ github.event.pull_request.number || github.event.workflow_run.id }}
   cancel-in-progress: true
 
 jobs:
   review:
+    # Fork reviews follow the approved pull_request run with the base repository workflow.
     if: >-
       (github.event_name == 'pull_request' &&
        github.event.pull_request.head.repo.full_name == github.repository &&
        !github.event.pull_request.draft) ||
-      (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' &&
-       github.ref_name == github.event.repository.default_branch)
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name != github.repository)
     runs-on: baremetal-mixaill
     # Keep above OPENCODE__TIMEOUT_SECONDS so the engine reports its own
     # timeout instead of the runner cancelling the job mid-review.
@@ -35,35 +36,40 @@ jobs:
     env:
       PR_AGENT_IMAGE: ghcr.io/mixaill76/open-pr-agent:latest
     steps:
-      - name: Validate fork pull request
+      - name: Resolve approved fork revision
         id: fork
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_run'
         shell: bash
         env:
-          PR_NUMBER: ${{ inputs.pr_number }}
           GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
-            echo '::error::Enter a positive pull request number.'
-            exit 1
+          api=(curl --fail-with-body --silent --show-error
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json')
+          jobs=$("${api[@]}" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs")
+          if ! jq -e 'any(.jobs[]; .name == "approval" and .conclusion == "success")' <<< "$jobs" > /dev/null; then
+            exit 0
           fi
 
-          pr=$(curl --fail-with-body --silent --show-error \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H 'Accept: application/vnd.github+json' \
-            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")
-          if ! jq -e --arg repo "$GITHUB_REPOSITORY" '
-            .state == "open" and .draft == false and
-            .base.repo.full_name == $repo and
-            (.base.ref == "main" or .base.ref == "develop") and
-            .head.repo.full_name != null and .head.repo.full_name != $repo
-          ' <<< "$pr" > /dev/null; then
-            echo '::error::Select an open, ready-for-review fork PR targeting main or develop.'
-            exit 1
+          prs=$("${api[@]}" --get --data-urlencode "head=$HEAD_OWNER:$HEAD_BRANCH" \
+            --data-urlencode 'state=open' --data-urlencode 'per_page=100' \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls")
+          number=$(jq -r --arg repo "$HEAD_REPO" --arg sha "$HEAD_SHA" '
+            map(select(.draft == false and .head.repo.full_name == $repo and .head.sha == $sha
+              and (.base.ref == "main" or .base.ref == "develop"))) |
+            if length == 1 then .[0].number else empty end
+          ' <<< "$prs")
+          if [[ "$number" =~ ^[1-9][0-9]*$ ]]; then
+            echo "url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/pull/$number" >> "$GITHUB_OUTPUT"
           fi
-          echo "url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/pull/$PR_NUMBER" >> "$GITHUB_OUTPUT"
 
       - name: Review pull request
+        if: github.event_name == 'pull_request' || steps.fork.outputs.url != ''
         shell: bash
         env:
           PR_URL: ${{ steps.fork.outputs.url || github.event.pull_request.html_url }}
@@ -73,7 +79,7 @@ jobs:
           PR_AGENT_LLM_API_KEY: ${{ secrets.PR_AGENT_LLM_KEY }}
           PR_AGENT_MODEL: ${{ secrets.PR_AGENT_MODEL }}
           PR_AGENT_USE_CODE_REVIEW_SKILL: ${{ vars.PR_AGENT_USE_CODE_REVIEW_SKILL }}
-          PR_REVIEWER__FULL_REPOSITORY_CHECKOUT: ${{ github.event_name == 'pull_request' && 'true' || 'false' }}
+          PR_REVIEWER__FULL_REPOSITORY_CHECKOUT: 'true'
           PR_REVIEWER__INLINE_KEY_ISSUES: 'true'
           PR_REVIEWER__EXTRA_INSTRUCTIONS: >-
             For Go changes, read the surrounding package, interfaces, callers,
