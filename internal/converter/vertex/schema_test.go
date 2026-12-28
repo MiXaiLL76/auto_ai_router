@@ -318,3 +318,41 @@ func TestHasNumericEnumStopsAtNodeBudget(t *testing.T) {
 	assert.False(t, HasNumericEnum(deep),
 		"the walk must stop at the node budget instead of inspecting the whole tree")
 }
+
+// TestMergeAllOfKeepsMemberKeys: merging an allOf member must not drop the
+// keys it carried beyond properties/required/type -- the client asked for
+// that schema, and the merged result silently changed it.
+func TestMergeAllOfKeepsMemberKeys(t *testing.T) {
+	schema, err := convertMapToGenaiSchema(map[string]any{
+		"allOf": []any{map[string]any{
+			"type":        "object",
+			"description": "from the member",
+			"properties":  map[string]any{"a": map[string]any{"type": "string"}},
+		}},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, schema)
+	assert.Equal(t, "from the member", schema.Description,
+		"a member's own keywords must survive the merge")
+	assert.Contains(t, schema.Properties, "a")
+}
+
+// TestAllOfKeepsOwnProperties: a node that carries both an allOf and its own
+// properties must end up with both -- the node's properties used to be
+// dropped whenever the allOf members carried any.
+func TestAllOfKeepsOwnProperties(t *testing.T) {
+	schema, err := convertMapToGenaiSchema(map[string]any{
+		"allOf": []any{map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"fromMember": map[string]any{"type": "string"}},
+		}},
+		"properties": map[string]any{"fromNode": map[string]any{"type": "integer"}},
+		"required":   []any{"fromNode"},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, schema)
+	assert.Contains(t, schema.Properties, "fromMember")
+	assert.Contains(t, schema.Properties, "fromNode",
+		"the node's own properties must survive alongside the allOf members'")
+	assert.Contains(t, schema.Required, "fromNode")
+}

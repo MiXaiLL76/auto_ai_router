@@ -46,6 +46,17 @@ func (c *schemaConverter) mergeAllOf(schemas []any, depth int) (map[string]any, 
 		if err != nil {
 			return nil, err
 		}
+		// Every key of the member is kept, not just properties/required/type:
+		// dropping the rest silently changed the schema the client asked for
+		// (an "extra" keyword, or anything else the member carried).
+		for k, v := range resolved {
+			switch k {
+			case "allOf", "$ref", "properties", "required":
+				// Merged below / already resolved.
+			default:
+				merged[k] = v
+			}
+		}
 		// Merge properties
 		if props, ok := resolved["properties"].(map[string]any); ok {
 			for k, v := range props {
@@ -179,9 +190,38 @@ func (c *schemaConverter) convert(data map[string]any, depth int) (*genai.Schema
 		if err != nil {
 			return nil, err
 		}
-		// Copy other fields from data that aren't allOf
+		// The node's own fields join the merged ones. properties/required are
+		// merged rather than overwritten: the node's own properties used to be
+		// dropped whenever the allOf members carried any, so the client got a
+		// schema missing the fields it had declared next to the allOf.
 		for k, v := range data {
-			if k != "allOf" {
+			if k == "allOf" {
+				continue
+			}
+			switch k {
+			case "properties":
+				own, _ := v.(map[string]any)
+				members, _ := merged["properties"].(map[string]any)
+				combined := make(map[string]any, len(own)+len(members))
+				for name, prop := range own {
+					combined[name] = prop
+				}
+				for name, prop := range members {
+					combined[name] = prop
+				}
+				if len(combined) > 0 {
+					merged["properties"] = combined
+				}
+			case "required":
+				own, _ := v.([]any)
+				members, _ := merged["required"].([]any)
+				combined := make([]any, 0, len(own)+len(members))
+				combined = append(combined, own...)
+				combined = append(combined, members...)
+				if len(combined) > 0 {
+					merged["required"] = combined
+				}
+			default:
 				if _, exists := merged[k]; !exists {
 					merged[k] = v
 				}
