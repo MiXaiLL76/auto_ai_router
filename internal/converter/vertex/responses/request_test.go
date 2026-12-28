@@ -621,7 +621,8 @@ func TestVertexSchemaConversion(t *testing.T) {
 		"required": []interface{}{"city"},
 	}
 
-	schema := interfaceToSchema(params)
+	schema, err := interfaceToSchemaChecked(params)
+	require.NoError(t, err)
 	require.NotNil(t, schema)
 	assert.Equal(t, genai.TypeObject, schema.Type)
 	assert.Contains(t, schema.Properties, "city")
@@ -750,4 +751,36 @@ func TestResponsesRequestToVertex_TopLevelInputAudioItem(t *testing.T) {
 	parts := contents[0].(map[string]interface{})["parts"].([]interface{})
 	inline := parts[0].(map[string]interface{})["inlineData"].(map[string]interface{})
 	assert.Equal(t, "audio/wav", inline["mimeType"])
+}
+
+// TestResponsesRequestToVertex_DeepSchemaRejected: the responses route
+// converts the client's schema with its own converter, which must enforce the
+// same depth/node budgets as the vertex one -- a schema nested deeper than
+// the budget would otherwise be walked without any limit (the failure class
+// #561 fixed on the chat path).
+func TestResponsesRequestToVertex_DeepSchemaRejected(t *testing.T) {
+	// 100 levels: past the converter's budget (64), far below the JSON
+	// decoder's own nesting limit.
+	var deep any = map[string]any{"type": "integer"}
+	for i := 0; i < 100; i++ {
+		deep = map[string]any{"properties": map[string]any{"a": deep}}
+	}
+	body, err := json.Marshal(map[string]any{
+		"model": "gemini-3-flash",
+		"input": "hi",
+		"tools": []any{map[string]any{
+			"type":       "function",
+			"name":       "deep",
+			"parameters": deep,
+		}},
+	})
+	require.NoError(t, err)
+
+	require.NotPanics(t, func() {
+		_, err := ResponsesRequestToVertex(body, "gemini-3-flash")
+		require.Error(t, err)
+		var validationErr *converterutil.RequestValidationError
+		require.ErrorAs(t, err, &validationErr)
+		assert.Contains(t, validationErr.Param, "tools[0].function.parameters")
+	})
 }
