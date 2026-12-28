@@ -5,11 +5,10 @@ on:
     branches: [main, develop]
     types: [opened, reopened, synchronize, ready_for_review]
   workflow_run:
-    workflows: [PR Agent Fork Approval]
-    types: [completed]
+    workflows: [CI]
+    types: [in_progress]
 
 permissions:
-  actions: read
   contents: read
   issues: write
   pull-requests: write
@@ -20,14 +19,13 @@ concurrency:
 
 jobs:
   review:
-    # Fork reviews follow the approved pull_request run with the base repository workflow.
+    # Fork reviews start when the approved CI run begins.
     if: >-
       (github.event_name == 'pull_request' &&
        github.event.pull_request.head.repo.full_name == github.repository &&
        !github.event.pull_request.draft) ||
       (github.event_name == 'workflow_run' &&
        github.event.workflow_run.event == 'pull_request' &&
-       github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.head_repository.full_name != github.repository)
     runs-on: baremetal-mixaill
     # Keep above OPENCODE__TIMEOUT_SECONDS so the engine reports its own
@@ -42,21 +40,15 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
           HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          api=(curl --fail-with-body --silent --show-error
-            -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json')
-          jobs=$("${api[@]}" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs")
-          if ! jq -e 'any(.jobs[]; .name == "approval" and .conclusion == "success")' <<< "$jobs" > /dev/null; then
-            exit 0
-          fi
-
-          prs=$("${api[@]}" --get --data-urlencode "head=$HEAD_OWNER:$HEAD_BRANCH" \
+          # GitHub can omit pull_requests from workflow_run for forks.
+          prs=$(curl --fail-with-body --silent --show-error \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            --get --data-urlencode "head=$HEAD_OWNER:$HEAD_BRANCH" \
             --data-urlencode 'state=open' --data-urlencode 'per_page=100' \
             "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls")
           number=$(jq -r --arg repo "$HEAD_REPO" --arg sha "$HEAD_SHA" '
@@ -121,7 +113,6 @@ jobs:
           docker run "${docker_args[@]}" \
             -e PR_URL -e GITHUB_ACTIONS -e GITHUB_EVENT_NAME -e GITHUB__USER_TOKEN \
             -e GITHUB__THREAD_RESOLVE_TOKEN \
-            -e PR_AGENT_ALLOW_PROJECT_OPENCODE_CONFIG=false \
             -e PR_REVIEWER__FULL_REPOSITORY_CHECKOUT \
             -e PR_REVIEWER__INLINE_KEY_ISSUES -e PR_REVIEWER__EXTRA_INSTRUCTIONS \
             "$image_id"
