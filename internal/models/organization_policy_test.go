@@ -33,6 +33,19 @@ func testPolicyManager() *Manager {
 	return manager
 }
 
+func testPolicyManagerWithModels(modelIDs ...string) *Manager {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	credential := config.CredentialConfig{Name: "provider", Type: config.ProviderTypeOpenAI}
+	models := make([]config.ModelRPMConfig, 0, len(modelIDs))
+	for _, modelID := range modelIDs {
+		models = append(models, config.ModelRPMConfig{Name: modelID, Credential: credential.Name})
+	}
+	manager := New(logger, 100, models)
+	manager.LoadModelsFromConfig([]config.CredentialConfig{credential})
+	manager.SetCredentials([]config.CredentialConfig{credential})
+	return manager
+}
+
 func validPolicyOptions() OrganizationPolicyLoadOptions {
 	return OrganizationPolicyLoadOptions{
 		LiteLLMDBEnabled:      true,
@@ -65,7 +78,8 @@ func TestOrganizationPolicy_DefaultCatalog(t *testing.T) {
 	custom, ok := registry.Policy("org-custom")
 	require.True(t, ok)
 	assert.True(t, custom.HasCustomPricing())
-	assert.Equal(t, []string{"public/a"}, responseModelIDs(manager.GetAllModelsScopedForOrganization(visibility, custom)))
+	assert.Equal(t, []string{"alias/a", "public/a"}, responseModelIDs(manager.GetAllModelsScopedForOrganization(visibility, custom)),
+		"the public alias is priced through its canonical target and stays in the catalog")
 }
 
 func TestOrganizationPolicy_ReturnsCostInBody(t *testing.T) {
@@ -186,17 +200,125 @@ func TestLoadOrganizationPolicies_AcceptsRateField(t *testing.T) {
 	assert.Equal(t, 0.002, price.OutputCostPerToken)
 }
 
-func TestLoadOrganizationPolicies_AllowlistRequiresExactPrice(t *testing.T) {
+func TestLoadOrganizationPolicies_AllowlistRequiresProfilePrice(t *testing.T) {
 	_, err := LoadOrganizationPolicies([]config.OrganizationPolicyConfig{{
 		OrganizationID:  "org-1",
 		PriceProfileID:  "profile-1",
-		ModelPricesLink: writePolicyPrices(t, `{"route-a":{"input_cost_per_token":0.001}}`),
+		ModelPricesLink: writePolicyPrices(t, `{"unrelated-model":{"input_cost_per_token":0.001}}`),
 		AllowlistSet:    true,
 		ModelAllowlist:  []string{"public/a"},
 	}}, testPolicyManager(), validPolicyOptions())
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "no exact profile price")
+	assert.Contains(t, err.Error(), "no profile price")
+}
+
+func TestLoadOrganizationPolicies_AllowlistAcceptsNormalizedProfilePrice(t *testing.T) {
+	manager := testPolicyManagerWithModels("z-ai/glm-5.3-flash")
+	registry, err := LoadOrganizationPolicies([]config.OrganizationPolicyConfig{{
+		OrganizationID:  "org-1",
+		PriceProfileID:  "profile-1",
+		ModelPricesLink: writePolicyPrices(t, `{"glm-5.3-flash":{"input_cost_per_token":0.001}}`),
+		AllowlistSet:    true,
+		ModelAllowlist:  []string{"z-ai/glm-5.3-flash"},
+	}}, manager, validPolicyOptions())
+	require.NoError(t, err)
+	_, ok := registry.Policy("org-1")
+	require.True(t, ok)
+}
+
+func TestLoadOrganizationPolicies_AllowlistAcceptsPriceForRoutedTarget(t *testing.T) {
+	manager := testPolicyManager()
+	registry, err := LoadOrganizationPolicies([]config.OrganizationPolicyConfig{{
+		OrganizationID:  "org-1",
+		PriceProfileID:  "profile-1",
+		ModelPricesLink: writePolicyPrices(t, `{"route-a":{"input_cost_per_token":0.001}}`),
+		AllowlistSet:    true,
+		ModelAllowlist:  []string{"public/a"},
+	}}, manager, validPolicyOptions())
+	require.NoError(t, err)
+	policy, ok := registry.Policy("org-1")
+	require.True(t, ok)
+	resolution, err := manager.ResolveOrganizationModel(policy, "public/a")
+	require.NoError(t, err)
+	require.NotNil(t, resolution.ModelPrice)
+	assert.Equal(t, 0.001, resolution.ModelPrice.InputCostPerToken)
+}
+
+func TestResolveOrganizationModel_ProviderPrefixedModelUsesNormalizedProfilePrice(t *testing.T) {
+	manager := testPolicyManagerWithModels("z-ai/glm-5.3-flash")
+	registry, err := LoadOrganizationPolicies([]config.OrganizationPolicyConfig{{
+		OrganizationID:  "org-1",
+		PriceProfileID:  "profile-1",
+		ModelPricesLink: writePolicyPrices(t, `{"glm-5.3-flash":{"input_cost_per_token":0.001}}`),
+	}}, manager, validPolicyOptions())
+	require.NoError(t, err)
+	policy, ok := registry.Policy("org-1")
+	require.True(t, ok)
+
+	price, ok := policy.Price("z-ai/glm-5.3-flash")
+	require.True(t, ok)
+	assert.Equal(t, 0.001, price.InputCostPerToken)
+
+	resolution, err := manager.ResolveOrganizationModel(policy, "z-ai/glm-5.3-flash")
+	require.NoError(t, err)
+	assert.Equal(t, "z-ai/glm-5.3-flash", resolution.PriceModelID)
+	assert.Equal(t, "glm-5.3-flash", resolution.MatchedPriceKey,
+		"billing_price_model_name is the tariff row key, not the provider-prefixed public ID")
+	assert.Contains(t, resolution.PriceCandidates, "z-ai/glm-5.3-flash")
+	require.NotNil(t, resolution.ModelPrice)
+	assert.Equal(t, 0.001, resolution.ModelPrice.InputCostPerToken)
+	assert.Equal(t, []string{"z-ai/glm-5.3-flash"}, responseModelIDs(manager.GetAllModelsScopedForOrganization(scope.PublicContext(), policy)))
+}
+
+func TestResolveOrganizationModel_MappingPriceFallsBackToTarget(t *testing.T) {
+	manager := testPolicyManager()
+	registry, err := LoadOrganizationPolicies([]config.OrganizationPolicyConfig{{
+		OrganizationID:  "org-1",
+		PriceProfileID:  "profile-1",
+		ModelPricesLink: writePolicyPrices(t, `{"route-b":{"input_cost_per_token":0.001}}`),
+		ModelMappings:   map[string]string{"public/shared": "route-b"},
+	}}, manager, validPolicyOptions())
+	require.NoError(t, err)
+	policy, ok := registry.Policy("org-1")
+	require.True(t, ok)
+
+	resolution, err := manager.ResolveOrganizationModel(policy, "public/shared")
+	require.NoError(t, err)
+	assert.Equal(t, "public/shared", resolution.PriceModelID)
+	assert.Equal(t, "route-b", resolution.CanonicalModelID)
+	assert.Equal(t, "route-b", resolution.MatchedPriceKey,
+		"billing_price_model_name is the tariff row that priced, not the public alias")
+	assert.Contains(t, resolution.PriceCandidates, "public/shared")
+	assert.Contains(t, resolution.PriceCandidates, "route-b")
+	require.NotNil(t, resolution.ModelPrice)
+	assert.Equal(t, 0.001, resolution.ModelPrice.InputCostPerToken)
+}
+
+func TestLookupProfilePrice_ExactBeforeNormalized(t *testing.T) {
+	exact := &ModelPrice{InputCostPerToken: 9}
+	bare := &ModelPrice{InputCostPerToken: 1}
+	prices := map[string]*ModelPrice{
+		"z-ai/glm-5.3-flash": exact,
+		"glm-5.3-flash":      bare,
+	}
+
+	got, ok := LookupProfilePrice(prices, "z-ai/glm-5.3-flash")
+	require.True(t, ok)
+	assert.Same(t, exact, got, "an exact profile key must win over the normalized fallback")
+
+	got, ok = LookupProfilePrice(prices, "other-provider/glm-5.3-flash")
+	require.True(t, ok)
+	assert.Same(t, bare, got, "a provider-prefixed name falls back to the bare normalized key")
+
+	got, ok = LookupProfilePrice(prices, "  Z-AI/GLM-5.3-FLASH  ")
+	require.True(t, ok)
+	assert.Same(t, exact, got, "lookup trims and lowercases the raw key")
+
+	_, ok = LookupProfilePrice(prices, "missing-model")
+	assert.False(t, ok)
+	_, ok = LookupProfilePrice(nil, "glm-5.3-flash")
+	assert.False(t, ok)
 }
 
 func TestLoadOrganizationPolicies_FreePriceAndScopedCatalog(t *testing.T) {
@@ -213,7 +335,8 @@ func TestLoadOrganizationPolicies_FreePriceAndScopedCatalog(t *testing.T) {
 
 	catalog := manager.GetAllModelsScopedForOrganization(scope.PublicContext(), policy)
 
-	assert.Equal(t, []string{"org/model", "public/a"}, responseModelIDs(catalog))
+	assert.Equal(t, []string{"alias/a", "org/model", "public/a"}, responseModelIDs(catalog),
+		"the public alias is priced through its canonical target and stays in the catalog")
 	resolution, err := manager.ResolveOrganizationModel(policy, "org/model")
 	require.NoError(t, err)
 	assert.Equal(t, "org/model", resolution.PublicModelID)

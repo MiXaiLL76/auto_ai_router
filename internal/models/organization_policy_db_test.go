@@ -132,7 +132,7 @@ func TestBuildDBOrganizationPolicies_RejectsInvalidMappingTarget(t *testing.T) {
 }
 
 // TestBuildDBOrganizationPolicies_RejectsAllowlistedModelWithoutPrice:
-// allowlist_set with a model that has no exact profile price must reject
+// allowlist_set with a model that has no profile price must reject
 // the row, same as LoadOrganizationPolicies' config.yaml validation.
 func TestBuildDBOrganizationPolicies_RejectsAllowlistedModelWithoutPrice(t *testing.T) {
 	manager := newTestManagerWithRoutableModel(t, "gpt-5")
@@ -146,6 +146,28 @@ func TestBuildDBOrganizationPolicies_RejectsAllowlistedModelWithoutPrice(t *test
 
 	_, ok := result["org-1"]
 	assert.False(t, ok)
+}
+
+// TestBuildDBOrganizationPolicies_AcceptsAllowlistedModelPricedByNormalizedKey:
+// an allowlisted provider-prefixed public model is priced by a bare profile
+// key via the normalized lookup, matching the default price registry.
+func TestBuildDBOrganizationPolicies_AcceptsAllowlistedModelPricedByNormalizedKey(t *testing.T) {
+	manager := newTestManagerWithRoutableModel(t, "openai/gpt-5")
+	priceProfileStore := NewPriceProfileStore()
+	priceProfileStore.Replace(map[string]PriceProfileVersion{
+		"profile-1": {Version: "v1", Prices: map[string]*ModelPrice{"gpt-5": {InputCostPerToken: 1}}},
+	})
+	rows := map[string]queries.AirOrgPolicy{
+		"org-1": {PriceProfileID: "profile-1", AllowlistSet: true, ModelAllowlist: []string{"openai/gpt-5"}},
+	}
+
+	result := BuildDBOrganizationPolicies(rows, manager, priceProfileStore, metOrgPolicyPrereqs(), slog.New(slog.DiscardHandler))
+
+	policy, ok := result["org-1"]
+	require.True(t, ok)
+	got, ok := policy.Price("openai/gpt-5")
+	require.True(t, ok)
+	assert.Equal(t, 1.0, got.InputCostPerToken)
 }
 
 // TestBuildDBOrganizationPolicies_AcceptsValidAllowlistedModel is the

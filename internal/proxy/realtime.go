@@ -406,8 +406,9 @@ func (p *Proxy) prepareRealtimeSession(
 
 		// A deployment-only price can change between credentials. Keep
 		// the original pricing instant and any custom organization tariff.
-		priceID, price, window := p.resolveRetryBillingPrice(logCtx, publicModelID, modelID, realModelID)
+		priceID, price, window, priceSource := p.resolveRetryBillingPriceWithSource(logCtx, publicModelID, modelID, realModelID)
 		logCtx.setBillingPrice(priceID, price, window)
+		applyPriceSourceToLogCtx(logCtx, priceSource)
 		if price == nil && p.spendTrackingEnabled() {
 			p.realtimeSessions.release(cred.Name)
 			unpriced = true

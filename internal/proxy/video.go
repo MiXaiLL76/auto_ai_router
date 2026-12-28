@@ -148,7 +148,10 @@ func (r *VideoPrincipalResolver) videoPrice(ctx context.Context, w http.Response
 		// custom-priced organization's video jobs are covered by shadow
 		// comparison and the DB source during canary/full too, not just its
 		// chat traffic.
-		resolved, window, source := r.proxy.resolveOrganizationPriceAt(ctx, logCtx, policy, keyHashForPricing(info), resolution.PriceModelID, resolution.ModelPrice)
+		_, resolved, window, source := r.proxy.resolveOrganizationPriceAt(
+			ctx, logCtx, policy, keyHashForPricing(info),
+			resolution.PublicModelID, resolution.MatchedPriceKey, resolution.ModelPrice, resolution.PriceCandidates,
+		)
 		return resolved, source, window, nil
 	}
 	if !r.proxy.modelManager.IsClientModelIDRoutable(model) {
@@ -159,7 +162,7 @@ func (r *VideoPrincipalResolver) videoPrice(ctx context.Context, w http.Response
 		WriteErrorForbidden(w, "Model not allowed")
 		return nil, priceSourceInfo{Source: priceSourceFile}, "", errors.New("video model not allowed")
 	}
-	resolved, window, source := r.proxy.resolveOrganizationPriceAt(ctx, logCtx, nil, "", model, nil, model)
+	_, resolved, window, source := r.proxy.resolveOrganizationPriceAt(ctx, logCtx, nil, "", model, "", nil, []string{model})
 	return resolved, source, window, nil
 }
 

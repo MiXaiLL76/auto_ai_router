@@ -415,7 +415,7 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 		if publicModelID == "" {
 			publicModelID = modelID
 		}
-		retryPriceModelID, retryPrice, retryWindow := p.resolveRetryBillingPrice(
+		retryPriceModelID, retryPrice, retryWindow, retryPriceSource := p.resolveRetryBillingPriceWithSource(
 			logCtx, publicModelID, modelID, preparedRetry.realModelID,
 		)
 		if retryPrice == nil && p.spendTrackingEnabled() {
@@ -435,6 +435,7 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 		preparedRetry.billingPriceModelID = retryPriceModelID
 		preparedRetry.billingPrice = retryPrice
 		preparedRetry.billingPriceWindow = retryWindow
+		preparedRetry.billingPriceSource = retryPriceSource
 		preparedRetry.rpmLease = lease
 		return candidate, preparedRetry, true, false, nil
 	}
@@ -2185,7 +2186,7 @@ func (p *Proxy) nextRetryCredential(
 			if publicModelID == "" {
 				publicModelID = modelID
 			}
-			retryPriceModelID, retryPrice, retryWindow := p.resolveRetryBillingPrice(
+			retryPriceModelID, retryPrice, retryWindow, retryPriceSource := p.resolveRetryBillingPriceWithSource(
 				logCtx, publicModelID, modelID, preparedRetry.realModelID,
 			)
 			if retryPrice == nil && p.spendTrackingEnabled() {
@@ -2205,6 +2206,7 @@ func (p *Proxy) nextRetryCredential(
 			preparedRetry.billingPriceModelID = retryPriceModelID
 			preparedRetry.billingPrice = retryPrice
 			preparedRetry.billingPriceWindow = retryWindow
+			preparedRetry.billingPriceSource = retryPriceSource
 			preparedRetry.rpmLease = lease
 			return candidate, preparedRetry, true, false, nil
 		}
@@ -3064,6 +3066,7 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 	var priorRetryPriceModelID string
 	var priorRetryPrice *models.ModelPrice
 	var priorRetryPriceWindow string
+	var priorRetryPriceSource priceSourceInfo
 	rememberRetryResponse := func(resp *ProxyResponse) {
 		// 401/402/403 describe the upstream credential, not the client's key.
 		// Request-scoped 400/404 already have dedicated classification below.
@@ -3076,6 +3079,7 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		priorRetryPriceModelID = logCtx.PriceModelID
 		priorRetryPrice = logCtx.ModelPrice
 		priorRetryPriceWindow = logCtx.PriceWindow
+		priorRetryPriceSource = priceSourceFromLogCtx(logCtx)
 	}
 	restoreRetryResponse := func() {
 		cred = priorRetryCred
@@ -3088,6 +3092,7 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		// this response was chosen as the better one to keep must not leave
 		// that newer window attached to the older, now-restored price.
 		logCtx.setBillingPrice(priorRetryPriceModelID, priorRetryPrice, priorRetryPriceWindow)
+		applyPriceSourceToLogCtx(logCtx, priorRetryPriceSource)
 	}
 	useRetryCredential := func(next *config.CredentialConfig, nextReq credentialPreparedRequest) {
 		cred = next
@@ -3106,6 +3111,7 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		// nextRetryCredential carry the price here instead of writing it as
 		// soon as the candidate is selected.
 		logCtx.setBillingPrice(nextReq.billingPriceModelID, nextReq.billingPrice, nextReq.billingPriceWindow)
+		applyPriceSourceToLogCtx(logCtx, nextReq.billingPriceSource)
 	}
 
 dispatch:

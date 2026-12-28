@@ -477,6 +477,7 @@ func (p *Proxy) handleSimulatedNonStream(
 			// see credentialPreparedRequest's doc comment and proxy.go's
 			// identical useRetryCredential closure.
 			logCtx.setBillingPrice(nextReq.billingPriceModelID, nextReq.billingPrice, nextReq.billingPriceWindow)
+			applyPriceSourceToLogCtx(logCtx, nextReq.billingPriceSource)
 			if p.strictBudgetRetryDecline {
 				if !p.adjustReservationForRetry(w, r, logCtx, cred, modelID, realModelID, requestBody) {
 					return

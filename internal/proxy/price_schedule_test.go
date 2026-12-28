@@ -537,7 +537,7 @@ func TestResolveOrganizationPriceAt(t *testing.T) {
 		logCtx := testLogCtx(t)
 		logCtx.StartTime = time.Date(2026, 12, 18, 22, 0, 0, 0, time.UTC) // night
 
-		resolved, window, source := prx.resolveOrganizationPriceAt(t.Context(), logCtx, nil, "", "ignored-without-a-policy", nil, "gpt-4o-mini")
+		_, resolved, window, source := prx.resolveOrganizationPriceAt(t.Context(), logCtx, nil, "", "ignored-without-a-policy", "", nil, []string{"gpt-4o-mini"})
 		require.NotNil(t, resolved)
 		assert.Equal(t, "night", window)
 		assert.Equal(t, 5e-7, resolved.InputCostPerToken)
@@ -567,7 +567,7 @@ func TestResolveOrganizationPriceAt(t *testing.T) {
 		logCtx := testLogCtx(t)
 		logCtx.StartTime = time.Date(2026, 12, 21, 2, 0, 0, 0, time.UTC) // Monday peak
 
-		resolved, window, source := prx.resolveOrganizationPriceAt(t.Context(), logCtx, policy, "any-key", "deepseek-v4-flash-0731", basePrice)
+		_, resolved, window, source := prx.resolveOrganizationPriceAt(t.Context(), logCtx, policy, "any-key", "deepseek-v4-flash-0731", "deepseek-v4-flash-0731", basePrice, []string{"deepseek-v4-flash-0731"})
 		require.NotNil(t, resolved)
 		assert.Equal(t, "t01-04", window)
 		assert.InDelta(t, 0.000000572, resolved.InputCostPerToken, 1e-12)

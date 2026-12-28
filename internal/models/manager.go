@@ -968,6 +968,55 @@ func (m *Manager) GetRealModelNameForCredential(alias, credential string) (strin
 	return alias, false
 }
 
+// GetRealModelNamesForModel returns every distinct real model name configured
+// for modelID: the global models[].model value first, then credential-specific
+// entries for each credential serving the model. Price resolution uses the
+// full list so a tariff keyed by a deployment name prices the model no matter
+// which credential ends up selected.
+func (m *Manager) GetRealModelNamesForModel(modelID string) []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.realModelNamesForModelLocked(modelID)
+}
+
+// realModelNamesForModelLocked is GetRealModelNamesForModel without taking
+// m.mu. The caller already holds it, read or write.
+func (m *Manager) realModelNamesForModelLocked(modelID string) []string {
+	var names []string
+	seen := make(map[string]struct{})
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		if _, ok := seen[name]; ok {
+			return
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	if realName, ok := m.modelRealNames[modelID]; ok {
+		add(realName)
+	}
+	creds := m.modelToCredentials[modelID]
+	if len(creds) == 0 {
+		// A manager whose per-credential real names were populated without
+		// modelToCredentials still exposes them; visit credentials in a stable
+		// order so the candidate chain stays deterministic.
+		for cred := range m.modelRealNamesPerCred {
+			creds = append(creds, cred)
+		}
+		slices.Sort(creds)
+	}
+	for _, cred := range creds {
+		if namesByAlias, ok := m.modelRealNamesPerCred[cred]; ok {
+			if realName, ok := namesByAlias[modelID]; ok {
+				add(realName)
+			}
+		}
+	}
+	return names
+}
+
 // GetDefaultParamsForCredential returns the request-body defaults configured for a
 // model alias served by a credential (LiteLLM deployment litellm_params such as
 // chat_template_kwargs or temperature). The returned map is shared and must be

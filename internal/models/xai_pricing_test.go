@@ -314,8 +314,11 @@ func TestStrictOrganizationTariff_RejectsInvalidToolAndModeFields(t *testing.T) 
 	assert.NoError(t, err, "an alias repeating the canonical price is not ambiguous")
 }
 
-// An organization tariff is looked up by exact model ID, so a reference that
-// does not name one of its rows would leave the tool's images unbilled.
+// An image_generation_tool_model reference resolves through the same
+// exact-then-normalized lookup the tariff itself uses. A reference that names
+// an existing row by a differently cased or normalized spelling is valid; a
+// missing row or a self-reference would leave the tool's images unbilled or
+// recursively priced and is rejected.
 func TestStrictOrganizationTariff_ImageToolModelMustExist(t *testing.T) {
 	load := func(body string) error {
 		_, err := LoadOrganizationPolicies([]config.OrganizationPolicyConfig{{
@@ -328,11 +331,13 @@ func TestStrictOrganizationTariff_ImageToolModelMustExist(t *testing.T) {
 	const image = `"grok-imagine-image-2.0":{"output_cost_per_image":0.104}`
 
 	require.NoError(t, load(`{"public/a":{"input_cost_per_token":1,"image_generation_tool_model":"grok-imagine-image-2.0"},`+image+`}`))
+	require.NoError(t, load(`{"public/a":{"input_cost_per_token":1,"image_generation_tool_model":"Grok-Imagine-Image-2.0"},`+image+`}`),
+		"a reference differing only by case must resolve to the same row")
 
 	for name, reference := range map[string]string{
-		"missing":       "grok-imagine-image-9",
-		"other case":    "Grok-Imagine-Image-2.0",
-		"refers itself": "public/a",
+		"missing":                "grok-imagine-image-9",
+		"refers itself":          "public/a",
+		"refers itself as alias": "Public/A",
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := load(`{"public/a":{"input_cost_per_token":1,"image_generation_tool_model":"` + reference + `"},` + image + `}`)
