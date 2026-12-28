@@ -560,11 +560,12 @@ func outputToInputItems(output []OutputItem) []interface{} {
 //  7. reasoning items missing a valid "summary" list → recovered from a
 //     non-standard "content" field; given an empty list if they only carry
 //     encrypted_content; dropped only if nothing usable remains.
-//  8. input_audio content parts in the older flat {data, format} form →
+//  8. Legacy flat or nested input_audio {data, format} parts →
 //     {audio_url: "data:<mime>;base64,<data>"} (the current Responses shape).
+//     Wrap standalone audio parts in user messages.
 //
 // The body is scanned, not decoded. Every rule above reads a small top-level
-// field or individual input items of two types; those are decoded, changed by
+// field or individual input items; those are decoded, changed by
 // the same code as before and written back, and everything else -- the
 // conversation -- is copied as the client sent it. prepareCodexPassthroughDecode
 // is the whole-body implementation these rules came from: it still handles a
@@ -695,7 +696,7 @@ func flattenFunctionTools(toolsArr []interface{}) ([]interface{}, bool) {
 	return normalized, changed
 }
 
-// normalizeCodexInput applies rules 3, 6 and 7 to the raw "input" value.
+// normalizeCodexInput applies rules 3, 6, 7 and 8 to the raw "input" value.
 // changed=false means the value is already what the rules produce and can be
 // forwarded as it is. ok=false means "decode the body instead".
 func normalizeCodexInput(inputRaw []byte) (out []byte, changed, ok bool) {
@@ -703,9 +704,7 @@ func normalizeCodexInput(inputRaw []byte) (out []byte, changed, ok bool) {
 		return nil, false, true
 	}
 	// One pass over the array finds the items and the "type" of each. Only
-	// items of the two types the rules act on are looked into; the rest (tool
-	// calls, tool output, messages -- nearly all of the bytes) are kept as
-	// they are without being read again.
+	// items targeted by these rules are inspected further.
 	var items, types [][]byte
 	switch inputRaw[0] {
 	case '{':
@@ -869,20 +868,27 @@ func normalizeAudioPartMap(partMap map[string]interface{}) bool {
 	return true
 }
 
-// normalizeCodexAudioItem applies rule 8 to a top-level input_audio item,
-// whose legacy nested shape is {input_audio:{data, format}}.
-func normalizeCodexAudioItem(item []byte) (replacement []byte, touched, ok bool) {
-	if !bytes.Contains(item, []byte("input_audio")) && !jsonscan.HasEscapedASCII(item) {
-		return nil, false, true
+// A standalone audio part represents a user turn. Both passthrough paths
+// must emit the same message shape without wrapping existing messages.
+func codexAudioMessage(part map[string]interface{}) (map[string]interface{}, bool) {
+	_, hasFile := part["file_id"]
+	_, hasURL := part["audio_url"]
+	if !hasFile && !hasURL && !normalizeAudioPartMap(part) {
+		return nil, false // Leave unrecognized legacy formats to the provider.
 	}
+	return map[string]interface{}{"role": "user", "content": []interface{}{part}}, true
+}
+
+func normalizeCodexAudioItem(item []byte) (replacement []byte, touched, ok bool) {
 	var partMap map[string]interface{}
 	if err := json.Unmarshal(item, &partMap); err != nil {
 		return nil, false, false
 	}
-	if !normalizeAudioPartMap(partMap) {
+	message, changed := codexAudioMessage(partMap)
+	if !changed {
 		return nil, false, true
 	}
-	encoded, err := json.Marshal(partMap)
+	encoded, err := json.Marshal(message)
 	if err != nil {
 		return nil, false, false
 	}
@@ -891,19 +897,21 @@ func normalizeCodexAudioItem(item []byte) (replacement []byte, touched, ok bool)
 
 // normalizeCodexInputAudio applies rule 8 by whole-body decode: message items'
 // input_audio parts in the flat or nested form become the audio_url form, and
-// so does a legacy top-level input_audio item.
+// standalone audio items become user messages.
 func normalizeCodexInputAudio(raw map[string]interface{}) {
 	inputArr, ok := raw["input"].([]interface{})
 	if !ok {
 		return
 	}
-	for _, item := range inputArr {
+	for i, item := range inputArr {
 		itemMap, ok := item.(map[string]interface{})
 		if !ok {
 			continue
 		}
 		if itemMap["type"] == "input_audio" {
-			normalizeAudioPartMap(itemMap)
+			if message, changed := codexAudioMessage(itemMap); changed {
+				inputArr[i] = message
+			}
 			continue
 		}
 		content, ok := itemMap["content"].([]interface{})

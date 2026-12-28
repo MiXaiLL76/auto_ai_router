@@ -345,18 +345,31 @@ func TestPrepareCodexPassthrough_InputAudioNestedLegacyForm(t *testing.T) {
 	assert.NotContains(t, audio, "format")
 }
 
-func TestPrepareCodexPassthrough_TopLevelInputAudioNestedLegacyForm(t *testing.T) {
-	body := []byte(`{"model":"gpt-5","input":[
-		{"type":"input_audio","input_audio":{"data":"QkFTRTY0","format":"mp3"}}
-	]}`)
-	assertCodexPassthroughMatchesDecode(t, body)
-
-	var parsed map[string]interface{}
-	require.NoError(t, json.Unmarshal(PrepareCodexPassthrough(body, false), &parsed))
-	item := parsed["input"].([]interface{})[0].(map[string]interface{})
-	assert.Equal(t, "input_audio", item["type"])
-	assert.Equal(t, "data:audio/mpeg;base64,QkFTRTY0", item["audio_url"])
-	assert.NotContains(t, item, "input_audio")
+func TestPrepareCodexPassthrough_TopLevelInputAudio(t *testing.T) {
+	const audio = `{"type":"input_audio","audio_url":"data:audio/mpeg;base64,QkFTRTY0"}`
+	const file = `{"type":"input_audio","file_id":"file_1"}`
+	const before = `{"role":"user","content":"listen"}`
+	const after = `{"role":"user","content":"transcribe"}`
+	for _, tc := range []struct{ name, input, part string }{
+		{"nested", `{"type":"input_audio","input_audio":{"data":"QkFTRTY0","format":"mp3"}}`, audio},
+		{"flat", `{"type":"input_audio","data":"QkFTRTY0","format":"mp3"}`, audio},
+		{"data URL", audio, audio},
+		{"file", file, file},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			message := `{"role":"user","content":[` + tc.part + `]}`
+			for _, test := range []struct{ input, want string }{
+				{tc.input, `[` + message + `]`},
+				{`[` + before + `,` + tc.input + `,` + after + `]`, `[` + before + `,` + message + `,` + after + `]`},
+			} {
+				body := []byte(`{"model":"gpt-5","input":` + test.input + `}`)
+				assertCodexPassthroughMatchesDecode(t, body)
+				got := PrepareCodexPassthrough(body, false)
+				require.JSONEq(t, `{"model":"gpt-5","input":`+test.want+`}`, string(got))
+				assert.Equal(t, got, PrepareCodexPassthrough(got, false))
+			}
+		})
+	}
 }
 
 func TestToolMediaIsNotSerializedAsText(t *testing.T) {

@@ -886,3 +886,22 @@ func TestMediaRouting_StructuredInstructionsAndToolOutputs(t *testing.T) {
 	}
 	assert.Zero(t, provider.calls.Load())
 }
+
+func TestMediaRouting_PassthroughWrapsStandaloneAudio(t *testing.T) {
+	provider := newMediaTestProvider(t)
+	p := newMediaCapabilityProxy(t, []mediaCapabilities{
+		{credential: "openai", provider: provider, audioInput: boolPtr(true)},
+	}, false)
+	rec := mediaPost(p, "/v1/responses", `{"model":"gpt-6.3-astra","input":[
+		{"type":"input_audio","input_audio":{"data":"QkFTRTY0","format":"mp3"}}
+	]}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, int32(1), provider.calls.Load())
+	var req struct {
+		Input json.RawMessage `json:"input"`
+	}
+	require.NoError(t, json.Unmarshal(<-provider.bodies, &req))
+	assert.JSONEq(t, `[{"role":"user","content":[
+		{"type":"input_audio","audio_url":"data:audio/mpeg;base64,QkFTRTY0"}
+	]}]`, string(req.Input))
+}
