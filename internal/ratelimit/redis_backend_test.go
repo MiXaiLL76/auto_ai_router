@@ -575,15 +575,28 @@ func TestRedisBackend_Integration_ReleaseRPMRemovesOnlyItsOwnRecord(t *testing.T
 	// Request A and request B both take a slot on the same credential.
 	okA, leaseA := b.tryAllowAll(ctx, "c:cred1", 10, -1, "", -1, -1)
 	require.True(t, okA)
-	okB, _ := b.tryAllowAll(ctx, "c:cred1", 10, -1, "", -1, -1)
+	okB, leaseB := b.tryAllowAll(ctx, "c:cred1", 10, -1, "", -1, -1)
 	require.True(t, okB)
 	require.Equal(t, 2, b.currentRPM(ctx, "c:cred1"))
 
 	// A decides not to use its slot and releases its lease. B's record must
-	// survive: the window must show 1, not 0.
+	// survive and A's must be gone: assert on the exact ZSET members, not
+	// just the count - both the old newest-entry release and the lease-based
+	// one leave the count at 1, they only differ in WHOSE record was removed.
 	b.releaseRPM(ctx, leaseA)
-	assert.Equal(t, 1, b.currentRPM(ctx, "c:cred1"),
-		"releasing A's lease must remove only A's record, not B's")
+	members := b.rpmMembersForTest(t, "c:cred1")
+	assert.NotContains(t, members, leaseA.credMember, "A's own record must be the one removed")
+	assert.Contains(t, members, leaseB.credMember, "B's record must survive A's release")
+	assert.Equal(t, 1, b.currentRPM(ctx, "c:cred1"))
+}
+
+// rpmMembersForTest returns the raw ZSET members currently in a credential's
+// RPM key, so a test can assert which request's record was released.
+func (b *RedisBackend) rpmMembersForTest(t *testing.T, credKey string) []string {
+	t.Helper()
+	res, err := b.client.Do(context.Background(), b.client.B().Zrange().Key(b.rpmKey(credKey)).Min("-inf").Max("+inf").Byscore().Build()).AsStrSlice()
+	require.NoError(t, err)
+	return res
 }
 
 // The same guarantee for the model-level RPM key: a candidate with a
