@@ -2,7 +2,6 @@ package responses
 
 import (
 	"encoding/json"
-	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -386,21 +385,96 @@ func TestChatRequestToResponses_UnsupportedRole(t *testing.T) {
 	assert.Error(t, err)
 }
 
-// TestChatRequestToResponses_InputAudioRejected covers a critical review
-// finding: Chat Completions' {"type":"input_audio",...} content part has no
-// faithful Responses API equivalent (the Responses input content union has
-// no audio variant at all), so silently forwarding a guessed wire shape the
-// provider would 400 on (or worse, silently ignore) is wrong -- the request
-// must be rejected with a clear client-facing error instead.
-func TestChatRequestToResponses_InputAudioRejected(t *testing.T) {
+// Chat Completions' {"type":"input_audio","input_audio":{data,format}} part
+// becomes the Responses API's input_audio part with an audio_url data URL.
+func TestChatRequestToResponses_InputAudio(t *testing.T) {
+	cases := []struct {
+		format string
+		mime   string
+	}{
+		{"wav", "audio/wav"},
+		{"mp3", "audio/mpeg"},
+		{"m4a", "audio/mp4"},
+		{"webm", "audio/webm"},
+		{"ogg", "audio/ogg"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.format, func(t *testing.T) {
+			body := `{"model":"gpt-5-pro","messages":[{"role":"user","content":[
+				{"type":"text","text":"transcribe this"},
+				{"type":"input_audio","input_audio":{"data":"BASE64","format":"` + tc.format + `"}}
+			]}]}`
+			out, err := ChatRequestToResponses([]byte(body))
+			require.NoError(t, err)
+
+			var raw map[string]interface{}
+			require.NoError(t, json.Unmarshal(out, &raw))
+			input := raw["input"].([]interface{})
+			parts := input[0].(map[string]interface{})["content"].([]interface{})
+			require.Len(t, parts, 2)
+			audioPart := parts[1].(map[string]interface{})
+			assert.Equal(t, "input_audio", audioPart["type"])
+			assert.Equal(t, "data:"+tc.mime+";base64,BASE64", audioPart["audio_url"])
+			assert.NotContains(t, audioPart, "input_audio")
+			assert.NotContains(t, audioPart, "data")
+			assert.NotContains(t, audioPart, "format")
+		})
+	}
+}
+
+func TestChatRequestToResponses_InputAudioUnsupportedFormat(t *testing.T) {
 	body := `{"model":"gpt-5-pro","messages":[{"role":"user","content":[
-		{"type":"text","text":"transcribe this"},
-		{"type":"input_audio","input_audio":{"data":"BASE64","format":"wav"}}
+		{"type":"input_audio","input_audio":{"data":"BASE64","format":"flac"}}
 	]}]}`
 	_, err := ChatRequestToResponses([]byte(body))
 	require.Error(t, err)
 	var validationErr *converterutil.RequestValidationError
-	assert.True(t, errors.As(err, &validationErr), "must be a RequestValidationError so the client gets a 4xx, not a 500")
+	require.ErrorAs(t, err, &validationErr)
+	assert.Contains(t, err.Error(), "wav, mp3, m4a, webm, ogg")
+}
+
+func TestChatRequestToResponses_InputAudioMissingData(t *testing.T) {
+	body := `{"model":"gpt-5-pro","messages":[{"role":"user","content":[
+		{"type":"input_audio","input_audio":{"format":"wav"}}
+	]}]}`
+	_, err := ChatRequestToResponses([]byte(body))
+	require.Error(t, err)
+	var validationErr *converterutil.RequestValidationError
+	require.ErrorAs(t, err, &validationErr)
+}
+
+func TestChatRequestToResponses_VideoPartsRejected(t *testing.T) {
+	for _, part := range []string{
+		`{"type":"video_url","video_url":{"url":"https://example.com/a.mp4"}}`,
+		`{"type":"input_video","video_url":"https://example.com/a.mp4"}`,
+		`{"type":"video","source":{"type":"url","url":"https://example.com/a.mp4"}}`,
+	} {
+		body := `{"model":"gpt-5-pro","messages":[{"role":"user","content":[` + part + `]}]}`
+		_, err := ChatRequestToResponses([]byte(body))
+		require.Error(t, err, part)
+		var validationErr *converterutil.RequestValidationError
+		require.ErrorAs(t, err, &validationErr, part)
+		assert.Contains(t, err.Error(), "video input for this model is supported only in the Responses API (video_read)")
+	}
+}
+
+func TestChatRequestToResponses_VideoReadToolPassedThrough(t *testing.T) {
+	body := `{"model":"gpt-5-pro","messages":[{"role":"user","content":"what happens in this clip?"}],
+		"tools":[{"type":"video_read","execution":"client"},{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}]}`
+	out, err := ChatRequestToResponses([]byte(body))
+	require.NoError(t, err)
+
+	var raw map[string]interface{}
+	require.NoError(t, json.Unmarshal(out, &raw))
+	tools := raw["tools"].([]interface{})
+	require.Len(t, tools, 2)
+	videoTool := tools[0].(map[string]interface{})
+	assert.Equal(t, "video_read", videoTool["type"])
+	assert.Equal(t, "client", videoTool["execution"])
+	fnTool := tools[1].(map[string]interface{})
+	assert.Equal(t, "function", fnTool["type"])
+	assert.Equal(t, "get_weather", fnTool["name"])
+	assert.NotContains(t, fnTool, "function")
 }
 
 func TestChatRequestToResponses_DeletesChatOnlyFields(t *testing.T) {

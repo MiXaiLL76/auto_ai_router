@@ -255,6 +255,15 @@ func PrintConfig(logger *slog.Logger, cfg *Config) {
 			if model.SupportsVision != nil {
 				modelArgs = append(modelArgs, "supports_vision", *model.SupportsVision)
 			}
+			if model.SupportsAudioInput != nil {
+				modelArgs = append(modelArgs, "supports_audio_input", *model.SupportsAudioInput)
+			}
+			if model.SupportsVideoClient != nil {
+				modelArgs = append(modelArgs, "supports_video_client", *model.SupportsVideoClient)
+			}
+			if model.SupportsVideoServer != nil {
+				modelArgs = append(modelArgs, "supports_video_server", *model.SupportsVideoServer)
+			}
 			logger.Info(fmt.Sprintf("  [%d] model", i), modelArgs...)
 		}
 	}
