@@ -4,6 +4,12 @@ on:
   pull_request:
     branches: [main, develop]
     types: [opened, reopened, synchronize, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Number of the fork pull request to review
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -11,15 +17,17 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: pr-agent-pull_request-${{ github.event.pull_request.number }}
+  group: pr-agent-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.pr_number }}
   cancel-in-progress: true
 
 jobs:
   review:
-    # Only same-repository PRs can run with a write token.
     if: >-
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      !github.event.pull_request.draft
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       !github.event.pull_request.draft) ||
+      (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' &&
+       github.ref_name == github.event.repository.default_branch)
     runs-on: baremetal-mixaill
     # Keep above OPENCODE__TIMEOUT_SECONDS so the engine reports its own
     # timeout instead of the runner cancelling the job mid-review.
@@ -27,17 +35,45 @@ jobs:
     env:
       PR_AGENT_IMAGE: ghcr.io/mixaill76/open-pr-agent:latest
     steps:
+      - name: Validate fork pull request
+        id: fork
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo '::error::Enter a positive pull request number.'
+            exit 1
+          fi
+
+          pr=$(curl --fail-with-body --silent --show-error \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'Accept: application/vnd.github+json' \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")
+          if ! jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .state == "open" and .draft == false and
+            .base.repo.full_name == $repo and
+            (.base.ref == "main" or .base.ref == "develop") and
+            .head.repo.full_name != null and .head.repo.full_name != $repo
+          ' <<< "$pr" > /dev/null; then
+            echo '::error::Select an open, ready-for-review fork PR targeting main or develop.'
+            exit 1
+          fi
+          echo "url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/pull/$PR_NUMBER" >> "$GITHUB_OUTPUT"
+
       - name: Review pull request
         shell: bash
         env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_URL: ${{ steps.fork.outputs.url || github.event.pull_request.html_url }}
           GITHUB__USER_TOKEN: ${{ github.token }}
           GITHUB__THREAD_RESOLVE_TOKEN: ${{ secrets.PR_AGENT_THREAD_RESOLVE_TOKEN }}
           PR_AGENT_LLM_BASE_URL: ${{ secrets.PR_AGENT_API_BASE }}
           PR_AGENT_LLM_API_KEY: ${{ secrets.PR_AGENT_LLM_KEY }}
           PR_AGENT_MODEL: ${{ secrets.PR_AGENT_MODEL }}
           PR_AGENT_USE_CODE_REVIEW_SKILL: ${{ vars.PR_AGENT_USE_CODE_REVIEW_SKILL }}
-          PR_REVIEWER__FULL_REPOSITORY_CHECKOUT: 'true'
+          PR_REVIEWER__FULL_REPOSITORY_CHECKOUT: ${{ github.event_name == 'pull_request' && 'true' || 'false' }}
           PR_REVIEWER__INLINE_KEY_ISSUES: 'true'
           PR_REVIEWER__EXTRA_INSTRUCTIONS: >-
             For Go changes, read the surrounding package, interfaces, callers,
@@ -79,6 +115,7 @@ jobs:
           docker run "${docker_args[@]}" \
             -e PR_URL -e GITHUB_ACTIONS -e GITHUB_EVENT_NAME -e GITHUB__USER_TOKEN \
             -e GITHUB__THREAD_RESOLVE_TOKEN \
+            -e PR_AGENT_ALLOW_PROJECT_OPENCODE_CONFIG=false \
             -e PR_REVIEWER__FULL_REPOSITORY_CHECKOUT \
             -e PR_REVIEWER__INLINE_KEY_ISSUES -e PR_REVIEWER__EXTRA_INSTRUCTIONS \
             "$image_id"
