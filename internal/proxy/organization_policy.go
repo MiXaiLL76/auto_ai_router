@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -99,6 +100,23 @@ func (p *Proxy) admitOrganizationModel(
 		return body, "", "", true
 	}
 
+	if !p.admitCustomOrganizationModel(w, r, publicModelID, logCtx) {
+		return nil, "", "", false
+	}
+	// The public → canonical → model → real chain always lands on RealModelID
+	// (each replacement overwrites the model field unconditionally), so rewrite
+	// the body once instead of parsing and re-serializing it up to three times.
+	if logCtx.RealModelID != publicModelID {
+		body = replaceModelInBodyPreserveContentType(body, r.Header.Get("Content-Type"), publicModelID, logCtx.RealModelID)
+	}
+
+	return body, logCtx.ModelID, logCtx.RealModelID, true
+}
+
+// admitCustomOrganizationModel applies the selected organization's catalog,
+// mappings and price profile before HTTP or WebSocket provider selection.
+func (p *Proxy) admitCustomOrganizationModel(w http.ResponseWriter, r *http.Request, publicModelID string, logCtx *RequestLogContext) bool {
+	policy := logCtx.OrganizationPolicy
 	resolution, err := p.modelManager.ResolveOrganizationModelScoped(policy, publicModelID, logCtx.Scope)
 	if err != nil {
 		logCtx.Status = "failure"
@@ -106,7 +124,7 @@ func (p *Proxy) admitOrganizationModel(
 		logCtx.ErrorMsg = fmt.Sprintf("Model %s not found", publicModelID)
 		logCtx.Logged = true
 		WriteErrorNotFound(w, logCtx.ErrorMsg)
-		return nil, "", "", false
+		return false
 	}
 
 	candidates := modelNameCandidates(resolution.PublicModelID, resolution.CanonicalModelID, resolution.ModelID)
@@ -115,22 +133,34 @@ func (p *Proxy) admitOrganizationModel(
 		logCtx.HTTPStatus = http.StatusForbidden
 		logCtx.ErrorMsg = "Model not allowed"
 		WriteErrorForbidden(w, "Model not allowed")
-		return nil, "", "", false
+		return false
 	}
 	if resolution.ModelPrice == nil {
+		// Log and count the refusal: this path sets Logged below, so the
+		// request never reaches spend logging, and without a line here a
+		// misconfigured tariff profile shows up only as a bare 503 to the
+		// client with nothing in the router logs or request metrics.
+		// Deduplicated per (profile, SHA256, version, model) so a bad
+		// tariff row does not spam the log on every request.
+		key := strings.Join([]string{policy.PriceProfileID, policy.ProfileSHA256, policy.ProfileVersion, publicModelID}, "\x00")
+		if _, warned := missingPrice503Warnings.LoadOrStore(key, struct{}{}); !warned {
+			p.logger.ErrorContext(r.Context(), "Organization model pricing unavailable",
+				"organization_id", policy.OrganizationID,
+				"price_profile_id", policy.PriceProfileID,
+				"model", publicModelID,
+				"resolved_model_id", resolution.ModelID,
+				"real_model_id", resolution.RealModelID,
+				"path", r.URL.Path,
+				"request_id", logCtx.RequestID,
+			)
+		}
 		logCtx.Status = "failure"
 		logCtx.HTTPStatus = http.StatusServiceUnavailable
 		logCtx.ErrorMsg = "model pricing unavailable"
 		logCtx.Logged = true
+		p.metrics.RecordRequest("", r.URL.Path, publicModelID, http.StatusServiceUnavailable, time.Since(logCtx.StartTime))
 		WriteErrorServiceUnavailable(w, "Model pricing unavailable")
-		return nil, "", "", false
-	}
-
-	// The public → canonical → model → real chain always lands on RealModelID
-	// (each replacement overwrites the model field unconditionally), so rewrite
-	// the body once instead of parsing and re-serializing it up to three times.
-	if resolution.RealModelID != publicModelID {
-		body = replaceModelInBodyPreserveContentType(body, r.Header.Get("Content-Type"), publicModelID, resolution.RealModelID)
+		return false
 	}
 
 	logCtx.PublicModelID = resolution.PublicModelID
@@ -142,53 +172,82 @@ func (p *Proxy) admitOrganizationModel(
 		logCtx.PublicAliasID = resolution.PublicModelID
 	}
 	logCtx.RealModelID = resolution.RealModelID
-	resolvedPrice, window, source := p.resolveOrganizationPriceAt(r.Context(), logCtx, policy, keyHashForPricing(logCtx.TokenInfo), resolution.PriceModelID, resolution.ModelPrice)
-	logCtx.setBillingPrice(resolution.PriceModelID, resolvedPrice, window)
+	matchedKey, resolvedPrice, window, source := p.resolveOrganizationPriceAt(
+		r.Context(), logCtx, policy, keyHashForPricing(logCtx.TokenInfo),
+		resolution.PublicModelID, resolution.MatchedPriceKey, resolution.ModelPrice, resolution.PriceCandidates,
+	)
+	logCtx.setBillingPrice(matchedKey, resolvedPrice, window)
 	applyPriceSourceToLogCtx(logCtx, source)
 
-	return body, resolution.ModelID, resolution.RealModelID, true
+	return true
 }
 
 // resolveOrganizationPriceAt computes the price, pricing_schedule window,
-// and price-source metadata for priceModelID - the shape every org-price
-// dispatch surface needs once its own authorization checks pass
-// (admitOrganizationModel for chat/image, videoPrice for video jobs): a
-// non-nil policy goes through effectiveOrganizationPrice's shadow/canary/
-// full rollout decision and then applies this request's own override layer
-// at `at`; a nil policy is a plain file-sourced lookup among candidates.
-// Kept in one place so a future change to how pricing_schedule or a new
-// rollout mode interacts with organization pricing is made once instead of
-// once per calling surface - see PR #546 review: billing_price_window
-// needed a separate follow-up fix here and at video.go specifically because
-// the two surfaces had independently duplicated this.
+// price-source metadata and matched tariff key for a custom-priced
+// organization (or the plain global registry when policy is nil) - the shape
+// every org-price dispatch surface needs once its own authorization checks
+// pass (admitOrganizationModel for chat/image, videoPrice for video jobs, and
+// the retry/realtime paths after a different credential is selected). A
+// non-nil policy resolves the file-side profile row over the full candidate
+// chain (public, canonical, routed, real and credential-specific real model
+// names), runs the shadow/canary/full rollout decision, and applies this
+// request's own override layer at `at` keyed by the actual matched tariff
+// row. A nil policy is a plain file-sourced lookup among candidates.
 //
-// basePrice is the already-resolved candidate row a non-nil policy prices;
-// candidates are the names to look up when policy is nil. Whether policy is
-// nil here (as opposed to non-nil but HasCustomPricing()==false) is each
-// caller's own authorization decision made beforehand - admitOrganizationModel
-// never reaches this call with a policy that lacks custom pricing (it
-// returns earlier in that case), and videoPrice branches on policy != nil
-// the same way before calling in with either a real policy or nil. This
-// helper mirrors whichever branch the caller already took; it does not
-// re-decide it.
+// matchedKey is the actual key of the tariff row that won (file or DB): it is
+// what $overrides are keyed on and what billing records as the price model
+// name. publicModelID is the client-facing ID used in logs and shadow cache
+// keys. baseMatchedKey/basePrice are the already-resolved file-side row when
+// the caller has one (admission-time resolution); when basePrice is nil they
+// are resolved over candidates here. If no candidate matches and logCtx
+// already carries a resolved price (admission-time or a previous attempt's
+// price), that price is kept rather than dropping to nil mid-flight.
 func (p *Proxy) resolveOrganizationPriceAt(
 	ctx context.Context,
 	logCtx *RequestLogContext,
 	policy *routermodels.OrganizationPolicy,
 	keyHash string,
-	priceModelID string,
+	publicModelID string,
+	baseMatchedKey string,
 	basePrice *routermodels.ModelPrice,
-	candidates ...string,
-) (*routermodels.ModelPrice, string, priceSourceInfo) {
+	candidates []string,
+) (string, *routermodels.ModelPrice, string, priceSourceInfo) {
 	at := logCtx.priceInstant()
 	snapshot := p.requestBillingPrices(logCtx)
-	if policy != nil {
-		effectivePrice, source := p.effectiveOrganizationPrice(ctx, policy, keyHash, priceModelID, basePrice)
-		resolved, window := snapshot.ApplyAt(at, priceModelID, effectivePrice)
-		return resolved, window, source
+	if policy == nil {
+		matchedKey, resolved, window := snapshot.LookupAt(at, candidates...)
+		return matchedKey, resolved, window, priceSourceInfo{Source: priceSourceFile}
 	}
-	_, resolved, window := snapshot.LookupAt(at, candidates...)
-	return resolved, window, priceSourceInfo{Source: priceSourceFile}
+	if basePrice == nil {
+		baseMatchedKey, basePrice = policy.ResolvePrice(candidates...)
+	}
+	if basePrice == nil && logCtx.ModelPrice != nil {
+		return logCtx.PriceModelID, logCtx.ModelPrice, logCtx.PriceWindow, priceSourceFromLogCtx(logCtx)
+	}
+	matchedKey, effectivePrice, source := p.effectiveOrganizationPriceForCandidates(
+		ctx, policy, keyHash, publicModelID, baseMatchedKey, basePrice, candidates,
+	)
+	resolved, window := snapshot.ApplyAt(at, matchedKey, effectivePrice)
+	return matchedKey, resolved, window, source
+}
+
+// priceSourceFromLogCtx reconstructs the price source already recorded on
+// logCtx, for the fallback that keeps an admission-time price when a retry
+// candidate's chain has no row of its own.
+func priceSourceFromLogCtx(logCtx *RequestLogContext) priceSourceInfo {
+	if logCtx == nil {
+		return priceSourceInfo{Source: priceSourceFile}
+	}
+	source := logCtx.BillingPriceSource
+	if source == "" {
+		source = priceSourceFile
+	}
+	return priceSourceInfo{
+		Source:  source,
+		Version: logCtx.BillingProfileVersion,
+		SHA256:  logCtx.BillingProfileSHA256,
+		Live:    logCtx.BillingPriceLive,
+	}
 }
 
 // applyPriceSourceToLogCtx records which price actually billed the request.
@@ -198,11 +257,11 @@ func (p *Proxy) resolveOrganizationPriceAt(
 // metadata would keep claiming the file checksum for a charge that came
 // from a different payload entirely.
 func applyPriceSourceToLogCtx(logCtx *RequestLogContext, source priceSourceInfo) {
-	logCtx.BillingPriceSource = source.Source
-	logCtx.BillingPriceLive = source.Live
-	if source.Source != priceSourceDB {
+	if logCtx == nil {
 		return
 	}
+	logCtx.BillingPriceSource = source.Source
+	logCtx.BillingPriceLive = source.Live
 	logCtx.BillingProfileSHA256 = source.SHA256
 	logCtx.BillingProfileVersion = source.Version
 }
@@ -230,9 +289,16 @@ func keyHashForPricing(info *dbmodels.TokenInfo) string {
 // maps (not one shared by both outcomes) only so a profile that disagreed
 // in shadow and later, in canary, still has nothing in the DB gets its own
 // fresh warning for the new situation.
+// priceShadowComparisonWarnings, priceSourceFallbackWarnings and
+// missingPrice503Warnings deduplicate warnings per (profile, file SHA,
+// DB version, model, outcome) so a misconfigured tariff profile does not
+// spam the router log on every request. A new DB profile version or a
+// changed file-side ProfileSHA256 is a different key, so it is free to warn
+// again: the discrepancy may be a different one now.
 var (
 	priceShadowComparisonWarnings sync.Map
 	priceSourceFallbackWarnings   sync.Map
+	missingPrice503Warnings       sync.Map
 )
 
 const (
@@ -261,7 +327,7 @@ type priceSourceInfo struct {
 // effectiveOrganizationPrice decides which price actually bills this
 // request. While the air_rollout row's prices stage is "shadow"
 // (Rollout.Shadow), it never changes what's billed: filePrice is returned
-// unchanged, and logPriceShadowComparison only compares the DB-sourced
+// unchanged, and logPriceShadowComparisonForCandidates only compares the DB-sourced
 // price against it and logs a disagreement. Outside shadow,
 // Rollout.UseDB(keyHash) decides per request -- a stable bucket for canary,
 // always for full -- whether to bill from the DB-sourced price profile
@@ -282,6 +348,28 @@ type priceSourceInfo struct {
 // file tariff with no version. A config.yaml organization's baseline stays
 // priceSourceFile exactly as before.
 func (p *Proxy) effectiveOrganizationPrice(ctx context.Context, policy *routermodels.OrganizationPolicy, keyHash, priceModelID string, filePrice *routermodels.ModelPrice) (*routermodels.ModelPrice, priceSourceInfo) {
+	_, price, source := p.effectiveOrganizationPriceForCandidates(ctx, policy, keyHash, priceModelID, priceModelID, filePrice, []string{priceModelID})
+	return price, source
+}
+
+// effectiveOrganizationPriceForCandidates is effectiveOrganizationPrice over
+// the full candidate chain the organization's profile was searched under. It
+// returns the matched tariff row key alongside the winning price: when the DB
+// profile wins, that key can differ from the file-side matched key and is
+// what $overrides and billing metadata must use for the DB-sourced charge.
+func (p *Proxy) effectiveOrganizationPriceForCandidates(
+	ctx context.Context,
+	policy *routermodels.OrganizationPolicy,
+	keyHash string,
+	publicModelID string,
+	fileMatchedKey string,
+	filePrice *routermodels.ModelPrice,
+	candidates []string,
+) (string, *routermodels.ModelPrice, priceSourceInfo) {
+	matchedKey := fileMatchedKey
+	if matchedKey == "" {
+		matchedKey = publicModelID
+	}
 	baselineSource := priceSourceInfo{Source: priceSourceFile}
 	if policy != nil {
 		baselineSource.SHA256 = policy.ProfileSHA256
@@ -291,46 +379,49 @@ func (p *Proxy) effectiveOrganizationPrice(ctx context.Context, policy *routermo
 		}
 	}
 	if p.priceProfileStore == nil || p.rolloutStore == nil || policy == nil || policy.PriceProfileID == "" {
-		return filePrice, baselineSource
+		return matchedKey, filePrice, baselineSource
 	}
 	rollout := p.rolloutStore.Prices()
 	if rollout.Shadow() {
-		p.logPriceShadowComparison(ctx, policy, priceModelID, filePrice)
-		return filePrice, baselineSource
+		p.logPriceShadowComparisonForCandidates(ctx, policy, publicModelID, matchedKey, filePrice, candidates)
+		return matchedKey, filePrice, baselineSource
 	}
 	if !rollout.UseDB(keyHash) {
-		return filePrice, baselineSource
+		return matchedKey, filePrice, baselineSource
 	}
 	fields := []any{
 		"organization_id", policy.OrganizationID,
 		"price_profile_id", policy.PriceProfileID,
-		"model_id", priceModelID,
+		"model_id", publicModelID,
 	}
 	dbProfile, ok := p.priceProfileStore.Profile(policy.PriceProfileID)
 	if !ok {
-		p.warnPriceEventOnce(ctx, &priceSourceFallbackWarnings, "missing-profile", policy, "", priceModelID,
+		p.warnPriceEventOnce(ctx, &priceSourceFallbackWarnings, "missing-profile", policy, "", publicModelID,
 			"Price source: no DB price profile, billing from file", fields)
-		return filePrice, baselineSource
+		return matchedKey, filePrice, baselineSource
 	}
 	if dbProfile.Stale {
-		p.warnPriceEventOnce(ctx, &priceSourceFallbackWarnings, "stale-profile", policy, dbProfile.Version, priceModelID,
+		p.warnPriceEventOnce(ctx, &priceSourceFallbackWarnings, "stale-profile", policy, dbProfile.Version, publicModelID,
 			"Price source: DB price profile is stale (not refreshed by the latest sync), billing from file", fields)
-		return filePrice, baselineSource
+		return matchedKey, filePrice, baselineSource
 	}
-	dbPrice, ok := dbProfile.Prices[priceModelID]
-	if !ok {
-		p.warnPriceEventOnce(ctx, &priceSourceFallbackWarnings, "missing-price", policy, dbProfile.Version, priceModelID,
+	dbMatchedKey, dbPrice := dbProfile.ResolvePrice(candidates...)
+	if dbPrice == nil {
+		p.warnPriceEventOnce(ctx, &priceSourceFallbackWarnings, "missing-price", policy, dbProfile.Version, publicModelID,
 			"Price source: no DB price for this model, billing from file", fields)
-		return filePrice, baselineSource
+		return matchedKey, filePrice, baselineSource
 	}
-	return dbPrice, priceSourceInfo{Source: priceSourceDB, Version: dbProfile.Version, SHA256: dbProfile.SHA256, Live: true}
+	if dbMatchedKey != "" {
+		matchedKey = dbMatchedKey
+	}
+	return matchedKey, dbPrice, priceSourceInfo{Source: priceSourceDB, Version: dbProfile.Version, SHA256: dbProfile.SHA256, Live: true}
 }
 
-// logPriceShadowComparison compares the file-sourced price this request was
-// just billed from against the DB-sourced price profile, and logs (once per
-// distinct outcome; see priceShadowComparisonWarnings) when they disagree.
-// Called only from effectiveOrganizationPrice's shadow branch, so it never
-// changes what the request is billed.
+// logPriceShadowComparisonForCandidates compares the file-sourced price this
+// request was just billed from against the DB-sourced price profile, and logs
+// (once per distinct outcome; see priceShadowComparisonWarnings) when they
+// disagree. Called only from effectiveOrganizationPriceForCandidates's shadow
+// branch, so it never changes what the request is billed.
 //
 // The comparison itself (modelPricesEqual) is cached by (profile, file SHA,
 // DB version, model) in priceShadowComparisonResults: a scheduled model's
@@ -338,27 +429,30 @@ func (p *Proxy) effectiveOrganizationPrice(ctx context.Context, policy *routermo
 // every admitted request during the shadow window would otherwise redo that
 // work from scratch even though the same profile/file pair already agreed.
 // A new DB version or a changed file SHA is a different key, so it is free
-// to be compared fresh - the discrepancy may be a different one now.
-func (p *Proxy) logPriceShadowComparison(ctx context.Context, policy *routermodels.OrganizationPolicy, priceModelID string, filePrice *routermodels.ModelPrice) {
+// to be compared fresh - the discrepancy may be a different one now. Its
+// cache key includes both matched row keys so two tariff rows that disagree
+// cannot share an equality result.
+func (p *Proxy) logPriceShadowComparisonForCandidates(ctx context.Context, policy *routermodels.OrganizationPolicy, publicModelID, fileMatchedKey string, filePrice *routermodels.ModelPrice, candidates []string) {
 	dbProfile, ok := p.priceProfileStore.Profile(policy.PriceProfileID)
 	fields := []any{
 		"organization_id", policy.OrganizationID,
 		"price_profile_id", policy.PriceProfileID,
-		"model_id", priceModelID,
+		"model_id", publicModelID,
 	}
 	if !ok {
-		p.warnPriceEventOnce(ctx, &priceShadowComparisonWarnings, "missing-profile", policy, "", priceModelID,
+		p.warnPriceEventOnce(ctx, &priceShadowComparisonWarnings, "missing-profile", policy, "", publicModelID,
 			"Price shadow comparison: no DB price profile", fields)
 		return
 	}
-	dbPrice, ok := dbProfile.Prices[priceModelID]
-	if !ok {
-		p.warnPriceEventOnce(ctx, &priceShadowComparisonWarnings, "missing-price", policy, dbProfile.Version, priceModelID,
+	dbMatchedKey, dbPrice := dbProfile.ResolvePrice(candidates...)
+	if dbPrice == nil {
+		p.warnPriceEventOnce(ctx, &priceShadowComparisonWarnings, "missing-price", policy, dbProfile.Version, publicModelID,
 			"Price shadow comparison: no DB price for this model", fields)
 		return
 	}
-	if !p.cachedModelPricesEqual(policy, dbProfile.Version, priceModelID, filePrice, dbPrice) {
-		p.warnPriceEventOnce(ctx, &priceShadowComparisonWarnings, "disagree", policy, dbProfile.Version, priceModelID,
+	cacheModelID := strings.Join([]string{publicModelID, fileMatchedKey, dbMatchedKey}, "\x00")
+	if !p.cachedModelPricesEqual(policy, dbProfile.Version, cacheModelID, filePrice, dbPrice) {
+		p.warnPriceEventOnce(ctx, &priceShadowComparisonWarnings, "disagree", policy, dbProfile.Version, publicModelID,
 			"Price shadow comparison: file and DB prices disagree", append(fields, "file_price", filePrice, "db_price", dbPrice))
 		return
 	}
@@ -498,14 +592,62 @@ func (p *Proxy) resolveRetryBillingPrice(
 	modelID string,
 	realModelID string,
 ) (string, *routermodels.ModelPrice, string) {
+	matchedKey, price, window, _ := p.resolveRetryBillingPriceWithSource(logCtx, publicModelID, modelID, realModelID)
+	return matchedKey, price, window
+}
+
+// resolveRetryBillingPriceWithSource resolves the price for a retry or
+// realtime credential switch and also returns which price source won. A
+// custom-priced organization re-resolves the request against the profile
+// (file or DB) over the new credential's candidate chain: the same public,
+// canonical, routed and selected real model names the request started with,
+// now ending in the real model name this credential selected. That way a
+// tariff row keyed by a deployment-only real name prices the retry too, and
+// billing metadata tracks the source that actually charged it. When no
+// candidate matches, the already-resolved admission price is kept.
+func (p *Proxy) resolveRetryBillingPriceWithSource(
+	logCtx *RequestLogContext,
+	publicModelID string,
+	modelID string,
+	realModelID string,
+) (string, *routermodels.ModelPrice, string, priceSourceInfo) {
 	if logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing() {
-		return logCtx.PriceModelID, logCtx.ModelPrice, logCtx.PriceWindow
+		canonicalModelID := ""
+		if logCtx != nil {
+			canonicalModelID = logCtx.CanonicalModelID
+		}
+		candidates := organizationPriceCandidates(publicModelID, canonicalModelID, modelID, realModelID)
+		matchedKey, price, window, source := p.resolveOrganizationPriceAt(
+			logCtx.Context(), logCtx, logCtx.OrganizationPolicy, keyHashForPricing(logCtx.TokenInfo),
+			publicModelID, "", nil, candidates,
+		)
+		return matchedKey, price, window, source
 	}
 	id, price, window := p.requestBillingPrices(logCtx).LookupAt(logCtx.priceInstant(), publicModelID, modelID, realModelID)
 	if price == nil {
-		return modelID, nil, ""
+		return modelID, nil, "", priceSourceInfo{Source: priceSourceFile}
 	}
-	return id, price, window
+	return id, price, window, priceSourceInfo{Source: priceSourceFile}
+}
+
+// organizationPriceCandidates builds the ordered candidate chain for an
+// organization price lookup after a credential switch: public, canonical,
+// routed model, then the selected credential's real model name, without
+// blanks or duplicates.
+func organizationPriceCandidates(publicModelID, canonicalModelID, modelID, realModelID string) []string {
+	candidates := make([]string, 0, 4)
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" || slices.Contains(candidates, name) {
+			return
+		}
+		candidates = append(candidates, name)
+	}
+	add(publicModelID)
+	add(canonicalModelID)
+	add(modelID)
+	add(realModelID)
+	return candidates
 }
 
 func replaceModelInBodyPreserveContentType(body []byte, contentType, oldModel, newModel string) []byte {

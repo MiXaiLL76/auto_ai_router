@@ -2,6 +2,8 @@ package responses
 
 import (
 	"encoding/json"
+	"reflect"
+	"strings"
 
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 )
@@ -401,20 +403,132 @@ type OutputItem struct {
 
 	// custom_tool_call: JSON input to the custom tool
 	Input interface{} `json:"input,omitempty"`
+
+	// Extra holds fields this struct does not model, keyed by JSON name --
+	// e.g. the video history items video_metadata_call / video_read_call and
+	// their *_output forms (execution, video_id/file_id, start_seconds,
+	// end_seconds, frames, modalities, compression, ...). They are decoded
+	// verbatim and re-emitted on encode, so a stored response replayed as
+	// history reaches the next turn unchanged.
+	Extra map[string]json.RawMessage `json:"-"`
+
+	// decoded is the JSON the item was decoded from, kept only for the item
+	// types outputToInputItems replays verbatim (rawItem) -- video_* calls and
+	// other unmodelled items. Modeled items are rebuilt from their fields, so
+	// their raw bytes are not kept twice.
+	decoded json.RawMessage
+}
+
+// outputItemModeledTypes are the item types outputToInputItems knows how to
+// rebuild from OutputItem's fields. Anything else is replayed from its
+// decoded JSON (rawItem).
+var outputItemModeledTypes = map[string]struct{}{
+	"message":               {},
+	"function_call":         {},
+	"reasoning":             {},
+	"computer_call":         {},
+	"computer_call_output":  {},
+	"web_search_call":       {},
+	"code_interpreter_call": {},
+	"file_search_call":      {},
+	"image_generation_call": {},
+	"mcp_tool_call":         {},
+	"local_shell_call":      {},
+	"compaction":            {},
+}
+
+// outputItemKnownKeys is the set of JSON keys OutputItem's own fields decode.
+var outputItemKnownKeys = func() map[string]struct{} {
+	keys := make(map[string]struct{})
+	t := reflect.TypeOf(OutputItem{})
+	for i := 0; i < t.NumField(); i++ {
+		name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+		if name == "" || name == "-" {
+			continue
+		}
+		keys[name] = struct{}{}
+	}
+	return keys
+}()
+
+// UnmarshalJSON decodes the modelled fields and keeps every other key in Extra,
+// so unknown item types (video_metadata_call, video_read_call, ...) survive a
+// decode/encode round trip.
+func (o *OutputItem) UnmarshalJSON(data []byte) error {
+	type plain OutputItem
+	var decoded plain
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*o = OutputItem(decoded)
+	if _, modeled := outputItemModeledTypes[o.Type]; !modeled {
+		o.decoded = append(json.RawMessage(nil), data...)
+	}
+
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	for key, value := range fields {
+		if _, known := outputItemKnownKeys[key]; known {
+			continue
+		}
+		if o.Extra == nil {
+			o.Extra = make(map[string]json.RawMessage)
+		}
+		o.Extra[key] = append(json.RawMessage(nil), value...)
+	}
+	return nil
 }
 
 // MarshalJSON keeps "summary":[] on a reasoning item with no summary (one carrying
 // only encrypted_content): the schema requires the list, and strict clients such as
-// Codex drop a reasoning item without it.
+// Codex drop a reasoning item without it. Fields kept in Extra are merged back in.
 func (o OutputItem) MarshalJSON() ([]byte, error) {
 	type plain OutputItem
-	if o.Type != "reasoning" || len(o.Summary) > 0 {
-		return json.Marshal(plain(o))
+	if len(o.Extra) == 0 {
+		if o.Type != "reasoning" || len(o.Summary) > 0 {
+			return json.Marshal(plain(o))
+		}
+		return json.Marshal(struct {
+			plain
+			Summary []OutputContent `json:"summary"`
+		}{plain(o), []OutputContent{}})
 	}
-	return json.Marshal(struct {
-		plain
-		Summary []OutputContent `json:"summary"`
-	}{plain(o), []OutputContent{}})
+	base, err := json.Marshal(plain(o))
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(base, &fields); err != nil {
+		return nil, err
+	}
+	if o.Type == "reasoning" && len(o.Summary) == 0 {
+		fields["summary"] = json.RawMessage("[]")
+	}
+	for key, value := range o.Extra {
+		if _, exists := fields[key]; !exists {
+			fields[key] = value
+		}
+	}
+	return json.Marshal(fields)
+}
+
+// rawItem returns the item for replay in a history input array: the original
+// JSON when the item was decoded, else the item encoded from its fields.
+// ok is false for an empty item with nothing to replay.
+func (o OutputItem) rawItem() (interface{}, bool) {
+	if len(o.decoded) > 0 {
+		return o.decoded, true
+	}
+	if o.Type == "" && len(o.Extra) == 0 {
+		return nil, false
+	}
+	encoded, err := o.MarshalJSON()
+	if err != nil {
+		return nil, false
+	}
+	return json.RawMessage(encoded), true
 }
 
 // ===== Response Types =====

@@ -85,12 +85,14 @@ func (p *Proxy) billingPriceResolver(logCtx *RequestLogContext) models.PriceReso
 		priceSource := "default"
 		switch {
 		case logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing() && logCtx.BillingPriceSource == priceSourceDB && logCtx.BillingPriceLive && p.priceProfileStore != nil:
-			price, _ = p.priceProfileStore.Price(logCtx.OrganizationPolicy.PriceProfileID, modelID)
-			price, window = snapshot.ApplyAt(at, modelID, price)
+			var matchedKey string
+			matchedKey, price = p.priceProfileStore.ResolvePrice(logCtx.OrganizationPolicy.PriceProfileID, modelID)
+			price, window = snapshot.ApplyAt(at, matchedKey, price)
 			priceSource = logCtx.OrganizationPolicy.PriceProfileID + "@" + logCtx.BillingProfileVersion
 		case logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing():
-			price, _ = logCtx.OrganizationPolicy.Price(modelID)
-			price, window = snapshot.ApplyAt(at, modelID, price)
+			var matchedKey string
+			matchedKey, price = logCtx.OrganizationPolicy.ResolvePrice(modelID)
+			price, window = snapshot.ApplyAt(at, matchedKey, price)
 			priceSource = logCtx.OrganizationPolicy.CacheKey()
 		case p.priceRegistry != nil:
 			_, price, window = snapshot.LookupAt(at, modelID)
@@ -129,6 +131,21 @@ func (p *Proxy) billingModelPrice(logCtx *RequestLogContext) (string, *models.Mo
 // registry — which could otherwise straddle a concurrent registry reload and
 // bill the reservation and the final spend log against different prices.
 func (p *Proxy) resolveBillingPrice(logCtx *RequestLogContext, publicModelID, modelID, realModelID string) (string, *models.ModelPrice) {
+	if logCtx != nil && logCtx.billingPriceResolved {
+		return logCtx.billingPriceModelID, logCtx.billingPrice
+	}
+	if logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing() {
+		priceModelID, modelPrice, window, source := p.resolveRetryBillingPriceWithSource(logCtx, publicModelID, modelID, realModelID)
+		if modelPrice == nil {
+			priceModelID = modelID
+		}
+		logCtx.billingPriceResolved = true
+		logCtx.billingPriceModelID = priceModelID
+		logCtx.billingPrice = modelPrice
+		logCtx.PriceWindow = window
+		applyPriceSourceToLogCtx(logCtx, source)
+		return priceModelID, modelPrice
+	}
 	if logCtx.billingPriceResolved {
 		return logCtx.billingPriceModelID, logCtx.billingPrice
 	}

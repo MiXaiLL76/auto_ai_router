@@ -1870,3 +1870,28 @@ func TestExtractTokenUsage_CacheType(t *testing.T) {
 		})
 	}
 }
+
+func TestRequestFromRecursiveVertexSchema(t *testing.T) {
+	const schema = `{
+  "$defs":{"Node":{"allOf":[{"type":"object","properties":{
+    "children":{"type":"array","items":{"$ref":"#/$defs/Node"}}
+  }}]}},
+  "$ref":"#/$defs/Node"
+ }`
+	const prefix = `{"messages":[{"role":"user","content":"hello"}],`
+	for _, provider := range []config.ProviderType{config.ProviderTypeVertexAI, config.ProviderTypeGemini} {
+		for param, body := range map[string]string{
+			"tools[0].function.parameters": prefix + `"tools":[{"type":"function","function":{"name":"tree","parameters":` + schema + `}}]}`,
+			"response_format.json_schema":  prefix + `"response_format":{"type":"json_schema","json_schema":{"name":"tree","schema":` + schema + `}}}`,
+		} {
+			t.Run(string(provider)+"/"+param, func(t *testing.T) {
+				c := New(provider, RequestMode{ModelID: "gemini-2.5-flash"})
+				got, err := c.RequestFrom([]byte(body))
+				var validation *converterutil.RequestValidationError
+				if got != nil || !errors.As(err, &validation) || validation.Param != param || validation.Code != "invalid_value" {
+					t.Fatalf("expected schema validation error for %s, got %s, %v", param, got, err)
+				}
+			})
+		}
+	}
+}

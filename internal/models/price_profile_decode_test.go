@@ -7,9 +7,78 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mixaill76/auto_ai_router/internal/converter"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// A strict price profile / organization tariff row need not repeat
+// litellm_provider: the strict decoder must infer it from the key the same
+// way the lenient price-file loader (normalizeModelPrices) does, or
+// provider-specific billing rules silently stop firing for those rows.
+//
+// Regression: big_bank's DB price profile row for gemini-3.1-pro-preview
+// omitted litellm_provider, so a >200k prompt was billed at the base rate
+// ($0.5227716) instead of Gemini's full-session 200k long-context rate
+// ($1.0427872).
+func TestDecodeStrictPriceProfile_InfersProviderForGemini200kTier(t *testing.T) {
+	data := []byte(`{"gemini-3.1-pro-preview":{
+		"input_cost_per_token":2.6e-6,
+		"input_cost_per_token_above_200k_tokens":5.2e-6,
+		"output_cost_per_token":1.56e-5,
+		"output_cost_per_token_above_200k_tokens":2.34e-5,
+		"cache_read_input_token_cost":2.6e-7,
+		"cache_read_input_token_cost_above_200k_tokens":5.2e-7
+	}}`)
+	prices, _, err := DecodeStrictPriceProfile(data, "price profile")
+	require.NoError(t, err)
+	price := prices["gemini-3.1-pro-preview"]
+	require.NotNil(t, price)
+	assert.Equal(t, "gemini", price.LiteLLMProvider)
+
+	costs := CalculateTokenCosts(&converter.TokenUsage{
+		PromptTokens:     200527,
+		CompletionTokens: 2,
+	}, price)
+	// 200527 * $5.2e-6 + 2 * $2.34e-5 = $1.0427872
+	assert.InDelta(t, 1.0427872, costs.TotalCost, 1e-9)
+}
+
+func TestDecodeStrictPriceProfile_ProviderInference(t *testing.T) {
+	data := []byte(`{
+		"google/gemini-3.5-flash":{"input_cost_per_token":1},
+		"z-ai/glm-5.3-flash":{"input_cost_per_token":1,"litellm_provider":"openrouter"},
+		"custom-model":{"input_cost_per_token":1}
+	}`)
+	prices, _, err := DecodeStrictPriceProfile(data, "price profile")
+	require.NoError(t, err)
+	assert.Equal(t, "google", prices["google/gemini-3.5-flash"].LiteLLMProvider,
+		"a provider-prefixed key infers its provider when the row omits it")
+	assert.Equal(t, "openrouter", prices["z-ai/glm-5.3-flash"].LiteLLMProvider,
+		"an explicit litellm_provider always wins")
+	assert.Equal(t, "", prices["custom-model"].LiteLLMProvider,
+		"an unambiguous prefix is required; no guess otherwise")
+}
+
+// A price profile row may price the router's own Moonshot tools explicitly;
+// the strict decoder must accept those tool keys (the same ones the default
+// registry's tool price document injects into Moonshot model rows).
+func TestDecodeStrictPriceProfile_AcceptsMoonshotToolPrices(t *testing.T) {
+	data := []byte(`{"kimi-k3.1-pro":{"input_cost_per_token":1,"tool_cost_per_call":{
+		"moonshot_search":0.013,"moonshot_search_pro":0.013,"moonshot_fetch":0.013
+	}}}`)
+	prices, _, err := DecodeStrictPriceProfile(data, "price profile")
+	require.NoError(t, err)
+	price := prices["kimi-k3.1-pro"]
+	require.NotNil(t, price)
+	assert.Equal(t, 0.013, price.ToolCostPerCall[ToolMoonshotSearch])
+	assert.Equal(t, 0.013, price.ToolCostPerCall[ToolMoonshotSearchPro])
+	assert.Equal(t, 0.013, price.ToolCostPerCall[ToolMoonshotFetch])
+
+	// The alias-conflict check applies to these keys too.
+	_, _, err = DecodeStrictPriceProfile([]byte(`{"kimi-k3":{"input_cost_per_token":1,"tool_cost_per_call":{"moonshot_search":0.01,"moonshot_search":0.02}}}`), "price profile")
+	require.Error(t, err, "duplicate JSON keys are still rejected")
+}
 
 func TestDecodeStrictPriceProfile_Valid(t *testing.T) {
 	data := []byte(`{"openai/gpt-5.2":{"input_cost_per_token":0.00000125,"output_cost_per_token":0.00001}}`)

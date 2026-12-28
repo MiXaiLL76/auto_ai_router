@@ -38,6 +38,10 @@ type ModerationConfig struct {
 	Paths               []string       `yaml:"paths,omitempty"`
 	// Endpoint is the full Decisions URL or chat completions URL.
 	Endpoint string `yaml:"endpoint,omitempty"`
+	// ProxyURL routes the classifier's HTTP call (and, for Google Decisions,
+	// the OAuth token fetch) through an HTTP/SOCKS proxy. When empty the
+	// client keeps honoring HTTPS_PROXY/NO_PROXY through ProxyFromEnvironment.
+	ProxyURL string `yaml:"proxy_url,omitempty"`
 	// Fallback backends are tried in order, each only once every backend
 	// before it (the fields above, then each prior entry) has returned a
 	// classifier failure, not a real verdict: a healthy backend's allow,
@@ -98,6 +102,7 @@ type ModerationBackendConfig struct {
 	ConfidenceThreshold float64       `yaml:"confidence_threshold,omitempty"`
 	Timeout             time.Duration `yaml:"timeout,omitempty"`
 	Endpoint            string        `yaml:"endpoint,omitempty"`
+	ProxyURL            string        `yaml:"proxy_url,omitempty"`
 }
 
 var moderationPaths = []string{"/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"}
@@ -166,6 +171,7 @@ func (c *ModerationConfig) backend() ModerationBackendConfig {
 		ProjectID: c.ProjectID, Location: c.Location, Model: c.Model,
 		CredentialsFile: c.CredentialsFile, QuestionsFile: c.QuestionsFile,
 		ConfidenceThreshold: c.ConfidenceThreshold, Timeout: c.Timeout, Endpoint: c.Endpoint,
+		ProxyURL: c.ProxyURL,
 	}
 }
 
@@ -174,6 +180,7 @@ func (c *ModerationConfig) setBackend(b ModerationBackendConfig) {
 	c.ProjectID, c.Location, c.Model = b.ProjectID, b.Location, b.Model
 	c.CredentialsFile, c.QuestionsFile = b.CredentialsFile, b.QuestionsFile
 	c.ConfidenceThreshold, c.Timeout, c.Endpoint = b.ConfidenceThreshold, b.Timeout, b.Endpoint
+	c.ProxyURL = b.ProxyURL
 }
 
 // WithBackend returns a copy of c for one backend of the fallback chain: b's
@@ -197,6 +204,7 @@ func (c *ModerationBackendConfig) validate() error {
 		c.Provider = ModerationGoogle
 	}
 	c.Endpoint = strings.TrimSpace(resolveEnvString(c.Endpoint))
+	c.ProxyURL = strings.TrimSpace(resolveEnvString(c.ProxyURL))
 	switch c.Provider {
 	case ModerationGoogle:
 		if c.APIKey != "" {
@@ -274,6 +282,9 @@ func (c *ModerationBackendConfig) validate() error {
 	u, err := url.Parse(c.Endpoint)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
 		return fmt.Errorf("moderation.endpoint must be an absolute HTTP or HTTPS URL without user info or fragment")
+	}
+	if _, err := ParseProxyURL(c.ProxyURL); err != nil {
+		return fmt.Errorf("moderation.proxy_url: %w", err)
 	}
 	return nil
 }
