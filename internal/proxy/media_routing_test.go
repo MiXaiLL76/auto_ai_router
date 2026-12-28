@@ -224,7 +224,7 @@ func TestDetectMediaNeeds(t *testing.T) {
 		{
 			name: "function_call_output array output with audio",
 			body: `{"model":"m","input":[{"type":"function_call_output","call_id":"c","output":[{"type":"input_audio","audio_url":"data:audio/wav;base64,QkFTRTY0"}]}]}`,
-			want: mediaNeeds{audio: true},
+			want: mediaNeeds{audio: true, toolOutputAudio: true},
 		},
 		{
 			name: "chat tool role content array audio",
@@ -827,4 +827,62 @@ func TestMediaRouting_VideoProxyLikeWithPassthroughFalseIsChatConverted(t *testi
 	}
 	assert.Zero(t, proxy.calls.Load(), "a proxy-like credential converting to Chat cannot carry video input")
 	assert.Equal(t, int32(4), native.calls.Load())
+}
+
+func TestMediaRouting_SkipsIncompatibleResponsesConverters(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		provider    config.ProviderType
+		passthrough *bool
+		body        string
+		wantPart    string
+	}{
+		{"native Gemini video", config.ProviderTypeGemini, nil,
+			`{"model":"astra","input":"describe","tools":[{"type":"video_read","execution":"client"}]}`, "video_read"},
+		{"Anthropic via Chat audio", config.ProviderTypeAnthropic, boolPtr(false),
+			`{"model":"astra","input":[{"role":"user","content":[{"type":"input_audio","audio_url":"data:audio/wav;base64,QkFTRTY0"}]}]}`, "input_audio"},
+		{"native Gemini tool audio", config.ProviderTypeGemini, nil,
+			`{"model":"astra","input":[{"type":"function_call_output","call_id":"c","output":[{"type":"input_audio","audio_url":"data:audio/wav;base64,QkFTRTY0"}]}]}`, "input_audio"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first, second := newMediaTestProvider(t), newMediaTestProvider(t)
+			converted := directDenylistCredential("converted", first.server.URL)
+			converted.Type = tc.provider
+			direct := directDenylistCredential("direct", second.server.URL)
+			direct.Priority = 5
+			builder := NewTestProxyBuilder().WithCredentials(converted, direct).WithMasterKey("master-key").WithMaxProviderRetries(1)
+			mm := models.New(builder.config.Logger, 100, nil)
+			creds := builder.config.Credentials
+			mm.UpdateDBModels([]config.ModelRPMConfig{
+				{Name: "astra", Credential: "converted", RPM: 100, TPM: -1, PassthroughResponses: tc.passthrough},
+				{Name: "astra", Credential: "direct", RPM: 100, TPM: -1},
+			}, creds, creds)
+			rec := mediaPost(builder.WithModelManager(mm).Build(), "/v1/responses", tc.body)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			assert.Zero(t, first.calls.Load())
+			require.Equal(t, int32(1), second.calls.Load())
+			assert.Contains(t, string(<-second.bodies), `"type":"`+tc.wantPart+`"`)
+		})
+	}
+}
+
+func TestMediaRouting_StructuredInstructionsAndToolOutputs(t *testing.T) {
+	provider := newMediaTestProvider(t)
+	builder := NewTestProxyBuilder().WithCredentials(directDenylistCredential("chat", provider.server.URL)).WithMasterKey("master-key")
+	mm := models.New(builder.config.Logger, 100, nil)
+	creds := builder.config.Credentials
+	mm.UpdateDBModels([]config.ModelRPMConfig{
+		{Name: "astra", Credential: "chat", RPM: 100, TPM: -1, SupportsAudioInput: boolPtr(false), PassthroughResponses: boolPtr(false)},
+	}, creds, creds)
+	p := builder.WithModelManager(mm).Build()
+	for _, tc := range []struct{ body, message string }{
+		{`{"model":"astra","input":"describe","instructions":[{"role":"user","content":[{"type":"input_audio","audio_url":"data:audio/wav;base64,QkFTRTY0"}]}]}`, "no credential accepts audio input"},
+		{`{"model":"astra","input":"describe","instructions":{"type":"input_video_reference","execution":"server"}}`, "Files API"},
+		{`{"model":"astra","input":[{"type":"function_call","name":"video","arguments":"{}","call_id":"c"},{"type":"function_call_output","call_id":"c","output":[{"type":"input_video_reference","video_id":"vid1","execution":"client"}]}]}`, "input_video_reference in tool results"},
+	} {
+		rec := mediaPost(p, "/v1/responses", tc.body)
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), tc.message)
+	}
+	assert.Zero(t, provider.calls.Load())
 }

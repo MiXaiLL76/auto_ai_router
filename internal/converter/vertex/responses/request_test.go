@@ -714,8 +714,10 @@ func TestResponsesRequestToVertex_ParallelFunctionCallsShareModelTurn(t *testing
 	assert.Len(t, req.Contents[2].Parts, 2)
 }
 
-func TestResponsesRequestToVertex_VideoItemsRejected(t *testing.T) {
+func TestResponsesRequestToVertex_UnsupportedMediaRejected(t *testing.T) {
 	for _, item := range []string{
+		`{"type":"function_call_output","call_id":"c","output":[{"type":"input_audio"}]}`,
+		`{"type":"function_call_output","call_id":"c","output":[{"type":"input_video_reference"}]}`,
 		`{"type":"input_video_reference","video_id":"vid_1","execution":"client"}`,
 		`{"type":"video_metadata_call","call_id":"c1","execution":"client","video_id":"vid_1"}`,
 		`{"type":"video_metadata_call_output","call_id":"c1","execution":"client","output":{"duration_seconds":6}}`,

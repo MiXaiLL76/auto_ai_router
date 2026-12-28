@@ -30,7 +30,7 @@ import (
 	"strings"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
-	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
+	"github.com/mixaill76/auto_ai_router/internal/converter"
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 	"github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
@@ -38,10 +38,12 @@ import (
 
 // mediaNeeds is what a request requires of the credential that serves it.
 type mediaNeeds struct {
-	audio            bool // an input_audio content part (Chat or Responses shape)
-	videoReadClient  bool // video_read tool / input_video_reference / video_* call items with execution client (or absent)
-	videoInputClient bool // video_url / input_video content part (client-side video input)
-	videoServer      bool // video_read / input_video_reference / video_* call items with execution server
+	instructionsMedia bool // only the Chat converter expands structured instructions
+	toolOutputAudio   bool // audio in function_call_output requires passthrough
+	audio             bool // an input_audio content part (Chat or Responses shape)
+	videoReadClient   bool // video_read tool / input_video_reference / video_* call items with execution client (or absent)
+	videoInputClient  bool // video_url / input_video content part (client-side video input)
+	videoServer       bool // video_read / input_video_reference / video_* call items with execution server
 }
 
 func (n mediaNeeds) any() bool {
@@ -87,6 +89,11 @@ func detectMediaNeeds(body []byte) mediaNeeds {
 	top, ok := jsonscan.ScanTop(body)
 	if !ok {
 		return needs
+	}
+	// RequestToChat also accepts structured instructions as input items.
+	if raw, ok := top.Raw("instructions"); ok {
+		scanMediaInput(raw, &needs)
+		needs.instructionsMedia = needs.any()
 	}
 	if raw, ok := top.Raw("messages"); ok {
 		scanMediaMessages(raw, &needs)
@@ -169,7 +176,13 @@ func scanMediaInputItem(raw []byte, needs *mediaNeeds) {
 	// A function_call_output item may carry an array of content parts in
 	// "output" (Responses); a string output is rejected by ScanArray.
 	if output, ok := item.Raw("output"); ok {
-		scanMediaParts(output, needs, 0)
+		var parts mediaNeeds
+		scanMediaParts(output, &parts, 0)
+		needs.audio = needs.audio || parts.audio
+		needs.toolOutputAudio = needs.toolOutputAudio || (itemType == "function_call_output" && parts.audio)
+		needs.videoReadClient = needs.videoReadClient || parts.videoReadClient
+		needs.videoInputClient = needs.videoInputClient || parts.videoInputClient
+		needs.videoServer = needs.videoServer || parts.videoServer
 	}
 }
 
@@ -340,34 +353,41 @@ func credentialAcceptsRequirement(mm *models.Manager, modelID, credential string
 	return accepted
 }
 
-// credentialForwardsResponsesNatively reports whether a /v1/responses request
-// for the model is forwarded natively (passthrough or native Responses
-// converter) on cred, rather than converted to Chat Completions where video
-// input is refused. It mirrors the route selection in buildCredentialRequestInner.
-func (p *Proxy) credentialForwardsResponsesNatively(modelID, baseRealModelID string, cred *config.CredentialConfig, body []byte) bool {
-	if cred == nil {
-		return false
-	}
-	realModelID := baseRealModelID
-	if !cred.IsProxyLike() && p.modelManager != nil {
-		if resolved, ok := p.modelManager.GetRealModelNameForCredential(modelID, cred.Name); ok {
+// A passthrough preserves video and structured tool outputs. Native
+// converters only support audio in ordinary input on Vertex/Gemini.
+// Passthrough and native converters flatten instructions to plain text.
+func (p *Proxy) responsesRouteAcceptsMedia(input mediaRoutingRequest, cred *config.CredentialConfig) bool {
+	realModelID := input.realModelID
+	if !cred.IsProxyLike() {
+		if resolved, ok := p.modelManager.GetRealModelNameForCredential(input.modelID, cred.Name); ok {
 			realModelID = resolved
 		}
 	}
-	effectiveType := cred.EffectiveProviderType()
-	if p.modelManager != nil && p.modelManager.IsPassthroughResponsesForProvider(modelID, cred.Name, cred.Type) &&
-		!p.routerRunsBuiltInTools(modelID, realModelID, cred, body) {
-		return true
+	needs := input.needs
+	route := p.responsesRoute(input.modelID, realModelID, cred, input.body)
+	if route == responsesPassthrough {
+		return !needs.instructionsMedia
 	}
-	if responses.HasNativeResponsesForModel(effectiveType, realModelID) &&
-		(p.modelManager == nil || !p.modelManager.HasPassthroughResponsesOverride(modelID, cred.Name)) {
-		return true
+	if needs.needsVideoClient() || needs.toolOutputAudio {
+		return false
 	}
-	if !cred.IsProxyLike() && effectiveType == config.ProviderTypeOpenAI && p.modelManager != nil &&
-		p.modelManager.IsResponsesOnlyForCredential(modelID, cred.Name) {
-		return true
+	if route == responsesNativeConverter {
+		switch cred.EffectiveProviderType() {
+		case config.ProviderTypeVertexAI, config.ProviderTypeGemini:
+			return !needs.instructionsMedia
+		default:
+			return false
+		}
 	}
-	return false
+	// A forced Chat route may still translate the Chat message to
+	// Anthropic, which replaces audio with a text placeholder.
+	switch cred.EffectiveProviderType() {
+	case config.ProviderTypeAnthropic, config.ProviderTypeCometAPI, config.ProviderTypeProMan:
+		return false
+	case config.ProviderTypeBedrock:
+		return !converter.IsAnthropicBedrockModel(realModelID)
+	}
+	return true
 }
 
 // applyMediaRouting enforces the media capabilities of the model's credentials
@@ -412,7 +432,7 @@ func (p *Proxy) applyMediaRouting(
 		return nil, true
 	}
 
-	permitted := make([]string, 0, len(candidates))
+	permitted := make([]*config.CredentialConfig, 0, len(candidates))
 	for _, name := range candidates {
 		if input.permanentExclusions[name] {
 			continue
@@ -424,7 +444,7 @@ func (p *Proxy) applyMediaRouting(
 		if p.modelManager.IsEnabled() && !p.modelManager.HasModelScoped(name, modelID, logCtx.Scope) {
 			continue
 		}
-		permitted = append(permitted, name)
+		permitted = append(permitted, cred)
 	}
 
 	excluded = p.mediaExclusionsForModel(modelID, needs, input.permanentExclusions)
@@ -449,7 +469,8 @@ func (p *Proxy) applyMediaRouting(
 
 	if needs.videoServer {
 		accepted := false
-		for _, name := range permitted {
+		for _, cred := range permitted {
+			name := cred.Name
 			if !flagFalse(p.modelManager.GetSupportsVideoServer(modelID, name)) {
 				accepted = true
 				break
@@ -461,55 +482,26 @@ func (p *Proxy) applyMediaRouting(
 		return reject("Model " + modelID + ": video_read with execution: server requires the Files API (/v1/files), which this router does not provide")
 	}
 
-	// A /v1/responses request carrying client video can only be served by a
-	// credential that forwards Responses natively: the Responses -> Chat
-	// converter refuses video (video_url/input_video parts, video_read tool,
-	// video_* history items). When at least one permitted credential accepts
-	// the media flags and forwards natively, exclude the Chat-converted ones so
-	// selection lands on a capable route instead of failing with 400. When no
-	// credential can serve it natively, leave selection alone and let the
-	// converter report its own 400.
-	if input.isResponsesAPI && needs.needsVideoClient() {
-		nativeAccepts := false
-		for _, name := range permitted {
-			if !credentialAcceptsMedia(p.modelManager, modelID, name, needs) {
-				continue
-			}
-			if p.credentialForwardsResponsesNatively(modelID, input.realModelID, p.balancer.CredentialByName(name), input.body) {
-				nativeAccepts = true
-				break
-			}
-		}
-		if nativeAccepts {
-			for _, name := range permitted {
-				if !credentialAcceptsMedia(p.modelManager, modelID, name, needs) {
-					continue
-				}
-				if p.credentialForwardsResponsesNatively(modelID, input.realModelID, p.balancer.CredentialByName(name), input.body) {
-					continue
-				}
-				if excluded == nil {
-					excluded = make(map[string]bool)
-				}
-				excluded[name] = true
-			}
-		}
-	}
-
 	// A permitted credential accepts the request only if it accepts every
 	// required capability. When none does, name what is missing: the
 	// requirements no credential accepts, or all of them when each is accepted
 	// by some credential but never by one credential together.
-	anyAcceptsAll := false
-	for _, name := range permitted {
-		if credentialAcceptsMedia(p.modelManager, modelID, name, needs) {
-			anyAcceptsAll = true
-			break
+	accepting := 0
+	var incompatible []string
+	for _, cred := range permitted {
+		name := cred.Name
+		if !credentialAcceptsMedia(p.modelManager, modelID, name, needs) {
+			continue
+		}
+		accepting++
+		if input.isResponsesAPI && !p.responsesRouteAcceptsMedia(input, cred) {
+			incompatible = append(incompatible, name)
 		}
 	}
-	if !anyAcceptsAll {
+	if accepting == 0 {
 		var union mediaNeeds
-		for _, name := range permitted {
+		for _, cred := range permitted {
+			name := cred.Name
 			accepted := credentialAcceptsRequirement(p.modelManager, modelID, name, needs)
 			union.audio = union.audio || accepted.audio
 			union.videoReadClient = union.videoReadClient || accepted.videoReadClient
@@ -525,6 +517,22 @@ func (p *Proxy) applyMediaRouting(
 			missing = needs
 		}
 		return reject("Model " + modelID + ": no credential accepts " + strings.Join(mediaRequirementLabels(missing), ", "))
+	}
+	// If all routes reject the shape, preserve the converter's specific 400.
+	// Reject early where text flattening or a placeholder would lose media.
+	if len(incompatible) > 0 {
+		if len(incompatible) < accepting {
+			if excluded == nil {
+				excluded = make(map[string]bool)
+			}
+			for _, name := range incompatible {
+				excluded[name] = true
+			}
+		} else if needs.instructionsMedia {
+			return reject("Model " + modelID + ": media in instructions is not supported on this route; use input")
+		} else if needs.audio && !needs.needsVideoClient() && !needs.toolOutputAudio {
+			return reject("Model " + modelID + ": no credential accepts audio input")
+		}
 	}
 	return excluded, true
 }

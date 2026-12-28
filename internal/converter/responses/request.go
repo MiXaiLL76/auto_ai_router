@@ -1412,6 +1412,9 @@ func (c *inputMessageConverter) addItem(itemMap map[string]interface{}) error {
 		))
 
 	case "function_call_output":
+		if err := converterutil.ValidateTextToolResult(itemMap["output"], "function_call_output.output"); err != nil {
+			return err
+		}
 		// Flush any pending tool calls before the output
 		c.endAssistantTurn()
 		msg := convertFunctionCallOutput(itemMap)

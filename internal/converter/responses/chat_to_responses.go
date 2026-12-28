@@ -91,6 +91,9 @@ func chatMessagesToInput(messages []interface{}) ([]interface{}, error) {
 		case "assistant":
 			input = append(input, chatAssistantMessageToInputItems(msg)...)
 		case "tool":
+			if err := converterutil.ValidateTextToolResult(msg["content"], "messages[].content"); err != nil {
+				return nil, err
+			}
 			callID, _ := msg["tool_call_id"].(string)
 			input = append(input, map[string]interface{}{
 				"type":    "function_call_output",

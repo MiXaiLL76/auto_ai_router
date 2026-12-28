@@ -208,6 +208,9 @@ func inputToAnthropicMessages(input interface{}, budget *converterutil.ImageFetc
 			})
 
 		case "function_call_output":
+			if err := converterutil.ValidateTextToolResult(itemMap["output"], "function_call_output.output"); err != nil {
+				return nil, err
+			}
 			// Flush pending tool_use before emitting tool_result.
 			flushPendingToolUse()
 			callID, _ := itemMap["call_id"].(string)

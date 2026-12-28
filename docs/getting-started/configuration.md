@@ -997,8 +997,12 @@ selection and stay excluded on retries; the session binding is held (not rebound
 When no permitted credential of the model accepts the media, the request is refused with `400` and
 a message such as `Model gpt-6.3-astra: no credential accepts audio input` without calling any
 provider. Server-mode video (Files API `file_id`) is always refused with `400`, because the router
-does not provide `/v1/files`. Requests without audio/video and models without these flags behave
-exactly as before.
+does not provide `/v1/files`.
+
+For `/v1/responses`, the router also checks whether the selected converter can carry the media,
+even if the flags are unset. Client video and media in function results require Responses
+passthrough. Vertex and Gemini converters can handle ordinary audio input. The Anthropic
+converter cannot. Requests without audio or video keep their usual routing.
 
 ```yaml
 models:

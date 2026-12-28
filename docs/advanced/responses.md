@@ -459,6 +459,12 @@ Limitations of the `/v1/chat/completions` conversion:
   rejected with 400 on the Chat Completions route; video is only available through the Responses
   API. Server-mode video (`execution: server`, Files API) is always refused by the router, which
   does not provide `/v1/files`.
+- **Tool results** containing audio or video parts require Responses passthrough. Converters
+  that serialize tool results as text return 400 to avoid sending base64 or video references
+  as prompt text.
+- **Structured instructions** are checked for media alongside `input`. Only the Chat converter
+  expands these instructions into messages. Put audio or video in `input` for routes that
+  accept text-only instructions.
 - **PDF**: a `file` part and a [PDF `document` part](../getting-started/api.md#pdf-documents)
   become `input_file` (`file_data`, or `file_url` for a document given by URL).
 - **Hosted tools** (`image_generation`, `web_search`, `file_search`, `code_interpreter`,

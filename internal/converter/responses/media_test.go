@@ -358,3 +358,14 @@ func TestPrepareCodexPassthrough_TopLevelInputAudioNestedLegacyForm(t *testing.T
 	assert.Equal(t, "data:audio/mpeg;base64,QkFTRTY0", item["audio_url"])
 	assert.NotContains(t, item, "input_audio")
 }
+
+func TestToolMediaIsNotSerializedAsText(t *testing.T) {
+	for _, kind := range []string{"input_audio", "video_url", "input_video", "input_video_reference", "video"} {
+		part := `[{"type":"` + kind + `"}]`
+		_, err := RequestToChat([]byte(`{"input":[{"type":"function_call_output","call_id":"c","output":` + part + `}]}`))
+		var validationErr *converterutil.RequestValidationError
+		require.ErrorAs(t, err, &validationErr, kind)
+		_, err = ChatRequestToResponses([]byte(`{"messages":[{"role":"tool","tool_call_id":"c","content":` + part + `}]}`))
+		require.ErrorAs(t, err, &validationErr, kind)
+	}
+}

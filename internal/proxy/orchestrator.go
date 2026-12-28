@@ -944,6 +944,37 @@ func (p *Proxy) applyForceStream(req credentialPreparedRequest, streaming bool, 
 	return req
 }
 
+type responsesRouteKind uint8
+
+const (
+	responsesViaChat responsesRouteKind = iota
+	responsesPassthrough
+	responsesNativeConverter
+)
+
+// responsesRoute is shared by media admission and request preparation. A
+// native converter still translates the request into a provider-specific API.
+func (p *Proxy) responsesRoute(modelID, realModelID string, cred *config.CredentialConfig, body []byte) responsesRouteKind {
+	mm := p.modelManager
+	// Router-managed tools must run through their adapter.
+	if mm != nil && mm.IsPassthroughResponsesForProvider(modelID, cred.Name, cred.Type) &&
+		!p.routerRunsBuiltInTools(modelID, realModelID, cred, body) {
+		return responsesPassthrough
+	}
+	effectiveType := cred.EffectiveProviderType()
+	if responses.HasNativeResponsesForModel(effectiveType, realModelID) &&
+		(mm == nil || !mm.HasPassthroughResponsesOverride(modelID, cred.Name)) {
+		return responsesNativeConverter
+	}
+	// Only direct OpenAI-wire providers (including vLLM) honor the Responses
+	// URL for responses_only. Other providers build their own URLs and bodies.
+	if !cred.IsProxyLike() && effectiveType == config.ProviderTypeOpenAI &&
+		mm != nil && mm.IsResponsesOnlyForCredential(modelID, cred.Name) {
+		return responsesPassthrough
+	}
+	return responsesViaChat
+}
+
 func (p *Proxy) buildCredentialRequestInner(
 	r *http.Request,
 	baseBody []byte,
@@ -1210,60 +1241,17 @@ func (p *Proxy) buildCredentialRequestInner(
 		return req, nil
 	}
 
-	switch {
-	case p.modelManager != nil && p.modelManager.IsPassthroughResponsesForProvider(modelID, cred.Name, cred.Type) &&
-		!p.routerRunsBuiltInTools(modelID, realModelID, cred, body):
-		// A request that asks for one of the router's own tools must not be
-		// forwarded as it is: the provider refuses a built-in search it does
-		// not have, and the adapter has to run the tool instead. Such a
-		// request falls through to the default branch below, where the
-		// adapter takes the tool over and the request is converted.
-		//
-		// Every other /v1/responses request keeps the passthrough path.
+	switch p.responsesRoute(modelID, realModelID, cred, body) {
+	case responsesPassthrough:
 		req.body = responses.PrepareCodexPassthrough(body, prevEntryHandled)
 		req.proxyBody = responses.PrepareCodexPassthrough(proxyBody, prevEntryHandled)
 		req.passthroughResponses = true
 		p.logger.DebugContext(r.Context(), "Native Responses API passthrough",
 			"model", modelID, "provider", cred.Type, "streaming", streaming)
-	case responses.HasNativeResponsesForModel(effectiveType, realModelID) &&
-		(p.modelManager == nil || !p.modelManager.HasPassthroughResponsesOverride(modelID, cred.Name)):
+	case responsesNativeConverter:
 		req.nativeResponses = true
 		p.logger.DebugContext(r.Context(), "Native Responses converter path",
 			"model", modelID, "provider", cred.Type, "streaming", streaming)
-	case !cred.IsProxyLike() && cred.EffectiveProviderType() == config.ProviderTypeOpenAI &&
-		p.modelManager != nil && p.modelManager.IsResponsesOnlyForCredential(modelID, cred.Name):
-		// The client already called /v1/responses, and this model's upstream
-		// only accepts /v1/responses (config.ModelRPMConfig.ResponsesOnly) --
-		// nothing to convert, forward the client's own Responses-shaped body
-		// as-is instead of falling into the default RequestToChat branch
-		// below, which would send it to /v1/chat/completions and get
-		// rejected by the very upstream this flag exists to route around.
-		//
-		// EffectiveProviderType() == ProviderTypeOpenAI gate: same reasoning as the
-		// Chat Completions branch above (see its comment) -- a responses_only model
-		// (typically a DB model_info.mode:"responses" entry, since that's the one
-		// source of the flag a config typo can't easily catch ahead of time) bound to
-		// a non-OpenAI/vLLM credential must NOT take this passthrough branch. Without
-		// this check, req.passthroughResponses=true below skips conversion entirely,
-		// so the client's raw Responses-shaped body (input/max_output_tokens, no
-		// messages) would be forwarded verbatim to e.g. Anthropic's /v1/messages,
-		// which doesn't understand it -- worse than before this feature existed,
-		// when such a request fell through to RequestToChat and worked normally.
-		// Same prep as the IsPassthroughResponsesForProvider case above --
-		// this is structurally the same situation (a Responses-shaped body
-		// going straight to a provider's native /v1/responses): strip
-		// proxy-internal store/metadata/ttl, drop previous_response_id when
-		// AIR already resolved and inlined that history itself
-		// (prevEntryHandled) so the upstream doesn't see it twice or 404 on
-		// an ID it never stored, and normalize input/instructions shape.
-		// Without this, previous_response_id survived even when
-		// prevEntryHandled was true, and ttl/metadata leaked to the
-		// provider unstripped.
-		req.body = responses.PrepareCodexPassthrough(body, prevEntryHandled)
-		req.proxyBody = responses.PrepareCodexPassthrough(proxyBody, prevEntryHandled)
-		req.passthroughResponses = true
-		p.logger.DebugContext(r.Context(), "Responses API request for responses_only model forwarded as passthrough",
-			"model", modelID, "streaming", streaming)
 	default:
 		if !cred.IsProxyLike() && cred.EffectiveProviderType() != config.ProviderTypeOpenAI &&
 			p.modelManager != nil && p.modelManager.IsResponsesOnlyForCredential(modelID, cred.Name) {

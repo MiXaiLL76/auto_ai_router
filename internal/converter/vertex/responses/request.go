@@ -224,6 +224,9 @@ func inputToContents(input interface{}, model string) ([]*genai.Content, error) 
 			}
 
 		case "function_call_output":
+			if err := converterutil.ValidateTextToolResult(itemMap["output"], "function_call_output.output"); err != nil {
+				return nil, err
+			}
 			// Tool result → accumulate as FunctionResponse parts (flushed as user content).
 			callID, _ := itemMap["call_id"].(string)
 			callID, _ = decodeCallID(callID)
