@@ -621,7 +621,11 @@ func (p *Proxy) writeFallbackResponse(
 
 	// Computed once: both branches below need the same audio-usage-contract
 	// derived from the fallback upstream's response, regardless of streaming.
-	usageOptions := tokenUsageExtractionOptionsForResponse(fallbackCred, proxyResp.Headers)
+	fallbackRealModelID := modelID
+	if logCtx != nil && logCtx.RealModelID != "" {
+		fallbackRealModelID = logCtx.RealModelID
+	}
+	usageOptions := tokenUsageExtractionOptionsForResponse(modelID, fallbackRealModelID, fallbackCred, proxyResp.Headers)
 
 	// The fallback chain is exhausted and this 429 is a real upstream response
 	// being relayed as-is — unlike the self-generated "no credentials available"

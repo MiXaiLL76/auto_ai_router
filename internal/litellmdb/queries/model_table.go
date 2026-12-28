@@ -164,12 +164,18 @@ type GenericLiteLLMParams struct {
 	// the credential's/server's setting, so this is a pointer too.
 	AirDrainOnAbort *bool `json:"air_drain_upstream_on_abort,omitempty"`
 	// Tri-state in the router (nil = auto-detect), so pointers.
-	AirPassthroughResponses *bool             `json:"air_passthrough_responses,omitempty"`
-	AirPassthroughMessages  *bool             `json:"air_passthrough_messages,omitempty"`
-	AirWebSocketResponses   *bool             `json:"air_websocket_responses,omitempty"`
-	AirSupportsVision       *bool             `json:"air_supports_vision,omitempty"`
-	AirReasoningEffortMap   map[string]string `json:"air_reasoning_effort_map,omitempty"`
-	AirMessagesReasoning    json.RawMessage   `json:"air_messages_reasoning,omitempty"`
+	AirPassthroughResponses *bool `json:"air_passthrough_responses,omitempty"`
+	AirPassthroughMessages  *bool `json:"air_passthrough_messages,omitempty"`
+	AirWebSocketResponses   *bool `json:"air_websocket_responses,omitempty"`
+	AirSupportsVision       *bool `json:"air_supports_vision,omitempty"`
+	// Media capabilities of the (model, credential) pair: nil = not stated (the
+	// credential is routed as before), false = excluded for requests that need
+	// the capability. Same tri-state convention as AirSupportsVision.
+	AirSupportsAudioInput  *bool             `json:"air_supports_audio_input,omitempty"`
+	AirSupportsVideoClient *bool             `json:"air_supports_video_client,omitempty"`
+	AirSupportsVideoServer *bool             `json:"air_supports_video_server,omitempty"`
+	AirReasoningEffortMap  map[string]string `json:"air_reasoning_effort_map,omitempty"`
+	AirMessagesReasoning   json.RawMessage   `json:"air_messages_reasoning,omitempty"`
 
 	ModelInfo map[string]interface{} `json:"model_info,omitempty"`
 
@@ -199,12 +205,15 @@ func (p *GenericLiteLLMParams) UnmarshalJSON(data []byte) error {
 		// Decoded separately: one malformed optional route field must not fail the whole
 		// deployment (and, through pgx's strict JSON decode, the entire query — one bad row
 		// would drop every model). An unusable value leaves only that field unset.
-		AirWeight             json.RawMessage `json:"air_weight"`
-		AirPriority           json.RawMessage `json:"air_priority"`
-		AirServiceTier        json.RawMessage `json:"air_service_tier"`
-		AirSupportsVision     json.RawMessage `json:"air_supports_vision"`
-		AirWebSocketResponses json.RawMessage `json:"air_websocket_responses"`
-		AirDrainOnAbort       json.RawMessage `json:"air_drain_upstream_on_abort"`
+		AirWeight              json.RawMessage `json:"air_weight"`
+		AirPriority            json.RawMessage `json:"air_priority"`
+		AirServiceTier         json.RawMessage `json:"air_service_tier"`
+		AirSupportsVision      json.RawMessage `json:"air_supports_vision"`
+		AirSupportsAudioInput  json.RawMessage `json:"air_supports_audio_input"`
+		AirSupportsVideoClient json.RawMessage `json:"air_supports_video_client"`
+		AirSupportsVideoServer json.RawMessage `json:"air_supports_video_server"`
+		AirWebSocketResponses  json.RawMessage `json:"air_websocket_responses"`
+		AirDrainOnAbort        json.RawMessage `json:"air_drain_upstream_on_abort"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -213,6 +222,9 @@ func (p *GenericLiteLLMParams) UnmarshalJSON(data []byte) error {
 	p.AirWeight = lenientInt(raw.AirWeight)
 	p.AirPriority = lenientInt(raw.AirPriority)
 	p.AirSupportsVision = lenientBool(raw.AirSupportsVision)
+	p.AirSupportsAudioInput = lenientBool(raw.AirSupportsAudioInput)
+	p.AirSupportsVideoClient = lenientBool(raw.AirSupportsVideoClient)
+	p.AirSupportsVideoServer = lenientBool(raw.AirSupportsVideoServer)
 	p.AirWebSocketResponses = lenientBool(raw.AirWebSocketResponses)
 	p.AirDrainOnAbort = lenientBool(raw.AirDrainOnAbort)
 	p.AirServiceTier = lenientString(raw.AirServiceTier)

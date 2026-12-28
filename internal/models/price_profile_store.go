@@ -67,6 +67,19 @@ func (s *PriceProfileStore) Replace(profiles map[string]PriceProfileVersion) {
 	s.snapshot.Store(&next)
 }
 
+// Price looks up one model's price within this profile snapshot, using the
+// same exact-then-normalized lookup as OrganizationPolicy.Price.
+func (v PriceProfileVersion) Price(modelID string) (*ModelPrice, bool) {
+	return LookupProfilePrice(v.Prices, modelID)
+}
+
+// ResolvePrice resolves the first candidate with a price row in this profile
+// snapshot and returns the key of the row that matched (see
+// LookupProfilePriceKey).
+func (v PriceProfileVersion) ResolvePrice(candidates ...string) (string, *ModelPrice) {
+	return resolveProfilePrice(v.Prices, candidates...)
+}
+
 // Price looks up one model's price within one profile.
 func (s *PriceProfileStore) Price(profileID, modelID string) (*ModelPrice, bool) {
 	snapshot := *s.snapshot.Load()
@@ -74,8 +87,18 @@ func (s *PriceProfileStore) Price(profileID, modelID string) (*ModelPrice, bool)
 	if !ok {
 		return nil, false
 	}
-	price, ok := profile.Prices[modelID]
-	return price, ok
+	return profile.Price(modelID)
+}
+
+// ResolvePrice resolves the first candidate with a price row within one
+// profile and returns the key of the row that matched.
+func (s *PriceProfileStore) ResolvePrice(profileID string, candidates ...string) (string, *ModelPrice) {
+	snapshot := *s.snapshot.Load()
+	profile, ok := snapshot[profileID]
+	if !ok {
+		return "", nil
+	}
+	return profile.ResolvePrice(candidates...)
 }
 
 // Profile returns one profile's current version and SHA-256, for /health

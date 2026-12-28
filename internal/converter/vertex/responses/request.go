@@ -228,6 +228,9 @@ func inputToContents(input interface{}, model string) ([]*genai.Content, error) 
 			}
 
 		case "function_call_output":
+			if err := converterutil.ValidateTextToolResult(itemMap["output"], "function_call_output.output"); err != nil {
+				return nil, err
+			}
 			// Tool result → accumulate as FunctionResponse parts (flushed as user content).
 			callID, _ := itemMap["call_id"].(string)
 			callID, _ = decodeCallID(callID)
@@ -255,6 +258,19 @@ func inputToContents(input interface{}, model string) ([]*genai.Content, error) 
 					Response: responseData,
 				},
 			})
+
+		case "input_audio":
+			flushToolParts()
+			parts, err := convertInputAudioPart(itemMap)
+			if err != nil {
+				return nil, err
+			}
+			contents = append(contents, &genai.Content{Role: "user", Parts: parts})
+
+		case "input_video_reference", "video_url", "input_video",
+			"video_metadata_call", "video_metadata_call_output",
+			"video_read_call", "video_read_call_output":
+			return nil, errVideoNotSupportedOnVertex(itemType)
 
 		case "reasoning":
 			// Dropped. Gemini keeps reasoning continuity through thoughtSignature
@@ -401,8 +417,14 @@ func buildGenConfig(req *responses.Request, model string, isVertex bool) (*verte
 				}
 				if vertex.HasNumericEnum(formatMap["schema"]) {
 					cfg.ResponseJsonSchema = formatMap["schema"]
-				} else if schema := interfaceToSchema(schemaSource); schema != nil {
-					cfg.ResponseSchema = schema
+				} else {
+					schema, err := interfaceToSchemaChecked(schemaSource)
+					if err != nil {
+						return nil, converterutil.NewRequestValidationError("text.format.schema", err.Error())
+					}
+					if schema != nil {
+						cfg.ResponseSchema = schema
+					}
 				}
 				hasParams = true
 			}

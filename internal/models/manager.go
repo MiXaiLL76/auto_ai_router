@@ -509,6 +509,12 @@ type Manager struct {
 	// credential of the alias ever states it, by design (see applyModelOverrides below), not a per-credential
 	// lookup like the two below it.
 	modelWebSocketResponses         map[string]bool
+	modelRealtime                   map[string]string          // model name -> realtime protocol id (config.RealtimeProtocolQwen / RealtimeProtocolGemini)
+	modelRealtimeMaxDuration        map[string]time.Duration   // model name -> cap on one realtime session (0 = default)
+	modelRealtimeConflicts          map[string]bool            // model name -> two credentials state different realtime protocols for it
+	staticModelRealtime             map[string]string          // immutable snapshot of the realtime protocols from config.yaml
+	staticModelRealtimeMaxDuration  map[string]time.Duration   // immutable snapshot of the session caps from config.yaml
+	staticModelRealtimeConflicts    map[string]bool            // immutable snapshot of the protocol conflicts from config.yaml
 	modelPassthroughResponses       credScoped[*bool]          // alias -> credential ("" = every credential) -> explicit passthrough_responses override (nil = auto)
 	modelPassthroughMessages        credScoped[*bool]          // alias -> credential ("" = every credential) -> explicit passthrough_messages override (nil = provider default)
 	modelResponsesOnly              map[string]bool            // model name -> true if only /v1/responses is accepted upstream (responses_only: true), for entries with no specific credential
@@ -531,6 +537,9 @@ type Manager struct {
 	staticModelLoopGates               credScoped[*config.LoopGateOverride]
 	staticModelPassthroughResponses    credScoped[*bool]
 	staticModelPassthroughMessages     credScoped[*bool]
+	staticModelAudioInputSupport       credScoped[*bool]
+	staticModelVideoClientSupport      credScoped[*bool]
+	staticModelVideoServerSupport      credScoped[*bool]
 	staticModelWebSocketResponses      map[string]bool
 	dynamicModelWeights                map[string]map[string]int                          // model ID -> credential -> weight learned from upstream /health
 	dynamicModelPriorities             map[string]map[string]int                          // model ID -> credential -> priority learned from upstream /health (scalar; MIN of live tiers when tiers exist)
@@ -569,6 +578,9 @@ type Manager struct {
 	modelDrainTimeouts                 credScoped[time.Duration]              // alias -> credential ("" = every credential) -> drain_timeout from config.yaml
 	modelCommitDeadlines               credScoped[time.Duration]              // alias -> credential ("" = every credential) -> commit_deadline from config.yaml
 	modelAttemptReserves               credScoped[time.Duration]              // alias -> credential ("" = every credential) -> attempt_reserve from config.yaml
+	modelAudioInputSupport             credScoped[*bool]                      // alias -> credential -> supports_audio_input (nil = not stated)
+	modelVideoClientSupport            credScoped[*bool]                      // alias -> credential -> supports_video_client (nil = not stated)
+	modelVideoServerSupport            credScoped[*bool]                      // alias -> credential -> supports_video_server (nil = not stated)
 	staticVisionSupport                map[string]bool                        // model name -> supports_vision from config.yaml
 	modelVisionSupport                 map[string]bool                        // model name -> effective supports_vision (static + DB model_info)
 	credentialMappingsReady            bool                                   // true after static/DB credential mappings have been initialized
@@ -600,8 +612,20 @@ type modelOverrides struct {
 	attemptReserves        credScoped[time.Duration]
 	passthroughResponses   credScoped[*bool]
 	passthroughMessages    credScoped[*bool]
+	audioInputSupport      credScoped[*bool]
+	videoClientSupport     credScoped[*bool]
+	videoServerSupport     credScoped[*bool]
 	// Not credScoped - see modelWebSocketResponses's own comment on the Manager struct.
 	webSocketResponses map[string]bool
+	// Not credScoped - a model is served over one realtime protocol, and the
+	// protocol is a property of the model, not of the credential serving it.
+	// realtimeConflicts records a model whose credentials state different
+	// protocols: the router speaks one protocol per session, so such a
+	// model is refused over realtime instead of being served by whichever
+	// protocol happened to be written last.
+	realtime            map[string]string
+	realtimeMaxDuration map[string]time.Duration
+	realtimeConflicts   map[string]bool
 }
 
 // applyModelOverrides records what one model states, keyed by its alias and credential. A field
@@ -651,12 +675,44 @@ func applyModelOverrides(o modelOverrides, model config.ModelRPMConfig) {
 	if model.PassthroughMessages != nil {
 		o.passthroughMessages.set(model.Name, model.Credential, model.PassthroughMessages)
 	}
+	// Media capabilities are per (model, credential), never folded onto the model
+	// name: one credential of an alias can accept audio or video while another
+	// (e.g. an Azure deployment of the same model) does not.
+	if model.SupportsAudioInput != nil {
+		o.audioInputSupport.set(model.Name, model.Credential, model.SupportsAudioInput)
+	}
+	if model.SupportsVideoClient != nil {
+		o.videoClientSupport.set(model.Name, model.Credential, model.SupportsVideoClient)
+	}
+	if model.SupportsVideoServer != nil {
+		o.videoServerSupport.set(model.Name, model.Credential, model.SupportsVideoServer)
+	}
 	// Not credential-scoped - see modelWebSocketResponses's own comment: true if any credential of the
 	// alias ever states it, since the one call site (proxy_websocket.go) decides before a credential is
 	// chosen. The write is one-directional (never cleared back to false) so the result stays the same
 	// regardless of the rows' read order, the one part of this that an undefined SQL order could affect.
 	if model.WebSocketResponses {
 		o.webSocketResponses[model.Name] = true
+	}
+	// A realtime model is served over one protocol; the cap on one session
+	// belongs to the model as well.
+	//
+	// Two credentials may serve the same model name, and they may state
+	// different protocols. The router speaks the provider's native protocol
+	// per session, so it cannot pick one: the conflict is recorded and the
+	// model is refused over realtime until it is resolved (the first
+	// protocol stays in the map, the conflict is what the read site sees).
+	if model.Realtime != "" {
+		existing, known := o.realtime[model.Name]
+		switch {
+		case !known:
+			o.realtime[model.Name] = model.Realtime
+		case existing != model.Realtime:
+			o.realtimeConflicts[model.Name] = true
+		}
+	}
+	if model.MaxSessionDuration > 0 {
+		o.realtimeMaxDuration[model.Name] = model.MaxSessionDuration
 	}
 }
 
@@ -712,8 +768,14 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 		modelAttemptReserves:              make(credScoped[time.Duration]),
 		staticVisionSupport:               collectVisionSupport(staticModels),
 		modelWebSocketResponses:           make(map[string]bool),
+		modelRealtime:                     make(map[string]string),
+		modelRealtimeMaxDuration:          make(map[string]time.Duration),
+		modelRealtimeConflicts:            make(map[string]bool),
 		modelPassthroughResponses:         make(credScoped[*bool]),
 		modelPassthroughMessages:          make(credScoped[*bool]),
+		modelAudioInputSupport:            make(credScoped[*bool]),
+		modelVideoClientSupport:           make(credScoped[*bool]),
+		modelVideoServerSupport:           make(credScoped[*bool]),
 		modelResponsesOnly:                make(map[string]bool),
 		modelResponsesOnlyPerCred:         make(map[string]map[string]bool),
 		staticModelResponsesOnly:          make(map[string]bool),
@@ -730,7 +792,13 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 		staticModelLoopGates:              make(credScoped[*config.LoopGateOverride]),
 		staticModelPassthroughResponses:   make(credScoped[*bool]),
 		staticModelPassthroughMessages:    make(credScoped[*bool]),
+		staticModelAudioInputSupport:      make(credScoped[*bool]),
+		staticModelVideoClientSupport:     make(credScoped[*bool]),
+		staticModelVideoServerSupport:     make(credScoped[*bool]),
 		staticModelWebSocketResponses:     make(map[string]bool),
+		staticModelRealtime:               make(map[string]string),
+		staticModelRealtimeMaxDuration:    make(map[string]time.Duration),
+		staticModelRealtimeConflicts:      make(map[string]bool),
 		staticModelResponsesOnlyPerCred:   make(map[string]map[string]bool),
 		dynamicModelWeights:               make(map[string]map[string]int),
 		dynamicModelPriorities:            make(map[string]map[string]int),
@@ -761,7 +829,13 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 		attemptReserves:        m.modelAttemptReserves,
 		passthroughResponses:   m.modelPassthroughResponses,
 		passthroughMessages:    m.modelPassthroughMessages,
+		audioInputSupport:      m.modelAudioInputSupport,
+		videoClientSupport:     m.modelVideoClientSupport,
+		videoServerSupport:     m.modelVideoServerSupport,
 		webSocketResponses:     m.modelWebSocketResponses,
+		realtime:               m.modelRealtime,
+		realtimeMaxDuration:    m.modelRealtimeMaxDuration,
+		realtimeConflicts:      m.modelRealtimeConflicts,
 	}
 	if len(staticModels) > 0 {
 		logger.Info("Loading static models from config.yaml", "models_count", len(staticModels))
@@ -854,7 +928,13 @@ func New(logger *slog.Logger, defaultModelsRPM int, staticModels []config.ModelR
 	m.staticModelLoopGates = copyOverrides(m.modelLoopGates)
 	m.staticModelPassthroughResponses = copyOverrides(m.modelPassthroughResponses)
 	m.staticModelPassthroughMessages = copyOverrides(m.modelPassthroughMessages)
+	m.staticModelAudioInputSupport = copyOverrides(m.modelAudioInputSupport)
+	m.staticModelVideoClientSupport = copyOverrides(m.modelVideoClientSupport)
+	m.staticModelVideoServerSupport = copyOverrides(m.modelVideoServerSupport)
 	m.staticModelWebSocketResponses = maps.Clone(m.modelWebSocketResponses)
+	m.staticModelRealtime = maps.Clone(m.modelRealtime)
+	m.staticModelRealtimeMaxDuration = maps.Clone(m.modelRealtimeMaxDuration)
+	m.staticModelRealtimeConflicts = maps.Clone(m.modelRealtimeConflicts)
 
 	return m
 }
@@ -886,6 +966,55 @@ func (m *Manager) GetRealModelNameForCredential(alias, credential string) (strin
 		return realName, true
 	}
 	return alias, false
+}
+
+// GetRealModelNamesForModel returns every distinct real model name configured
+// for modelID: the global models[].model value first, then credential-specific
+// entries for each credential serving the model. Price resolution uses the
+// full list so a tariff keyed by a deployment name prices the model no matter
+// which credential ends up selected.
+func (m *Manager) GetRealModelNamesForModel(modelID string) []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.realModelNamesForModelLocked(modelID)
+}
+
+// realModelNamesForModelLocked is GetRealModelNamesForModel without taking
+// m.mu. The caller already holds it, read or write.
+func (m *Manager) realModelNamesForModelLocked(modelID string) []string {
+	var names []string
+	seen := make(map[string]struct{})
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		if _, ok := seen[name]; ok {
+			return
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	if realName, ok := m.modelRealNames[modelID]; ok {
+		add(realName)
+	}
+	creds := m.modelToCredentials[modelID]
+	if len(creds) == 0 {
+		// A manager whose per-credential real names were populated without
+		// modelToCredentials still exposes them; visit credentials in a stable
+		// order so the candidate chain stays deterministic.
+		for cred := range m.modelRealNamesPerCred {
+			creds = append(creds, cred)
+		}
+		slices.Sort(creds)
+	}
+	for _, cred := range creds {
+		if namesByAlias, ok := m.modelRealNamesPerCred[cred]; ok {
+			if realName, ok := namesByAlias[modelID]; ok {
+				add(realName)
+			}
+		}
+	}
+	return names
 }
 
 // GetDefaultParamsForCredential returns the request-body defaults configured for a
@@ -928,6 +1057,34 @@ func (m *Manager) SupportsVision(modelID string) (supported, known bool) {
 	defer m.mu.RUnlock()
 	supported, known = m.modelVisionSupport[modelID]
 	return supported, known
+}
+
+// GetSupportsAudioInput returns the supports_audio_input flag of the (alias,
+// credential) pair. nil means the pair never declared it and requests that carry
+// audio are routed to the credential as before; false excludes the credential
+// from such requests.
+func (m *Manager) GetSupportsAudioInput(alias, credential string) *bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.modelAudioInputSupport.get(alias, credential)
+}
+
+// GetSupportsVideoClient returns the supports_video_client flag of the (alias,
+// credential) pair (nil = not stated; false excludes the credential from
+// client-mode video requests).
+func (m *Manager) GetSupportsVideoClient(alias, credential string) *bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.modelVideoClientSupport.get(alias, credential)
+}
+
+// GetSupportsVideoServer returns the supports_video_server flag of the (alias,
+// credential) pair (nil = not stated; false excludes the credential from
+// server-mode video requests).
+func (m *Manager) GetSupportsVideoServer(alias, credential string) *bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.modelVideoServerSupport.get(alias, credential)
 }
 
 // GetServiceTier returns the tier configured for this exact model and credential.
@@ -1166,6 +1323,67 @@ func (m *Manager) IsWebSocketResponses(modelID string) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.modelWebSocketResponses[modelID]
+}
+
+// RealtimeProtocol reports the provider's native realtime protocol of the
+// model (config.RealtimeProtocolQwen / config.RealtimeProtocolGemini) and
+// whether the model is served over a realtime session at all.
+//
+// A realtime model is only reachable on GET /v1/realtime: it has no
+// request/response shape, so the router cannot answer it on the HTTP
+// endpoints.
+//
+// A model whose credentials state different protocols is not served over
+// realtime at all: the router speaks one protocol per session and would
+// have to guess which one the selected credential speaks.
+func (m *Manager) RealtimeProtocol(modelID string) (string, bool) {
+	modelID = m.resolveRealtimeModelID(modelID)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.modelRealtimeConflicts[modelID] {
+		return "", false
+	}
+	protocol, ok := m.modelRealtime[modelID]
+	return protocol, ok
+}
+
+// IsRealtime reports whether the model is served over a realtime session.
+func (m *Manager) IsRealtime(modelID string) bool {
+	_, ok := m.RealtimeProtocol(modelID)
+	return ok
+}
+
+// RealtimeProtocolConflict reports whether the model's credentials state
+// different realtime protocols. Such a model is refused over realtime: the
+// caller gets a distinct message instead of the generic "not a realtime
+// model" one.
+func (m *Manager) RealtimeProtocolConflict(modelID string) bool {
+	modelID = m.resolveRealtimeModelID(modelID)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.modelRealtimeConflicts[modelID]
+}
+
+// RealtimeMaxSessionDuration reports the cap on one realtime session of the
+// model. Zero means the default (config.DefaultRealtimeMaxSessionDuration).
+func (m *Manager) RealtimeMaxSessionDuration(modelID string) time.Duration {
+	modelID = m.resolveRealtimeModelID(modelID)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.modelRealtimeMaxDuration[modelID]
+}
+
+// resolveRealtimeModelID maps a client-facing model name to the configured
+// model name the realtime registry is keyed by: the public alias target
+// first, then the model alias.
+func (m *Manager) resolveRealtimeModelID(modelID string) string {
+	if canonical, alias, err := m.ResolvePublicModelAlias(modelID); err == nil && alias {
+		modelID = canonical
+	}
+	if resolved, alias := m.ResolveAlias(modelID); alias {
+		modelID = resolved
+	}
+	return modelID
 }
 
 // IsPassthroughResponses reports whether Responses API requests for modelID
@@ -1980,7 +2198,13 @@ func (m *Manager) UpdateDBModels(dbModels []config.ModelRPMConfig, staticCreds [
 		attemptReserves:        copyOverrides(m.staticModelAttemptReserves),
 		passthroughResponses:   copyOverrides(m.staticModelPassthroughResponses),
 		passthroughMessages:    copyOverrides(m.staticModelPassthroughMessages),
+		audioInputSupport:      copyOverrides(m.staticModelAudioInputSupport),
+		videoClientSupport:     copyOverrides(m.staticModelVideoClientSupport),
+		videoServerSupport:     copyOverrides(m.staticModelVideoServerSupport),
 		webSocketResponses:     maps.Clone(m.staticModelWebSocketResponses),
+		realtime:               maps.Clone(m.staticModelRealtime),
+		realtimeMaxDuration:    maps.Clone(m.staticModelRealtimeMaxDuration),
+		realtimeConflicts:      maps.Clone(m.staticModelRealtimeConflicts),
 	}
 	for _, dm := range dbModels {
 		applyModelOverrides(newOverrides, dm)
@@ -2011,7 +2235,13 @@ func (m *Manager) UpdateDBModels(dbModels []config.ModelRPMConfig, staticCreds [
 	m.modelLoopGates = newOverrides.loopGates
 	m.modelPassthroughResponses = newOverrides.passthroughResponses
 	m.modelPassthroughMessages = newOverrides.passthroughMessages
+	m.modelAudioInputSupport = newOverrides.audioInputSupport
+	m.modelVideoClientSupport = newOverrides.videoClientSupport
+	m.modelVideoServerSupport = newOverrides.videoServerSupport
 	m.modelWebSocketResponses = newOverrides.webSocketResponses
+	m.modelRealtime = newOverrides.realtime
+	m.modelRealtimeMaxDuration = newOverrides.realtimeMaxDuration
+	m.modelRealtimeConflicts = newOverrides.realtimeConflicts
 
 	// 4. Rebuild ALL credential↔model mappings from the merged modelLimits.
 	//    Proxy-fetched entries (from GetAllModels) are discarded but auto-refresh

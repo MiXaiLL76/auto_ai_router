@@ -361,7 +361,7 @@ func TestStreamCostIsIndependentOfReadBoundaries(t *testing.T) {
 				Request:    logCtx.Request,
 			}
 			w := httptest.NewRecorder()
-			require.NoError(t, p.handleStreamingWithTokens(w, resp, "openai", "test-model", logCtx))
+			require.NoError(t, p.handleStreamingWithTokens(w, resp, "openai", "test-model", logCtx, false))
 			costs := regexp.MustCompile(`"cost":[0-9.]+`).FindAllString(w.Body.String(), -1)
 			assert.Equal(t, []string{`"cost":0.000001`, `"cost":0.000002`}, costs)
 		})
@@ -438,7 +438,7 @@ func TestTransformedStreamCost(t *testing.T) {
 			Body:       io.NopCloser(strings.NewReader(upstream)),
 			Request:    request,
 		}
-		_ = prx.handleTransformedStreaming(w, resp, "converted", "test-model", "converted", transform, logCtx, false)
+		_ = prx.handleTransformedStreaming(w, resp, "converted", "test-model", "converted", transform, logCtx, false, false)
 		if compat != nil {
 			require.NoError(t, compat.Close())
 		}

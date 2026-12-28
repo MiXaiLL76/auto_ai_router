@@ -103,7 +103,7 @@ func TestKimiCacheWriteTTLFromHeaders(t *testing.T) {
 		h.Set(HeaderKimiCacheWriteTokens5m, "200")
 		h.Set(HeaderKimiCacheWriteTokens1h, "800")
 
-		opts := tokenUsageExtractionOptionsForResponse(nil, h)
+		opts := tokenUsageExtractionOptionsForResponse("", "", nil, h)
 
 		assert.Equal(t, 200, opts.CacheWriteTTLHeader5mTokens)
 		assert.Equal(t, 800, opts.CacheWriteTTLHeader1hTokens)
