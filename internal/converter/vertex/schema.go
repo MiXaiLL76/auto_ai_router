@@ -1,9 +1,11 @@
 package vertex
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"google.golang.org/genai"
 )
 
@@ -26,19 +28,25 @@ func resolveRef(ref string, rootSchema map[string]interface{}) map[string]interf
 }
 
 // mergeAllOf merges multiple schemas from allOf into one combined schema.
-func mergeAllOf(schemas []interface{}, rootSchema map[string]interface{}) map[string]interface{} {
+func (c *schemaConverter) mergeAllOf(schemas []any, depth int) (map[string]any, error) {
 	merged := make(map[string]interface{})
 	mergedProps := make(map[string]interface{})
 	var mergedRequired []interface{}
 
 	for _, item := range schemas {
+		if err := c.visit(depth); err != nil {
+			return nil, err
+		}
 		itemMap, ok := item.(map[string]interface{})
 		if !ok {
 			continue
 		}
 		// Resolve $ref if present
 		if ref, ok := itemMap["$ref"].(string); ok {
-			if resolved := resolveRef(ref, rootSchema); resolved != nil {
+			if resolved := resolveRef(ref, c.root); resolved != nil {
+				if c.active[ref] {
+					return nil, errRecursiveSchema
+				}
 				itemMap = resolved
 			}
 		}
@@ -64,26 +72,71 @@ func mergeAllOf(schemas []interface{}, rootSchema map[string]interface{}) map[st
 	if len(mergedRequired) > 0 {
 		merged["required"] = mergedRequired
 	}
-	return merged
+	return merged, nil
 }
 
-// convertMapToGenaiSchemaWithRoot recursively converts a JSON Schema to *genai.Schema,
-// with access to the root schema for $ref resolution.
-func convertMapToGenaiSchemaWithRoot(data map[string]interface{}, rootSchema map[string]interface{}) *genai.Schema {
+// Bound both stack depth and total work: even acyclic references can
+// expand into an exponentially larger tree when shared by sibling fields.
+const (
+	maxSchemaDepth = 64
+	maxSchemaNodes = 10000
+)
+
+var errRecursiveSchema = errors.New("recursive JSON schema references are not supported")
+
+type schemaConverter struct {
+	root   map[string]any
+	active map[string]bool
+	nodes  int
+}
+
+func schemaValidationError(param string, err error) error {
+	return &converterutil.RequestValidationError{Param: param, Code: "invalid_value", Message: err.Error()}
+}
+
+func convertMapToGenaiSchema(data map[string]any) (*genai.Schema, error) {
 	if data == nil {
-		return nil
+		return nil, nil
+	}
+	c := schemaConverter{root: data, active: make(map[string]bool)}
+	return c.convert(data, 1)
+}
+
+func (c *schemaConverter) visit(depth int) error {
+	if depth > maxSchemaDepth {
+		return fmt.Errorf("JSON schema exceeds maximum expansion depth of %d", maxSchemaDepth)
+	}
+	c.nodes++
+	if c.nodes > maxSchemaNodes {
+		return fmt.Errorf("JSON schema exceeds maximum expansion size of %d nodes", maxSchemaNodes)
 	}
 
+	return nil
+}
+
+func (c *schemaConverter) convert(data map[string]any, depth int) (*genai.Schema, error) {
+	if err := c.visit(depth); err != nil {
+		return nil, err
+	}
 	// resolve $ref before processing
 	if ref, ok := data["$ref"].(string); ok {
-		if resolved := resolveRef(ref, rootSchema); resolved != nil {
-			return convertMapToGenaiSchemaWithRoot(resolved, rootSchema)
+		if resolved := resolveRef(ref, c.root); resolved != nil {
+			if c.active[ref] {
+				return nil, errRecursiveSchema
+			}
+			// Only ancestors count: sibling properties may reuse the same definition.
+			c.active[ref] = true
+			defer delete(c.active, ref)
+			return c.convert(resolved, depth+1)
 		}
 	}
 
 	//  handle allOf by merging sub-schemas
 	if allOf, ok := data["allOf"].([]interface{}); ok {
-		merged := mergeAllOf(allOf, rootSchema)
+		merged, err := c.mergeAllOf(allOf, depth+1)
+		if err != nil {
+			return nil, err
+		}
 		// Copy other fields from data that aren't allOf
 		for k, v := range data {
 			if k != "allOf" {
@@ -92,7 +145,7 @@ func convertMapToGenaiSchemaWithRoot(data map[string]interface{}, rootSchema map
 				}
 			}
 		}
-		return convertMapToGenaiSchemaWithRoot(merged, rootSchema)
+		return c.convert(merged, depth+1)
 	}
 
 	schema := &genai.Schema{}
@@ -145,43 +198,34 @@ func convertMapToGenaiSchemaWithRoot(data map[string]interface{}, rootSchema map
 		schema.Properties = make(map[string]*genai.Schema)
 		for propName, propVal := range properties {
 			if propMap, ok := propVal.(map[string]interface{}); ok {
-				schema.Properties[propName] = convertMapToGenaiSchemaWithRoot(propMap, rootSchema)
+				child, err := c.convert(propMap, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				schema.Properties[propName] = child
 			}
 		}
 	}
 
 	// Convert items for array types
 	if items, ok := data["items"].(map[string]interface{}); ok {
-		schema.Items = convertMapToGenaiSchemaWithRoot(items, rootSchema)
+		child, err := c.convert(items, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		schema.Items = child
 	}
 
-	// Convert anyOf
-	if anyOf, ok := data["anyOf"].([]interface{}); ok {
-		schemas := make([]*genai.Schema, 0, len(anyOf))
-		for _, item := range anyOf {
-			if itemMap, ok := item.(map[string]interface{}); ok {
-				schemas = append(schemas, convertMapToGenaiSchemaWithRoot(itemMap, rootSchema))
-			}
-		}
-		if len(schemas) > 0 {
-			schema.AnyOf = schemas
-		}
-	}
-
-	// handle oneOf (same as anyOf for Vertex)
-	if oneOf, ok := data["oneOf"].([]interface{}); ok {
-		schemas := make([]*genai.Schema, 0, len(oneOf))
-		for _, item := range oneOf {
-			if itemMap, ok := item.(map[string]interface{}); ok {
-				schemas = append(schemas, convertMapToGenaiSchemaWithRoot(itemMap, rootSchema))
-			}
-		}
-		if len(schemas) > 0 {
-			// Vertex doesn't have OneOf, use AnyOf as closest equivalent
-			if schema.AnyOf == nil {
-				schema.AnyOf = schemas
-			} else {
-				schema.AnyOf = append(schema.AnyOf, schemas...)
+	// Vertex represents both anyOf and oneOf as AnyOf.
+	for _, key := range []string{"anyOf", "oneOf"} {
+		choices, _ := data[key].([]any)
+		for _, item := range choices {
+			if itemMap, ok := item.(map[string]any); ok {
+				child, err := c.convert(itemMap, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				schema.AnyOf = append(schema.AnyOf, child)
 			}
 		}
 	}
@@ -245,25 +289,7 @@ func convertMapToGenaiSchemaWithRoot(data map[string]interface{}, rootSchema map
 		schema.Example = example
 	}
 
-	return schema
-}
-
-// convertMapToGenaiSchema recursively converts a map[string]interface{} (JSON Schema) to *genai.Schema.
-// This is used for response schemas to maintain structured format instead of raw JSON.
-func convertMapToGenaiSchema(data map[string]interface{}) *genai.Schema {
-	if data == nil {
-		return nil
-	}
-	return convertMapToGenaiSchemaWithRoot(data, data) // use data itself as root for $ref resolution
-}
-
-// convertOpenAIParamsToGenaiSchema converts OpenAI parameter schema to genai.Schema.
-// Delegates to convertMapToGenaiSchema for full recursive conversion.
-func convertOpenAIParamsToGenaiSchema(params map[string]interface{}) *genai.Schema {
-	if params == nil {
-		return nil
-	}
-	return convertMapToGenaiSchema(params)
+	return schema, nil
 }
 
 // HasNumericEnum reports whether a response schema needs responseJsonSchema.
@@ -308,14 +334,14 @@ func HasNumericEnum(schema any) bool {
 // convertOpenAIResponseFormatToGenaiSchema converts OpenAI response_format to Vertex AI structured schema.
 // Using ResponseSchema (structured) instead of ResponseJsonSchema (raw JSON) may produce
 // different output formatting (compact vs pretty-printed JSON).
-func convertOpenAIResponseFormatToGenaiSchema(responseFormat interface{}) *genai.Schema {
+func convertOpenAIResponseFormatToGenaiSchema(responseFormat interface{}) (*genai.Schema, error) {
 	// response_format can be:
 	// 1. {"type": "json_object"} or {"type": "json_schema", "json_schema": {...}}
 	// 2. {"type": "text"}
 	// 3. nil
 
 	if responseFormat == nil {
-		return nil
+		return nil, nil
 	}
 
 	if rf, ok := responseFormat.(map[string]interface{}); ok {
@@ -339,10 +365,10 @@ func convertOpenAIResponseFormatToGenaiSchema(responseFormat interface{}) *genai
 				}
 			case "json_object":
 				// For simple json_object type, Vertex doesn't need additional schema
-				return nil
+				return nil, nil
 			}
 		}
 	}
 
-	return nil
+	return nil, nil
 }
