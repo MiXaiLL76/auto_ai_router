@@ -805,6 +805,8 @@ func TestShouldRetryWithFallback_DeterministicBadRequest(t *testing.T) {
 		`{"error":{"code":400,"message":"Thinking level is unsupported: THINKING_LEVEL_MINIMAL","status":"INVALID_ARGUMENT"}}`,
 		`{"error":{"code":400,"message":"Unsupported MIME type: application/octet-stream","status":"INVALID_ARGUMENT"}}`,
 		`{"error":{"code":400,"message":"* GenerateContentRequest.contents[2].parts[0].data: required oneof field 'data' must have one initialized field","status":"INVALID_ARGUMENT"}}`,
+		`{"error":{"code":"invalid_image_file","message":"Invalid image file: the attached file could not be read"}}`,
+		`{"error":{"code":400,"message":"Invalid image file","type":"invalid_request_error"}}`,
 	}
 	for _, body := range bodies {
 		t.Run(body[:60], func(t *testing.T) {

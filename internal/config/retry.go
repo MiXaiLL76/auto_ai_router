@@ -94,6 +94,14 @@ var DefaultBadRequestMarkers = []string{
 	"thinking level minimal is not supported",
 	"unsupported mime type",
 	"required oneof field",
+	// OpenAI's invalid_image_file: the image attachment itself is unusable, so
+	// every account refuses it identically. Retrying it across the pool only
+	// multiplies one bad attachment into one failed upstream call per account
+	// (and, on long image requests, into minutes of client wait). Both the
+	// machine-readable code and its plain wording are listed so the marker
+	// matches whichever the provider body carries.
+	"invalid_image_file",
+	"invalid image file",
 }
 
 // DefaultRetryProviderExclusions are status codes removed from StatusCodes for

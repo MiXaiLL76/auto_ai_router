@@ -80,7 +80,7 @@ retry:
 
 `non_retryable_markers` (any status): `content policy`, `content_policy`, `content filter`, `content_filter`, `content moderation`, `inappropriate content`, `safety violation`, `safety_violation`, `prompt_blocked`, `prompt blocked`, `blocked by content`, `content management policy`, `policy violation`, `data_inspection_failed`, `violation of provider terms of service`, `flagged as potentially violating our usage policy`.
 
-`bad_request_markers` (400 only): `penalty is not enabled`, `thinking level is unsupported`, `thinking level minimal is not supported`, `unsupported mime type`, `required oneof field`, `but the supported range is from`.
+`bad_request_markers` (400 only): `penalty is not enabled`, `thinking level is unsupported`, `thinking level minimal is not supported`, `unsupported mime type`, `required oneof field`, `but the supported range is from`, `invalid_image_file`, `invalid image file`.
 
 Keep `bad_request_markers` narrow. Add only texts that describe the request and the model. Anything that can differ between credentials (a model missing from one account, a disabled API, a quota) must stay retryable, because moving to the next credential is exactly what fixes it.
 
