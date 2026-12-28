@@ -246,14 +246,14 @@ organization_policies:
 
 For a mapped organization request AIR keeps separate identifiers:
 
-| Field              | Value                                                      |
-| ------------------ | ---------------------------------------------------------- |
-| `PublicModelID`    | Exact model string from the client request                 |
-| `CanonicalModelID` | Organization mapping target or global canonical public ID  |
-| `ModelID`          | Final routable AIR ID after global `model_alias`           |
-| `RealModelID`      | Provider-facing model ID                                   |
-| `MatchedPriceKey`  | Tariff row key that priced the request (billing metadata)  |
-| `PriceModelID`     | Deprecated alias of `PublicModelID` (compatibility only)   |
+| Field              | Value                                                     |
+| ------------------ | --------------------------------------------------------- |
+| `PublicModelID`    | Exact model string from the client request                |
+| `CanonicalModelID` | Organization mapping target or global canonical public ID |
+| `ModelID`          | Final routable AIR ID after global `model_alias`          |
+| `RealModelID`      | Provider-facing model ID                                  |
+| `MatchedPriceKey`  | Tariff row key that priced the request (billing metadata) |
+| `PriceModelID`     | Deprecated alias of `PublicModelID` (compatibility only)  |
 
 An organization tariff profile row is resolved from `PublicModelID`, `CanonicalModelID`, `ModelID`, `RealModelID`, and then every credential-specific real model name configured for the routed model, in that order, trying an exact key match first and then the normalized model name (trimmed, lowercased, with any `provider/` prefix stripped) — the same two-pass lookup the default price registry uses. `MatchedPriceKey` is the actual key of the row that matched (the folded tariff row name); it is what `$overrides` are keyed on and what spend metadata records as `billing_price_model_name`, including after a retry switches credentials or when a DB price profile wins the rollout decision.
 
