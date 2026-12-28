@@ -524,47 +524,7 @@ func main() {
 		log.Info("Prometheus metrics enabled", "path", "/metrics")
 	}
 
-	// Per-key request counters observe the final status of every request, so
-	// they wrap the whole mux (no-op when key metrics are disabled).
-	rootHandler := keyMetrics.Middleware(mux)
-	if otelSDK.TracesEnabled() {
-		// Server spans for every API request; health/readiness probes and
-		// metrics scrapes are excluded to avoid trace noise.
-		otelOpts := []otelhttp.Option{
-			otelhttp.WithFilter(func(r *http.Request) bool {
-				switch r.URL.Path {
-				case cfg.Monitoring.HealthCheckPath, "/health/readiness", "/metrics":
-					return false
-				}
-				return true
-			}),
-			otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
-				return r.Method + " " + r.URL.Path
-			}),
-		}
-		// When the incoming traceparent is not trusted (no trusted hop such as a
-		// LiteLLM proxy in front), override the handler's propagator with a no-op
-		// extractor so client-supplied trace context is ignored and every request
-		// starts a fresh root span. Outgoing propagation to upstreams still uses
-		// the global propagator via the HTTP client transport and is unaffected.
-		if !cfg.OTEL.TrustIncomingTraceparent {
-			otelOpts = append(otelOpts, otelhttp.WithPropagators(propagation.NewCompositeTextMapPropagator()))
-		}
-		rootHandler = otelhttp.NewHandler(mux, "auto_ai_router", otelOpts...)
-	}
-	// Must wrap (run before) the otelhttp handler above, not be wrapped by it:
-	// the request ID needs to already be in context by the time otelhttp starts
-	// the server span, so the telemetry package's IDGenerator can reuse it as
-	// the span's trace_id. Also echoes the ID to the client via X-Request-Id,
-	// independently of whether tracing is enabled.
-	//
-	// trustIncomingTraceparent mirrors the otelhttp propagator override above:
-	// only trust an inbound traceparent's trace ID as our request ID when
-	// otelhttp will actually honor it (tracing enabled AND the config trusts
-	// it) — otherwise otelhttp starts a fresh root span and adopting the
-	// header's ID here would just be a second, uncorrelated fork.
-	trustIncomingTraceparent := otelSDK.TracesEnabled() && cfg.OTEL.TrustIncomingTraceparent
-	rootHandler = requestid.Middleware(trustIncomingTraceparent)(rootHandler)
+	rootHandler := newRootHandler(mux, cfg, keyMetrics, otelSDK.TracesEnabled())
 
 	// Every request context derives from reqCtx, so the requests still running
 	// when shutdown_timeout expires can be cancelled
@@ -1616,6 +1576,56 @@ func applyInitialDBModelTable(
 		"models", len(dbModelCfgs),
 		"prices", len(dbPrices),
 	)
+}
+
+// newRootHandler wraps mux with the server-wide middleware. A request passes
+// them in this order: request ID, per-key metrics, tracing, mux.
+func newRootHandler(mux http.Handler, cfg *config.Config, keyMetrics *monitoring.KeyMetrics, tracesEnabled bool) http.Handler {
+	rootHandler := mux
+	if tracesEnabled {
+		// Server spans for every API request; health/readiness probes and
+		// metrics scrapes are excluded to avoid trace noise.
+		otelOpts := []otelhttp.Option{
+			otelhttp.WithFilter(func(r *http.Request) bool {
+				switch r.URL.Path {
+				case cfg.Monitoring.HealthCheckPath, "/health/readiness", "/metrics":
+					return false
+				}
+				return true
+			}),
+			otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
+				return r.Method + " " + r.URL.Path
+			}),
+		}
+		// When the incoming traceparent is not trusted (no trusted hop such as a
+		// LiteLLM proxy in front), override the handler's propagator with a no-op
+		// extractor so client-supplied trace context is ignored and every request
+		// starts a fresh root span. Outgoing propagation to upstreams still uses
+		// the global propagator via the HTTP client transport and is unaffected.
+		if !cfg.OTEL.TrustIncomingTraceparent {
+			otelOpts = append(otelOpts, otelhttp.WithPropagators(propagation.NewCompositeTextMapPropagator()))
+		}
+		rootHandler = otelhttp.NewHandler(rootHandler, "auto_ai_router", otelOpts...)
+	}
+	// Per-key request counters observe the final status of every request, so
+	// they wrap the whole mux (no-op when key metrics are disabled). They must
+	// also wrap the otelhttp handler above, not be wrapped by it: the middleware
+	// passes on a copy of the request, and otelhttp labels its request metrics
+	// with the route (http.route) the mux set on the request otelhttp passed on.
+	rootHandler = keyMetrics.Middleware(rootHandler)
+	// Must wrap (run before) the otelhttp handler above, not be wrapped by it:
+	// the request ID needs to already be in context by the time otelhttp starts
+	// the server span, so the telemetry package's IDGenerator can reuse it as
+	// the span's trace_id. Also echoes the ID to the client via X-Request-Id,
+	// independently of whether tracing is enabled.
+	//
+	// trustIncomingTraceparent mirrors the otelhttp propagator override above:
+	// only trust an inbound traceparent's trace ID as our request ID when
+	// otelhttp will actually honor it (tracing enabled AND the config trusts
+	// it) — otherwise otelhttp starts a fresh root span and adopting the
+	// header's ID here would just be a second, uncorrelated fork.
+	trustIncomingTraceparent := tracesEnabled && cfg.OTEL.TrustIncomingTraceparent
+	return requestid.Middleware(trustIncomingTraceparent)(rootHandler)
 }
 
 // initializeKeyMetrics registers per-API-key metrics when
