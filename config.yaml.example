@@ -77,6 +77,7 @@ moderation:
   model: gemini-decision-2
   # credentials_file: /app/creds/your-gcp-project.json
   # questions_file: /app/moderation-questions.json
+  # proxy_url: http://egress:3128  # optional; routes the classifier call through a proxy instead of HTTPS_PROXY/NO_PROXY
   timeout: 3s
   confidence_threshold: 90
   # capture_response_text: false
