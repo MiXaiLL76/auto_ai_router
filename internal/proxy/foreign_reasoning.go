@@ -123,9 +123,45 @@ func (route *reasoningRoute) bodyForAccount(cred *config.CredentialConfig, body,
 	return cleaned
 }
 
+// retryProxyAfterForeignReasoning inspects the initial SSE bytes while the
+// client response can still be retried. Other streams keep the bytes read by the peek.
+func (p *Proxy) retryProxyAfterForeignReasoning(r *http.Request, cred *config.CredentialConfig, resp *ProxyResponse, triedCreds map[string]bool) bool {
+	route := reasoningRouteFrom(r.Context())
+	if cred.Type != config.ProviderTypeProxy || route == nil || route.refused || !route.cleanable {
+		return false
+	}
+	if !resp.IsStreaming {
+		return retryAfterForeignReasoning(r, cred, resp.StatusCode, resp.Body, triedCreds)
+	}
+
+	stream := &http.Response{Body: resp.StreamBody}
+	deadline := startStreamReadDeadline(stream.Body, p.requestTimeout)
+	payload := peekStreamStartError(stream)
+	deadline.disarm()
+	resp.StreamBody = stream.Body
+	if payload == "" {
+		return false
+	}
+
+	status := statusCodeFromProviderStreamError(payload)
+	body := []byte(payload)
+	if !retryAfterForeignReasoning(r, cred, status, body, triedCreds) {
+		return false
+	}
+	_ = resp.StreamBody.Close()
+	resp.StreamBody = nil
+	resp.IsStreaming = false
+	resp.StatusCode = status
+	resp.Body = body
+	resp.Headers.Set("Content-Type", "application/json")
+	resp.Headers.Del("Content-Length")
+	dropRepresentationIntegrityHeaders(resp.Headers)
+	p.metrics.RecordCredentialAttemptError(cred.Name)
+	return true
+}
+
 // retryAfterForeignReasoning makes the first refusal retry, refusing account included, without the reasoning.
-// Known issue: a refusal a stream sends after response.created is not retried unless first_token_timeout is set,
-// and one a proxy sends inside a stream is not retried at all.
+// A stream can only be retried while the response is uncommitted.
 func retryAfterForeignReasoning(r *http.Request, cred *config.CredentialConfig, statusCode int, body []byte, triedCreds map[string]bool) bool {
 	route := reasoningRouteFrom(r.Context())
 	if route == nil || route.refused || !route.cleanable || statusCode < http.StatusBadRequest {

@@ -474,6 +474,32 @@ func TestForeignReasoningRefusedInStreamRetriesWithoutReasoning(t *testing.T) {
 	}
 }
 
+func TestForeignReasoningRefusedInProxyStreamRetriesWithoutReasoning(t *testing.T) {
+	upstream := &recordingUpstream{answer: func(body string, w http.ResponseWriter) {
+		if strings.Contains(body, "encrypted_content") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: "+foreignReasoningRejection+"\n\n")
+			return
+		}
+		answerCompleted(body, w)
+	}}
+	server := upstream.server(t)
+	defer server.Close()
+	prx := NewTestProxyBuilder().WithCredentials(config.CredentialConfig{
+		Name: "upstream", Type: config.ProviderTypeProxy, BaseURL: server.URL, APIKey: "key", RPM: 100, TPM: 100000,
+	}).WithMaxProviderRetries(3).Build()
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, newRequestHeadersClientRequest("/v1/responses", foreignReasoningRequest))
+
+	got := upstream.received()
+	require.Len(t, got, 2)
+	assert.Contains(t, got[0], "encrypted_content")
+	assertNoReasoningHistory(t, got[1])
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "response.completed")
+	assert.NotContains(t, w.Body.String(), "invalid_encrypted_content")
+}
+
 const (
 	deepSeekResponsesRequest = `{"model":"deepseek-chat","stream":true,"input":[` +
 		`{"role":"user","content":"hi"},` +
