@@ -26,7 +26,9 @@ retry:
       status_codes: [429, "5xx"]
 ```
 
-The router replays a response only if both of these hold:
+Provider message rules take precedence over status codes and markers. The built-in rule for `invalid_image_file` stops the cascade and returns HTTP 400 when the provider rejects the file before the response is committed. A local image download failure on an `inline_image_urls` credential can still fall through to a credential that accepts links.
+
+When no rule specifies whether to retry, the router replays a response only if both of these hold:
 
 1. its status code is in the **effective status code set** of the credential that returned it;
 2. its body contains none of the **non-retryable markers**. A `400` must also contain none of the **bad-request markers**.
