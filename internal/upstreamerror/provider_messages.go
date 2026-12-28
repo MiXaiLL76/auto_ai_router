@@ -207,6 +207,15 @@ func builtinProviderMessages() []ProviderMessageRule {
 			Retryable: &notRetryable,
 		},
 		{
+			// A different account receives the same invalid file. Keep the
+			// specific code so a peer router also stops its cascade.
+			ProviderCode: "invalid_image_file",
+			Code:         "invalid_image_file",
+			Message:      "The image file is invalid. Check the file and upload it again.",
+			Status:       http.StatusBadRequest,
+			Retryable:    &notRetryable,
+		},
+		{
 			// invalid_value alone also covers unrelated input and account errors.
 			// Match the image refusal in both HTTP and Responses stream errors.
 			ProviderCode: "invalid_value",
