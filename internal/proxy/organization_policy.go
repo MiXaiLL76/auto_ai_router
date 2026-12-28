@@ -315,7 +315,7 @@ type priceSourceInfo struct {
 // effectiveOrganizationPrice decides which price actually bills this
 // request. While the air_rollout row's prices stage is "shadow"
 // (Rollout.Shadow), it never changes what's billed: filePrice is returned
-// unchanged, and logPriceShadowComparison only compares the DB-sourced
+// unchanged, and logPriceShadowComparisonForCandidates only compares the DB-sourced
 // price against it and logs a disagreement. Outside shadow,
 // Rollout.UseDB(keyHash) decides per request -- a stable bucket for canary,
 // always for full -- whether to bill from the DB-sourced price profile
@@ -405,11 +405,11 @@ func (p *Proxy) effectiveOrganizationPriceForCandidates(
 	return matchedKey, dbPrice, priceSourceInfo{Source: priceSourceDB, Version: dbProfile.Version, SHA256: dbProfile.SHA256, Live: true}
 }
 
-// logPriceShadowComparison compares the file-sourced price this request was
-// just billed from against the DB-sourced price profile, and logs (once per
-// distinct outcome; see priceShadowComparisonWarnings) when they disagree.
-// Called only from effectiveOrganizationPrice's shadow branch, so it never
-// changes what the request is billed.
+// logPriceShadowComparisonForCandidates compares the file-sourced price this
+// request was just billed from against the DB-sourced price profile, and logs
+// (once per distinct outcome; see priceShadowComparisonWarnings) when they
+// disagree. Called only from effectiveOrganizationPriceForCandidates's shadow
+// branch, so it never changes what the request is billed.
 //
 // The comparison itself (modelPricesEqual) is cached by (profile, file SHA,
 // DB version, model) in priceShadowComparisonResults: a scheduled model's
@@ -417,16 +417,9 @@ func (p *Proxy) effectiveOrganizationPriceForCandidates(
 // every admitted request during the shadow window would otherwise redo that
 // work from scratch even though the same profile/file pair already agreed.
 // A new DB version or a changed file SHA is a different key, so it is free
-// to be compared fresh - the discrepancy may be a different one now.
-func (p *Proxy) logPriceShadowComparison(ctx context.Context, policy *routermodels.OrganizationPolicy, priceModelID string, filePrice *routermodels.ModelPrice) {
-	p.logPriceShadowComparisonForCandidates(ctx, policy, priceModelID, priceModelID, filePrice, []string{priceModelID})
-}
-
-// logPriceShadowComparisonForCandidates is logPriceShadowComparison over the
-// full candidate chain. The DB-side row is resolved the same way billing
-// resolves it, so a provider-prefixed public ID and a profile keyed by its
-// bare name compare the same row instead of warning "missing". Its cache key
-// includes both matched row keys so two tariff rows that disagree cannot share
+// to be compared fresh - the discrepancy may be a different one now. Its
+// cache key includes both matched row keys so two tariff rows that disagree
+// cannot share an equality result.
 // one cached equality result.
 func (p *Proxy) logPriceShadowComparisonForCandidates(ctx context.Context, policy *routermodels.OrganizationPolicy, publicModelID, fileMatchedKey string, filePrice *routermodels.ModelPrice, candidates []string) {
 	dbProfile, ok := p.priceProfileStore.Profile(policy.PriceProfileID)
