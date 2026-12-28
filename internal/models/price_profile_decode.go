@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 )
 
@@ -79,6 +80,11 @@ func DecodeStrictPriceProfile(data []byte, label string) (map[string]*ModelPrice
 // When two prefixed rows collapse onto the same normalized key, the bare model
 // name (no "/") wins regardless of map iteration order, matching the global
 // loader's collision rule.
+//
+// The collision is logged the same way the global loader logs it, so an
+// operator who priced one model under both "glm-5.3-flash" and
+// "z-ai/glm-5.3-flash" and silently got the bare row's price can find out
+// from the router log which key won.
 func normalizeProfilePriceKeys(prices map[string]*ModelPrice) map[string]*ModelPrice {
 	normalizedPrices := make(map[string]*ModelPrice, len(prices)*2)
 	normalizedSources := make(map[string]string, len(prices))
@@ -95,8 +101,16 @@ func normalizeProfilePriceKeys(prices map[string]*ModelPrice) map[string]*ModelP
 			existingIsBare := !strings.Contains(existing, "/")
 			newIsBare := !strings.Contains(modelID, "/")
 			if existingIsBare && !newIsBare {
+				// The bare row owns the shared normalized key; the
+				// prefixed row's own raw key was already stored above,
+				// so it is not lost.
 				continue
 			}
+			slog.Warn("normalized model name collision: entry will be overwritten",
+				"normalized_name", normalized,
+				"existing_entry", existing,
+				"new_entry", modelID,
+			)
 		}
 		normalizedSources[normalized] = modelID
 		normalizedPrices[normalized] = price
