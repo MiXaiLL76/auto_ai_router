@@ -404,8 +404,14 @@ func buildGenConfig(req *responses.Request, model string) (*vertex.VertexGenerat
 				}
 				if vertex.HasNumericEnum(formatMap["schema"]) {
 					cfg.ResponseJsonSchema = formatMap["schema"]
-				} else if schema := interfaceToSchema(schemaSource); schema != nil {
-					cfg.ResponseSchema = schema
+				} else {
+					schema, err := interfaceToSchemaChecked(schemaSource)
+					if err != nil {
+						return nil, converterutil.NewRequestValidationError("text.format.schema", err.Error())
+					}
+					if schema != nil {
+						cfg.ResponseSchema = schema
+					}
 				}
 				hasParams = true
 			}

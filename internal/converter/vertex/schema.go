@@ -28,40 +28,36 @@ func resolveRef(ref string, rootSchema map[string]interface{}) map[string]interf
 }
 
 // mergeAllOf merges multiple schemas from allOf into one combined schema.
+// Each member is resolved through its own $ref chain and any nested allOf
+// before its fields are merged, so a chain of references or a cycle that
+// passes only through allOf is still seen by the same cycle guard and depth
+// budget convert applies.
 func (c *schemaConverter) mergeAllOf(schemas []any, depth int) (map[string]any, error) {
-	merged := make(map[string]interface{})
-	mergedProps := make(map[string]interface{})
-	var mergedRequired []interface{}
+	merged := make(map[string]any)
+	mergedProps := make(map[string]any)
+	var mergedRequired []any
 
 	for _, item := range schemas {
-		if err := c.visit(depth); err != nil {
-			return nil, err
-		}
-		itemMap, ok := item.(map[string]interface{})
+		itemMap, ok := item.(map[string]any)
 		if !ok {
 			continue
 		}
-		// Resolve $ref if present
-		if ref, ok := itemMap["$ref"].(string); ok {
-			if resolved := resolveRef(ref, c.root); resolved != nil {
-				if c.active[ref] {
-					return nil, errRecursiveSchema
-				}
-				itemMap = resolved
-			}
+		resolved, err := c.resolveAllOfMember(itemMap, depth)
+		if err != nil {
+			return nil, err
 		}
 		// Merge properties
-		if props, ok := itemMap["properties"].(map[string]interface{}); ok {
+		if props, ok := resolved["properties"].(map[string]any); ok {
 			for k, v := range props {
 				mergedProps[k] = v
 			}
 		}
 		// Merge required
-		if req, ok := itemMap["required"].([]interface{}); ok {
+		if req, ok := resolved["required"].([]any); ok {
 			mergedRequired = append(mergedRequired, req...)
 		}
 		// Copy type if present
-		if t, ok := itemMap["type"]; ok {
+		if t, ok := resolved["type"]; ok {
 			merged["type"] = t
 		}
 	}
@@ -75,11 +71,57 @@ func (c *schemaConverter) mergeAllOf(schemas []any, depth int) (map[string]any, 
 	return merged, nil
 }
 
+// resolveAllOfMember resolves one allOf member to the schema map its fields
+// should be merged from: a $ref chain is followed to its target (guarded by
+// c.active exactly like convert's own $ref branch), and a member that is
+// itself an allOf is merged first. Without this, a reference chain lost
+// everything past its first hop, and a cycle that never went through a
+// top-level $ref was silently absorbed into an empty schema instead of
+// being rejected.
+func (c *schemaConverter) resolveAllOfMember(data map[string]any, depth int) (map[string]any, error) {
+	if err := c.visit(depth); err != nil {
+		return nil, err
+	}
+	if ref, ok := data["$ref"].(string); ok {
+		if resolved := resolveRef(ref, c.root); resolved != nil {
+			if c.active[ref] {
+				return nil, errRecursiveSchema
+			}
+			c.active[ref] = true
+			defer delete(c.active, ref)
+			return c.resolveAllOfMember(resolved, depth+1)
+		}
+	}
+	if allOf, ok := data["allOf"].([]any); ok {
+		merged, err := c.mergeAllOf(allOf, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range data {
+			if k == "allOf" {
+				continue
+			}
+			if _, exists := merged[k]; !exists {
+				merged[k] = v
+			}
+		}
+		return merged, nil
+	}
+	return data, nil
+}
+
 // Bound both stack depth and total work: even acyclic references can
 // expand into an exponentially larger tree when shared by sibling fields.
+// Exported so the responses-side schema builder enforces the same budgets.
 const (
-	maxSchemaDepth = 64
-	maxSchemaNodes = 10000
+	MaxSchemaDepth = 64
+	MaxSchemaNodes = 10000
+)
+
+// maxSchemaDepth / maxSchemaNodes are the package-internal aliases used below.
+const (
+	maxSchemaDepth = MaxSchemaDepth
+	maxSchemaNodes = MaxSchemaNodes
 )
 
 var errRecursiveSchema = errors.New("recursive JSON schema references are not supported")
@@ -295,36 +337,46 @@ func (c *schemaConverter) convert(data map[string]any, depth int) (*genai.Schema
 // HasNumericEnum reports whether a response schema needs responseJsonSchema.
 // The typed responseSchema only supports string enums. Walk schema positions
 // only, so arbitrary data in examples and defaults cannot switch formats.
+//
+// The walk is iterative and bounded by maxSchemaNodes: a literal (non-$ref)
+// schema nested tens of thousands of levels deep must not overflow the
+// goroutine stack, the same failure class convert() now bounds. It is called
+// before convert() on the same input, so leaving it recursive would have kept
+// the stack overflow reachable through this function. Past the node budget
+// this reports false; the typed conversion that follows then rejects the
+// schema for exceeding its own depth/size limit.
 func HasNumericEnum(schema any) bool {
-	obj, ok := schema.(map[string]any)
-	if !ok {
-		return false
-	}
-	values, _ := obj["enum"].([]any)
-	for _, v := range values {
-		if _, numeric := v.(float64); numeric {
-			return true
+	stack := []any{schema}
+	visited := 0
+	for len(stack) > 0 {
+		visited++
+		if visited > maxSchemaNodes {
+			return false
 		}
-	}
-	for key, value := range obj {
-		switch key {
-		case "properties", "$defs":
-			fields, _ := value.(map[string]any)
-			for _, field := range fields {
-				if HasNumericEnum(field) {
-					return true
-				}
-			}
-		case "items", "additionalProperties":
-			if HasNumericEnum(value) {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		obj, ok := cur.(map[string]any)
+		if !ok {
+			continue
+		}
+		values, _ := obj["enum"].([]any)
+		for _, v := range values {
+			if _, numeric := v.(float64); numeric {
 				return true
 			}
-		case "anyOf", "oneOf", "prefixItems":
-			choices, _ := value.([]any)
-			for _, choice := range choices {
-				if HasNumericEnum(choice) {
-					return true
+		}
+		for key, value := range obj {
+			switch key {
+			case "properties", "$defs":
+				fields, _ := value.(map[string]any)
+				for _, field := range fields {
+					stack = append(stack, field)
 				}
+			case "items", "additionalProperties":
+				stack = append(stack, value)
+			case "anyOf", "oneOf", "prefixItems":
+				choices, _ := value.([]any)
+				stack = append(stack, choices...)
 			}
 		}
 	}

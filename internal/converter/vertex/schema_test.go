@@ -259,3 +259,62 @@ func TestSchemaExpansionLimits(t *testing.T) {
 	})
 	require.ErrorContains(t, err, "size")
 }
+
+// TestMergeAllOfResolvesRefChain: an allOf member that is itself a $ref to a
+// definition which is another $ref must be resolved to the end of the chain,
+// not to the first hop -- the old single-hop merge silently dropped the real
+// schema and forwarded an empty one.
+func TestMergeAllOfResolvesRefChain(t *testing.T) {
+	schema, err := convertMapToGenaiSchema(map[string]any{
+		"$defs": map[string]any{
+			"Base":  map[string]any{"type": "object", "properties": map[string]any{"leaf": map[string]any{"type": "string", "description": "kept"}}},
+			"Alias": map[string]any{"$ref": "#/$defs/Base"},
+		},
+		"allOf": []any{map[string]any{"$ref": "#/$defs/Alias"}},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, schema)
+	require.Contains(t, schema.Properties, "leaf", "the whole reference chain must be resolved, not just its first hop")
+	assert.Equal(t, "kept", schema.Properties["leaf"].Description)
+}
+
+// TestMergeAllOfRejectsCycleThroughAllOf: a schema that is self-referential
+// purely through allOf (no top-level $ref) must be rejected as recursive, not
+// silently converted into an empty schema.
+func TestMergeAllOfRejectsCycleThroughAllOf(t *testing.T) {
+	_, err := convertMapToGenaiSchema(map[string]any{
+		"$defs": map[string]any{
+			"Node": map[string]any{"allOf": []any{map[string]any{"$ref": "#/$defs/Node"}}},
+		},
+		"allOf": []any{map[string]any{"$ref": "#/$defs/Node"}},
+	})
+	require.ErrorIs(t, err, errRecursiveSchema)
+}
+
+// TestHasNumericEnumIsBounded: HasNumericEnum runs before the bounded
+// converter on the same input, so it must not recurse without a limit: a
+// literal schema nested thousands of levels deep would overflow the stack
+// exactly like the case #561 fixed. The walk is iterative and stops at the
+// node budget.
+func TestHasNumericEnumIsBounded(t *testing.T) {
+	deep := map[string]any{"type": "integer", "enum": []any{float64(1)}}
+	for i := 0; i < 50000; i++ {
+		deep = map[string]any{"properties": map[string]any{"a": deep}}
+	}
+	assert.NotPanics(t, func() {
+		HasNumericEnum(deep)
+	})
+}
+
+// TestHasNumericEnumStopsAtNodeBudget: the walk is bounded by the node
+// budget, so a schema larger than the budget is not fully inspected -- the
+// numeric enum at its bottom is not reported. An unbounded walk would either
+// find it (proving it inspected everything) or overflow the stack.
+func TestHasNumericEnumStopsAtNodeBudget(t *testing.T) {
+	deep := map[string]any{"type": "integer", "enum": []any{float64(1)}}
+	for i := 0; i < maxSchemaNodes+10; i++ {
+		deep = map[string]any{"properties": map[string]any{"a": deep}}
+	}
+	assert.False(t, HasNumericEnum(deep),
+		"the walk must stop at the node budget instead of inspecting the whole tree")
+}
