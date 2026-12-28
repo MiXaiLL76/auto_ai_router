@@ -1066,6 +1066,102 @@ type Proxy struct {
 	serviceName                      string // Config.ServiceName
 }
 
+// imageGenerationSlot is the image-generation slot one request holds across
+// its attempts (see Proxy.imageGenerationLimit). A retry may resolve the same
+// public name to a different provider model: the slot is taken for the first
+// model that limits concurrent generations, and kept while the request stays
+// on it. Every loop that sends a retry takes it through acquire before the
+// next credential is used, so a model limited to N generations never receives
+// more than N from this router.
+//
+// skipped records limited models whose slot could not be taken when the
+// request was pinned to an available unlimited route of the same alias. The
+// request was admitted without the cap being free (the unlimited route does
+// not need it), and a later retry onto the limited model must stay refused
+// rather than jump the cap that was full at admission.
+type imageGenerationSlot struct {
+	limit   *limit.InFlight
+	held    bool
+	skipped map[string]bool
+}
+
+// acquire reports whether model may be served now: true when the request
+// already holds the slot, when the model does not limit concurrent generations
+// (vertex.LimitsConcurrentImageGenerations), or when a free slot was taken;
+// false when every slot is in use.
+func (s *imageGenerationSlot) acquire(model string) bool {
+	if s == nil {
+		return true
+	}
+	if s.held || s.limit.Max == 0 || !vertex.LimitsConcurrentImageGenerations(model) {
+		return true
+	}
+	if s.skipped[model] {
+		return false
+	}
+	if !s.limit.Acquire() {
+		s.markSkipped(model)
+		return false
+	}
+	s.held = true
+	return true
+}
+
+// acquireRoute takes the slot for a route whose every credential resolves to
+// a model that limits concurrent generations. models lists those resolved
+// names: they are all marked skipped when the cap is full, so a retry cannot
+// slip onto one of them after the refusal.
+func (s *imageGenerationSlot) acquireRoute(models []string) bool {
+	if s == nil || s.held || s.limit.Max == 0 {
+		return true
+	}
+	if !s.limit.Acquire() {
+		for _, model := range models {
+			s.markSkipped(model)
+		}
+		return false
+	}
+	s.held = true
+	return true
+}
+
+func (s *imageGenerationSlot) markSkipped(model string) {
+	if s == nil || model == "" {
+		return
+	}
+	if s.skipped == nil {
+		s.skipped = make(map[string]bool)
+	}
+	s.skipped[model] = true
+}
+
+func (s *imageGenerationSlot) skippedModel(model string) bool {
+	return s != nil && s.skipped[model]
+}
+
+// release returns the slot, if one was taken. Deferred by the request handler:
+// the slot covers the whole request, every retry included.
+func (s *imageGenerationSlot) release() {
+	if s == nil {
+		return
+	}
+	if s.held {
+		s.limit.Release()
+		s.held = false
+	}
+}
+
+// writeImageSlotBusy is the client-facing refusal for a request that cannot
+// take the image-generation slot of its model: a 429 with a Retry-After, so
+// the client paces its own retries instead of hammering the model.
+func writeImageSlotBusy(w http.ResponseWriter, logCtx *RequestLogContext) {
+	logCtx.Status = "failure"
+	logCtx.HTTPStatus = http.StatusTooManyRequests
+	logCtx.ErrorMsg = "Too many concurrent image generations for this model, retry shortly"
+	w.Header().Set("Retry-After", "1")
+	WriteErrorRateLimit(w, logCtx.ErrorMsg)
+}
+
 func New(cfg *Config) *Proxy {
 	if cfg.Balancer != nil && cfg.ModelManager != nil {
 		cfg.Balancer.SetModelChecker(cfg.ModelManager)
@@ -2995,29 +3091,24 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 	realModelID = prepared.realModelID
 	cred = prepared.cred
 	// A retry can resolve the same public name to a different provider model.
-	// Keep the first slot acquired until the whole request has finished.
-	imageSlotHeld := false
-	acquireImageSlot := func(model string) bool {
-		if imageSlotHeld || p.imageGenerationLimit.Max == 0 || !vertex.LimitsConcurrentImageGenerations(model) {
-			return true
-		}
-		if !p.imageGenerationLimit.Acquire() {
-			w.Header().Set("Retry-After", "1")
-			logCtx.Status = "failure"
-			logCtx.HTTPStatus = http.StatusTooManyRequests
-			logCtx.ErrorMsg = "Too many concurrent image generations for this model, retry shortly"
-			WriteErrorRateLimit(w, logCtx.ErrorMsg)
-			return false
-		}
-		imageSlotHeld = true
-		return true
+	// Keep the first slot acquired until the whole request has finished. The
+	// slot was also checked before credential selection in orchestrateRequest,
+	// so a busy refusal has not consumed the credential's rate-limit slot yet;
+	// applyCredentialCompatibilityRouting may have switched the credential
+	// since, hence the re-check here.
+	imageSlot := prepared.imageSlot
+	if imageSlot == nil {
+		imageSlot = &imageGenerationSlot{limit: &p.imageGenerationLimit}
 	}
-	defer func() {
-		if imageSlotHeld {
-			p.imageGenerationLimit.Release()
-		}
-	}()
-	if !acquireImageSlot(realModelID) || !p.enforceBudgetAndRateLimits(w, r, logCtx, modelID, realModelID, body) {
+	defer imageSlot.release()
+	if imageSlot.held && !vertex.LimitsConcurrentImageGenerations(realModelID) {
+		imageSlot.release()
+	}
+	if !imageSlot.acquire(realModelID) {
+		writeImageSlotBusy(w, logCtx)
+		return
+	}
+	if !p.enforceBudgetAndRateLimits(w, r, logCtx, modelID, realModelID, body) {
 		return
 	}
 	logCtx.mark(markAdmitted)
@@ -3062,7 +3153,8 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		logCtx.setBillingPrice(priorRetryPriceModelID, priorRetryPrice, priorRetryPriceWindow)
 	}
 	useRetryCredential := func(next *config.CredentialConfig, nextReq credentialPreparedRequest) bool {
-		if !acquireImageSlot(nextReq.realModelID) {
+		if !imageSlot.acquire(nextReq.realModelID) {
+			writeImageSlotBusy(w, logCtx)
 			return false
 		}
 		cred = next

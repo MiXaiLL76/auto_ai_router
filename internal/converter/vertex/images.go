@@ -483,7 +483,7 @@ func (body *imageRequest) editRequest(model string, images, masks []*openai.Imag
 		if len(masks) != 1 {
 			return nil, imageValidationError("mask", "Only one mask is supported", "invalid_mask")
 		}
-		if cfg != nil && (cfg.Task != "" || strings.EqualFold(cfg.ImageSize, "4K") || strings.EqualFold(cfg.ImageSize, "8K")) {
+		if cfg != nil && (cfg.Task != "" || strings.EqualFold(strings.TrimSpace(cfg.ImageSize), "4K") || strings.EqualFold(strings.TrimSpace(cfg.ImageSize), "8K")) {
 			return nil, imageValidationError("mask", "A mask cannot be combined with task, 4K or 8K", "invalid_mask")
 		}
 		images[0].ReferenceType = string(genai.ImageReferenceTypeBaseImage)

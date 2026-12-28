@@ -443,11 +443,21 @@ func validateImageOutputOptions(profile *geminiModelProfile, imageConfig *genai.
 		imageConfig.Background = normalized
 	}
 	if imageConfig.Task != "" {
-		normalized := genai.ImageTask(strings.ToUpper(string(imageConfig.Task)))
+		normalized := genai.ImageTask(strings.ToUpper(strings.TrimSpace(string(imageConfig.Task))))
 		if !slices.Contains(validGeminiImageTasks, normalized) {
 			return unsupportedImageConfigError("task", string(imageConfig.Task), []string{"upscale", "svg_layering"})
 		}
 		imageConfig.Task = normalized
+	}
+	// Direct upsampling rejects imageConfig.background: the source images keep
+	// their look, and Google answers a combined request with 400 (see
+	// https://docs.cloud.google.com/gemini/platform/models/capabilities/upscale-images).
+	if imageConfig.Task == genai.ImageTaskUpscale && imageConfig.Background != "" {
+		return &converterutil.RequestValidationError{
+			Param:   "background",
+			Code:    "unsupported_value",
+			Message: "background cannot be combined with task upscale",
+		}
 	}
 	return nil
 }

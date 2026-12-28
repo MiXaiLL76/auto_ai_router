@@ -165,6 +165,25 @@ func buildGenerationConfigForCredential(req *openai.OpenAIRequest, model string,
 // UPSCALE uses the source images' geometry and generates its own prompt.
 // In particular, omit the blank text part normally added to image-only turns.
 func (r *VertexRequest) prepareUpscale(cfg *genai.ImageConfig) error {
+	// Google rejects systemInstruction and search tools for direct upsampling:
+	// upscaling is not a prompt-driven generation turn.
+	if r.SystemInstruction != nil && len(r.SystemInstruction.Parts) > 0 {
+		return &converterutil.RequestValidationError{
+			Param:   "system_instruction",
+			Code:    "unsupported_value",
+			Message: "Upscaling does not accept system instructions",
+		}
+	}
+	for _, tool := range r.Tools {
+		if tool != nil && (tool.GoogleSearch != nil || tool.GoogleSearchRetrieval != nil) {
+			return &converterutil.RequestValidationError{
+				Param:   "tools",
+				Code:    "unsupported_value",
+				Message: "Upscaling does not accept Google Search tools",
+			}
+		}
+	}
+	cfg.ImageSize = strings.ToUpper(strings.TrimSpace(cfg.ImageSize))
 	switch cfg.ImageSize {
 	case "", "2K", "4K", "8K":
 	default:
