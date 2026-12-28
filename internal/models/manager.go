@@ -331,16 +331,24 @@ func (r *ModelPriceRegistry) applyMoonshotToolPrices(modelName string, price *Mo
 	if price == nil || r.moonshotToolPrices == nil {
 		return price
 	}
+	return applyMoonshotToolPricesToRow(modelName, price, *r.moonshotToolPrices)
+}
+
+// applyMoonshotToolPricesToRow is applyMoonshotToolPrices for a row that the
+// caller owns (organization tariffs / DB price profiles, whose rows are not
+// in the default registry). It copies the prices into the row's own
+// ToolCostPerCall map, the same place the built-in tools' prices live, and
+// leaves another provider's models untouched.
+func applyMoonshotToolPricesToRow(modelName string, price *ModelPrice, prices ToolPricesProvider) *ModelPrice {
+	if price == nil {
+		return price
+	}
 	if !isMoonshotModelName(modelName) {
 		return price
 	}
 	row := *price
 	row.ToolCostPerCall = maps.Clone(price.ToolCostPerCall)
 	price = &row
-	prices := r.moonshotToolPrices
-	// The prices go into the row's own tool price map, the same place the
-	// built-in tools' prices live: one map, one lookup, and the next
-	// provider's billable tool is a key rather than a new field.
 	if price.ToolCostPerCall == nil {
 		price.ToolCostPerCall = make(map[string]float64, 3)
 	}

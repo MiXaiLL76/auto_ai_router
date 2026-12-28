@@ -197,6 +197,56 @@ func TestMoonshotToolCallsArePriced(t *testing.T) {
 	}
 }
 
+// TestApplyProfileMoonshotToolPrices checks that the router's own Moonshot
+// tool prices reach organization-profile rows (org tariff files and DB price
+// profiles, which never pass through ModelPriceRegistry.Update/MergeDB) --
+// otherwise a DB-priced organization's Moonshot Search/Fetch calls bill at
+// zero. An explicit price on the profile row wins over the router-wide
+// default, and another provider's model is left untouched.
+func TestApplyProfileMoonshotToolPrices(t *testing.T) {
+	prices := map[string]*ModelPrice{
+		"kimi-k3.1-pro": {InputCostPerToken: 2.6e-6, OutputCostPerToken: 1.3e-5},
+		"kimi-k3": {
+			InputCostPerToken: 1e-6,
+			ToolCostPerCall:   map[string]float64{ToolMoonshotSearch: 0.02},
+		},
+		"gpt-4o": {InputCostPerToken: 1e-6},
+	}
+	ApplyProfileMoonshotToolPrices(prices, &ToolPricesProvider{
+		SearchCostPerCall:    0.013,
+		SearchProCostPerCall: 0.013,
+		FetchCostPerCall:     0.013,
+	})
+
+	pro := prices["kimi-k3.1-pro"]
+	if pro.ToolCostPerCall[ToolMoonshotSearch] != 0.013 ||
+		pro.ToolCostPerCall[ToolMoonshotSearchPro] != 0.013 ||
+		pro.ToolCostPerCall[ToolMoonshotFetch] != 0.013 {
+		t.Errorf("the Moonshot tool prices did not reach the profile row: %+v", pro.ToolCostPerCall)
+	}
+	costs := CalculateTokenCosts(&converter.TokenUsage{
+		PromptTokens:           100,
+		CompletionTokens:       20,
+		MoonshotSearchRequests: 1,
+	}, pro)
+	if diff := costs.MoonshotSearchCost - 0.013; diff > 1e-9 || diff < -1e-9 {
+		t.Errorf("the search cost = %v, want 0.013", costs.MoonshotSearchCost)
+	}
+
+	k3 := prices["kimi-k3"]
+	if k3.ToolCostPerCall[ToolMoonshotSearch] != 0.02 {
+		t.Errorf("an explicit profile price was overwritten: %+v", k3.ToolCostPerCall)
+	}
+	if k3.ToolCostPerCall[ToolMoonshotSearchPro] != 0.013 || k3.ToolCostPerCall[ToolMoonshotFetch] != 0.013 {
+		t.Errorf("the missing Moonshot tool prices were not filled in: %+v", k3.ToolCostPerCall)
+	}
+
+	other := prices["gpt-4o"]
+	if other.ToolCostPerCall[ToolMoonshotSearch] != 0 {
+		t.Errorf("another provider's model got Moonshot's tool prices: %+v", other.ToolCostPerCall)
+	}
+}
+
 // TestMoonshotToolsWithoutPricesAreFree checks the other end: a router with
 // no tool price document charges nothing for its own calls, rather than
 // inventing a price.
