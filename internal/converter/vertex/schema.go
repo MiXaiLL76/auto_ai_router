@@ -108,12 +108,42 @@ func (c *schemaConverter) resolveAllOfMember(data map[string]any, depth int) (ma
 		if err != nil {
 			return nil, err
 		}
+		// The member's own fields join the nested allOf's result. Its own
+		// properties/required are merged with the nested ones, not dropped:
+		// the member's own properties used to be skipped whenever the nested
+		// allOf produced any, so a member shaped like
+		// {"allOf":[...],"properties":{"extra":{...}}} lost "extra".
 		for k, v := range data {
 			if k == "allOf" {
 				continue
 			}
-			if _, exists := merged[k]; !exists {
-				merged[k] = v
+			switch k {
+			case "properties":
+				own, _ := v.(map[string]any)
+				nested, _ := merged["properties"].(map[string]any)
+				combined := make(map[string]any, len(own)+len(nested))
+				for name, prop := range own {
+					combined[name] = prop
+				}
+				for name, prop := range nested {
+					combined[name] = prop
+				}
+				if len(combined) > 0 {
+					merged["properties"] = combined
+				}
+			case "required":
+				own, _ := v.([]any)
+				nested, _ := merged["required"].([]any)
+				combined := make([]any, 0, len(own)+len(nested))
+				combined = append(combined, own...)
+				combined = append(combined, nested...)
+				if len(combined) > 0 {
+					merged["required"] = combined
+				}
+			default:
+				if _, exists := merged[k]; !exists {
+					merged[k] = v
+				}
 			}
 		}
 		return merged, nil

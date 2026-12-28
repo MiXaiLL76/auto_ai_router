@@ -356,3 +356,27 @@ func TestAllOfKeepsOwnProperties(t *testing.T) {
 		"the node's own properties must survive alongside the allOf members'")
 	assert.Contains(t, schema.Required, "fromNode")
 }
+
+// TestNestedAllOfKeepsMemberProperties: a member that has both its own
+// properties and a nested allOf must keep both -- the "extend a base plus
+// add fields" idiom. The member's own properties used to be skipped
+// whenever the nested allOf produced any, so the extra fields vanished
+// from the schema (and a required entry could name a property that was
+// no longer declared).
+func TestNestedAllOfKeepsMemberProperties(t *testing.T) {
+	schema, err := convertMapToGenaiSchema(map[string]any{
+		"$defs": map[string]any{
+			"Base": map[string]any{"type": "object", "properties": map[string]any{"base": map[string]any{"type": "string"}}},
+		},
+		"allOf": []any{map[string]any{
+			"allOf":      []any{map[string]any{"$ref": "#/$defs/Base"}},
+			"properties": map[string]any{"extra": map[string]any{"type": "integer"}},
+			"required":   []any{"extra"},
+		}},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, schema)
+	assert.Contains(t, schema.Properties, "base", "the nested allOf's properties must survive")
+	assert.Contains(t, schema.Properties, "extra", "the member's own properties must survive alongside them")
+	assert.Contains(t, schema.Required, "extra")
+}
