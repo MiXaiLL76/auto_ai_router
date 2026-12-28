@@ -35,9 +35,11 @@ type imageResponseFacts struct {
 	Count      int
 	CountKnown bool
 	// OutputPixels lists width×height of the delivered images the response
-	// recognizably carries, in response order (0 = unknown size); images
-	// beyond it are of unknown size.
+	// recognizably carries, in response order (0 = size not stated).
 	OutputPixels []int64
+	// BatchPixels is the width×height usage states once for all delivered
+	// images (0 = not stated); it applies to those without their own size.
+	BatchPixels int64
 	// InputImages is the provider-reported number of source images.
 	InputImages      int
 	InputImagesKnown bool
@@ -54,6 +56,10 @@ type imageResponseFacts struct {
 // usage.generated_images (or, failing that, "n") decides how many of them
 // count. A provider-reported count alone is used when "data" is absent.
 //
+// output_image_count, input_image_count, output_width and output_height are
+// how Qwen-Image 3.0 states these facts, with one size for the whole response.
+// output_image_count can only lower "n", never raise it.
+//
 // A body that isn't a JSON object (empty, an HTML error page, raw image
 // bytes) tells nothing about what the client received, so the count stays
 // unknown rather than zero.
@@ -64,6 +70,20 @@ func imageFactsFromResponseBody(body []byte, requested int) imageResponseFacts {
 	usage := decodeImageUsage(top.RawFold("usage"))
 	facts.InputImages, facts.InputImagesKnown = usage.inputImages()
 	reported, reportedKnown := usage.generatedImages()
+
+	batch, _ := jsonscan.ScanTop(top.RawFold("usage"))
+	if !reportedKnown {
+		if count, ok := usageCount(batch, "output_image_count"); ok {
+			reported, reportedKnown = min(count, requested), true
+		}
+	}
+	if !facts.InputImagesKnown {
+		facts.InputImages, facts.InputImagesKnown = usageCount(batch, "input_image_count")
+	}
+	width, _ := usageCount(batch, "output_width")
+	height, _ := usageCount(batch, "output_height")
+	facts.BatchPixels = imagePixels(strconv.Itoa(width) + "x" + strconv.Itoa(height))
+
 	if items, ok := imageResponseData(top); ok {
 		entries := classifyImageEntries(items)
 		hint := requested
@@ -139,6 +159,15 @@ func (u *imageUsage) inputImages() (int, bool) {
 		return 0, false
 	}
 	return *u.InputImages, true
+}
+
+// usageCount reads a non-negative integer field of a usage object.
+func usageCount(usage *jsonscan.Top, name string) (int, bool) {
+	var value *int
+	if json.Unmarshal(usage.RawFold(name), &value) != nil || value == nil || *value < 0 {
+		return 0, false
+	}
+	return *value, true
 }
 
 // imageEntries classifies the entries of a response "data" array.
@@ -418,6 +447,7 @@ func (l *RequestLogContext) finalizeImageUsage(usage *converter.TokenUsage, stat
 	}
 	details := *l.imageBillingRequest
 	details.OutputPixels = facts.OutputPixels
+	details.BatchPixels = facts.BatchPixels
 	if facts.InputImagesKnown {
 		details.InputImages = facts.InputImages
 	}
