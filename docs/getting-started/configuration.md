@@ -1022,6 +1022,33 @@ From the database catalog the same flags arrive as `air_supports_audio_input`,
 `air_supports_video_client` and `air_supports_video_server` in `litellm_params`; see
 [LiteLLM DB integration](../litellm-integration/litellm_db.md).
 
+## Realtime sessions
+
+A realtime model (live speech translation) is served over a long-lived WebSocket session, not over the HTTP endpoints. The client opens `GET /v1/realtime?model=<name>` (alias `/realtime`) with its router key in the `Authorization` header; the router relays the frames verbatim in the provider's own protocol and only fixes the handshake, the model name and the usage.
+
+```yaml
+models:
+  - name: "live-translate"
+    credential: alibaba
+    realtime: qwen-livetranslate   # qwen-livetranslate | gemini-live
+    max_session_duration: 15m      # Optional: cap on one session (default 15m)
+
+credentials:
+  - name: "alibaba"
+    type: "openai"
+    api_key: "..."
+    realtime_base_url: "wss://dashscope-ws.cn-beijing.aliyuncs.com/api-ws/v1/realtime"
+    realtime_session_limit: 10
+```
+
+`realtime` names the provider's native protocol: `qwen-livetranslate` for Alibaba Model Studio and `gemini-live` for Google's Live API (Gemini API and Vertex AI). `realtime_base_url` overrides the provider's WebSocket endpoint, and `realtime_session_limit` caps how many realtime sessions one credential admits at the same time (unlimited by default).
+
+HTTP endpoints reject realtime models with 400. A client over its own RPM or TPM limit receives 429 before provider selection.
+
+Before opening a provider connection, the router checks the credential's session limit and reserves the first minute at the applicable rate when budget reservations are enabled. A busy or unaffordable credential is skipped without using a provider retry. If no eligible route remains, a rejected reservation takes precedence (402) over a full session pool (429).
+
+A failed provider handshake releases the slot and reservation. The router can try another credential up to the configured `max_provider_retries`. Each attempt resolves the deployment price using the original request time and preserves any organization tariff. Once connected, the session stays on the selected credential and records spend per usage report.
+
 ## YAML Anchors for Models
 
 When many credentials share the same set of models, YAML anchors eliminate repetition.

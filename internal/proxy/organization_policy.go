@@ -99,6 +99,23 @@ func (p *Proxy) admitOrganizationModel(
 		return body, "", "", true
 	}
 
+	if !p.admitCustomOrganizationModel(w, r, publicModelID, logCtx) {
+		return nil, "", "", false
+	}
+	// The public → canonical → model → real chain always lands on RealModelID
+	// (each replacement overwrites the model field unconditionally), so rewrite
+	// the body once instead of parsing and re-serializing it up to three times.
+	if logCtx.RealModelID != publicModelID {
+		body = replaceModelInBodyPreserveContentType(body, r.Header.Get("Content-Type"), publicModelID, logCtx.RealModelID)
+	}
+
+	return body, logCtx.ModelID, logCtx.RealModelID, true
+}
+
+// admitCustomOrganizationModel applies the selected organization's catalog,
+// mappings and price profile before HTTP or WebSocket provider selection.
+func (p *Proxy) admitCustomOrganizationModel(w http.ResponseWriter, r *http.Request, publicModelID string, logCtx *RequestLogContext) bool {
+	policy := logCtx.OrganizationPolicy
 	resolution, err := p.modelManager.ResolveOrganizationModelScoped(policy, publicModelID, logCtx.Scope)
 	if err != nil {
 		logCtx.Status = "failure"
@@ -106,7 +123,7 @@ func (p *Proxy) admitOrganizationModel(
 		logCtx.ErrorMsg = fmt.Sprintf("Model %s not found", publicModelID)
 		logCtx.Logged = true
 		WriteErrorNotFound(w, logCtx.ErrorMsg)
-		return nil, "", "", false
+		return false
 	}
 
 	candidates := modelNameCandidates(resolution.PublicModelID, resolution.CanonicalModelID, resolution.ModelID)
@@ -115,7 +132,7 @@ func (p *Proxy) admitOrganizationModel(
 		logCtx.HTTPStatus = http.StatusForbidden
 		logCtx.ErrorMsg = "Model not allowed"
 		WriteErrorForbidden(w, "Model not allowed")
-		return nil, "", "", false
+		return false
 	}
 	if resolution.ModelPrice == nil {
 		logCtx.Status = "failure"
@@ -123,14 +140,7 @@ func (p *Proxy) admitOrganizationModel(
 		logCtx.ErrorMsg = "model pricing unavailable"
 		logCtx.Logged = true
 		WriteErrorServiceUnavailable(w, "Model pricing unavailable")
-		return nil, "", "", false
-	}
-
-	// The public → canonical → model → real chain always lands on RealModelID
-	// (each replacement overwrites the model field unconditionally), so rewrite
-	// the body once instead of parsing and re-serializing it up to three times.
-	if resolution.RealModelID != publicModelID {
-		body = replaceModelInBodyPreserveContentType(body, r.Header.Get("Content-Type"), publicModelID, resolution.RealModelID)
+		return false
 	}
 
 	logCtx.PublicModelID = resolution.PublicModelID
@@ -146,7 +156,7 @@ func (p *Proxy) admitOrganizationModel(
 	logCtx.setBillingPrice(resolution.PriceModelID, resolvedPrice, window)
 	applyPriceSourceToLogCtx(logCtx, source)
 
-	return body, resolution.ModelID, resolution.RealModelID, true
+	return true
 }
 
 // resolveOrganizationPriceAt computes the price, pricing_schedule window,
