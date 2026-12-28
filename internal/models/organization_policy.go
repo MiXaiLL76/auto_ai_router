@@ -178,8 +178,8 @@ func LoadOrganizationPolicies(
 				if !policy.inSurface(manager, modelID) {
 					return nil, fmt.Errorf("organization policy %q: allowlisted model %q is not routable", cfg.OrganizationID, modelID)
 				}
-				if _, ok := policy.prices[modelID]; !ok {
-					return nil, fmt.Errorf("organization policy %q: allowlisted model %q has no exact profile price", cfg.OrganizationID, modelID)
+				if resolution, err := manager.ResolveOrganizationModel(policy, modelID); err != nil || resolution.ModelPrice == nil {
+					return nil, fmt.Errorf("organization policy %q: allowlisted model %q has no profile price", cfg.OrganizationID, modelID)
 				}
 			}
 		}
@@ -281,12 +281,66 @@ func (p *OrganizationPolicy) MappingTarget(modelID string) (string, bool) {
 	return target, ok
 }
 
+// LookupProfilePrice looks a model price up in an organization tariff or
+// price-profile map. It mirrors the global price registry's two-pass lookup:
+// the raw key (trimmed, lowercased) first, then the normalized model name
+// (provider prefix stripped, e.g. "glm-5.3-flash" for "z-ai/glm-5.3-flash").
+// It only ever reads the organization's own map, never the global registry.
+func LookupProfilePrice(prices map[string]*ModelPrice, modelID string) (*ModelPrice, bool) {
+	if len(prices) == 0 {
+		return nil, false
+	}
+	modelID = strings.TrimSpace(modelID)
+	if modelID == "" {
+		return nil, false
+	}
+	if price, ok := prices[modelID]; ok {
+		return price, true
+	}
+	raw := strings.ToLower(modelID)
+	if raw != modelID {
+		if price, ok := prices[raw]; ok {
+			return price, true
+		}
+	}
+	normalized := NormalizeModelName(modelID)
+	if normalized == "" || normalized == modelID || normalized == raw {
+		return nil, false
+	}
+	price, ok := prices[normalized]
+	return price, ok
+}
+
+// resolveProfilePrice tries candidates in priority order, returning the first
+// candidate that has a price row in the map together with that row.
+func resolveProfilePrice(prices map[string]*ModelPrice, candidates ...string) (string, *ModelPrice) {
+	for _, candidate := range candidates {
+		if price, ok := LookupProfilePrice(prices, candidate); ok {
+			return candidate, price
+		}
+	}
+	return "", nil
+}
+
+// Price returns the organization's own price row for modelID: an exact key
+// match first, then the normalized name (provider prefix stripped), so a
+// profile keyed by bare model names prices the provider-prefixed public names
+// clients send (e.g. "glm-5.3-flash" for "z-ai/glm-5.3-flash").
 func (p *OrganizationPolicy) Price(modelID string) (*ModelPrice, bool) {
 	if p == nil {
 		return nil, false
 	}
-	price, ok := p.prices[modelID]
-	return price, ok
+	return LookupProfilePrice(p.prices, modelID)
+}
+
+// ResolvePrice tries candidates in priority order (normally the request's
+// public, canonical, routed and real model IDs) and returns the first
+// candidate that has a price row in this organization's profile.
+func (p *OrganizationPolicy) ResolvePrice(candidates ...string) (string, *ModelPrice) {
+	if p == nil {
+		return "", nil
+	}
+	return resolveProfilePrice(p.prices, candidates...)
 }
 
 func (p *OrganizationPolicy) CacheKey() string {
@@ -332,7 +386,7 @@ func (m *Manager) ResolveOrganizationModel(policy *OrganizationPolicy, publicID 
 		if realName, ok := m.GetRealModelName(publicRouteID); ok {
 			realID = realName
 		}
-		price, _ := policy.Price(publicID)
+		_, price := policy.ResolvePrice(publicID, canonicalID, publicRouteID, realID)
 		return OrganizationModelResolution{
 			PublicModelID:    publicID,
 			CanonicalModelID: canonicalID,
@@ -358,7 +412,7 @@ func (m *Manager) ResolveOrganizationModel(policy *OrganizationPolicy, publicID 
 	if realName, ok := m.GetRealModelName(modelID); ok {
 		realID = realName
 	}
-	price, _ := policy.Price(publicID)
+	_, price := policy.ResolvePrice(publicID, canonicalID, modelID, realID)
 	return OrganizationModelResolution{
 		PublicModelID:    publicID,
 		CanonicalModelID: canonicalID,
@@ -455,6 +509,39 @@ func (m *Manager) scopedAllModelsCacheKeyForOrganizationLocked(visibility scope.
 	return m.scopedAllModelsCacheKeyLocked(visibility) + "|op:" + policy.CacheKey()
 }
 
+// organizationModelPricedLocked reports whether the organization's profile
+// has a price for publicID via the same candidate chain
+// ResolveOrganizationModel uses: public, canonical, routed and real model IDs.
+// The caller holds m.mu.
+func (m *Manager) organizationModelPricedLocked(policy *OrganizationPolicy, publicID string) bool {
+	candidates := []string{publicID}
+	if target, mapped := policy.MappingTarget(publicID); mapped {
+		candidates = append(candidates, target)
+		if routeID, active := m.resolveOrganizationMappingTargetLocked(target); active {
+			candidates = append(candidates, routeID)
+			if realName, ok := m.modelRealNames[routeID]; ok {
+				candidates = append(candidates, realName)
+			}
+		}
+	} else {
+		canonicalID := publicID
+		if resolved, isAlias, unambiguous := m.clientAliasTargetLocked(publicID); isAlias && unambiguous {
+			canonicalID = resolved
+			candidates = append(candidates, resolved)
+		}
+		modelID := canonicalID
+		if resolved, ok := m.modelAliases[modelID]; ok {
+			modelID = resolved
+			candidates = append(candidates, resolved)
+		}
+		if realName, ok := m.modelRealNames[modelID]; ok {
+			candidates = append(candidates, realName)
+		}
+	}
+	_, price := policy.ResolvePrice(candidates...)
+	return price != nil
+}
+
 func (m *Manager) projectOrganizationCatalog(response ModelsResponse, visibility scope.Context, policy *OrganizationPolicy) ModelsResponse {
 	if policy == nil {
 		return response
@@ -483,7 +570,7 @@ func (m *Manager) projectOrganizationCatalog(response ModelsResponse, visibility
 		if !policy.allowlistAdmitsLocked(model.ID) {
 			continue
 		}
-		if _, priced := policy.prices[model.ID]; !priced {
+		if !m.organizationModelPricedLocked(policy, model.ID) {
 			continue
 		}
 		publicByID[model.ID] = model
@@ -492,7 +579,7 @@ func (m *Manager) projectOrganizationCatalog(response ModelsResponse, visibility
 		if !policy.allowlistAdmitsLocked(modelID) {
 			continue
 		}
-		if _, priced := policy.prices[modelID]; !priced {
+		if !m.organizationModelPricedLocked(policy, modelID) {
 			continue
 		}
 		publicByID[modelID] = Model{
@@ -508,11 +595,15 @@ func (m *Manager) projectOrganizationCatalog(response ModelsResponse, visibility
 				continue
 			}
 		}
-		if _, priced := policy.prices[source]; !priced {
-			continue
-		}
 		routeID, active := m.resolveOrganizationMappingTargetLocked(target)
 		if !active || !m.modelVisibleInScopeLocked(routeID, visibility) {
+			continue
+		}
+		candidates := []string{source, target, routeID}
+		if realName, ok := m.modelRealNames[routeID]; ok {
+			candidates = append(candidates, realName)
+		}
+		if _, price := policy.ResolvePrice(candidates...); price == nil {
 			continue
 		}
 		model := Model{ID: source, Object: "model", OwnedBy: "system"}

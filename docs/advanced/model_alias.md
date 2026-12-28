@@ -246,13 +246,15 @@ organization_policies:
 
 For a mapped organization request AIR keeps separate identifiers:
 
-| Field              | Value                                                     |
-| ------------------ | --------------------------------------------------------- |
-| `PublicModelID`    | Exact model string from the client request                |
-| `CanonicalModelID` | Organization mapping target or global canonical public ID |
-| `ModelID`          | Final routable AIR ID after global `model_alias`          |
-| `RealModelID`      | Provider-facing model ID                                  |
-| `PriceModelID`     | Exact public model ID from the client request             |
+| Field              | Value                                                      |
+| ------------------ | ---------------------------------------------------------- |
+| `PublicModelID`    | Exact model string from the client request                 |
+| `CanonicalModelID` | Organization mapping target or global canonical public ID  |
+| `ModelID`          | Final routable AIR ID after global `model_alias`           |
+| `RealModelID`      | Provider-facing model ID                                   |
+| `PriceModelID`     | Public model ID from the client request (billing metadata) |
+
+An organization tariff profile row is resolved from `PublicModelID`, `CanonicalModelID`, `ModelID`, and `RealModelID` in that order, trying an exact key match first and then the normalized model name (trimmed, lowercased, with any `provider/` prefix stripped) — the same two-pass lookup the default price registry uses. `PriceModelID` remains the client's public model ID recorded in spend metadata.
 
 An organization mapping shadows every global meaning of the same request ID only for that organization. The mapping target must be a direct active route or one active global `model_alias` key. It cannot target another organization entry, `public_model_alias`, or `accepted_model_alias`.
 

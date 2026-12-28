@@ -135,10 +135,24 @@ func (p *Proxy) admitCustomOrganizationModel(w http.ResponseWriter, r *http.Requ
 		return false
 	}
 	if resolution.ModelPrice == nil {
+		// Log and count the refusal: this path sets Logged below, so the
+		// request never reaches spend logging, and without a line here a
+		// misconfigured tariff profile shows up only as a bare 503 to the
+		// client with nothing in the router logs or request metrics.
+		p.logger.ErrorContext(r.Context(), "Organization model pricing unavailable",
+			"organization_id", policy.OrganizationID,
+			"price_profile_id", policy.PriceProfileID,
+			"model", publicModelID,
+			"resolved_model_id", resolution.ModelID,
+			"real_model_id", resolution.RealModelID,
+			"path", r.URL.Path,
+			"request_id", logCtx.RequestID,
+		)
 		logCtx.Status = "failure"
 		logCtx.HTTPStatus = http.StatusServiceUnavailable
 		logCtx.ErrorMsg = "model pricing unavailable"
 		logCtx.Logged = true
+		p.metrics.RecordRequest("", r.URL.Path, publicModelID, http.StatusServiceUnavailable, time.Since(logCtx.StartTime))
 		WriteErrorServiceUnavailable(w, "Model pricing unavailable")
 		return false
 	}
@@ -327,7 +341,7 @@ func (p *Proxy) effectiveOrganizationPrice(ctx context.Context, policy *routermo
 			"Price source: DB price profile is stale (not refreshed by the latest sync), billing from file", fields)
 		return filePrice, baselineSource
 	}
-	dbPrice, ok := dbProfile.Prices[priceModelID]
+	dbPrice, ok := dbProfile.Price(priceModelID)
 	if !ok {
 		p.warnPriceEventOnce(ctx, &priceSourceFallbackWarnings, "missing-price", policy, dbProfile.Version, priceModelID,
 			"Price source: no DB price for this model, billing from file", fields)
@@ -361,7 +375,7 @@ func (p *Proxy) logPriceShadowComparison(ctx context.Context, policy *routermode
 			"Price shadow comparison: no DB price profile", fields)
 		return
 	}
-	dbPrice, ok := dbProfile.Prices[priceModelID]
+	dbPrice, ok := dbProfile.Price(priceModelID)
 	if !ok {
 		p.warnPriceEventOnce(ctx, &priceShadowComparisonWarnings, "missing-price", policy, dbProfile.Version, priceModelID,
 			"Price shadow comparison: no DB price for this model", fields)

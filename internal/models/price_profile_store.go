@@ -67,6 +67,12 @@ func (s *PriceProfileStore) Replace(profiles map[string]PriceProfileVersion) {
 	s.snapshot.Store(&next)
 }
 
+// Price looks up one model's price within this profile snapshot, using the
+// same exact-then-normalized lookup as OrganizationPolicy.Price.
+func (v PriceProfileVersion) Price(modelID string) (*ModelPrice, bool) {
+	return LookupProfilePrice(v.Prices, modelID)
+}
+
 // Price looks up one model's price within one profile.
 func (s *PriceProfileStore) Price(profileID, modelID string) (*ModelPrice, bool) {
 	snapshot := *s.snapshot.Load()
@@ -74,8 +80,7 @@ func (s *PriceProfileStore) Price(profileID, modelID string) (*ModelPrice, bool)
 	if !ok {
 		return nil, false
 	}
-	price, ok := profile.Prices[modelID]
-	return price, ok
+	return profile.Price(modelID)
 }
 
 // Profile returns one profile's current version and SHA-256, for /health

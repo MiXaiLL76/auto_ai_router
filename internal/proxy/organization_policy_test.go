@@ -19,7 +19,9 @@ import (
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/queries"
 	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/monitoring"
 	"github.com/mixaill76/auto_ai_router/internal/testhelpers"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -162,7 +164,53 @@ func TestOrganizationPolicy_ShadowMappingUsesExactPriceAndMetadata(t *testing.T)
 
 }
 
-func TestOrganizationPolicy_MissingExactPriceRejectsBeforeProvider(t *testing.T) {
+// TestOrganizationPolicy_MappingPricesFromTargetProfileKey: a mapped request
+// is priced by the organization's profile row for its target (canonical /
+// routed / real ID) when the public ID itself has no row, mirroring the
+// default price registry's candidate lookup.
+func TestOrganizationPolicy_MappingPricesFromTargetProfileKey(t *testing.T) {
+	var calls atomic.Int32
+	var upstreamModel string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var body map[string]any
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		upstreamModel, _ = body["model"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","model":"route-b","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`))
+	}))
+	defer upstream.Close()
+
+	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{
+		"token": {Token: "token-hash", UserID: "user-1", DirectOrganizationID: "org-1", OrganizationID: "org-1"},
+	}}
+	prx := newOrganizationPolicyProxy(t, upstream.URL, db, []config.OrganizationPolicyConfig{{
+		OrganizationID:  "org-1",
+		PriceProfileID:  "profile-1",
+		ModelPricesLink: writeProxyPolicyPrices(t, `{"route-b":{"input_cost_per_token":0.001,"output_cost_per_token":0.002}}`),
+		ModelMappings:   map[string]string{"public/shared": "route-b"},
+	}})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", stringsReader(`{"model":"public/shared","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer token")
+	w := httptest.NewRecorder()
+
+	prx.ProxyRequest(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, int32(1), calls.Load())
+	assert.Equal(t, "route-b", upstreamModel)
+	require.Len(t, db.logs, 1)
+	assert.Equal(t, "route-b", db.logs[0].Model)
+	assert.InDelta(t, 0.02, db.logs[0].Spend, 1e-9)
+	var metadata map[string]any
+	require.NoError(t, json.Unmarshal([]byte(db.logs[0].Metadata), &metadata))
+	spendMetadata := metadata["spend_logs_metadata"].(map[string]any)
+	assert.Equal(t, "public/shared", spendMetadata["billing_price_model_name"])
+}
+
+func TestOrganizationPolicy_MissingPriceRejectsBeforeProvider(t *testing.T) {
+	monitoring.RequestsTotal.Reset()
 	var calls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -176,9 +224,12 @@ func TestOrganizationPolicy_MissingExactPriceRejectsBeforeProvider(t *testing.T)
 	prx := newOrganizationPolicyProxy(t, upstream.URL, db, []config.OrganizationPolicyConfig{{
 		OrganizationID:  "org-1",
 		PriceProfileID:  "profile-1",
-		ModelPricesLink: writeProxyPolicyPrices(t, `{"route-b":{"input_cost_per_token":0.001}}`),
+		ModelPricesLink: writeProxyPolicyPrices(t, `{"unrelated-model":{"input_cost_per_token":0.001}}`),
 		ModelMappings:   map[string]string{"public/shared": "route-b"},
 	}})
+	handler := &recordingHandler{}
+	prx.logger = slog.New(handler)
+	prx.metrics = monitoring.New(true)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", stringsReader(`{"model":"public/shared","messages":[]}`))
 	req.Header.Set("Authorization", "Bearer token")
@@ -189,6 +240,87 @@ func TestOrganizationPolicy_MissingExactPriceRejectsBeforeProvider(t *testing.T)
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
 	assert.Equal(t, int32(0), calls.Load())
 	assert.Empty(t, db.logs)
+
+	var logged bool
+	for _, record := range handler.records {
+		if record.Message != "Organization model pricing unavailable" {
+			continue
+		}
+		logged = true
+		assert.Equal(t, slog.LevelError, record.Level)
+		org, ok := handler.attr(record, "organization_id")
+		require.True(t, ok)
+		assert.Equal(t, "org-1", org)
+		profile, ok := handler.attr(record, "price_profile_id")
+		require.True(t, ok)
+		assert.Equal(t, "profile-1", profile)
+		model, ok := handler.attr(record, "model")
+		require.True(t, ok)
+		assert.Equal(t, "public/shared", model)
+	}
+	assert.True(t, logged, "the 503 must be logged with organization, profile and model context")
+	assert.Equal(t, 1.0, testutil.ToFloat64(monitoring.RequestsTotal.WithLabelValues("", "public/shared", "/v1/chat/completions", "503")),
+		"the 503 must be counted in RequestsTotal")
+}
+
+// TestOrganizationPolicy_ProviderPrefixedModelUsesNormalizedProfilePrice
+// covers the incident shape: a profile keyed by bare model names (like the
+// default price list) must price a provider-prefixed public model ID such as
+// "z-ai/glm-5.3-flash" via its normalized name "glm-5.3-flash".
+func TestOrganizationPolicy_ProviderPrefixedModelUsesNormalizedProfilePrice(t *testing.T) {
+	var calls atomic.Int32
+	var upstreamModel string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var body map[string]any
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		upstreamModel, _ = body["model"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","model":"z-ai/glm-5.3-flash","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`))
+	}))
+	defer upstream.Close()
+
+	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{
+		"token": {Token: "token-hash", UserID: "user-1", DirectOrganizationID: "org-1", OrganizationID: "org-1"},
+	}}
+	credential := config.CredentialConfig{
+		Name: "provider", Type: config.ProviderTypeOpenAI, BaseURL: upstream.URL, APIKey: "provider-key", RPM: 100, TPM: 10000,
+	}
+	logger := testhelpers.NewTestLogger()
+	manager := routermodels.New(logger, 100, []config.ModelRPMConfig{{Name: "z-ai/glm-5.3-flash", Credential: credential.Name}})
+	manager.LoadModelsFromConfig([]config.CredentialConfig{credential})
+	manager.SetCredentials([]config.CredentialConfig{credential})
+	registry, err := routermodels.LoadOrganizationPolicies([]config.OrganizationPolicyConfig{{
+		OrganizationID:  "org-1",
+		PriceProfileID:  "profile-1",
+		ModelPricesLink: writeProxyPolicyPrices(t, `{"glm-5.3-flash":{"input_cost_per_token":0.001,"output_cost_per_token":0.002}}`),
+	}}, manager, routermodels.OrganizationPolicyLoadOptions{
+		LiteLLMDBEnabled:      true,
+		LiteLLMDBRequired:     true,
+		DisableSpendLogsWrite: false,
+	})
+	require.NoError(t, err)
+	builder := NewTestProxyBuilder().WithCredentials(credential).WithMasterKey("master-key")
+	builder.config.ModelManager = manager
+	builder.config.OrganizationPolicies = registry
+	prx := builder.Build()
+	prx.LiteLLMDB = db
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", stringsReader(`{"model":"z-ai/glm-5.3-flash","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer token")
+	w := httptest.NewRecorder()
+
+	prx.ProxyRequest(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, int32(1), calls.Load())
+	assert.Equal(t, "z-ai/glm-5.3-flash", upstreamModel)
+	require.Len(t, db.logs, 1)
+	assert.InDelta(t, 0.02, db.logs[0].Spend, 1e-9)
+	var metadata map[string]any
+	require.NoError(t, json.Unmarshal([]byte(db.logs[0].Metadata), &metadata))
+	spendMetadata := metadata["spend_logs_metadata"].(map[string]any)
+	assert.Equal(t, "z-ai/glm-5.3-flash", spendMetadata["billing_price_model_name"])
 }
 
 func TestOrganizationPolicy_ACLDenialPrecedesMissingPrice(t *testing.T) {
@@ -602,6 +734,24 @@ func TestEffectiveOrganizationPrice(t *testing.T) {
 	// explicit empty map (the DB payload set it to {}) bill identically --
 	// reflect.DeepEqual would treat them as different and log a false
 	// disagreement on every request for this model.
+	t.Run("matches a normalized profile key in shadow", func(t *testing.T) {
+		handler := &recordingHandler{}
+		store := routermodels.NewPriceProfileStore()
+		store.Replace(map[string]routermodels.PriceProfileVersion{
+			"profile-1": {Version: "v-normalized", Prices: map[string]*routermodels.ModelPrice{"glm-5.3-flash": filePrice}},
+		})
+		rollout := routermodels.NewRolloutStore()
+		rollout.Replace(routermodels.Rollout{Mode: routermodels.RolloutShadow}, routermodels.Rollout{})
+		prx := &Proxy{logger: slog.New(handler), priceProfileStore: store, rolloutStore: rollout}
+
+		got, _ := prx.effectiveOrganizationPrice(t.Context(), policy, "", "z-ai/glm-5.3-flash", filePrice)
+
+		assert.Same(t, filePrice, got, "shadow must never bill from the DB source")
+		require.Len(t, handler.records, 1)
+		assert.Equal(t, slog.LevelDebug, handler.records[0].Level, "a provider-prefixed ID priced by its bare profile key must agree, not warn missing")
+		assert.Contains(t, handler.records[0].Message, "agree")
+	})
+
 	t.Run("nil and empty maps are not a disagreement", func(t *testing.T) {
 		handler := &recordingHandler{}
 		filePriceNilMap := &routermodels.ModelPrice{InputCostPerToken: 1, ToolCostPerCall: nil}
@@ -711,6 +861,30 @@ func TestEffectiveOrganizationPrice_Full(t *testing.T) {
 	assert.Equal(t, "v1", source.Version)
 	assert.Equal(t, "db-sha", source.SHA256, "the identity recorded on the request must be the DB payload's own digest")
 	assert.Empty(t, handler.records, "full billing from a model the DB has a price for logs nothing")
+}
+
+// TestEffectiveOrganizationPrice_FullNormalizedProfileKey: a DB profile keyed
+// by bare model names must bill a provider-prefixed public ID via the
+// normalized lookup instead of falling back to the file tariff.
+func TestEffectiveOrganizationPrice_FullNormalizedProfileKey(t *testing.T) {
+	policy := &routermodels.OrganizationPolicy{OrganizationID: "org-1", PriceProfileID: "profile-1"}
+	filePrice := &routermodels.ModelPrice{InputCostPerToken: 1}
+	dbPrice := &routermodels.ModelPrice{InputCostPerToken: 2}
+	store := routermodels.NewPriceProfileStore()
+	store.Replace(map[string]routermodels.PriceProfileVersion{
+		"profile-1": {Version: "v1", SHA256: "db-sha", Prices: map[string]*routermodels.ModelPrice{"glm-5.3-flash": dbPrice}},
+	})
+	rollout := routermodels.NewRolloutStore()
+	rollout.Replace(routermodels.Rollout{Mode: routermodels.RolloutFull}, routermodels.Rollout{})
+	handler := &recordingHandler{}
+	prx := &Proxy{logger: slog.New(handler), priceProfileStore: store, rolloutStore: rollout}
+
+	got, source := prx.effectiveOrganizationPrice(t.Context(), policy, "any-key", "z-ai/glm-5.3-flash", filePrice)
+
+	assert.Same(t, dbPrice, got, "a provider-prefixed public ID must find the bare DB profile key")
+	assert.Equal(t, priceSourceDB, source.Source)
+	assert.True(t, source.Live)
+	assert.Empty(t, handler.records)
 }
 
 // TestEffectiveOrganizationPrice_FullFallsBackToFileWhenDBHasNoPrice: a

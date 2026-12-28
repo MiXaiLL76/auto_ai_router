@@ -47,11 +47,11 @@ organization_policies:
 
 The section is disabled when omitted. When present, it requires `litellm_db.enabled: true`, `litellm_db.is_required: true`, and `litellm_db.disable_spend_logs_write: false`.
 
-Organization profile lookup is exact and case-sensitive. AIR prices mapped requests by the raw public model ID from the client request. It does not fall back to the default registry, database prices, canonical IDs, routed IDs, real provider IDs, or normalized names.
+Organization profile lookup uses the same two-pass matching as the default price registry: an exact key match first, then the normalized model name (trimmed, lowercased, with any `provider/` prefix stripped). AIR tries the request's public, canonical, routed, and real model IDs in that order, so a profile keyed by bare model names prices provider-prefixed public names (for example `glm-5.3-flash` prices `z-ai/glm-5.3-flash`). It never falls back to the default registry or database prices; only the organization's own profile is consulted.
 
 The organization tariff JSON is strict. Duplicate exact keys, unknown row fields, `null` rows, and empty price objects fail startup. An explicit free model must still include at least one recognized price field with a zero value.
 
-When `model_allowlist` is omitted, the organization sees the global callable surface plus organization mapping keys, subject to exact profile prices in `/v1/models`. A callable request without an exact profile row returns `503` before provider selection. When `model_allowlist` is present and empty, the organization surface is empty. When present and non-empty, every listed ID must be routable and have an exact profile row at startup.
+When `model_allowlist` is omitted, the organization sees the global callable surface plus organization mapping keys, subject to matching profile prices in `/v1/models`. A callable request without a matching profile row returns `503` before provider selection. When `model_allowlist` is present and empty, the organization surface is empty. When present and non-empty, every listed ID must be routable and have a matching profile row at startup.
 
 ### Provider credential exclusion
 
@@ -67,7 +67,7 @@ organization_policies:
 
 This policy uses the standard model aliases, price lookup, and price refresh schedule. Key and team access restrictions still apply. SpendLogs retain the organization identity without a custom billing profile ID or digest.
 
-The two tariff fields must be supplied together or omitted together. `model_allowlist` and nonempty `model_mappings` require a tariff profile. Policies with a tariff profile retain exact public model price matching.
+The two tariff fields must be supplied together or omitted together. `model_allowlist` and nonempty `model_mappings` require a tariff profile. Policies with a tariff profile price requests only from that profile, using the normalized lookup described above.
 
 Credential exclusions apply during request routing. The model catalog is unchanged. A request fails if every eligible provider credential is excluded.
 
