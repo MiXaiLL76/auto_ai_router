@@ -26,11 +26,11 @@ var foreignHistoryRefusals = [][]byte{
 var foreignInputIDRefusal = regexp.MustCompile(`Invalid 'input\[[0-9]+\]\.id': .* Expected an ID that begins with '`)
 
 // reasoningRoute: only owner gets what the conversation's account bound to itself, and nobody once it is refused.
-// responses: the client sent a Responses body; cleanable: cleaning the body sent to this account would change it.
+// responses: the client sent a Responses body; cleanable: whether cleaning the body sent to this account would change it, nil when it may not be cleaned.
 type reasoningRoute struct {
 	owner     string
 	responses bool
-	cleanable bool
+	cleanable func() bool
 	refused   bool
 }
 
@@ -64,7 +64,7 @@ func conversationOwner(preferredCredentialName string, logCtx *RequestLogContext
 // client's body for a proxy and in the passthrough or converted one for a provider, Gemini signatures elsewhere.
 func (req *credentialPreparedRequest) cleanForeignHistory(ctx context.Context, cred *config.CredentialConfig, deepSeek bool) {
 	if route := reasoningRouteFrom(ctx); route != nil {
-		route.cleanable = false
+		route.cleanable = nil
 	}
 	switch {
 	case cred.IsProxyLike():
@@ -91,15 +91,17 @@ func withoutForeignReasoning(ctx context.Context, cred *config.CredentialConfig,
 	if route == nil {
 		return body
 	}
-	route.cleanable = false
+	route.cleanable = nil
 	if cred.Type == config.ProviderTypeAIR {
 		return body
 	}
-	cleaned := responses.DropReasoningHistory(body)
-	if deepSeek {
-		cleaned = responses.FillReasoningText(cleaned)
-	}
-	return route.bodyForAccount(cred, body, cleaned)
+	return route.bodyForAccount(cred, body, func(body []byte) []byte {
+		body = responses.DropReasoningHistory(body)
+		if deepSeek {
+			body = responses.FillReasoningText(body)
+		}
+		return body
+	})
 }
 
 // withoutForeignSignatures removes Gemini signatures from tool calls and text history.
@@ -110,24 +112,25 @@ func withoutForeignSignatures(ctx context.Context, cred *config.CredentialConfig
 		if route == nil {
 			return body
 		}
-		return route.bodyForAccount(cred, body, converterutil.StripHistoryThoughtSignatures(body))
+		return route.bodyForAccount(cred, body, converterutil.StripHistoryThoughtSignatures)
 	}
 	return body
 }
 
-func (route *reasoningRoute) bodyForAccount(cred *config.CredentialConfig, body, cleaned []byte) []byte {
+// bodyForAccount leaves the conversation's account its body as is: whether clean changes it is found out only after a refusal.
+func (route *reasoningRoute) bodyForAccount(cred *config.CredentialConfig, body []byte, clean func([]byte) []byte) []byte {
 	if route.owns(cred) {
-		route.cleanable = !bytes.Equal(body, cleaned)
+		route.cleanable = func() bool { return !bytes.Equal(body, clean(body)) }
 		return body
 	}
-	return cleaned
+	return clean(body)
 }
 
 // retryProxyAfterForeignReasoning inspects the initial SSE bytes while the
 // client response can still be retried. Other streams keep the bytes read by the peek.
 func (p *Proxy) retryProxyAfterForeignReasoning(r *http.Request, cred *config.CredentialConfig, resp *ProxyResponse, triedCreds map[string]bool) bool {
 	route := reasoningRouteFrom(r.Context())
-	if cred.Type != config.ProviderTypeProxy || route == nil || route.refused || !route.cleanable {
+	if cred.Type != config.ProviderTypeProxy || route == nil || route.refused || route.cleanable == nil {
 		return false
 	}
 	if !resp.IsStreaming {
@@ -151,12 +154,15 @@ func (p *Proxy) retryProxyAfterForeignReasoning(r *http.Request, cred *config.Cr
 	_ = resp.StreamBody.Close()
 	resp.StreamBody = nil
 	resp.IsStreaming = false
+	// forwardToProxy has already counted a non-200 attempt.
+	if resp.StatusCode == http.StatusOK {
+		p.metrics.RecordCredentialAttemptError(cred.Name)
+	}
 	resp.StatusCode = status
 	resp.Body = body
 	resp.Headers.Set("Content-Type", "application/json")
 	resp.Headers.Del("Content-Length")
 	dropRepresentationIntegrityHeaders(resp.Headers)
-	p.metrics.RecordCredentialAttemptError(cred.Name)
 	return true
 }
 
@@ -164,10 +170,13 @@ func (p *Proxy) retryProxyAfterForeignReasoning(r *http.Request, cred *config.Cr
 // A stream can only be retried while the response is uncommitted.
 func retryAfterForeignReasoning(r *http.Request, cred *config.CredentialConfig, statusCode int, body []byte, triedCreds map[string]bool) bool {
 	route := reasoningRouteFrom(r.Context())
-	if route == nil || route.refused || !route.cleanable || statusCode < http.StatusBadRequest {
+	if route == nil || route.refused || route.cleanable == nil || statusCode < http.StatusBadRequest {
 		return false
 	}
 	if !foreignInputIDRefusal.Match(body) && !slices.ContainsFunc(foreignHistoryRefusals, func(refusal []byte) bool { return bytes.Contains(body, refusal) }) {
+		return false
+	}
+	if !route.cleanable() {
 		return false
 	}
 	route.refused = true

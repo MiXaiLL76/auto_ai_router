@@ -5,12 +5,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/monitoring"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -500,6 +503,52 @@ func TestForeignReasoningRefusedInProxyStreamRetriesWithoutReasoning(t *testing.
 	assert.NotContains(t, w.Body.String(), "invalid_encrypted_content")
 }
 
+func TestForeignRefusalInProxyStreamCountsOneAttemptError(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusBadRequest} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			upstream := &recordingUpstream{answer: func(body string, w http.ResponseWriter) {
+				if strings.Contains(body, "encrypted_content") {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(status)
+					_, _ = io.WriteString(w, "data: "+foreignReasoningRejection+"\n\n")
+					return
+				}
+				answerCompleted(body, w)
+			}}
+			server := upstream.server(t)
+			defer server.Close()
+			name := "refusing-proxy-" + strconv.Itoa(status)
+			prx := NewTestProxyBuilder().WithCredentials(config.CredentialConfig{
+				Name: name, Type: config.ProviderTypeProxy, BaseURL: server.URL, APIKey: "key", RPM: 100, TPM: 100000,
+			}).WithMaxProviderRetries(3).Build()
+			prx.metrics = monitoring.New(true)
+			attemptErrors := monitoring.CredentialErrorsTotal.WithLabelValues(name)
+			before := testutil.ToFloat64(attemptErrors)
+
+			w := httptest.NewRecorder()
+			prx.ProxyRequest(w, newRequestHeadersClientRequest("/v1/responses", foreignReasoningRequest))
+
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			require.Len(t, upstream.received(), 2)
+			assert.InDelta(t, 1, testutil.ToFloat64(attemptErrors)-before, 0)
+		})
+	}
+}
+
+func TestConversationAccountBodyIsNotCleanedBeforeRefusal(t *testing.T) {
+	account := &config.CredentialConfig{Name: "a", Type: config.ProviderTypeOpenAI}
+	route := &reasoningRoute{owner: "a"}
+	cleanings := 0
+	clean := func([]byte) []byte { cleanings++; return []byte("cleaned") }
+
+	assert.Equal(t, "body", string(route.bodyForAccount(account, []byte("body"), clean)))
+	assert.Zero(t, cleanings)
+	assert.True(t, route.cleanable())
+
+	route.refused = true
+	assert.Equal(t, "cleaned", string(route.bodyForAccount(account, []byte("body"), clean)))
+}
+
 const (
 	deepSeekResponsesRequest = `{"model":"deepseek-chat","stream":true,"input":[` +
 		`{"role":"user","content":"hi"},` +
@@ -637,11 +686,12 @@ func TestForeignRefusalRetryFollowsTheBodySent(t *testing.T) {
 	provider := &config.CredentialConfig{Name: "a", Type: config.ProviderTypeOpenAI}
 	converted := credentialPreparedRequest{body: []byte(foreignReasoningRequest), convertedToResponses: true}
 	converted.cleanForeignHistory(r.Context(), provider, false)
-	assert.True(t, route.cleanable)
+	require.NotNil(t, route.cleanable)
+	assert.True(t, route.cleanable())
 
 	chat := credentialPreparedRequest{body: []byte(`{"messages":[]}`), proxyBody: []byte(`{"messages":[]}`)}
 	chat.cleanForeignHistory(r.Context(), &config.CredentialConfig{Name: "b", Type: config.ProviderTypeProxy}, false)
-	assert.False(t, route.cleanable)
+	assert.Nil(t, route.cleanable)
 	assert.False(t, retryAfterForeignReasoning(r, provider, http.StatusBadRequest, []byte(foreignReasoningRejection), map[string]bool{}))
 }
 
