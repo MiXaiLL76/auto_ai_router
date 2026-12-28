@@ -170,6 +170,42 @@ response = client.responses.create(
 print(response.output_text)
 ```
 
+## Rerank
+
+`POST /v1/rerank` (also `/rerank`) scores documents against a query. It is served by
+OpenAI-compatible upstreams that have a rerank endpoint of their own, such as
+[vLLM](../providers/vllm.md#rerank).
+
+```bash
+curl -X POST http://localhost:8080/v1/rerank \
+  -H "Authorization: Bearer sk-your-master-key-here" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "bge-reranker-v2-m3",
+    "query": "What is the capital of France?",
+    "documents": ["The capital of Brazil is Brasilia.", "The capital of France is Paris."],
+    "top_n": 1
+  }'
+```
+
+```json
+{
+  "id": "score-bdda9165a524159e",
+  "model": "bge-reranker-v2-m3",
+  "usage": {"prompt_tokens": 37, "total_tokens": 37},
+  "results": [
+    {
+      "index": 1,
+      "document": {"text": "The capital of France is Paris.", "multi_modal": null},
+      "relevance_score": 0.9999659061431885
+    }
+  ]
+}
+```
+
+The request body is forwarded as sent and the reply comes back as the upstream wrote it; only
+`model` is replaced on the way. `stream: true` is rejected with 400.
+
 ## Health Check
 
 ```bash

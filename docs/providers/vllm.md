@@ -46,6 +46,45 @@ relayed Messages body would skip:
 Set `passthrough_messages: true` on a model to relay `/v1/messages` to vLLM as is. vLLM's
 thinking signatures are random values, so relaying keeps no verifiable signature either.
 
+## Rerank
+
+A vLLM server started with a reranker (for example `BAAI/bge-reranker-v2-m3`) serves
+`/v1/rerank`, and AIR forwards `POST /v1/rerank` (also `/rerank`) to it:
+
+```yaml
+credentials:
+  - name: "vllm_rerank"
+    type: "vllm"
+    base_url: "http://rerank.internal:8000/v1"
+    rpm: -1
+    tpm: -1
+
+models:
+  - name: "bge-reranker-v2-m3"
+    credential: "vllm_rerank"
+```
+
+The request body is forwarded as sent, with only `model` replaced by the credential's upstream
+model id, so every vLLM rerank parameter (`top_n`, `return_documents`, `truncate_prompt_tokens`,
+...) reaches the server. The reply comes back unconverted except for `model`, which names the
+public model; LiteLLM response compatibility does not rewrite it. `stream: true` is rejected
+with 400. `/v2/rerank` and the Score API (`/v1/score`) are not served.
+
+The same endpoint works through `openai`, `proxy` and `air` credentials, whose upstream takes
+the path and body as they are. A model served by any other provider type answers 400.
+
+A rerank request is billed for input tokens only, at the model's `input_cost_per_token`:
+
+- vLLM reports them as `usage.prompt_tokens` next to `usage.total_tokens`;
+- releases from before that field, and other servers, report `usage.total_tokens` alone, and
+  that total is billed as input;
+- a successful reply without usage is billed on the request's own estimate (the query counted
+  once per document) and logged as a warning.
+
+Spend rows carry the call type `arerank` (daily endpoint `/rerank`). The tokens also feed the
+credential and model TPM. A `commit_deadline` does not apply to rerank requests, as it does not
+to embeddings.
+
 ## Using a LiteLLM database
 
 Deployments read from the LiteLLM database (`LiteLLM_ProxyModelTable`) with

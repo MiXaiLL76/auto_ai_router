@@ -463,6 +463,13 @@ Example: a model with only `input_cost_per_token_above_128k_tokens` and `input_c
 | Images               | `image_count × output_cost_per_image` OR `output_image_tokens × output_cost_per_image_token`                                                                                                                                                                                                                                                                      |
 | Web Search           | `billable_web_search_count × search_context_cost_per_query[search_context_size]`, with `per_prompt` clamped to one                                                                                                                                                                                                                                                |
 
+### Rerank
+
+A [rerank](../providers/vllm.md#rerank) request has input tokens only, so its cost is
+`prompt_tokens × input_cost_per_token`: 57 tokens at `1e-06` cost `0.000057`. A reply that
+reports `usage.total_tokens` alone is billed for that total as input. `server.response_cost_in_body`
+does not add `usage.cost` to rerank replies.
+
 ### Free cache reads
 
 `cache_read_input_tokens_free: true` marks a model whose provider does not charge for cache hits. With it set:
