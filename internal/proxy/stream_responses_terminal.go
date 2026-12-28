@@ -94,9 +94,12 @@ func (e *responsesTerminalEvent) typedUsage() *responses.Usage {
 // finalChunkParse returns what finalizeStreamingLog reads from payload, the
 // event's JSON: what the OpenAI stream usage extractor and
 // extractStreamErrorEvent return for it.
-func (e *responsesTerminalEvent) finalChunkParse(payload []byte, audioInputAlreadyExcludesCachedAudio bool) *finalChunkParse {
+func (e *responsesTerminalEvent) finalChunkParse(payload []byte, audioInputAlreadyExcludesCachedAudio, trustDeepSeekNativeUsage bool) *finalChunkParse {
 	return &finalChunkParse{
-		usage:      e.streamUsage(&openAIStreamUsageExtractor{audioInputAlreadyExcludesCachedAudio: audioInputAlreadyExcludesCachedAudio}),
+		usage: e.streamUsage(&openAIStreamUsageExtractor{
+			audioInputAlreadyExcludesCachedAudio: audioInputAlreadyExcludesCachedAudio,
+			trustDeepSeekNativeUsage:             trustDeepSeekNativeUsage,
+		}),
 		errorEvent: e.streamErrorEvent(payload),
 	}
 }

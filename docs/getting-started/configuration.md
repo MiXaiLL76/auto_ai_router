@@ -978,6 +978,50 @@ vision_fallback:
   describe_model: qwen-vl
 ```
 
+### Media capabilities: audio input and video
+
+Three optional flags on a model entry restrict media routing per (model, credential) pair, the same
+way `weight` and `priority` are per pair: the flags are not folded onto the model name, so one
+credential of an alias can accept audio or video while another does not.
+
+| Field                   | Effect when `false`                                                                                                                                                                                                                                      |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `supports_audio_input`  | The credential never receives requests with an `input_audio` content part (Chat or Responses shape).                                                                                                                                                     |
+| `supports_video_client` | The credential never receives client-mode video: a `video_read` / `input_video_reference` with `execution: client` (or no `execution`), a `video_url` / `input_video` part, a Messages `video` content block, or `video_*` history items in client mode. |
+| `supports_video_server` | The credential never receives server-mode video (`execution: server`).                                                                                                                                                                                   |
+
+An omitted flag means "not declared": the credential is routed as before. The router detects the
+media on the body after `previous_response_id` history is prepended, so audio and video replayed
+from history count too. Credentials declaring `false` for a needed capability are excluded before
+selection and stay excluded on retries; the session binding is held (not rebound) for that turn.
+When no permitted credential of the model accepts the media, the request is refused with `400` and
+a message such as `Model gpt-6.3-astra: no credential accepts audio input` without calling any
+provider. Server-mode video (Files API `file_id`) is always refused with `400`, because the router
+does not provide `/v1/files`.
+
+For `/v1/responses`, the router also checks whether the selected converter can carry the media,
+even if the flags are unset. Client video and media in function results require Responses
+passthrough. Vertex and Gemini converters can handle ordinary audio input. The Anthropic
+converter cannot. Requests without audio or video keep their usual routing.
+
+```yaml
+models:
+  - name: "gpt-6.3-astra"
+    credential: openai_main
+    supports_audio_input: true
+    supports_video_client: true
+    supports_video_server: true
+  - name: "gpt-6.3-astra"
+    credential: azure_eu
+    supports_audio_input: false
+    supports_video_client: false
+    supports_video_server: false
+```
+
+From the database catalog the same flags arrive as `air_supports_audio_input`,
+`air_supports_video_client` and `air_supports_video_server` in `litellm_params`; see
+[LiteLLM DB integration](../litellm-integration/litellm_db.md).
+
 ## Realtime sessions
 
 A realtime model (live speech translation) is served over a long-lived WebSocket session, not over the HTTP endpoints. The client opens `GET /v1/realtime?model=<name>` (alias `/realtime`) with its router key in the `Authorization` header; the router relays the frames verbatim in the provider's own protocol and only fixes the handshake, the model name and the usage.

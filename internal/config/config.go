@@ -390,6 +390,21 @@ type ModelRPMConfig struct {
 	// From the database it is read from LiteLLM's model_info.supports_vision.
 	SupportsVision *bool `yaml:"supports_vision,omitempty"`
 
+	// SupportsAudioInput, SupportsVideoClient and SupportsVideoServer are
+	// per (model, credential) media capabilities. nil = unknown: requests are
+	// routed to the credential as before. false = the credential is excluded
+	// from routing for a request that needs that capability (audio input,
+	// client-mode video via video_read/input_video_reference, server-mode video
+	// via video_read execution: server). true = the credential accepts it; the
+	// other credentials of the same alias are unaffected, so an alias can keep
+	// one audio-capable route beside a text-only one. From the database the
+	// values come from the catalog's air_supports_audio_input /
+	// air_supports_video_client / air_supports_video_server keys in
+	// LiteLLM_ProxyModelTable.litellm_params.
+	SupportsAudioInput  *bool `yaml:"supports_audio_input,omitempty"`
+	SupportsVideoClient *bool `yaml:"supports_video_client,omitempty"`
+	SupportsVideoServer *bool `yaml:"supports_video_server,omitempty"`
+
 	// LoopGate overrides the loop_gate settings for this model (on its
 	// credential, or on every credential when the entry has none). Wins over
 	// the credential's loop_gate block.
@@ -428,6 +443,9 @@ func (m *ModelRPMConfig) UnmarshalYAML(value *yaml.Node) error {
 		ResponsesOnly         string              `yaml:"responses_only,omitempty"`
 		ReasoningEffortMap    *ReasoningEffortMap `yaml:"reasoning_effort_map,omitempty"`
 		SupportsVision        string              `yaml:"supports_vision,omitempty"`
+		SupportsAudioInput    string              `yaml:"supports_audio_input,omitempty"`
+		SupportsVideoClient   string              `yaml:"supports_video_client,omitempty"`
+		SupportsVideoServer   string              `yaml:"supports_video_server,omitempty"`
 		LoopGate              *LoopGateOverride   `yaml:"loop_gate,omitempty"`
 	}
 
@@ -519,6 +537,15 @@ func (m *ModelRPMConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if m.SupportsVision, err = parseOptionalBool(temp.SupportsVision, "supports_vision for model '"+m.Name+"'"); err != nil {
+		return err
+	}
+	if m.SupportsAudioInput, err = parseOptionalBool(temp.SupportsAudioInput, "supports_audio_input for model '"+m.Name+"'"); err != nil {
+		return err
+	}
+	if m.SupportsVideoClient, err = parseOptionalBool(temp.SupportsVideoClient, "supports_video_client for model '"+m.Name+"'"); err != nil {
+		return err
+	}
+	if m.SupportsVideoServer, err = parseOptionalBool(temp.SupportsVideoServer, "supports_video_server for model '"+m.Name+"'"); err != nil {
 		return err
 	}
 
@@ -1166,6 +1193,7 @@ type ServerConfig struct {
 	ResponseCostInBody         bool                  `yaml:"response_cost_in_body"`             // Add the request's billed cost as usage.cost to every client response of the text endpoints, for every key (default: false)
 	TiktokenEnabled            bool                  `yaml:"tiktoken_enabled"`                  // Enable local tiktoken-based prompt/completion token estimation as a fallback when a provider omits usage (default: true; disable if all configured providers always report usage)
 	StrictAllTeamModelsACL     bool                  `yaml:"strict_all_team_models_acl"`        // Enforce key/team/user model ACLs (default: false)
+	StrictBudgetRetryDecline   bool                  `yaml:"strict_budget_retry_decline"`       // When true, decline the whole request (402) the instant a retry candidate's extra budget reservation fails, instead of skipping that candidate and trying the next one in the pool (legacy pre-#515-fix behavior; default: false — try the rest of the pool first, decline only once it is exhausted)
 	CredentialNameAsTeamID     bool                  `yaml:"credential_name_as_team_id"`        // Use provider credential name as team_id when auth has no team_id (default: false)
 	ProxyHealthTimeout         time.Duration         `yaml:"proxy_health_timeout"`              // Timeout for fetching /health from remote proxy credentials (default: 15s)
 	ResponseHeaders            ResponseHeadersConfig `yaml:"response_headers"`
@@ -1293,6 +1321,7 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 		ResponseCostInBody         string                `yaml:"response_cost_in_body"`
 		TiktokenEnabled            string                `yaml:"tiktoken_enabled"`
 		StrictAllTeamModelsACL     string                `yaml:"strict_all_team_models_acl"`
+		StrictBudgetRetryDecline   string                `yaml:"strict_budget_retry_decline"`
 		CredentialNameAsTeamID     string                `yaml:"credential_name_as_team_id"`
 		ProxyHealthTimeout         string                `yaml:"proxy_health_timeout"`
 		ResponseHeaders            ResponseHeadersConfig `yaml:"response_headers"`
@@ -1441,6 +1470,9 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if s.StrictAllTeamModelsACL, err = parseField(temp.StrictAllTeamModelsACL, false, strconv.ParseBool, "strict_all_team_models_acl"); err != nil {
+		return err
+	}
+	if s.StrictBudgetRetryDecline, err = parseField(temp.StrictBudgetRetryDecline, false, strconv.ParseBool, "strict_budget_retry_decline"); err != nil {
 		return err
 	}
 	if s.CredentialNameAsTeamID, err = parseField(temp.CredentialNameAsTeamID, false, strconv.ParseBool, "credential_name_as_team_id"); err != nil {

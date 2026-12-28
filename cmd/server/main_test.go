@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -294,6 +295,10 @@ type fakeAirSyncManager struct {
 	fetchedModels bool
 	fetchedAir    bool
 	airRows       modeltable.AirConfigRows
+	// airErr, when set, makes FetchAirConfig fail; airCalls counts every call
+	// so a retry-budget test can assert how many attempts actually ran.
+	airErr   error
+	airCalls int
 }
 
 func (m *fakeAirSyncManager) FetchModelsForAIR(_ context.Context, _ string) ([]config.CredentialConfig, []config.ModelRPMConfig, map[string]*models.ModelPrice, map[string]string, error) {
@@ -303,6 +308,10 @@ func (m *fakeAirSyncManager) FetchModelsForAIR(_ context.Context, _ string) ([]c
 
 func (m *fakeAirSyncManager) FetchAirConfig(_ context.Context) (modeltable.AirConfigRows, error) {
 	m.fetchedAir = true
+	m.airCalls++
+	if m.airErr != nil {
+		return modeltable.AirConfigRows{}, m.airErr
+	}
 	return m.airRows, nil
 }
 
@@ -412,8 +421,8 @@ func TestSyncAirConfig_AppliesPriceProfilesAndCatalogToStores(t *testing.T) {
 	modelCatalogStore := models.NewModelCatalogStore()
 	rolloutStore := models.NewRolloutStore()
 	orgPolicyStore, staticOrgPolicies, setOrgPolicies := noopOrganizationPolicySync()
-	syncAirConfig(t.Context(), logger, fake, modelManager, priceProfileStore, modelCatalogStore, rolloutStore,
-		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+	require.NoError(t, syncAirConfig(t.Context(), logger, fake, modelManager, priceProfileStore, modelCatalogStore, rolloutStore,
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest()))
 
 	got, ok := priceProfileStore.Price("default", "openai/gpt-5.2")
 	require.True(t, ok)
@@ -442,8 +451,8 @@ func TestSyncAirConfig_NoUsableCatalogVersionKeepsPrevious(t *testing.T) {
 	fake := &fakeAirSyncManager{NoopManager: litellmdb.NewNoopManager()} // airRows zero value: no catalog version
 	modelManager := models.New(logger, 0, nil)
 	orgPolicyStore, staticOrgPolicies, setOrgPolicies := noopOrganizationPolicySync()
-	syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, models.NewRolloutStore(),
-		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+	require.NoError(t, syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, models.NewRolloutStore(),
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest()))
 
 	catalog := modelCatalogStore.Current()
 	assert.Equal(t, "v1", catalog.Version, "the previous catalog version must still be in effect")
@@ -464,8 +473,8 @@ func TestSyncAirConfig_InvalidRolloutRowKeepsPreviousStage(t *testing.T) {
 	}
 	modelManager := models.New(logger, 0, nil)
 	orgPolicyStore, staticOrgPolicies, setOrgPolicies := noopOrganizationPolicySync()
-	syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), models.NewModelCatalogStore(), rolloutStore,
-		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+	require.NoError(t, syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), models.NewModelCatalogStore(), rolloutStore,
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest()))
 
 	assert.True(t, rolloutStore.Prices().Shadow(), "the previous rollout stage must still be in effect")
 }
@@ -483,7 +492,10 @@ func TestSyncAirConfig_CatalogRolloutModeDrivesModelManager(t *testing.T) {
 	airRows := modeltable.AirConfigRows{
 		CatalogVersion: "v1",
 		ModelCatalog: map[string]modeltable.AirModelCatalogVersion{
-			"v1": {AirModelCatalogPayload: queries.AirModelCatalogPayload{ModelAlias: map[string]string{"gpt-5": "openai/gpt-5"}}},
+			"v1": {AirModelCatalogPayload: queries.AirModelCatalogPayload{
+				ModelAlias:     map[string]string{"gpt-5": "openai/gpt-5"},
+				ClientModelIDs: []string{"gpt-5"},
+			}},
 		},
 		Rollout: queries.AirRollout{Catalog: queries.AirRolloutMode{Mode: "full"}},
 	}
@@ -492,8 +504,8 @@ func TestSyncAirConfig_CatalogRolloutModeDrivesModelManager(t *testing.T) {
 	rolloutStore := models.NewRolloutStore()
 	orgPolicyStore, staticOrgPolicies, setOrgPolicies := noopOrganizationPolicySync()
 
-	syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, rolloutStore,
-		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+	require.NoError(t, syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, rolloutStore,
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest()))
 
 	resolved, aliased := modelManager.ResolveAlias("gpt-5")
 	assert.True(t, aliased, "full mode must install the DB catalog as an override")
@@ -503,8 +515,8 @@ func TestSyncAirConfig_CatalogRolloutModeDrivesModelManager(t *testing.T) {
 
 	// Switching to shadow must clear the override and go back to config.yaml.
 	fake.airRows.Rollout.Catalog.Mode = "shadow"
-	syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, rolloutStore,
-		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+	require.NoError(t, syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, rolloutStore,
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest()))
 
 	resolved, aliased = modelManager.ResolveAlias("gpt-4")
 	assert.True(t, aliased, "shadow mode must leave config.yaml's model_alias in effect")
@@ -540,11 +552,45 @@ func TestSyncAirConfig_CatalogFullWithNoUsableCatalogKeepsStaticBoundary(t *test
 	rolloutStore := models.NewRolloutStore()
 	orgPolicyStore, staticOrgPolicies, setOrgPolicies := noopOrganizationPolicySync()
 
-	syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, rolloutStore,
-		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+	require.NoError(t, syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, rolloutStore,
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest()))
 
 	assert.False(t, modelManager.IsClientModelIDRoutable("backend-model"),
 		"full mode with no usable DB catalog must not lift the config.yaml client_model_ids boundary")
+}
+
+// TestSyncAirConfig_CatalogFullWithNilClientModelIDsKeepsStaticBoundary is
+// the second half of the empty-catalog guard (see the decoder's own rejection
+// of a payload without client_model_ids): a catalog that reached the store
+// with nil ClientModelIDs -- e.g. a store built outside the decoder -- must
+// not be applied in full mode. ApplyDBModelCatalog would read nil as "not
+// configured" and lift the config.yaml client_model_ids boundary.
+func TestSyncAirConfig_CatalogFullWithNilClientModelIDsKeepsStaticBoundary(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	modelManager := models.New(logger, 0, nil)
+	creds := []config.CredentialConfig{{Name: "c1"}}
+	modelManager.UpdateDBModels([]config.ModelRPMConfig{{Name: "backend-model", Credential: "c1"}}, creds, creds)
+	modelManager.SetCredentials(creds)
+	modelManager.SetClientModelIDs([]string{"gpt-4"})
+
+	require.False(t, modelManager.IsClientModelIDRoutable("backend-model"), "sanity: the static boundary must already exclude it")
+
+	modelCatalogStore := models.NewModelCatalogStore()
+	modelCatalogStore.Replace(models.ModelCatalog{Version: "v1", ModelAlias: map[string]string{"gpt-5": "openai/gpt-5"}}) // ClientModelIDs nil
+	fake := &fakeAirSyncManager{
+		NoopManager: litellmdb.NewNoopManager(),
+		airRows:     modeltable.AirConfigRows{Rollout: queries.AirRollout{Catalog: queries.AirRolloutMode{Mode: "full"}}},
+	}
+	rolloutStore := models.NewRolloutStore()
+	orgPolicyStore, staticOrgPolicies, setOrgPolicies := noopOrganizationPolicySync()
+
+	require.NoError(t, syncAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(), modelCatalogStore, rolloutStore,
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest()))
+
+	assert.False(t, modelManager.IsClientModelIDRoutable("backend-model"),
+		"full mode with a nil client_model_ids catalog must not lift the config.yaml boundary")
+	_, aliased := modelManager.ResolveAlias("gpt-5")
+	assert.False(t, aliased, "a catalog lacking client_model_ids must not be applied in full mode")
 }
 
 // TestSyncAirConfig_OrganizationPolicyDBFeed is item 2 of the router-side
@@ -596,8 +642,8 @@ func TestSyncAirConfig_OrganizationPolicyDBFeed(t *testing.T) {
 		},
 	}
 
-	syncAirConfig(t.Context(), logger, fake, modelManager, priceProfileStore, models.NewModelCatalogStore(), models.NewRolloutStore(),
-		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+	require.NoError(t, syncAirConfig(t.Context(), logger, fake, modelManager, priceProfileStore, models.NewModelCatalogStore(), models.NewRolloutStore(),
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest()))
 
 	require.NotNil(t, installed, "setOrganizationPolicies must be called")
 	dbOnly, ok := installed.Policy("org-db-only")
@@ -618,12 +664,207 @@ func TestSyncAirConfig_OrganizationPolicyDBFeed(t *testing.T) {
 	// only the organization's own row is gone, isolating the scenario this
 	// test is about.
 	fake.airRows.OrgPolicies = map[string]queries.AirOrgPolicy{"org-static": {PriceProfileID: "profile-1"}}
-	syncAirConfig(t.Context(), logger, fake, modelManager, priceProfileStore, models.NewModelCatalogStore(), models.NewRolloutStore(),
-		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest())
+	require.NoError(t, syncAirConfig(t.Context(), logger, fake, modelManager, priceProfileStore, models.NewModelCatalogStore(), models.NewRolloutStore(),
+		orgPolicyStore, staticOrgPolicies, setOrgPolicies, metOrgPolicyOptsForTest()))
 
 	stillThere, ok := installed.Policy("org-db-only")
 	require.True(t, ok, "a DB-only organization must keep being served across a transient sync failure, not fail open")
 	assert.Equal(t, "profile-1", stillThere.PriceProfileID)
+}
+
+// TestApplyInitialAirConfig_SyncsBeforeFirstTick is the regression test for
+// the startup window the audit flagged: with sync_config on and a DB-only
+// organization, the air_* config must already be in effect before the sync
+// loop's first tick (db_model_sync_interval, 1m by default). The loop starts
+// its ticker and fires only a full interval later, so applyInitialAirConfig --
+// the synchronous startup sync main runs ahead of it -- is what closes that
+// window. With sync_config off nothing is fetched.
+func TestApplyInitialAirConfig_SyncsBeforeFirstTick(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	modelManager := models.New(logger, 0, nil)
+	staticOrgPolicies, err := models.LoadOrganizationPolicies(nil, modelManager,
+		models.OrganizationPolicyLoadOptions{LiteLLMDBEnabled: true, LiteLLMDBRequired: true})
+	require.NoError(t, err)
+
+	airRows := modeltable.AirConfigRows{
+		PriceProfiles: map[string]modeltable.AirPriceProfile{
+			"profile-1": {
+				CurrentVersion: "v1",
+				Versions: map[string]modeltable.AirPriceVersion{
+					"v1": {SHA256: "abc", Prices: map[string]*models.ModelPrice{"gpt-5": {InputCostPerToken: 1}}},
+				},
+			},
+		},
+		OrgPolicies: map[string]queries.AirOrgPolicy{
+			"org-db-only": {PriceProfileID: "profile-1"},
+		},
+	}
+
+	t.Run("sync_config on: DB-only organization and price profile are live at startup", func(t *testing.T) {
+		fake := &fakeAirSyncManager{NoopManager: litellmdb.NewNoopManager(), airRows: airRows}
+		var installed *models.OrganizationPolicyRegistry
+		setOrgPolicies := func(r *models.OrganizationPolicyRegistry) { installed = r }
+		priceProfileStore := models.NewPriceProfileStore()
+		cfg := &config.Config{LiteLLMDB: config.LiteLLMDBConfig{
+			Enabled: true, IsRequired: true, SyncConfig: true,
+		}}
+
+		applyInitialAirConfig(t.Context(), logger, fake, modelManager, priceProfileStore,
+			models.NewModelCatalogStore(), models.NewRolloutStore(), models.NewOrganizationPolicyStore(),
+			staticOrgPolicies, setOrgPolicies, cfg)
+
+		require.True(t, fake.fetchedAir, "startup sync must fetch air_* rows synchronously")
+		require.NotNil(t, installed, "the merged policy registry must be installed before the first tick")
+		policy, ok := installed.Policy("org-db-only")
+		require.True(t, ok, "a DB-only organization must be in the live registry for the first request after restart")
+		assert.Equal(t, "profile-1", policy.PriceProfileID)
+		_, ok = priceProfileStore.Price("profile-1", "gpt-5")
+		assert.True(t, ok, "DB price profiles must be synced before the first tick too")
+	})
+
+	t.Run("sync_config off: nothing is fetched", func(t *testing.T) {
+		fake := &fakeAirSyncManager{NoopManager: litellmdb.NewNoopManager(), airRows: airRows}
+		installed := false
+		setOrgPolicies := func(*models.OrganizationPolicyRegistry) { installed = true }
+		cfg := &config.Config{LiteLLMDB: config.LiteLLMDBConfig{Enabled: true, SyncConfig: false}}
+
+		applyInitialAirConfig(t.Context(), logger, fake, models.New(logger, 0, nil),
+			models.NewPriceProfileStore(), models.NewModelCatalogStore(), models.NewRolloutStore(),
+			models.NewOrganizationPolicyStore(), staticOrgPolicies, setOrgPolicies, cfg)
+
+		assert.False(t, fake.fetchedAir, "sync_config off must not touch air_* rows")
+		assert.False(t, installed)
+	})
+}
+
+// TestApplyInitialAirConfig_RetriesFetchFailure: when the DB is briefly
+// unreachable at startup (cold-start race), the startup sync retries with
+// backoff instead of leaving the router on config.yaml policies for a full
+// sync interval. A persistent failure gives up after the bounded attempt
+// budget, never blocks indefinitely, and keeps the file policies in effect.
+func TestApplyInitialAirConfig_RetriesFetchFailure(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	modelManager := models.New(logger, 0, nil)
+	staticOrgPolicies, err := models.LoadOrganizationPolicies(nil, modelManager,
+		models.OrganizationPolicyLoadOptions{LiteLLMDBEnabled: true, LiteLLMDBRequired: true})
+	require.NoError(t, err)
+
+	// Keep the retry budget test instant: swap the sleep for a no-op.
+	origSleep := airConfigInitialSyncSleep
+	airConfigInitialSyncSleep = func(context.Context, time.Duration) {}
+	t.Cleanup(func() { airConfigInitialSyncSleep = origSleep })
+
+	airRows := modeltable.AirConfigRows{
+		PriceProfiles: map[string]modeltable.AirPriceProfile{
+			"profile-1": {
+				CurrentVersion: "v1",
+				Versions: map[string]modeltable.AirPriceVersion{
+					"v1": {SHA256: "abc", Prices: map[string]*models.ModelPrice{"gpt-5": {InputCostPerToken: 1}}},
+				},
+			},
+		},
+		OrgPolicies: map[string]queries.AirOrgPolicy{"org-db-only": {PriceProfileID: "profile-1"}},
+	}
+
+	t.Run("transient failure is retried and then succeeds", func(t *testing.T) {
+		// First attempt fails, the retry sees the DB come up.
+		fake := &flakyFetchAirManager{failFirst: 1}
+		fake.airRows = airRows
+		fake.NoopManager = litellmdb.NewNoopManager()
+		var installed *models.OrganizationPolicyRegistry
+		setOrgPolicies := func(r *models.OrganizationPolicyRegistry) { installed = r }
+		cfg := &config.Config{LiteLLMDB: config.LiteLLMDBConfig{Enabled: true, IsRequired: true, SyncConfig: true}}
+
+		applyInitialAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(),
+			models.NewModelCatalogStore(), models.NewRolloutStore(), models.NewOrganizationPolicyStore(),
+			staticOrgPolicies, setOrgPolicies, cfg)
+
+		assert.Equal(t, 2, fake.airCalls, "a transient failure must be retried once more")
+		require.NotNil(t, installed)
+		_, ok := installed.Policy("org-db-only")
+		assert.True(t, ok, "the retried sync must install the DB organization")
+	})
+
+	t.Run("persistent failure gives up after the attempt budget", func(t *testing.T) {
+		fake := &fakeAirSyncManager{
+			NoopManager: litellmdb.NewNoopManager(),
+			airRows:     airRows,
+			airErr:      errors.New("connection refused"),
+		}
+		installed := false
+		setOrgPolicies := func(*models.OrganizationPolicyRegistry) { installed = true }
+		cfg := &config.Config{LiteLLMDB: config.LiteLLMDBConfig{Enabled: true, IsRequired: true, SyncConfig: true}}
+
+		applyInitialAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(),
+			models.NewModelCatalogStore(), models.NewRolloutStore(), models.NewOrganizationPolicyStore(),
+			staticOrgPolicies, setOrgPolicies, cfg)
+
+		assert.Equal(t, airConfigInitialSyncAttempts, fake.airCalls,
+			"a persistent failure must use the whole bounded attempt budget, not loop forever")
+		assert.False(t, installed, "no DB policy may be installed while the fetch keeps failing")
+	})
+}
+
+// flakyFetchAirManager fails the first failFirst FetchAirConfig calls and then
+// succeeds, to exercise the startup retry path against a transient outage.
+type flakyFetchAirManager struct {
+	fakeAirSyncManager
+	failFirst int
+}
+
+func (m *flakyFetchAirManager) FetchAirConfig(ctx context.Context) (modeltable.AirConfigRows, error) {
+	if m.airCalls < m.failFirst {
+		m.airCalls++
+		m.fetchedAir = true
+		return modeltable.AirConfigRows{}, errors.New("connection refused")
+	}
+	return m.fakeAirSyncManager.FetchAirConfig(ctx)
+}
+
+// TestApplyInitialAirConfig_StalledFetchRespectsBound is the regression test
+// for the High Qodo finding on the retry PR: the overall bound must cut off a
+// stalled fetch itself, not just stop retrying between attempts. Each fetch
+// gets its own 30s timeout inside syncAirConfig, so a between-attempts check
+// alone let the first attempt hold startup for up to 30s despite the 5s bound.
+func TestApplyInitialAirConfig_StalledFetchRespectsBound(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	modelManager := models.New(logger, 0, nil)
+	staticOrgPolicies, err := models.LoadOrganizationPolicies(nil, modelManager,
+		models.OrganizationPolicyLoadOptions{LiteLLMDBEnabled: true, LiteLLMDBRequired: true})
+	require.NoError(t, err)
+
+	origBound := airConfigInitialSyncBound
+	airConfigInitialSyncBound = 250 * time.Millisecond
+	t.Cleanup(func() { airConfigInitialSyncBound = origBound })
+	origSleep := airConfigInitialSyncSleep
+	airConfigInitialSyncSleep = func(context.Context, time.Duration) {}
+	t.Cleanup(func() { airConfigInitialSyncSleep = origSleep })
+
+	fake := &stalledFetchAirManager{fakeAirSyncManager: fakeAirSyncManager{NoopManager: litellmdb.NewNoopManager()}}
+	cfg := &config.Config{LiteLLMDB: config.LiteLLMDBConfig{Enabled: true, IsRequired: true, SyncConfig: true}}
+
+	start := time.Now()
+	applyInitialAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(),
+		models.NewModelCatalogStore(), models.NewRolloutStore(), models.NewOrganizationPolicyStore(),
+		staticOrgPolicies, func(*models.OrganizationPolicyRegistry) {}, cfg)
+	elapsed := time.Since(start)
+
+	assert.Less(t, elapsed, 2*time.Second,
+		"a stalled fetch must be cut off by the startup bound, not run its own 30s timeout")
+	assert.Equal(t, 1, fake.airCalls, "the bound expired during the first attempt, so no retry should start")
+}
+
+// stalledFetchAirManager blocks FetchAirConfig until the passed context ends,
+// standing in for a DB connection that hangs instead of failing fast.
+type stalledFetchAirManager struct {
+	fakeAirSyncManager
+}
+
+func (m *stalledFetchAirManager) FetchAirConfig(ctx context.Context) (modeltable.AirConfigRows, error) {
+	m.fetchedAir = true
+	m.airCalls++
+	<-ctx.Done()
+	return modeltable.AirConfigRows{}, ctx.Err()
 }
 
 // TestAirConfigProxyStores is a Qodo-flagged regression: main wired

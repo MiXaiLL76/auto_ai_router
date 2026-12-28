@@ -180,7 +180,7 @@ func TestStopFields_TextWithZeroTokens(t *testing.T) {
 	logCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 
 	w := httptest.NewRecorder()
-	err := prx.handleStreamingWithTokens(w, resp, "zero_cred", "gpt-4o-mini", logCtx)
+	err := prx.handleStreamingWithTokens(w, resp, "zero_cred", "gpt-4o-mini", logCtx, false)
 	require.NoError(t, err)
 
 	assert.Equal(t, "stop", logCtx.stops().Snapshot().FinishReason)
@@ -380,7 +380,7 @@ func TestStopFields_TiktokenOffStreamReportsOutputChars(t *testing.T) {
 	logCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 
 	w := httptest.NewRecorder()
-	err := prx.handleStreamingWithTokens(w, resp, "off_cred", "gpt-4o-mini", logCtx)
+	err := prx.handleStreamingWithTokens(w, resp, "off_cred", "gpt-4o-mini", logCtx, false)
 	require.NoError(t, err)
 
 	event := prx.buildKafkaSpendEvent(logCtx, "off_cred", "off_cred:gpt-4o-mini", "hash",

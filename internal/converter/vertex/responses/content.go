@@ -25,6 +25,12 @@ func contentPartToVertexParts(partMap map[string]interface{}) ([]*genai.Part, er
 	case "input_audio":
 		return convertInputAudioPart(partMap)
 
+	case "input_video_reference", "video_url", "input_video", "video":
+		// Vertex's native Responses converter has no video path (the file is not
+		// uploaded and no video_read tool runs); dropping the part would send the
+		// prompt without the video, so refuse instead.
+		return nil, errVideoNotSupportedOnVertex(partType)
+
 	case "input_file":
 		return convertInputFilePart(partMap)
 
@@ -76,9 +82,39 @@ func convertInputImageParts(partMap map[string]interface{}) ([]*genai.Part, erro
 	}}, nil
 }
 
+// errVideoNotSupportedOnVertex is returned when a Responses request carrying
+// video (a content part or tool) would have to be forwarded to Vertex, whose
+// native converter has no video input path.
+func errVideoNotSupportedOnVertex(param string) error {
+	return converterutil.NewRequestValidationError(param, "video input is not supported on the Vertex AI route")
+}
+
 func convertInputAudioPart(partMap map[string]interface{}) ([]*genai.Part, error) {
+	if audioURL, _ := partMap["audio_url"].(string); audioURL != "" {
+		part, err := parseDataURLToPart(audioURL)
+		if err != nil {
+			return nil, err
+		}
+		if part == nil || part.InlineData == nil {
+			return nil, converterutil.NewRequestValidationError("input_audio.audio_url",
+				"audio_url must be a base64 data URL")
+		}
+		if !strings.HasPrefix(strings.ToLower(part.InlineData.MIMEType), "audio/") {
+			return nil, converterutil.NewRequestValidationError("input_audio.audio_url",
+				"audio_url must be a base64 data URL of an audio type")
+		}
+		return []*genai.Part{part}, nil
+	}
+	if fileID, _ := partMap["file_id"].(string); fileID != "" {
+		return nil, converterutil.NewRequestValidationError("input_audio.file_id",
+			"file_id is not supported for this route")
+	}
 	data, _ := partMap["data"].(string)
 	format, _ := partMap["format"].(string)
+	if nested, ok := partMap["input_audio"].(map[string]interface{}); ok {
+		data, _ = nested["data"].(string)
+		format, _ = nested["format"].(string)
+	}
 	if data == "" {
 		return nil, fmt.Errorf("input_audio: missing data")
 	}
