@@ -52,6 +52,83 @@ func TestEstimatePromptTokensForModel_ResponsesAPIUsesTokenizer(t *testing.T) {
 	assert.Equal(t, expected, got)
 }
 
+func TestEstimatePromptTokens_RerankCountsQueryPerDocument(t *testing.T) {
+	const (
+		model  = "bge-reranker-v2-m3"
+		query  = "What is the capital of France?"
+		brazil = "The capital of Brazil is Brasilia."
+		france = "The capital of France is Paris."
+	)
+	tokens := func(text string) int { return countTextTokensForModel(model, text) }
+	pair := func(queryText, document string) int {
+		return tokens(queryText) + tokens(document) + rerankTokensPerPair
+	}
+	estimate := func(queryAndDocuments string) int {
+		return estimatePromptTokens([]byte(`{"model":"` + model + `",` + queryAndDocuments + `,"top_n":1}`))
+	}
+	queryField := `"query":"` + query + `"`
+
+	two := estimate(queryField + `,"documents":["` + brazil + `","` + france + `"]`)
+	assert.Equal(t, pair(query, brazil)+pair(query, france), two)
+
+	t.Run("grows with the documents and with the query", func(t *testing.T) {
+		assert.Equal(t, two+pair(query, france),
+			estimate(queryField+`,"documents":["`+brazil+`","`+france+`","`+france+`"]`))
+		assert.Equal(t, two+2*tokens(" Answer in one word."),
+			estimate(`"query":"`+query+` Answer in one word.","documents":["`+brazil+`","`+france+`"]`))
+	})
+
+	t.Run("document and query shapes", func(t *testing.T) {
+		assert.Equal(t, two,
+			estimate(queryField+`,"documents":[{"text":"`+brazil+`"},{"text":"`+france+`"}]`))
+		assert.Equal(t, two, estimate(`"query":{"content":[{"type":"text","text":"`+query+`"}]},`+
+			`"documents":[{"content":[{"type":"text","text":"`+brazil+`"}]},`+
+			`{"content":[{"type":"image_url","image_url":{"url":"https://example.com/paris.png"}},{"type":"text","text":"`+france+`"}]}]`))
+		assert.Equal(t, pair(query, france), estimate(queryField+`,"documents":"`+france+`"`))
+		assert.Equal(t, pair(query, france), estimate(queryField+`,"documents":{"content":[{"type":"text","text":"`+france+`"}]}`))
+	})
+
+	t.Run("a body without documents is not a rerank body", func(t *testing.T) {
+		assert.Equal(t, 1, estimate(queryField))
+		assert.Equal(t, 1, estimate(queryField+`,"documents":[]`))
+	})
+
+	t.Run("a chat body with documents is still counted as chat", func(t *testing.T) {
+		chat := `"messages":[{"role":"user","content":"` + query + `"}]`
+		assert.Equal(t, estimate(chat), estimate(chat+`,"documents":["`+brazil+`","`+france+`"]`))
+	})
+}
+
+// The reservation made before the request (sampled) must stay close to the
+// estimate billed for a reply without usage (tokenized in full). The sample
+// holds the query once, so its other copies are sized by bytes; Cyrillic text is
+// where bytes drift furthest from tokens.
+func TestEstimatePromptTokensBySample_RerankStaysCloseToFullCount(t *testing.T) {
+	const model = "bge-reranker-v2-m3"
+	texts := map[string][2]string{
+		"latin": {
+			"What is the capital of France?",
+			strings.Repeat("Paris is the capital and largest city of France. It stands on the river Seine. ", 4),
+		},
+		"cyrillic": {
+			"Какой город является столицей Франции?",
+			strings.Repeat("Париж — столица и крупнейший город Франции. Он стоит на реке Сене. ", 4),
+		},
+	}
+	for name, text := range texts {
+		for _, documents := range []int{1, 3, 2000} {
+			raw, ok := decodeRequestBody([]byte(`{"model":"` + model + `","query":"` + text[0] + `","documents":[` +
+				strings.TrimSuffix(strings.Repeat(`"`+text[1]+`",`, documents), ",") + `]}`))
+			require.True(t, ok)
+
+			exact := estimatePromptTokensFromRaw(raw, model)
+			sampled := estimatePromptTokensBySample(raw, model)
+
+			assert.InEpsilon(t, exact, sampled, 0.1, "%s, %d documents: full count %d, sampled %d", name, documents, exact, sampled)
+		}
+	}
+}
+
 func TestNormalizeOpenAIModelName_BedrockOpenAI(t *testing.T) {
 	tests := map[string]string{
 		"global.openai.gpt-6-luna":       "gpt-6-luna",

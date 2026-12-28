@@ -42,6 +42,11 @@ type RequestMode struct {
 	// provider's model id in it) and the reply comes back unconverted: no
 	// chat/messages/responses conversion and no chat-only field cleanup.
 	IsSystemOne bool
+	// IsRerank is true for /v1/rerank requests. Rerank has no chat shape
+	// either: the body (query, documents) goes upstream as is with the
+	// provider's model id in it, and the reply (results, usage) comes back
+	// unconverted.
+	IsRerank bool
 	// AllowDeepSeekNative is true when the request goes to a credential that can
 	// run DeepSeek's own server tools (deepseek_tools + a DeepSeek model): their
 	// native tool names are passed through instead of dropped.
@@ -92,6 +97,20 @@ func (m RequestMode) responseModel() string {
 		return m.DisplayModelID
 	}
 	return m.ModelID
+}
+
+// nativeAPI names the API of a request that has no chat equivalent and is
+// forwarded without conversion (System One, rerank). Empty for every other
+// request.
+func (m RequestMode) nativeAPI() string {
+	switch {
+	case m.IsSystemOne:
+		return "System One"
+	case m.IsRerank:
+		return "rerank"
+	default:
+		return ""
+	}
 }
 
 // responseModelAliasWriter rewrites complete SSE lines before forwarding them.
@@ -286,11 +305,11 @@ func ReasoningToReasoningContentForDestination(providerType config.ProviderType,
 // RequestFrom converts an OpenAI-format request body to the provider-specific format.
 // Returns the original body unchanged for OpenAI-compatible providers (passthrough).
 func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
-	if c.mode.IsSystemOne {
+	if api := c.mode.nativeAPI(); api != "" {
 		// Only OpenAI-wire destinations take the request path as is; every other
 		// provider type builds its own URL and expects a chat-shaped body.
 		if c.providerType != config.ProviderTypeOpenAI && !c.providerType.IsProxyLike() {
-			return nil, converterutil.NewRequestValidationError("model", "model does not support the System One API")
+			return nil, converterutil.NewRequestValidationError("model", "model does not support the "+api+" API")
 		}
 		return body, nil
 	}
@@ -526,7 +545,7 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 // ResponseTo converts a provider-specific response body to OpenAI format.
 // Returns the original body unchanged for OpenAI-compatible providers (passthrough).
 func (c *ProviderConverter) ResponseTo(body []byte) ([]byte, error) {
-	if c.mode.IsSystemOne {
+	if c.mode.nativeAPI() != "" {
 		return body, nil
 	}
 	// Handle embeddings responses
