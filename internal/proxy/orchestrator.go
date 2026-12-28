@@ -242,6 +242,7 @@ func (p *Proxy) orchestrateRequest(
 
 	logCtx.RequestEndpoint = r.URL.Path
 	logCtx.IsSystemOne = isSystemOnePath(r.URL.Path)
+	logCtx.IsRerank = isRerankPath(r.URL.Path)
 	// One scan of the body's top-level layout answers every question asked
 	// about it below (reasoning fields, Responses API shape, Responses
 	// metadata); the conversation itself is not decoded for any of them.
@@ -314,6 +315,9 @@ func (p *Proxy) orchestrateRequest(
 	// refused here rather than reported as out of credentials.
 	systemOneExcluded := p.systemOneExclusions(logCtx.IsSystemOne)
 	if !p.admitSystemOneRequest(w, logCtx, modelID, streaming, logCtx.IsSystemOne, systemOneExcluded) {
+		return nil, false
+	}
+	if !p.admitRerankRequest(w, logCtx, modelID, streaming) {
 		return nil, false
 	}
 	if p.rejectCachedImagePolicyRequest(w, r, logCtx, modelID) {

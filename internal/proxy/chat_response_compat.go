@@ -30,12 +30,14 @@ const maxSSEModelRewriteLineBytes = converterutil.MaxSSELineBytes
 // (OpenAI gpt-image-1, Imagen) byte-identical while still presenting the alias
 // for backends that do echo a model (canonical Gemini image, and any other
 // OpenAI-compatible image provider that returns "model") — matching the alias
-// every other route reports. System One replies get the same treatment: only
-// the model they name changes, every other field keeps its raw value.
+// every other route reports. System One and rerank replies get the same
+// treatment: only the model they name changes, every other field keeps its raw
+// value.
 var existingModelOnlyResponseRoutes = map[string]struct{}{
 	"/v1/images/generations": {},
 	"/v1/images/edits":       {},
 	systemOnePath:            {},
+	rerankPath:               {},
 }
 
 // modelBearingResponseRoutes is the product surface whose successful response

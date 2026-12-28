@@ -54,18 +54,7 @@ func (p *Proxy) admitSystemOneRequest(
 	excluded map[string]bool,
 ) bool {
 	reject := func(message string) bool {
-		p.logger.WarnContext(logCtx.Context(), "Request rejected: endpoint not supported by the model",
-			"error_code", http.StatusBadRequest,
-			"model", modelID,
-			"endpoint", logCtx.RequestEndpoint,
-			"error", message,
-			"request_id", logCtx.RequestID,
-		)
-		logCtx.Status = "failure"
-		logCtx.HTTPStatus = http.StatusBadRequest
-		logCtx.ErrorMsg = message
-		WriteErrorBadRequest(w, message)
-		return false
+		return p.rejectEndpointRequest(w, logCtx, modelID, message)
 	}
 	if systemOne && streaming {
 		return reject("stream is not supported by the System One API")
@@ -86,6 +75,24 @@ func (p *Proxy) admitSystemOneRequest(
 		return reject(fmt.Sprintf("model %s does not support the System One API", modelID))
 	}
 	return reject(fmt.Sprintf("model %s is only available via %s", modelID, systemOnePath))
+}
+
+// rejectEndpointRequest answers 400 to a request the endpoint it calls cannot
+// serve, and records the refusal in the log context. Always false, for the
+// admit functions to return.
+func (p *Proxy) rejectEndpointRequest(w http.ResponseWriter, logCtx *RequestLogContext, modelID, message string) bool {
+	p.logger.WarnContext(logCtx.Context(), "Request rejected: endpoint not supported by the model",
+		"error_code", http.StatusBadRequest,
+		"model", modelID,
+		"endpoint", logCtx.RequestEndpoint,
+		"error", message,
+		"request_id", logCtx.RequestID,
+	)
+	logCtx.Status = "failure"
+	logCtx.HTTPStatus = http.StatusBadRequest
+	logCtx.ErrorMsg = message
+	WriteErrorBadRequest(w, message)
+	return false
 }
 
 // systemOneUsage settles the token count of a non-streaming System One reply.
@@ -109,28 +116,47 @@ func (p *Proxy) systemOneUsage(
 		return tokens, usage
 	}
 	if usage.Total() == 0 {
-		estimate := 0
-		switch {
-		case requestBody == nil:
-			estimate = logCtx.promptTokensEstimate()
-		case p.tiktokenEnabled:
-			estimate = estimatePromptTokensForModel(requestBody, realModelID)
-		}
-		p.logger.WarnContext(ctx, "System One reply carries no usage, billing the request's prompt estimate",
-			"credential", credName,
-			"model", realModelID,
-			"estimated_prompt_tokens", estimate,
-			"request_id", logCtx.RequestID,
-		)
-		if estimate > 0 {
-			usage = &converter.TokenUsage{PromptTokens: estimate}
-			logCtx.UsageSource = "estimated"
-		}
+		usage = p.promptEstimateUsage(ctx, logCtx, "System One reply carries no usage, billing the request's prompt estimate",
+			credName, requestBody, realModelID, usage)
 	}
 	if tokens <= 0 {
 		tokens = usage.Total()
 	}
 	return tokens, usage
+}
+
+// promptEstimateUsage is the usage billed for a successful reply that reports
+// none: the request's prompt estimate, so the call does not pass as free. The
+// substitution is logged with message. With no requestBody at hand the
+// request's armed estimate is used. usage is returned unchanged when there is
+// no estimate to bill (local tokenization disabled).
+func (p *Proxy) promptEstimateUsage(
+	ctx context.Context,
+	logCtx *RequestLogContext,
+	message string,
+	credName string,
+	requestBody []byte,
+	realModelID string,
+	usage *converter.TokenUsage,
+) *converter.TokenUsage {
+	estimate := 0
+	switch {
+	case requestBody == nil:
+		estimate = logCtx.promptTokensEstimate()
+	case p.tiktokenEnabled:
+		estimate = estimatePromptTokensForModel(requestBody, realModelID)
+	}
+	p.logger.WarnContext(ctx, message,
+		"credential", credName,
+		"model", realModelID,
+		"estimated_prompt_tokens", estimate,
+		"request_id", logCtx.RequestID,
+	)
+	if estimate <= 0 {
+		return usage
+	}
+	logCtx.UsageSource = "estimated"
+	return &converter.TokenUsage{PromptTokens: estimate}
 }
 
 // observeSystemOneReplyModel logs a System One reply that names another model
