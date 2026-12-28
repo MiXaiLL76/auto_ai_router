@@ -140,15 +140,20 @@ func (p *Proxy) admitCustomOrganizationModel(w http.ResponseWriter, r *http.Requ
 		// request never reaches spend logging, and without a line here a
 		// misconfigured tariff profile shows up only as a bare 503 to the
 		// client with nothing in the router logs or request metrics.
-		p.logger.ErrorContext(r.Context(), "Organization model pricing unavailable",
-			"organization_id", policy.OrganizationID,
-			"price_profile_id", policy.PriceProfileID,
-			"model", publicModelID,
-			"resolved_model_id", resolution.ModelID,
-			"real_model_id", resolution.RealModelID,
-			"path", r.URL.Path,
-			"request_id", logCtx.RequestID,
-		)
+		// Deduplicated per (profile, SHA256, version, model) so a bad
+		// tariff row does not spam the log on every request.
+		key := strings.Join([]string{policy.PriceProfileID, policy.ProfileSHA256, policy.ProfileVersion, publicModelID}, "\x00")
+		if _, warned := missingPrice503Warnings.LoadOrStore(key, struct{}{}); !warned {
+			p.logger.ErrorContext(r.Context(), "Organization model pricing unavailable",
+				"organization_id", policy.OrganizationID,
+				"price_profile_id", policy.PriceProfileID,
+				"model", publicModelID,
+				"resolved_model_id", resolution.ModelID,
+				"real_model_id", resolution.RealModelID,
+				"path", r.URL.Path,
+				"request_id", logCtx.RequestID,
+			)
+		}
 		logCtx.Status = "failure"
 		logCtx.HTTPStatus = http.StatusServiceUnavailable
 		logCtx.ErrorMsg = "model pricing unavailable"
@@ -284,9 +289,16 @@ func keyHashForPricing(info *dbmodels.TokenInfo) string {
 // maps (not one shared by both outcomes) only so a profile that disagreed
 // in shadow and later, in canary, still has nothing in the DB gets its own
 // fresh warning for the new situation.
+// priceShadowComparisonWarnings, priceSourceFallbackWarnings and
+// missingPrice503Warnings deduplicate warnings per (profile, file SHA,
+// DB version, model, outcome) so a misconfigured tariff profile does not
+// spam the router log on every request. A new DB profile version or a
+// changed file-side ProfileSHA256 is a different key, so it is free to warn
+// again: the discrepancy may be a different one now.
 var (
 	priceShadowComparisonWarnings sync.Map
 	priceSourceFallbackWarnings   sync.Map
+	missingPrice503Warnings       sync.Map
 )
 
 const (
@@ -420,7 +432,6 @@ func (p *Proxy) effectiveOrganizationPriceForCandidates(
 // to be compared fresh - the discrepancy may be a different one now. Its
 // cache key includes both matched row keys so two tariff rows that disagree
 // cannot share an equality result.
-// one cached equality result.
 func (p *Proxy) logPriceShadowComparisonForCandidates(ctx context.Context, policy *routermodels.OrganizationPolicy, publicModelID, fileMatchedKey string, filePrice *routermodels.ModelPrice, candidates []string) {
 	dbProfile, ok := p.priceProfileStore.Profile(policy.PriceProfileID)
 	fields := []any{

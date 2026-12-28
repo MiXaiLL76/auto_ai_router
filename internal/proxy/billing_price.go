@@ -131,6 +131,9 @@ func (p *Proxy) billingModelPrice(logCtx *RequestLogContext) (string, *models.Mo
 // registry — which could otherwise straddle a concurrent registry reload and
 // bill the reservation and the final spend log against different prices.
 func (p *Proxy) resolveBillingPrice(logCtx *RequestLogContext, publicModelID, modelID, realModelID string) (string, *models.ModelPrice) {
+	if logCtx != nil && logCtx.billingPriceResolved {
+		return logCtx.billingPriceModelID, logCtx.billingPrice
+	}
 	if logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing() {
 		priceModelID, modelPrice, window, source := p.resolveRetryBillingPriceWithSource(logCtx, publicModelID, modelID, realModelID)
 		if modelPrice == nil {
