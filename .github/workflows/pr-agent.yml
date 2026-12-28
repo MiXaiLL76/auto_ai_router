@@ -113,6 +113,7 @@ jobs:
           docker run "${docker_args[@]}" \
             -e PR_URL -e GITHUB_ACTIONS -e GITHUB_EVENT_NAME -e GITHUB__USER_TOKEN \
             -e GITHUB__THREAD_RESOLVE_TOKEN \
+            -e PR_AGENT_ALLOW_PROJECT_OPENCODE_CONFIG=false \
             -e PR_REVIEWER__FULL_REPOSITORY_CHECKOUT \
             -e PR_REVIEWER__INLINE_KEY_ISSUES -e PR_REVIEWER__EXTRA_INSTRUCTIONS \
             "$image_id"
