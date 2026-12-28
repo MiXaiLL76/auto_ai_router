@@ -139,7 +139,7 @@ func TestHandleStreamingWithTokens_AbortLogsTokens(t *testing.T) {
 	// Client disconnects after 10 bytes (before the usage chunk)
 	w := newFailAfterNBytesWriter(10)
 
-	err = prx.handleStreamingWithTokens(w, resp, "test", "gpt-4o-mini", logCtx)
+	err = prx.handleStreamingWithTokens(w, resp, "test", "gpt-4o-mini", logCtx, false)
 	assert.Error(t, err, "should return error when client disconnects")
 
 	// Key assertion: logged even though stream was aborted
@@ -202,7 +202,7 @@ func TestHandleStreamingWithTokens_AbortEstimatesWithoutDrain(t *testing.T) {
 
 	w := newFailAfterNBytesWriter(10)
 
-	err = prx.handleStreamingWithTokens(w, resp, "test", "gpt-4o-mini", logCtx)
+	err = prx.handleStreamingWithTokens(w, resp, "test", "gpt-4o-mini", logCtx, false)
 	assert.Error(t, err)
 	assert.True(t, logCtx.Logged, "must log even without drain")
 
@@ -262,7 +262,7 @@ func TestHandleStreamingWithTokens_ProviderEOFWithoutUsage(t *testing.T) {
 	}
 
 	w := httptest.NewRecorder()
-	err = prx.handleStreamingWithTokens(w, resp, "test", "gpt-4o-mini", logCtx)
+	err = prx.handleStreamingWithTokens(w, resp, "test", "gpt-4o-mini", logCtx, false)
 	require.NoError(t, err, "EOF is not an error")
 
 	assert.True(t, logCtx.Logged, "must be logged even without usage chunk")
@@ -321,7 +321,7 @@ func TestHandleStreamingWithTokens_NormalCompletion(t *testing.T) {
 	}
 
 	w := httptest.NewRecorder()
-	err = prx.handleStreamingWithTokens(w, resp, "test", "gpt-4o-mini", logCtx)
+	err = prx.handleStreamingWithTokens(w, resp, "test", "gpt-4o-mini", logCtx, false)
 	require.NoError(t, err)
 
 	assert.True(t, logCtx.Logged)
@@ -389,7 +389,7 @@ func TestHandleTransformedStreaming_AbortLogsTokens(t *testing.T) {
 		return err
 	}
 
-	err = prx.handleTransformedStreaming(w, resp, "test", "gemini-2.5-flash", "Vertex AI", transformer, logCtx, false)
+	err = prx.handleTransformedStreaming(w, resp, "test", "gemini-2.5-flash", "Vertex AI", transformer, logCtx, false, false)
 	assert.Error(t, err, "should return write error on client disconnect")
 
 	assert.True(t, logCtx.Logged, "finalizeStreamingLog must be called on transform abort")
