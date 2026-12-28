@@ -117,8 +117,17 @@ func newBackend(cfg config.ModerationConfig) (*Moderator, error) {
 	// Decisions call and the OAuth token fetch honor HTTPS_PROXY/NO_PROXY like
 	// every other outbound call. Clearing it made moderation fail open (with a
 	// transport error, forwarded unmoderated) on a deployment that can reach
-	// Google only through an egress proxy.
+	// Google only through an egress proxy. moderation.proxy_url overrides that
+	// with a proxy for the classifier alone, for a deployment that cannot set
+	// HTTPS_PROXY process-wide.
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if cfg.ProxyURL != "" {
+		proxyURL, err := config.ParseProxyURL(cfg.ProxyURL)
+		if err != nil {
+			return nil, fmt.Errorf("moderation.proxy_url: %w", err)
+		}
+		transport.Proxy = http.ProxyURL(proxyURL)
+	}
 	m := &Moderator{config: cfg, client: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, questions: questions, questionsVersion: version}
 	switch cfg.Provider {
 	case config.ModerationChat, config.ModerationGuard:
