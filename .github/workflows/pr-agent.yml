@@ -4,6 +4,9 @@ on:
   pull_request:
     branches: [main, develop]
     types: [opened, reopened, synchronize, ready_for_review]
+  workflow_run:
+    workflows: [CI]
+    types: [in_progress]
 
 permissions:
   contents: read
@@ -11,15 +14,19 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: pr-agent-pull_request-${{ github.event.pull_request.number }}
+  group: pr-agent-${{ github.event.pull_request.number || github.event.workflow_run.id }}
   cancel-in-progress: true
 
 jobs:
   review:
-    # Only same-repository PRs can run with a write token.
+    # Fork reviews start when the approved CI run begins.
     if: >-
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      !github.event.pull_request.draft
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       !github.event.pull_request.draft) ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.head_repository.full_name != github.repository)
     runs-on: baremetal-mixaill
     # Keep above OPENCODE__TIMEOUT_SECONDS so the engine reports its own
     # timeout instead of the runner cancelling the job mid-review.
@@ -27,10 +34,37 @@ jobs:
     env:
       PR_AGENT_IMAGE: ghcr.io/mixaill76/open-pr-agent:latest
     steps:
-      - name: Review pull request
+      - name: Resolve approved fork revision
+        id: fork
+        if: github.event_name == 'workflow_run'
         shell: bash
         env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          # GitHub can omit pull_requests from workflow_run for forks.
+          prs=$(curl --fail-with-body --silent --show-error \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            --get --data-urlencode "head=$HEAD_OWNER:$HEAD_BRANCH" \
+            --data-urlencode 'state=open' --data-urlencode 'per_page=100' \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls")
+          number=$(jq -r --arg repo "$HEAD_REPO" --arg sha "$HEAD_SHA" '
+            map(select(.draft == false and .head.repo.full_name == $repo and .head.sha == $sha
+              and (.base.ref == "main" or .base.ref == "develop"))) |
+            if length == 1 then .[0].number else empty end
+          ' <<< "$prs")
+          if [[ "$number" =~ ^[1-9][0-9]*$ ]]; then
+            echo "url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/pull/$number" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Review pull request
+        if: github.event_name == 'pull_request' || steps.fork.outputs.url != ''
+        shell: bash
+        env:
+          PR_URL: ${{ steps.fork.outputs.url || github.event.pull_request.html_url }}
           GITHUB__USER_TOKEN: ${{ github.token }}
           GITHUB__THREAD_RESOLVE_TOKEN: ${{ secrets.PR_AGENT_THREAD_RESOLVE_TOKEN }}
           PR_AGENT_LLM_BASE_URL: ${{ secrets.PR_AGENT_API_BASE }}
@@ -79,6 +113,7 @@ jobs:
           docker run "${docker_args[@]}" \
             -e PR_URL -e GITHUB_ACTIONS -e GITHUB_EVENT_NAME -e GITHUB__USER_TOKEN \
             -e GITHUB__THREAD_RESOLVE_TOKEN \
+            -e PR_AGENT_ALLOW_PROJECT_OPENCODE_CONFIG=false \
             -e PR_REVIEWER__FULL_REPOSITORY_CHECKOUT \
             -e PR_REVIEWER__INLINE_KEY_ISSUES -e PR_REVIEWER__EXTRA_INSTRUCTIONS \
             "$image_id"
