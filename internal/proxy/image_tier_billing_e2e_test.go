@@ -254,6 +254,20 @@ func TestProxyRequest_ImageTieredBilling(t *testing.T) {
 			want:         0.0585 + 0.0039,
 		},
 		{
+			name:         "pixel tiers: invalid generated count preserves a valid zero input count",
+			path:         "/v1/images/generations",
+			requestBody:  `{"model":"pixel-model","prompt":"a cat","n":2}`,
+			upstreamBody: `{"created":1,"usage":{"generated_images":"1","output_image_count":1,"input_images":0,"input_image_count":2,"output_height":1024,"output_width":1024}}`,
+			want:         0.0585,
+		},
+		{
+			name:         "pixel tiers: invalid input count preserves a valid generated count",
+			path:         "/v1/images/generations",
+			requestBody:  `{"model":"pixel-model","prompt":"a cat","n":2}`,
+			upstreamBody: `{"created":1,"usage":{"generated_images":1,"output_image_count":2,"input_images":"2","input_image_count":2,"output_height":1024,"output_width":1024}}`,
+			want:         0.0585 + 0.0039,
+		},
+		{
 			name:         "pixel tiers: a stream is still priced by generated_images and input_images only",
 			path:         "/v1/images/generations",
 			requestBody:  `{"model":"pixel-model","prompt":"a cat","n":3,"stream":true}`,

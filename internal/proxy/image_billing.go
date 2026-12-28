@@ -67,21 +67,20 @@ func imageFactsFromResponseBody(body []byte, requested int) imageResponseFacts {
 	top, _ := jsonscan.ScanTop(body)
 
 	var facts imageResponseFacts
-	usage := decodeImageUsage(top.RawFold("usage"))
-	facts.InputImages, facts.InputImagesKnown = usage.inputImages()
-	reported, reportedKnown := usage.generatedImages()
+	usage, _ := jsonscan.ScanTop(top.RawFold("usage"))
+	facts.InputImages, facts.InputImagesKnown = usageCount(usage, "input_images")
+	reported, reportedKnown := usageCount(usage, "generated_images")
 
-	batch, _ := jsonscan.ScanTop(top.RawFold("usage"))
 	if !reportedKnown {
-		if count, ok := usageCount(batch, "output_image_count"); ok {
+		if count, ok := usageCount(usage, "output_image_count"); ok {
 			reported, reportedKnown = min(count, requested), true
 		}
 	}
 	if !facts.InputImagesKnown {
-		facts.InputImages, facts.InputImagesKnown = usageCount(batch, "input_image_count")
+		facts.InputImages, facts.InputImagesKnown = usageCount(usage, "input_image_count")
 	}
-	width, _ := usageCount(batch, "output_width")
-	height, _ := usageCount(batch, "output_height")
+	width, _ := usageCount(usage, "output_width")
+	height, _ := usageCount(usage, "output_height")
 	facts.BatchPixels = imagePixels(strconv.Itoa(width) + "x" + strconv.Itoa(height))
 
 	if items, ok := imageResponseData(top); ok {
@@ -121,44 +120,15 @@ func imageFactsFromStreamPayloads(payloads [][]byte) imageResponseFacts {
 			continue
 		}
 		top, _ := jsonscan.ScanTop(payloads[i])
-		usage := decodeImageUsage(top.RawFold("usage"))
+		usage, _ := jsonscan.ScanTop(top.RawFold("usage"))
 		var facts imageResponseFacts
-		facts.Count, facts.CountKnown = usage.generatedImages()
-		facts.InputImages, facts.InputImagesKnown = usage.inputImages()
+		facts.Count, facts.CountKnown = usageCount(usage, "generated_images")
+		facts.InputImages, facts.InputImagesKnown = usageCount(usage, "input_images")
 		if facts.CountKnown || facts.InputImagesKnown {
 			return facts
 		}
 	}
 	return imageResponseFacts{}
-}
-
-type imageUsage struct {
-	GeneratedImages *int `json:"generated_images"`
-	InputImages     *int `json:"input_images"`
-}
-
-// decodeImageUsage reads the image counters of a usage object, or nil when
-// there is none or it doesn't have the expected shape.
-func decodeImageUsage(raw json.RawMessage) *imageUsage {
-	var usage imageUsage
-	if len(raw) == 0 || json.Unmarshal(raw, &usage) != nil {
-		return nil
-	}
-	return &usage
-}
-
-func (u *imageUsage) generatedImages() (int, bool) {
-	if u == nil || u.GeneratedImages == nil || *u.GeneratedImages < 0 {
-		return 0, false
-	}
-	return *u.GeneratedImages, true
-}
-
-func (u *imageUsage) inputImages() (int, bool) {
-	if u == nil || u.InputImages == nil || *u.InputImages < 0 {
-		return 0, false
-	}
-	return *u.InputImages, true
 }
 
 // usageCount reads a non-negative integer field of a usage object.
