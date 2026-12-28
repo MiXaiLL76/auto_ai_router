@@ -649,3 +649,53 @@ func TestWithoutForeignSignaturesByAccount(t *testing.T) {
 	gemini := &config.CredentialConfig{Name: "a", Type: config.ProviderTypeGemini}
 	assert.Equal(t, signedToolCallRequest, string(withoutForeignSignatures(httptest.NewRequest(http.MethodPost, "/", nil).Context(), gemini, []byte(signedToolCallRequest))))
 }
+
+func TestForeignTextThoughtSignatureRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, body string
+	}{
+		{"Chat", "/v1/chat/completions", `{"model":"gemini-4-hydrogen","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"previous answer","provider_specific_fields":{"thought_signatures":[{"start":0,"end":15,"signature":"c2ln"}]}},{"role":"user","content":"continue"}]}`},
+		{"Responses", "/v1/responses", `{"model":"gemini-4-hydrogen","input":[{"role":"user","content":"hi"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"previous answer","thought_signature":"c2ln"}]},{"role":"user","content":"continue"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &recordingUpstream{answer: rejectThoughtSignature}
+			server := upstream.server(t)
+			defer server.Close()
+			prx := twoGeminiAccountProxy(server.URL, server.URL)
+			w := httptest.NewRecorder()
+			prx.ProxyRequest(w, newRequestHeadersClientRequest(tc.path, tc.body))
+			got := upstream.received()
+			require.Len(t, got, 2)
+			assert.Contains(t, got[0], realThoughtSignature)
+			assert.NotContains(t, got[1], realThoughtSignature)
+			assert.Contains(t, got[1], "previous answer")
+			assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		})
+	}
+}
+
+func TestForeignHistoryRefusalWithoutRepairIsNotRetried(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, refusal string
+	}{
+		{"nested ID type", foreignReasoningRequest, `{"error":{"message":"Invalid type for 'input[1].content[0].id': expected a string."}}`},
+		{"no removable history", `{"model":"gpt-4","input":[{"role":"user","content":"hi"}]}`, foreignReasoningRejection},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &recordingUpstream{answer: func(_ string, w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, tc.refusal)
+			}}
+			server := upstream.server(t)
+			defer server.Close()
+			prx := NewTestProxyBuilder().WithCredentials(config.CredentialConfig{
+				Name: "primary", Type: config.ProviderTypeOpenAI, BaseURL: server.URL, APIKey: "key", RPM: 100, TPM: 100000,
+			}).WithMaxProviderRetries(3).Build()
+			w := httptest.NewRecorder()
+			prx.ProxyRequest(w, newRequestHeadersClientRequest("/v1/responses", tc.body))
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+			assert.Len(t, upstream.received(), 1)
+		})
+	}
+}

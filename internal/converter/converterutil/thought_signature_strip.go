@@ -11,18 +11,27 @@ import (
 // Gemini metadata from Chat tool calls. RawMessage keeps numbers and unrelated
 // JSON values intact while the changed objects are rebuilt.
 func StripThoughtSignaturesFromToolIDs(body []byte) []byte {
+	return stripThoughtSignatures(body, false)
+}
+
+// StripHistoryThoughtSignatures also removes signatures attached to assistant text.
+func StripHistoryThoughtSignatures(body []byte) []byte {
+	return stripThoughtSignatures(body, true)
+}
+
+func stripThoughtSignatures(body []byte, stripText bool) []byte {
 	if !bytes.Contains(body, []byte(ThoughtSignatureSeparator)) &&
 		!bytes.Contains(body, []byte("thought_signature")) {
 		return body
 	}
-	cleaned, changed, err := stripThoughtSignaturesJSON(body, "")
+	cleaned, changed, err := stripThoughtSignaturesJSON(body, "", stripText)
 	if err != nil || !changed {
 		return body
 	}
 	return cleaned
 }
 
-func stripThoughtSignaturesJSON(raw []byte, parent string) ([]byte, bool, error) {
+func stripThoughtSignaturesJSON(raw []byte, parent string, stripText bool) ([]byte, bool, error) {
 	if !bytes.Contains(raw, []byte(ThoughtSignatureSeparator)) &&
 		!bytes.Contains(raw, []byte("thought_signature")) {
 		return raw, false, nil
@@ -42,6 +51,11 @@ func stripThoughtSignaturesJSON(raw []byte, parent string) ([]byte, bool, error)
 		isToolCall := parent == "tool_calls" || itemType == "function_call" || itemType == "tool_use"
 		changed := false
 		for key, value := range fields {
+			if stripText && parent == "content" && itemType == "output_text" && key == "thought_signature" {
+				delete(fields, key)
+				changed = true
+				continue
+			}
 			isCallID := key == "tool_call_id" || key == "call_id" || key == "tool_use_id" || (key == "id" && isToolCall)
 			if isCallID {
 				var id string
@@ -53,14 +67,21 @@ func stripThoughtSignaturesJSON(raw []byte, parent string) ([]byte, bool, error)
 				}
 				continue
 			}
-			if key == "provider_specific_fields" && isToolCall {
+			if key == "provider_specific_fields" && (isToolCall || (stripText && parent == "messages")) {
 				var metadata map[string]json.RawMessage
 				if json.Unmarshal(value, &metadata) == nil {
+					originalSize := len(metadata)
 					_, signature := metadata["thought_signature"]
 					_, skip := metadata["skip_thought_signature_validator"]
-					if signature || skip {
+					_, textSignatures := metadata["thought_signatures"]
+					if isToolCall && (signature || skip) {
 						delete(metadata, "thought_signature")
 						delete(metadata, "skip_thought_signature_validator")
+					}
+					if stripText && parent == "messages" && textSignatures {
+						delete(metadata, "thought_signatures")
+					}
+					if len(metadata) != originalSize {
 						if len(metadata) == 0 {
 							delete(fields, key)
 						} else {
@@ -71,7 +92,7 @@ func stripThoughtSignaturesJSON(raw []byte, parent string) ([]byte, bool, error)
 				}
 				continue
 			}
-			cleaned, childChanged, err := stripThoughtSignaturesJSON(value, key)
+			cleaned, childChanged, err := stripThoughtSignaturesJSON(value, key, stripText)
 			if err != nil {
 				return nil, false, err
 			}
@@ -92,7 +113,7 @@ func stripThoughtSignaturesJSON(raw []byte, parent string) ([]byte, bool, error)
 		}
 		changed := false
 		for i, item := range items {
-			cleaned, childChanged, err := stripThoughtSignaturesJSON(item, parent)
+			cleaned, childChanged, err := stripThoughtSignaturesJSON(item, parent, stripText)
 			if err != nil {
 				return nil, false, err
 			}

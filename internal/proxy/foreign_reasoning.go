@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"net/http"
+	"regexp"
 	"slices"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
@@ -16,14 +17,16 @@ var foreignHistoryRefusals = [][]byte{
 	[]byte(`"invalid_encrypted_content"`),
 	[]byte("`reasoning_text` in the thinking mode must be passed back"),
 	[]byte("created under a different Azure OpenAI resource"),
-	[]byte(".id': "),
 	[]byte("without its required 'reasoning' item"),
 	[]byte("Item with id 'rs_"),
 	[]byte("thought signature."),
 }
 
+// Match the provider's wrong-prefix diagnostic for a top-level Responses input item ID.
+var foreignInputIDRefusal = regexp.MustCompile(`Invalid 'input\[[0-9]+\]\.id': .* Expected an ID that begins with '`)
+
 // reasoningRoute: only owner gets what the conversation's account bound to itself, and nobody once it is refused.
-// responses: the client sent a Responses body; cleanable: an account was sent a body the cleanup applies to.
+// responses: the client sent a Responses body; cleanable: cleaning the body sent to this account would change it.
 type reasoningRoute struct {
 	owner     string
 	responses bool
@@ -88,18 +91,18 @@ func withoutForeignReasoning(ctx context.Context, cred *config.CredentialConfig,
 	if route == nil {
 		return body
 	}
-	route.cleanable = true
-	if cred.Type == config.ProviderTypeAIR || route.owns(cred) {
+	route.cleanable = false
+	if cred.Type == config.ProviderTypeAIR {
 		return body
 	}
-	body = responses.DropReasoningHistory(body)
+	cleaned := responses.DropReasoningHistory(body)
 	if deepSeek {
-		body = responses.FillReasoningText(body)
+		cleaned = responses.FillReasoningText(cleaned)
 	}
-	return body
+	return route.bodyForAccount(cred, body, cleaned)
 }
 
-// withoutForeignSignatures strips Gemini's signed tool call ids for a Gemini account that did not issue them.
+// withoutForeignSignatures removes Gemini signatures from tool calls and text history.
 func withoutForeignSignatures(ctx context.Context, cred *config.CredentialConfig, body []byte) []byte {
 	switch cred.EffectiveProviderType() {
 	case config.ProviderTypeVertexAI, config.ProviderTypeGemini:
@@ -107,12 +110,17 @@ func withoutForeignSignatures(ctx context.Context, cred *config.CredentialConfig
 		if route == nil {
 			return body
 		}
-		route.cleanable = true
-		if !route.owns(cred) {
-			return converterutil.StripThoughtSignaturesFromToolIDs(body)
-		}
+		return route.bodyForAccount(cred, body, converterutil.StripHistoryThoughtSignatures(body))
 	}
 	return body
+}
+
+func (route *reasoningRoute) bodyForAccount(cred *config.CredentialConfig, body, cleaned []byte) []byte {
+	if route.owns(cred) {
+		route.cleanable = !bytes.Equal(body, cleaned)
+		return body
+	}
+	return cleaned
 }
 
 // retryAfterForeignReasoning makes the first refusal retry, refusing account included, without the reasoning.
@@ -123,7 +131,7 @@ func retryAfterForeignReasoning(r *http.Request, cred *config.CredentialConfig, 
 	if route == nil || route.refused || !route.cleanable || statusCode < http.StatusBadRequest {
 		return false
 	}
-	if !slices.ContainsFunc(foreignHistoryRefusals, func(refusal []byte) bool { return bytes.Contains(body, refusal) }) {
+	if !foreignInputIDRefusal.Match(body) && !slices.ContainsFunc(foreignHistoryRefusals, func(refusal []byte) bool { return bytes.Contains(body, refusal) }) {
 		return false
 	}
 	route.refused = true
