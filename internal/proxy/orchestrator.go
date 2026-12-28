@@ -164,6 +164,10 @@ type credentialPreparedRequest struct {
 	billingPriceModelID string
 	billingPrice        *routermodels.ModelPrice
 	billingPriceWindow  string
+	// billingPriceSource records which price source (file/DB profile version)
+	// produced billingPrice so the retry path can apply it together with the
+	// price once this candidate is actually used.
+	billingPriceSource priceSourceInfo
 	// rpmLease identifies the RPM records the balancer made when it selected
 	// this candidate (see ratelimit.RPMLease). It travels with the candidate
 	// so a caller that rejects it before dispatch (budgetCoversRetry) can

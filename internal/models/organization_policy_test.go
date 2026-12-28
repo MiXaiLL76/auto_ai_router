@@ -263,6 +263,9 @@ func TestResolveOrganizationModel_ProviderPrefixedModelUsesNormalizedProfilePric
 	resolution, err := manager.ResolveOrganizationModel(policy, "z-ai/glm-5.3-flash")
 	require.NoError(t, err)
 	assert.Equal(t, "z-ai/glm-5.3-flash", resolution.PriceModelID)
+	assert.Equal(t, "glm-5.3-flash", resolution.MatchedPriceKey,
+		"billing_price_model_name is the tariff row key, not the provider-prefixed public ID")
+	assert.Contains(t, resolution.PriceCandidates, "z-ai/glm-5.3-flash")
 	require.NotNil(t, resolution.ModelPrice)
 	assert.Equal(t, 0.001, resolution.ModelPrice.InputCostPerToken)
 	assert.Equal(t, []string{"z-ai/glm-5.3-flash"}, responseModelIDs(manager.GetAllModelsScopedForOrganization(scope.PublicContext(), policy)))
@@ -284,6 +287,10 @@ func TestResolveOrganizationModel_MappingPriceFallsBackToTarget(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "public/shared", resolution.PriceModelID)
 	assert.Equal(t, "route-b", resolution.CanonicalModelID)
+	assert.Equal(t, "route-b", resolution.MatchedPriceKey,
+		"billing_price_model_name is the tariff row that priced, not the public alias")
+	assert.Contains(t, resolution.PriceCandidates, "public/shared")
+	assert.Contains(t, resolution.PriceCandidates, "route-b")
 	require.NotNil(t, resolution.ModelPrice)
 	assert.Equal(t, 0.001, resolution.ModelPrice.InputCostPerToken)
 }

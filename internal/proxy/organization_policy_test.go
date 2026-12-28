@@ -206,7 +206,10 @@ func TestOrganizationPolicy_MappingPricesFromTargetProfileKey(t *testing.T) {
 	var metadata map[string]any
 	require.NoError(t, json.Unmarshal([]byte(db.logs[0].Metadata), &metadata))
 	spendMetadata := metadata["spend_logs_metadata"].(map[string]any)
-	assert.Equal(t, "public/shared", spendMetadata["billing_price_model_name"])
+	// billing_price_model_name records the tariff row that actually priced the
+	// request, not the client-facing alias: this profile keys the price as
+	// "route-b".
+	assert.Equal(t, "route-b", spendMetadata["billing_price_model_name"])
 }
 
 func TestOrganizationPolicy_MissingPriceRejectsBeforeProvider(t *testing.T) {
@@ -320,7 +323,8 @@ func TestOrganizationPolicy_ProviderPrefixedModelUsesNormalizedProfilePrice(t *t
 	var metadata map[string]any
 	require.NoError(t, json.Unmarshal([]byte(db.logs[0].Metadata), &metadata))
 	spendMetadata := metadata["spend_logs_metadata"].(map[string]any)
-	assert.Equal(t, "z-ai/glm-5.3-flash", spendMetadata["billing_price_model_name"])
+	assert.Equal(t, "glm-5.3-flash", spendMetadata["billing_price_model_name"],
+		"billing_price_model_name records the matched tariff row key, not the provider-prefixed public ID")
 }
 
 func TestOrganizationPolicy_ACLDenialPrecedesMissingPrice(t *testing.T) {
