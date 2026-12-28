@@ -33,7 +33,7 @@ func TestChatOutputSchemaSelection(t *testing.T) {
 			var format any
 			require.NoError(t, json.Unmarshal([]byte(`{"type":"json_schema","json_schema":{"name":"result","schema":`+tc.schema+`}}`), &format))
 			cfg := &genai.GenerationConfig{}
-			applyChatResponseFormat(cfg, format)
+			require.NoError(t, applyChatResponseFormat(cfg, format))
 			require.Equal(t, "application/json", cfg.ResponseMIMEType)
 			if tc.raw {
 				require.Nil(t, cfg.ResponseSchema)
@@ -51,7 +51,7 @@ func TestChatOutputSchemaSelection(t *testing.T) {
 
 func TestChatJSONObjectHasNoSchema(t *testing.T) {
 	cfg := &genai.GenerationConfig{}
-	applyChatResponseFormat(cfg, map[string]any{"type": "json_object"})
+	require.NoError(t, applyChatResponseFormat(cfg, map[string]any{"type": "json_object"}))
 	require.Equal(t, "application/json", cfg.ResponseMIMEType)
 	require.Nil(t, cfg.ResponseJsonSchema)
 	require.Nil(t, cfg.ResponseSchema)

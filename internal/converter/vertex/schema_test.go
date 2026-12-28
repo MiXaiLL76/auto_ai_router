@@ -9,7 +9,8 @@ import (
 
 func TestConvertMapToGenaiSchema(t *testing.T) {
 	t.Run("nil map returns nil", func(t *testing.T) {
-		result := convertMapToGenaiSchema(nil)
+		result, err := convertMapToGenaiSchema(nil)
+		require.NoError(t, err)
 		assert.Nil(t, result)
 	})
 
@@ -28,7 +29,8 @@ func TestConvertMapToGenaiSchema(t *testing.T) {
 			"required": []interface{}{"name"},
 		}
 
-		result := convertMapToGenaiSchema(data)
+		result, err := convertMapToGenaiSchema(data)
+		require.NoError(t, err)
 		require.NotNil(t, result)
 		assert.Equal(t, "OBJECT", string(result.Type))
 		assert.Contains(t, result.Properties, "name")
@@ -47,7 +49,8 @@ func TestConvertMapToGenaiSchema(t *testing.T) {
 			},
 		}
 
-		result := convertMapToGenaiSchema(data)
+		result, err := convertMapToGenaiSchema(data)
+		require.NoError(t, err)
 		require.NotNil(t, result)
 		assert.Equal(t, "ARRAY", string(result.Type))
 		require.NotNil(t, result.Items)
@@ -69,7 +72,8 @@ func TestConvertMapToGenaiSchema(t *testing.T) {
 			},
 		}
 
-		result := convertMapToGenaiSchema(data)
+		result, err := convertMapToGenaiSchema(data)
+		require.NoError(t, err)
 		require.NotNil(t, result)
 		require.Contains(t, result.Properties, "address")
 		addressSchema := result.Properties["address"]
@@ -84,7 +88,8 @@ func TestConvertMapToGenaiSchema(t *testing.T) {
 			"enum": []interface{}{"red", "green", "blue"},
 		}
 
-		result := convertMapToGenaiSchema(data)
+		result, err := convertMapToGenaiSchema(data)
+		require.NoError(t, err)
 		require.NotNil(t, result)
 		assert.Equal(t, []string{"red", "green", "blue"}, result.Enum)
 	})
@@ -96,7 +101,8 @@ func TestConvertMapToGenaiSchema(t *testing.T) {
 			"maximum": float64(100),
 		}
 
-		result := convertMapToGenaiSchema(data)
+		result, err := convertMapToGenaiSchema(data)
+		require.NoError(t, err)
 		require.NotNil(t, result)
 		require.NotNil(t, result.Minimum)
 		assert.Equal(t, float64(0), *result.Minimum)
@@ -111,7 +117,8 @@ func TestConvertMapToGenaiSchema(t *testing.T) {
 			"format": "email",
 		}
 
-		result := convertMapToGenaiSchema(data)
+		result, err := convertMapToGenaiSchema(data)
+		require.NoError(t, err)
 		require.NotNil(t, result)
 		assert.Equal(t, "Email Address", result.Title)
 		assert.Equal(t, "email", result.Format)
@@ -125,7 +132,8 @@ func TestConvertMapToGenaiSchema(t *testing.T) {
 			},
 		}
 
-		result := convertMapToGenaiSchema(data)
+		result, err := convertMapToGenaiSchema(data)
+		require.NoError(t, err)
 		require.NotNil(t, result)
 		require.Len(t, result.AnyOf, 2)
 		assert.Equal(t, "STRING", string(result.AnyOf[0].Type))
@@ -133,35 +141,10 @@ func TestConvertMapToGenaiSchema(t *testing.T) {
 	})
 }
 
-func TestConvertOpenAIParamsToGenaiSchema(t *testing.T) {
-	t.Run("nil params returns nil", func(t *testing.T) {
-		result := convertOpenAIParamsToGenaiSchema(nil)
-		assert.Nil(t, result)
-	})
-
-	t.Run("valid params with properties", func(t *testing.T) {
-		params := map[string]interface{}{
-			"type": "object",
-			"properties": map[string]interface{}{
-				"query": map[string]interface{}{
-					"type":        "string",
-					"description": "Search query",
-				},
-			},
-			"required": []interface{}{"query"},
-		}
-
-		result := convertOpenAIParamsToGenaiSchema(params)
-		require.NotNil(t, result)
-		assert.Equal(t, "OBJECT", string(result.Type))
-		assert.Contains(t, result.Properties, "query")
-		assert.Equal(t, []string{"query"}, result.Required)
-	})
-}
-
 func TestConvertOpenAIResponseFormatToGenaiSchema(t *testing.T) {
 	t.Run("nil returns nil", func(t *testing.T) {
-		result := convertOpenAIResponseFormatToGenaiSchema(nil)
+		result, err := convertOpenAIResponseFormatToGenaiSchema(nil)
+		require.NoError(t, err)
 		assert.Nil(t, result)
 	})
 
@@ -169,7 +152,8 @@ func TestConvertOpenAIResponseFormatToGenaiSchema(t *testing.T) {
 		rf := map[string]interface{}{
 			"type": "json_object",
 		}
-		result := convertOpenAIResponseFormatToGenaiSchema(rf)
+		result, err := convertOpenAIResponseFormatToGenaiSchema(rf)
+		require.NoError(t, err)
 		assert.Nil(t, result)
 	})
 
@@ -177,7 +161,8 @@ func TestConvertOpenAIResponseFormatToGenaiSchema(t *testing.T) {
 		rf := map[string]interface{}{
 			"type": "text",
 		}
-		result := convertOpenAIResponseFormatToGenaiSchema(rf)
+		result, err := convertOpenAIResponseFormatToGenaiSchema(rf)
+		require.NoError(t, err)
 		assert.Nil(t, result)
 	})
 
@@ -197,7 +182,8 @@ func TestConvertOpenAIResponseFormatToGenaiSchema(t *testing.T) {
 			},
 		}
 
-		result := convertOpenAIResponseFormatToGenaiSchema(rf)
+		result, err := convertOpenAIResponseFormatToGenaiSchema(rf)
+		require.NoError(t, err)
 		require.NotNil(t, result)
 		assert.Equal(t, "MyResponse", result.Title)
 		assert.Equal(t, "OBJECT", string(result.Type))
@@ -212,13 +198,64 @@ func TestConvertOpenAIResponseFormatToGenaiSchema(t *testing.T) {
 			},
 		}
 
-		result := convertOpenAIResponseFormatToGenaiSchema(rf)
+		result, err := convertOpenAIResponseFormatToGenaiSchema(rf)
+		require.NoError(t, err)
 		require.NotNil(t, result)
 		assert.Equal(t, "OBJECT", string(result.Type))
 	})
 
 	t.Run("non-map type returns nil", func(t *testing.T) {
-		result := convertOpenAIResponseFormatToGenaiSchema("invalid")
+		result, err := convertOpenAIResponseFormatToGenaiSchema("invalid")
+		require.NoError(t, err)
 		assert.Nil(t, result)
 	})
+}
+
+func TestSchemaReferencePaths(t *testing.T) {
+	ref := map[string]any{"$ref": "#/definitions/A"}
+	for name, def := range map[string]any{
+		"self":           ref,
+		"mutual":         map[string]any{"$ref": "#/definitions/B"},
+		"anyOf":          map[string]any{"anyOf": []any{ref}},
+		"oneOf":          map[string]any{"oneOf": []any{ref}},
+		"allOf":          map[string]any{"allOf": []any{ref}},
+		"allOf property": map[string]any{"allOf": []any{map[string]any{"$ref": "#/definitions/Base"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := convertMapToGenaiSchema(map[string]any{
+				"$ref":        "#/definitions/A",
+				"definitions": map[string]any{"A": def, "B": ref, "Base": map[string]any{"properties": map[string]any{"next": ref}}},
+			})
+			require.ErrorIs(t, err, errRecursiveSchema)
+		})
+	}
+	schema, err := convertMapToGenaiSchema(map[string]any{
+		"definitions": map[string]any{"A": map[string]any{"type": "string", "description": "shared"}},
+		"properties":  map[string]any{"left": ref, "right": ref},
+	})
+	require.NoError(t, err)
+	for _, key := range []string{"left", "right"} {
+		require.Equal(t, "shared", schema.Properties[key].Description)
+	}
+}
+
+func TestSchemaExpansionLimits(t *testing.T) {
+	data := map[string]any{"type": "string"}
+	for i := 1; i < maxSchemaDepth; i++ {
+		data = map[string]any{"items": data}
+	}
+	_, err := convertMapToGenaiSchema(data)
+	require.NoError(t, err)
+	_, err = convertMapToGenaiSchema(map[string]any{"items": data})
+	require.ErrorContains(t, err, "depth")
+
+	choices := make([]any, maxSchemaNodes)
+	for i := range choices {
+		choices[i] = map[string]any{"$ref": "#/$defs/value"}
+	}
+	_, err = convertMapToGenaiSchema(map[string]any{
+		"$defs": map[string]any{"value": map[string]any{"type": "string"}},
+		"anyOf": choices,
+	})
+	require.ErrorContains(t, err, "size")
 }
