@@ -139,6 +139,20 @@ func applyProfileMoonshotToolPrices(prices map[string]*ModelPrice, opts Organiza
 		setIfAbsent(ToolMoonshotSearch, opts.MoonshotToolPrices.SearchCostPerCall)
 		setIfAbsent(ToolMoonshotSearchPro, opts.MoonshotToolPrices.SearchProCostPerCall)
 		setIfAbsent(ToolMoonshotFetch, opts.MoonshotToolPrices.FetchCostPerCall)
+		// A row's pricing_schedule windows were precomputed from the row as
+		// it was decoded, before these tool prices existed; a window row is a
+		// full copy of the base row, so it would otherwise bill the Moonshot
+		// tools at zero. Drop the stale precomputation and rebuild it from
+		// this row, exactly as the strict decoder does. A schedule that fails
+		// to rebuild should be impossible here (it decoded strictly a moment
+		// ago), so leave the base row untouched rather than dropping prices.
+		if len(row.PricingSchedule) > 0 {
+			row.scheduleWindows = nil
+			row.scheduleSlots = nil
+			if err := preparePricingSchedule(&row); err != nil {
+				continue
+			}
+		}
 		prices[modelName] = &row
 	}
 	return prices

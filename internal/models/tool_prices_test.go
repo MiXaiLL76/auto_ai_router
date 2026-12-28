@@ -4,8 +4,11 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/converter"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestParseToolPricesReadsTheMoonshotPrices checks that the tool price
@@ -245,6 +248,37 @@ func TestApplyProfileMoonshotToolPrices(t *testing.T) {
 	if other.ToolCostPerCall[ToolMoonshotSearch] != 0 {
 		t.Errorf("another provider's model got Moonshot's tool prices: %+v", other.ToolCostPerCall)
 	}
+}
+
+// TestApplyProfileMoonshotToolPricesSurviveSchedule: a window row is a full
+// copy of the base row, precomputed by the strict decoder before the router's
+// Moonshot tool prices are applied. Applying them to the base row alone left
+// every scheduled window billing the tools at zero. Regression for the
+// reviewer-found case: a kimi row with a pricing_schedule and one Basic
+// search + one Pro search + one fetch must cost $0.039 in the active window.
+func TestApplyProfileMoonshotToolPricesSurviveSchedule(t *testing.T) {
+	prices, _, err := DecodeStrictPriceProfile([]byte(`{"kimi-k3":{
+		"input_cost_per_token":0.000001,
+		"pricing_schedule":[{"name":"daily","start_utc":"00:00","end_utc":"24:00","input_cost_per_token":0.000002}]
+	}}`), "price profile")
+	require.NoError(t, err)
+
+	ApplyProfileMoonshotToolPrices(prices, &ToolPricesProvider{
+		SearchCostPerCall:    0.013,
+		SearchProCostPerCall: 0.013,
+		FetchCostPerCall:     0.013,
+	})
+
+	row, window := prices["kimi-k3"].PriceAt(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+	require.Equal(t, "daily", window)
+	require.InDelta(t, 0.000002, row.InputCostPerToken, 1e-12, "the window's own rate still applies")
+
+	costs := CalculateTokenCosts(&converter.TokenUsage{
+		MoonshotSearchRequests:    1,
+		MoonshotSearchProRequests: 1,
+		MoonshotFetchRequests:     1,
+	}, row)
+	assert.InDelta(t, 0.039, costs.TotalCost, 1e-9)
 }
 
 // TestMoonshotToolsWithoutPricesAreFree checks the other end: a router with
