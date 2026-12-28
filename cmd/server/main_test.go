@@ -709,7 +709,7 @@ func TestApplyInitialAirConfig_SyncsBeforeFirstTick(t *testing.T) {
 			Enabled: true, IsRequired: true, SyncConfig: true,
 		}}
 
-		applyInitialAirConfig(t.Context(), logger, fake, modelManager, priceProfileStore,
+		applyInitialAirConfig(t.Context(), logger, fake, modelManager, models.NewModelPriceRegistry(), priceProfileStore,
 			models.NewModelCatalogStore(), models.NewRolloutStore(), models.NewOrganizationPolicyStore(),
 			staticOrgPolicies, setOrgPolicies, cfg)
 
@@ -728,7 +728,7 @@ func TestApplyInitialAirConfig_SyncsBeforeFirstTick(t *testing.T) {
 		setOrgPolicies := func(*models.OrganizationPolicyRegistry) { installed = true }
 		cfg := &config.Config{LiteLLMDB: config.LiteLLMDBConfig{Enabled: true, SyncConfig: false}}
 
-		applyInitialAirConfig(t.Context(), logger, fake, models.New(logger, 0, nil),
+		applyInitialAirConfig(t.Context(), logger, fake, models.New(logger, 0, nil), models.NewModelPriceRegistry(),
 			models.NewPriceProfileStore(), models.NewModelCatalogStore(), models.NewRolloutStore(),
 			models.NewOrganizationPolicyStore(), staticOrgPolicies, setOrgPolicies, cfg)
 
@@ -775,7 +775,7 @@ func TestApplyInitialAirConfig_RetriesFetchFailure(t *testing.T) {
 		setOrgPolicies := func(r *models.OrganizationPolicyRegistry) { installed = r }
 		cfg := &config.Config{LiteLLMDB: config.LiteLLMDBConfig{Enabled: true, IsRequired: true, SyncConfig: true}}
 
-		applyInitialAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(),
+		applyInitialAirConfig(t.Context(), logger, fake, modelManager, models.NewModelPriceRegistry(), models.NewPriceProfileStore(),
 			models.NewModelCatalogStore(), models.NewRolloutStore(), models.NewOrganizationPolicyStore(),
 			staticOrgPolicies, setOrgPolicies, cfg)
 
@@ -795,7 +795,7 @@ func TestApplyInitialAirConfig_RetriesFetchFailure(t *testing.T) {
 		setOrgPolicies := func(*models.OrganizationPolicyRegistry) { installed = true }
 		cfg := &config.Config{LiteLLMDB: config.LiteLLMDBConfig{Enabled: true, IsRequired: true, SyncConfig: true}}
 
-		applyInitialAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(),
+		applyInitialAirConfig(t.Context(), logger, fake, modelManager, models.NewModelPriceRegistry(), models.NewPriceProfileStore(),
 			models.NewModelCatalogStore(), models.NewRolloutStore(), models.NewOrganizationPolicyStore(),
 			staticOrgPolicies, setOrgPolicies, cfg)
 
@@ -844,7 +844,7 @@ func TestApplyInitialAirConfig_StalledFetchRespectsBound(t *testing.T) {
 	cfg := &config.Config{LiteLLMDB: config.LiteLLMDBConfig{Enabled: true, IsRequired: true, SyncConfig: true}}
 
 	start := time.Now()
-	applyInitialAirConfig(t.Context(), logger, fake, modelManager, models.NewPriceProfileStore(),
+	applyInitialAirConfig(t.Context(), logger, fake, modelManager, models.NewModelPriceRegistry(), models.NewPriceProfileStore(),
 		models.NewModelCatalogStore(), models.NewRolloutStore(), models.NewOrganizationPolicyStore(),
 		staticOrgPolicies, func(*models.OrganizationPolicyRegistry) {}, cfg)
 	elapsed := time.Since(start)

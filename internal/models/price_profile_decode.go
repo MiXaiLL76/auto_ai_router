@@ -6,7 +6,17 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"strings"
 )
+
+// decodedProfileRow keeps a decoded row together with the JSON key it was
+// written under, so reference validation can iterate each row exactly once
+// after the lookup map has been normalized into raw and normalized keys.
+type decodedProfileRow struct {
+	modelID string
+	price   *ModelPrice
+}
 
 // DecodeStrictPriceProfile decodes a price-profile payload with the same
 // strict rules an organization tariff file is held to: duplicate JSON keys,
@@ -39,18 +49,71 @@ func DecodeStrictPriceProfile(data []byte, label string) (map[string]*ModelPrice
 		return nil, "", err
 	}
 
-	prices := make(map[string]*ModelPrice, len(raw))
+	decoded := make(map[string]*ModelPrice, len(raw))
+	rows := make([]decodedProfileRow, 0, len(raw))
 	for modelID, row := range raw {
 		price, err := decodeStrictPriceRow(label, modelID, row)
 		if err != nil {
 			return nil, "", err
 		}
-		prices[modelID] = price
+		price.sourceRow = strings.ToLower(strings.TrimSpace(modelID))
+		decoded[modelID] = price
+		rows = append(rows, decodedProfileRow{modelID: modelID, price: price})
 	}
-	if err := validateStrictPriceReferences(label, prices); err != nil {
+	// Normalize the lookup map exactly like loadPriceDocument does for the
+	// default price list: keep the folded raw key and add the provider-
+	// prefix-stripped key, so a profile keyed by a differently cased or
+	// provider-prefixed name matches the same requests the global registry
+	// would match.
+	prices := normalizeProfilePriceKeys(decoded)
+	if err := validateStrictPriceReferences(label, prices, rows); err != nil {
 		return nil, "", err
 	}
 
 	sum := sha256.Sum256(data)
 	return prices, hex.EncodeToString(sum[:]), nil
+}
+
+// normalizeProfilePriceKeys builds the lookup map for a decoded price profile
+// with the same two-key layout as price_loader.go's normalizeModelPrices:
+// every row is stored under its folded raw key and under NormalizeModelName.
+// When two prefixed rows collapse onto the same normalized key, the bare model
+// name (no "/") wins regardless of map iteration order, matching the global
+// loader's collision rule.
+//
+// The collision is logged the same way the global loader logs it, so an
+// operator who priced one model under both "glm-5.3-flash" and
+// "z-ai/glm-5.3-flash" and silently got the bare row's price can find out
+// from the router log which key won.
+func normalizeProfilePriceKeys(prices map[string]*ModelPrice) map[string]*ModelPrice {
+	normalizedPrices := make(map[string]*ModelPrice, len(prices)*2)
+	normalizedSources := make(map[string]string, len(prices))
+	for modelID, price := range prices {
+		if price == nil {
+			continue
+		}
+		normalized := NormalizeModelName(modelID)
+		raw := strings.ToLower(strings.TrimSpace(modelID))
+		if raw != normalized {
+			normalizedPrices[raw] = price
+		}
+		if existing, exists := normalizedSources[normalized]; exists {
+			existingIsBare := !strings.Contains(existing, "/")
+			newIsBare := !strings.Contains(modelID, "/")
+			if existingIsBare && !newIsBare {
+				// The bare row owns the shared normalized key; the
+				// prefixed row's own raw key was already stored above,
+				// so it is not lost.
+				continue
+			}
+			slog.Warn("normalized model name collision: entry will be overwritten",
+				"normalized_name", normalized,
+				"existing_entry", existing,
+				"new_entry", modelID,
+			)
+		}
+		normalizedSources[normalized] = modelID
+		normalizedPrices[normalized] = price
+	}
+	return normalizedPrices
 }

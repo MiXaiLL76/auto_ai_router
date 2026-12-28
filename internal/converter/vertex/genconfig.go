@@ -35,7 +35,6 @@ func buildGenerationConfig(req *openai.OpenAIRequest, model string) *VertexGener
 	applyChatGenerationParams(cfg.GenerationConfig, req, model)
 	cfg.ImageConfig = resolveChatImageConfig(cfg.GenerationConfig, req, model)
 	cfg.ResponseModalities = uniqueModalities(cfg.ResponseModalities)
-	applyChatResponseFormat(cfg.GenerationConfig, req.ResponseFormat)
 	cfg.ThinkingConfig = resolveChatThinkingConfig(req, model)
 	capDynamicThinkingBudget(cfg.GenerationConfig, model)
 	if audio, ok := req.ExtraBody["audio"]; ok {
@@ -146,7 +145,7 @@ func uniqueModalities(modalities []genai.Modality) []genai.Modality {
 	return unique
 }
 
-func applyChatResponseFormat(cfg *genai.GenerationConfig, format interface{}) {
+func applyChatResponseFormat(cfg *genai.GenerationConfig, format interface{}) error {
 	fields, _ := format.(map[string]any)
 	switch fields["type"] {
 	case "json_object":
@@ -156,10 +155,15 @@ func applyChatResponseFormat(cfg *genai.GenerationConfig, format interface{}) {
 		wrapper, _ := fields["json_schema"].(map[string]any)
 		if HasNumericEnum(wrapper["schema"]) {
 			cfg.ResponseJsonSchema = wrapper["schema"]
-			return
+			return nil
 		}
-		cfg.ResponseSchema = convertOpenAIResponseFormatToGenaiSchema(format)
+		schema, err := convertOpenAIResponseFormatToGenaiSchema(format)
+		if err != nil {
+			return schemaValidationError("response_format.json_schema", err)
+		}
+		cfg.ResponseSchema = schema
 	}
+	return nil
 }
 
 // Resolve the first usable source: native config, Gemini shorthands,

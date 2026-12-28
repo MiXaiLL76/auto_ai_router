@@ -196,6 +196,37 @@ func TestInlineImageURLsOutgoingShape(t *testing.T) {
 	}
 }
 
+// A Qodo-flagged finding (#529): with inline downloading enabled, a text-only
+// request body was still decoded whole (decodeVisionBody, a map[string]any
+// of the entire body) before discovering it had no image to inline at all.
+// inlineImageURLs now checks analyzeInputMedia's cheap jsonscan-based result
+// first (input_media.go's own doc comment explains why that pass is cheap
+// where a full decode is not) and returns the body unchanged without ever
+// calling decodeVisionBody when there is no image_url/input_image part.
+//
+// p.downloadImage is left nil on purpose: a text-only body must never reach
+// the code that would call it, for either format - if the fast path were
+// ever removed and the slow path somehow still produced zero images to
+// fetch, this would still pass; the real guard against losing the fast path
+// is the behavior-preservation itself, locked in below and by every other
+// case in TestInlineImageURLs continuing to pass unchanged.
+func TestInlineImageURLsSkipsDecodeForTextOnlyBody(t *testing.T) {
+	p := NewTestProxyBuilder().Build()
+	budget := &converterutil.ImageFetchBudget{}
+	for _, tc := range []struct {
+		path, body string
+	}{
+		{"/v1/chat/completions", `{"model":"gpt-6-sol","messages":[{"role":"user","content":"just text, no images"},{"role":"assistant","content":"ok"}]}`},
+		{"/v1/responses", `{"model":"gpt-6-sol","input":[{"role":"user","content":[{"type":"input_text","text":"just text, no images"}]}]}`},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			out, err := p.inlineImageURLs([]byte(tc.body), tc.path, budget)
+			require.NoError(t, err)
+			assert.Equal(t, tc.body, string(out), "a text-only body must come back byte-for-byte unchanged")
+		})
+	}
+}
+
 func TestInlineImageURLsExhaustedCascade(t *testing.T) {
 	for _, tc := range []struct {
 		reason converterutil.ImageErrorReason

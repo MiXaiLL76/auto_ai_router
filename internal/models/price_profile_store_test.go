@@ -94,3 +94,27 @@ func TestPriceProfileStore_ReplaceOverwritesSameProfile(t *testing.T) {
 		t.Fatalf("expected the newer version to win, got %+v, %v", profile, ok)
 	}
 }
+
+// A DB price profile keyed by bare model names must price the
+// provider-prefixed public names clients send, using the same
+// exact-then-normalized lookup as the default price registry.
+func TestPriceProfileStore_PriceUsesNormalizedFallback(t *testing.T) {
+	s := NewPriceProfileStore()
+	bare := &ModelPrice{InputCostPerToken: 0.5}
+	exact := &ModelPrice{InputCostPerToken: 0.75}
+	s.Replace(map[string]PriceProfileVersion{
+		"default": {Version: "v1", Prices: map[string]*ModelPrice{
+			"glm-5.3-flash":      bare,
+			"z-ai/glm-5.3-flash": exact,
+		}},
+	})
+
+	got, ok := s.Price("default", "z-ai/glm-5.3-flash")
+	if !ok || got != exact {
+		t.Fatalf("expected the exact key to win, got %v, %v", got, ok)
+	}
+	got, ok = s.Price("default", "other/glm-5.3-flash")
+	if !ok || got != bare {
+		t.Fatalf("expected the normalized bare key fallback, got %v, %v", got, ok)
+	}
+}

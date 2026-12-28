@@ -4,8 +4,11 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/converter"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestParseToolPricesReadsTheMoonshotPrices checks that the tool price
@@ -195,6 +198,87 @@ func TestMoonshotToolCallsArePriced(t *testing.T) {
 	if diff := costs.TotalCost - wantTotal; diff > 1e-9 || diff < -1e-9 {
 		t.Errorf("the total cost = %v, want %v", costs.TotalCost, wantTotal)
 	}
+}
+
+// TestApplyProfileMoonshotToolPrices checks that the router's own Moonshot
+// tool prices reach organization-profile rows (org tariff files and DB price
+// profiles, which never pass through ModelPriceRegistry.Update/MergeDB) --
+// otherwise a DB-priced organization's Moonshot Search/Fetch calls bill at
+// zero. An explicit price on the profile row wins over the router-wide
+// default, and another provider's model is left untouched.
+func TestApplyProfileMoonshotToolPrices(t *testing.T) {
+	prices := map[string]*ModelPrice{
+		"kimi-k3.1-pro": {InputCostPerToken: 2.6e-6, OutputCostPerToken: 1.3e-5},
+		"kimi-k3": {
+			InputCostPerToken: 1e-6,
+			ToolCostPerCall:   map[string]float64{ToolMoonshotSearch: 0.02},
+		},
+		"gpt-4o": {InputCostPerToken: 1e-6},
+	}
+	ApplyProfileMoonshotToolPrices(prices, &ToolPricesProvider{
+		SearchCostPerCall:    0.013,
+		SearchProCostPerCall: 0.013,
+		FetchCostPerCall:     0.013,
+	})
+
+	pro := prices["kimi-k3.1-pro"]
+	if pro.ToolCostPerCall[ToolMoonshotSearch] != 0.013 ||
+		pro.ToolCostPerCall[ToolMoonshotSearchPro] != 0.013 ||
+		pro.ToolCostPerCall[ToolMoonshotFetch] != 0.013 {
+		t.Errorf("the Moonshot tool prices did not reach the profile row: %+v", pro.ToolCostPerCall)
+	}
+	costs := CalculateTokenCosts(&converter.TokenUsage{
+		PromptTokens:           100,
+		CompletionTokens:       20,
+		MoonshotSearchRequests: 1,
+	}, pro)
+	if diff := costs.MoonshotSearchCost - 0.013; diff > 1e-9 || diff < -1e-9 {
+		t.Errorf("the search cost = %v, want 0.013", costs.MoonshotSearchCost)
+	}
+
+	k3 := prices["kimi-k3"]
+	if k3.ToolCostPerCall[ToolMoonshotSearch] != 0.02 {
+		t.Errorf("an explicit profile price was overwritten: %+v", k3.ToolCostPerCall)
+	}
+	if k3.ToolCostPerCall[ToolMoonshotSearchPro] != 0.013 || k3.ToolCostPerCall[ToolMoonshotFetch] != 0.013 {
+		t.Errorf("the missing Moonshot tool prices were not filled in: %+v", k3.ToolCostPerCall)
+	}
+
+	other := prices["gpt-4o"]
+	if other.ToolCostPerCall[ToolMoonshotSearch] != 0 {
+		t.Errorf("another provider's model got Moonshot's tool prices: %+v", other.ToolCostPerCall)
+	}
+}
+
+// TestApplyProfileMoonshotToolPricesSurviveSchedule: a window row is a full
+// copy of the base row, precomputed by the strict decoder before the router's
+// Moonshot tool prices are applied. Applying them to the base row alone left
+// every scheduled window billing the tools at zero. Regression for the
+// reviewer-found case: a kimi row with a pricing_schedule and one Basic
+// search + one Pro search + one fetch must cost $0.039 in the active window.
+func TestApplyProfileMoonshotToolPricesSurviveSchedule(t *testing.T) {
+	prices, _, err := DecodeStrictPriceProfile([]byte(`{"kimi-k3":{
+		"input_cost_per_token":0.000001,
+		"pricing_schedule":[{"name":"daily","start_utc":"00:00","end_utc":"24:00","input_cost_per_token":0.000002}]
+	}}`), "price profile")
+	require.NoError(t, err)
+
+	ApplyProfileMoonshotToolPrices(prices, &ToolPricesProvider{
+		SearchCostPerCall:    0.013,
+		SearchProCostPerCall: 0.013,
+		FetchCostPerCall:     0.013,
+	})
+
+	row, window := prices["kimi-k3"].PriceAt(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+	require.Equal(t, "daily", window)
+	require.InDelta(t, 0.000002, row.InputCostPerToken, 1e-12, "the window's own rate still applies")
+
+	costs := CalculateTokenCosts(&converter.TokenUsage{
+		MoonshotSearchRequests:    1,
+		MoonshotSearchProRequests: 1,
+		MoonshotFetchRequests:     1,
+	}, row)
+	assert.InDelta(t, 0.039, costs.TotalCost, 1e-9)
 }
 
 // TestMoonshotToolsWithoutPricesAreFree checks the other end: a router with

@@ -266,7 +266,7 @@ func main() {
 		applyInitialDBModelTable(context.Background(), litellmDBManager, staticCreds, bal, modelManager, rateLimiter, priceRegistry, cfg, log)
 	}
 	modelManager.SetExternalModelIDs(cfg.Video.ModelIDs())
-	organizationPolicies := loadOrganizationPoliciesOrExit(log, cfg, modelManager)
+	organizationPolicies := loadOrganizationPoliciesOrExit(log, cfg, modelManager, priceRegistry)
 	if !organizationPolicies.Empty() {
 		log.Info("Organization policies loaded", "count", len(cfg.OrganizationPolicies))
 	}
@@ -429,6 +429,7 @@ func main() {
 		ResponseCompatibility:        cfg.Server.ResponseCompatibility,
 		TiktokenEnabled:              cfg.Server.TiktokenEnabled,
 		StrictAllTeamModelsACL:       cfg.Server.StrictAllTeamModelsACL,
+		StrictBudgetRetryDecline:     cfg.Server.StrictBudgetRetryDecline,
 		ResponseHeaderMode:           cfg.Server.ResponseHeaders.Mode,
 		CredentialNameAsTeamID:       cfg.Server.CredentialNameAsTeamID,
 
@@ -490,7 +491,7 @@ func main() {
 			// default): the readiness probe passes below only after this sync.
 			// The load_db_models half already has applyInitialDBModelTable; the
 			// air_* half had no startup equivalent.
-			applyInitialAirConfig(bgCtx, log, litellmDBManager, modelManager, priceProfileStore,
+			applyInitialAirConfig(bgCtx, log, litellmDBManager, modelManager, priceRegistry, priceProfileStore,
 				modelCatalogStore, rolloutStore, orgPolicyStore, organizationPolicies,
 				prx.SetOrganizationPolicies, cfg)
 		}
@@ -659,6 +660,11 @@ func main() {
 	log.Info("Waiting for in-flight requests", "timeout", cfg.Server.ShutdownTimeout)
 	drainHTTP(log, server, cancelRequests, cfg.Server.ShutdownTimeout, requestCancelGrace)
 
+	// Realtime sessions are hijacked connections: http.Server.Shutdown does
+	// not wait for them, so they are closed here -- before the spend sinks
+	// are drained, so the money of the last segment still reaches them.
+	prx.CloseRealtimeSessions(realtimeSessionShutdownGrace)
+
 	if pprofServer != nil {
 		pprofCtx, pprofCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := pprofServer.Shutdown(pprofCtx); err != nil {
@@ -778,8 +784,8 @@ func airConfigProxyStores(
 // and gocritic's exitAfterDefer flags any os.Exit that would skip it. A failed
 // policy load is a fatal startup misconfiguration, before any background work
 // worth draining exists.
-func loadOrganizationPoliciesOrExit(log *slog.Logger, cfg *config.Config, modelManager *models.Manager) *models.OrganizationPolicyRegistry {
-	policies, err := models.LoadOrganizationPolicies(cfg.OrganizationPolicies, modelManager, orgPolicyLoadOptions(cfg))
+func loadOrganizationPoliciesOrExit(log *slog.Logger, cfg *config.Config, modelManager *models.Manager, priceRegistry *models.ModelPriceRegistry) *models.OrganizationPolicyRegistry {
+	policies, err := models.LoadOrganizationPolicies(cfg.OrganizationPolicies, modelManager, orgPolicyLoadOptions(cfg, priceRegistry))
 	if err != nil {
 		log.Error("Failed to load organization policies", "error", err)
 		os.Exit(1)
@@ -814,6 +820,12 @@ func bindOrExit(log *slog.Logger, what string, port int) net.Listener {
 // reading the provider for up to proxy.StreamDrainTimeout to capture its real
 // usage, so the grace has to outlast that.
 const requestCancelGrace = proxy.StreamDrainTimeout + 5*time.Second
+
+// realtimeSessionShutdownGrace is how long the realtime sessions get to
+// close and to book their last usage before the process stops waiting for
+// them. It has to outlast the provider's own finish handshake, or the last
+// segment of a session that was running during the rollout is lost.
+const realtimeSessionShutdownGrace = 30 * time.Second
 
 // sinkShutdownTimeout bounds how long each spend/raw-body sink gets to flush
 // its queue on stop.
@@ -1149,7 +1161,7 @@ func syncDBModelTable(
 		// The error is already logged inside syncAirConfig; the loop's next
 		// tick retries it, same as a failed startup sync.
 		_ = syncAirConfig(ctx, log, dbManager, modelManager, priceProfileStore, modelCatalogStore, rolloutStore,
-			orgPolicyStore, staticOrgPolicies, setOrganizationPolicies, orgPolicyLoadOptions(cfg))
+			orgPolicyStore, staticOrgPolicies, setOrganizationPolicies, orgPolicyLoadOptions(cfg, priceRegistry))
 	}
 }
 
@@ -1283,6 +1295,7 @@ func applyInitialAirConfig(
 	log *slog.Logger,
 	dbManager litellmdb.Manager,
 	modelManager *models.Manager,
+	priceRegistry *models.ModelPriceRegistry,
 	priceProfileStore *models.PriceProfileStore,
 	modelCatalogStore *models.ModelCatalogStore,
 	rolloutStore *models.RolloutStore,
@@ -1294,7 +1307,7 @@ func applyInitialAirConfig(
 	if !cfg.LiteLLMDB.SyncConfig {
 		return
 	}
-	opts := orgPolicyLoadOptions(cfg)
+	opts := orgPolicyLoadOptions(cfg, priceRegistry)
 	// The overall bound is a context deadline, not a between-attempts check:
 	// syncAirConfig derives each fetch's timeout from the context it is given,
 	// so a stalled fetch cannot run for its own 30s past the bound -- the first
@@ -1333,12 +1346,21 @@ func applyInitialAirConfig(
 
 // orgPolicyLoadOptions is the litellm_db prerequisite set BuildDBOrganizationPolicies
 // reads: the same flags LoadOrganizationPolicies was given for config.yaml.
-func orgPolicyLoadOptions(cfg *config.Config) models.OrganizationPolicyLoadOptions {
-	return models.OrganizationPolicyLoadOptions{
+// It also carries the router's own Moonshot tool prices, so an organization
+// priced from its own profile (file tariff or DB profile) bills the router's
+// Moonshot Search/Fetch calls the same way the default registry does.
+func orgPolicyLoadOptions(cfg *config.Config, priceRegistry *models.ModelPriceRegistry) models.OrganizationPolicyLoadOptions {
+	opts := models.OrganizationPolicyLoadOptions{
 		LiteLLMDBEnabled:      cfg.LiteLLMDB.Enabled,
 		LiteLLMDBRequired:     cfg.LiteLLMDB.IsRequired,
 		DisableSpendLogsWrite: cfg.LiteLLMDB.DisableSpendLogsWrite,
 	}
+	if priceRegistry != nil {
+		if prices, ok := priceRegistry.MoonshotToolPrices(); ok {
+			opts.MoonshotToolPrices = prices
+		}
+	}
+	return opts
 }
 
 // syncAirConfig reads this router's air_* rows from LiteLLM_Config and
@@ -1417,10 +1439,11 @@ func syncAirConfig(
 			// decoded successfully; this is defensive, not expected.
 			continue
 		}
+		prices := models.ApplyProfileMoonshotToolPrices(version.Prices, orgPolicyOpts.MoonshotToolPrices)
 		priceProfiles[profileID] = models.PriceProfileVersion{
 			Version: profile.CurrentVersion,
 			SHA256:  version.SHA256,
-			Prices:  version.Prices,
+			Prices:  prices,
 		}
 	}
 	priceProfileStore.Replace(priceProfiles)
