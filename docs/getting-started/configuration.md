@@ -999,7 +999,11 @@ credentials:
 
 `realtime` names the provider's native protocol: `qwen-livetranslate` for Alibaba Model Studio and `gemini-live` for Google's Live API (Gemini API and Vertex AI). `realtime_base_url` overrides the provider's WebSocket endpoint, and `realtime_session_limit` caps how many realtime sessions one credential admits at the same time (unlimited by default).
 
-A realtime model on an HTTP endpoint is refused with a 400 that names the right endpoint. The router books the money per usage report: the budget is reserved per interval and cut off against the balance before the upgrade, so a session that cannot pay is refused with a 402, and a client over its own RPM or TPM limit gets a 429.
+HTTP endpoints reject realtime models with 400. A client over its own RPM or TPM limit receives 429 before provider selection.
+
+Before opening a provider connection, the router checks the credential's session limit and reserves the first minute at the applicable rate when budget reservations are enabled. A busy or unaffordable credential is skipped without using a provider retry. If no eligible route remains, a rejected reservation takes precedence (402) over a full session pool (429).
+
+A failed provider handshake releases the slot and reservation. The router can try another credential up to the configured `max_provider_retries`. Each attempt resolves the deployment price using the original request time and preserves any organization tariff. Once connected, the session stays on the selected credential and records spend per usage report.
 
 ## YAML Anchors for Models
 

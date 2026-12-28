@@ -190,11 +190,16 @@ func newRealtimeFixtureWithDuration(
 			TPM:        1000000,
 		},
 	})
-	manager.LoadModelsFromConfig([]config.CredentialConfig{cred})
-	manager.SetCredentials([]config.CredentialConfig{cred})
+	return newRealtimePoolFixture(t, manager, []config.CredentialConfig{cred}, options...)
+}
+
+func newRealtimePoolFixture(t *testing.T, manager *models.Manager, creds []config.CredentialConfig, options ...func(*Proxy)) *realtimeFixture {
+	t.Helper()
+	manager.LoadModelsFromConfig(creds)
+	manager.SetCredentials(creds)
 
 	builder := NewTestProxyBuilder().
-		WithCredentials(cred).
+		WithCredentials(creds...).
 		WithMasterKey("master-key")
 	builder.config.ModelManager = manager
 	prx := builder.Build()

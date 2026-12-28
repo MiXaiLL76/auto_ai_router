@@ -245,8 +245,8 @@ func (p *Proxy) HandleRealtimeWebSocket(w http.ResponseWriter, r *http.Request) 
 	session.run(r.Context())
 }
 
-// prepareRealtimeSession resolves the model, picks the credential, dials the
-// provider and reserves the first interval of budget. Every failure here
+// prepareRealtimeSession resolves the model, picks a credential, reserves
+// the first budget interval and dials the provider. Every failure here
 // happens before the WebSocket upgrade.
 //
 // A credential whose handshake fails is skipped and the next one is tried:
@@ -378,29 +378,24 @@ func (p *Proxy) prepareRealtimeSession(
 		return nil, false
 	}
 
-	attempts := p.maxProviderRetries + 1
-	if attempts < 1 {
-		attempts = 1
+	cred, ok := p.selectCredentialForModel(w, modelID, "", preferredCredential, exclusions, logCtx)
+	if !ok {
+		return nil, false
 	}
-	for attempt := 0; attempt < attempts; attempt++ {
-		cred, ok := p.selectCredentialForModel(w, modelID, "", preferredCredential, exclusions, logCtx)
-		if !ok {
-			return nil, false
-		}
-		preferredCredential = ""
-		logCtx.Credential = cred
 
-		// The concurrent-session limit of the credential is checked before
-		// the provider is contacted and before any budget is reserved: a
-		// client that receives a 101 and an immediate close cannot tell
-		// what happened, while a plain 429 tells it exactly that.
+	// Local admission failures do not consume provider retries. Exclude
+	// each candidate once, including a preferred resumption credential.
+	var budgetDenied, atCapacity, unpriced bool
+	retries := p.maxProviderRetries
+	for ; cred != nil; cred = p.nextRealtimeCredential(modelID, exclusions, logCtx) {
+		exclusions[cred.Name] = true
 		if !p.realtimeSessions.acquire(cred.Name, cred.RealtimeSessionLimit) {
 			p.metrics.RecordRealtimeSession(cred.Name, logCtx.ModelID, "session_limit")
-			p.rejectRealtime(w, r, logCtx, http.StatusTooManyRequests,
-				"too many concurrent realtime sessions on this credential")
-			return nil, false
+			atCapacity = true
+			continue
 		}
 
+		logCtx.Credential = cred
 		realModelID := modelID
 		if realName, hasReal := p.modelManager.GetRealModelNameForCredential(modelID, cred.Name); hasReal {
 			realModelID = realName
@@ -409,11 +404,14 @@ func (p *Proxy) prepareRealtimeSession(
 		// a rule keyed on it (a cost margin, for instance) matches them.
 		logCtx.RealModelID = realModelID
 
-		// The price is looked up with the provider's model name as well: a
-		// model that is only priced under its provider name is priced.
-		if !p.checkModelPriceAvailable(w, r, logCtx, modelID, realModelID) {
+		// A deployment-only price can change between credentials. Keep
+		// the original pricing instant and any custom organization tariff.
+		priceID, price, window := p.resolveRetryBillingPrice(logCtx, publicModelID, modelID, realModelID)
+		logCtx.setBillingPrice(priceID, price, window)
+		if price == nil && p.spendTrackingEnabled() {
 			p.realtimeSessions.release(cred.Name)
-			return nil, false
+			unpriced = true
+			continue
 		}
 
 		provider, err := p.realtimeProviderFor(protocol, cred, realModelID)
@@ -426,21 +424,30 @@ func (p *Proxy) prepareRealtimeSession(
 				"request_id", logCtx.RequestID,
 			)
 			p.realtimeSessions.release(cred.Name)
-			exclusions[cred.Name] = true
+			if retries <= 0 {
+				break
+			}
+			retries--
 			continue
 		}
 
 		session := &realtimeSession{
-			proxy:       p,
-			request:     r,
-			log:         logCtx,
-			credential:  cred,
-			provider:    provider,
-			protocol:    protocol,
-			realModel:   realModelID,
-			targetURL:   provider.url,
-			sessionID:   logCtx.RequestID,
-			maxDuration: maxDuration,
+			proxy:        p,
+			request:      r,
+			log:          logCtx,
+			credential:   cred,
+			provider:     provider,
+			protocol:     protocol,
+			realModel:    realModelID,
+			targetURL:    provider.url,
+			sessionID:    logCtx.RequestID,
+			maxDuration:  maxDuration,
+			slotAcquired: true,
+		}
+		if !p.reserveRealtimeInterval(r.Context(), session) {
+			session.close()
+			budgetDenied = true
+			continue
 		}
 
 		if err := p.connectRealtimeUpstream(r.Context(), session); err != nil {
@@ -451,24 +458,12 @@ func (p *Proxy) prepareRealtimeSession(
 				"request_id", logCtx.RequestID,
 			)
 			p.metrics.RecordRealtimeHandshakeError(cred.Name)
-			p.realtimeSessions.release(cred.Name)
-			exclusions[cred.Name] = true
-			continue
-		}
-		// The handshake worked: from here the session holds one of the
-		// credential's session slots, and closing it gives the slot back.
-		session.slotAcquired = true
-
-		// The first interval of the session is reserved before the client
-		// is upgraded: a session that cannot pay for its first minute must
-		// not start.
-		if !p.reserveRealtimeInterval(r.Context(), session) {
-			// The reservation that was taken is given back: the session
-			// never starts, so it must not count against the key's
-			// budget.
 			session.close()
-			p.rejectRealtime(w, r, logCtx, http.StatusPaymentRequired, "Budget exceeded")
-			return nil, false
+			if retries <= 0 || r.Context().Err() != nil {
+				break
+			}
+			retries--
+			continue
 		}
 
 		// The session is live from here on: the registry knows it, the
@@ -477,6 +472,20 @@ func (p *Proxy) prepareRealtimeSession(
 		session.registered = true
 
 		return session, true
+	}
+
+	// Report local admission failures only once the pool is exhausted.
+	// A rejected reservation means at least one route had a free slot.
+	switch {
+	case budgetDenied:
+		p.rejectRealtime(w, r, logCtx, http.StatusPaymentRequired, "Budget exceeded")
+		return nil, false
+	case atCapacity:
+		p.rejectRealtime(w, r, logCtx, http.StatusTooManyRequests, "too many concurrent realtime sessions")
+		return nil, false
+	case unpriced:
+		p.rejectRealtime(w, r, logCtx, http.StatusServiceUnavailable, "Model pricing unavailable")
+		return nil, false
 	}
 
 	p.logger.ErrorContext(r.Context(), "No realtime provider accepted the session",
@@ -493,6 +502,19 @@ func (p *Proxy) prepareRealtimeSession(
 	p.writeRealtimeFailure(logCtx)
 	p.rejectRealtime(w, r, logCtx, http.StatusBadGateway, "Realtime provider is unavailable")
 	return nil, false
+}
+
+// nextRealtimeCredential keeps the same scope and exclusions as initial
+// selection, without writing a generic HTTP error when the pool runs out.
+func (p *Proxy) nextRealtimeCredential(modelID string, exclusions map[string]bool, logCtx *RequestLogContext) *config.CredentialConfig {
+	cred, err := p.balancer.NextForModelExcludingScoped(modelID, exclusions, logCtx.Scope)
+	if err != nil {
+		cred, err = p.balancer.NextFallbackForModelExcludingScoped(modelID, exclusions, logCtx.Scope)
+	}
+	if err != nil {
+		return nil
+	}
+	return cred
 }
 
 // enforceRealtimeKeyLimits applies the caller's own RPM/TPM limits to a
@@ -1272,6 +1294,8 @@ func (p *Proxy) rejectRealtime(w http.ResponseWriter, r *http.Request, logCtx *R
 	// be a $0 audit row, and the model is unknown to the client.
 	logCtx.Logged = true
 	switch status {
+	case http.StatusBadGateway:
+		WriteErrorBadGateway(w, message)
 	case http.StatusBadRequest:
 		WriteErrorBadRequest(w, message)
 	case http.StatusForbidden:
