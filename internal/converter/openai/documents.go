@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
+	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 )
 
 // The router's Chat format carries a PDF as the Anthropic-shaped part
@@ -23,14 +24,9 @@ import (
 // DocumentFilename is the default name for an inline PDF without a filename.
 const DocumentFilename = "document.pdf"
 
-var (
-	documentNeedle = []byte(`"document"`)
-	unicodeEscape  = []byte(`\u`)
-)
-
 // A JSON string can spell any letter in "document" as a Unicode escape.
 func mayContainDocument(raw []byte) bool {
-	return bytes.Contains(raw, documentNeedle) || bytes.Contains(raw, unicodeEscape)
+	return bytes.Contains(raw, []byte(`"document"`)) || jsonscan.HasEscapedASCII(raw)
 }
 
 // DocumentFileSource converts a document into the file fields shared by
@@ -67,40 +63,44 @@ func ConvertDocumentParts(body []byte) ([]byte, error) {
 	if !mayContainDocument(body) {
 		return body, nil
 	}
-	var data map[string]json.RawMessage
-	if err := json.Unmarshal(body, &data); err != nil {
+	top, ok := jsonscan.ScanTop(body)
+	if !ok {
 		return body, nil
 	}
-	var messages []json.RawMessage
-	if err := json.Unmarshal(data["messages"], &messages); err != nil {
+	rawMessages, messagesOffset, ok := top.RawSpan("messages")
+	if !ok || !mayContainDocument(rawMessages) {
+		return body, nil
+	}
+	messages, roles, ok := jsonscan.ScanArrayMembers(rawMessages, "role")
+	if !ok {
 		return body, nil
 	}
 
 	changed := false
 	for i, rawMessage := range messages {
-		// Skip the other messages undecoded: they may carry megabytes of base64.
-		if !mayContainDocument(rawMessage) {
+		role, isString := jsonscan.String(roles[i])
+		if role == "tool" || (!isString && !jsonscan.IsNull(roles[i])) || !mayContainDocument(rawMessage) {
 			continue
 		}
-		var message map[string]json.RawMessage
-		if err := json.Unmarshal(rawMessage, &message); err != nil {
+		message, ok := jsonscan.ScanTop(rawMessage)
+		if !ok {
 			continue
 		}
-		var role string
-		if err := json.Unmarshal(message["role"], &role); err != nil || role == "tool" {
+		content, offset, ok := message.RawSpan("content")
+		if !ok || !mayContainDocument(content) {
 			continue
 		}
-		var content []json.RawMessage
-		if err := json.Unmarshal(message["content"], &content); err != nil {
+		parts, types, ok := jsonscan.ScanArrayMembers(content, "type")
+		if !ok {
 			continue
 		}
 		contentChanged := false
-		for j, rawPart := range content {
-			if !mayContainDocument(rawPart) {
+		for j, rawType := range types {
+			if kind, _ := jsonscan.String(rawType); kind != "document" {
 				continue
 			}
 			var part map[string]interface{}
-			if err := json.Unmarshal(rawPart, &part); err != nil || part["type"] != "document" {
+			if err := json.Unmarshal(parts[j], &part); err != nil {
 				continue
 			}
 			file, url, err := DocumentFileSource(part, "document.source")
@@ -114,35 +114,16 @@ func ConvertDocumentParts(body []byte) ([]byte, error) {
 			if err != nil {
 				continue
 			}
-			content[j] = converted
+			parts[j] = converted
 			contentChanged = true
 		}
-		if !contentChanged {
-			continue
+		if contentChanged {
+			messages[i] = jsonscan.SpliceArray(rawMessage, offset, len(content), parts)
+			changed = true
 		}
-		encodedContent, err := marshalWithoutHTMLEscape(content)
-		if err != nil {
-			continue
-		}
-		message["content"] = encodedContent
-		encodedMessage, err := marshalWithoutHTMLEscape(message)
-		if err != nil {
-			continue
-		}
-		messages[i] = encodedMessage
-		changed = true
 	}
 	if !changed {
 		return body, nil
 	}
-	encodedMessages, err := marshalWithoutHTMLEscape(messages)
-	if err != nil {
-		return body, nil
-	}
-	data["messages"] = encodedMessages
-	result, err := marshalWithoutHTMLEscape(data)
-	if err != nil {
-		return body, nil
-	}
-	return result, nil
+	return jsonscan.SpliceArray(body, messagesOffset, len(rawMessages), messages), nil
 }

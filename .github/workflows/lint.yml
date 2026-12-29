@@ -92,6 +92,13 @@ jobs:
         # No container memory limit: an OOM kill here means the host ran out of memory.
         awk '/^MemTotal:/ { t=$2 } /^MemAvailable:/ { a=$2 } END { printf "host memory: %.1f GiB total, %.1f GiB available\n", t/1048576, a/1048576 }' /proc/meminfo
 
+        retry curl --proto '=https' --tlsv1.2 -fsSLo "$RUNNER_TEMP/rustup-init.sh" https://sh.rustup.rs \
+          || fail "rustup download failed 3 times"
+        retry sh "$RUNNER_TEMP/rustup-init.sh" -y --profile minimal --default-toolchain 1.90.0 --no-modify-path \
+          || fail "Rust toolchain installation failed 3 times"
+        export PATH="$HOME/.cargo/bin:$PATH"
+        retry make jsonscan-rust || fail "Rust jsonscan build failed 3 times"
+
         retry go mod download || fail "go mod download failed 3 times"
 
         # Prebuilt release binary (checksum-verified): `go install` compiles

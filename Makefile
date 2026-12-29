@@ -1,17 +1,20 @@
-.PHONY: build run clean test fmt vet lint vuln install-lint format help install-deps docker-build docs-install docs-serve docs-build docs-deploy test-clean kafka-up kafka-down kafka-logs kafka-ps kafka-clean kafka-clickhouse-client
+.PHONY: build build-opt jsonscan-rust run clean test fmt vet lint vuln install-lint format help install-deps docker-build docs-install docs-serve docs-build docs-deploy test-clean kafka-up kafka-down kafka-logs kafka-ps kafka-clean kafka-clickhouse-client
 
 # Build variables
 BINARY_NAME=auto_ai_router
 BUILD_DIR=.
 CMD_DIR=./cmd/server
 GO=go
+export CGO_ENABLED = 1
+CARGO ?= cargo
+JSONSCAN_CARGO_MANIFEST = internal/jsonscan/rust/Cargo.toml
 GOFLAGS=-v
 GOLANGCI_LINT_VERSION ?= v2.15.0
 CYCLO_TOP ?= 25
 GOLANGCI_LINT_VERSION_NO_V=$(patsubst v%,%,$(GOLANGCI_LINT_VERSION))
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
-LDFLAGS=-ldflags="-s -w -X main.Version=$(VERSION) -X main.Commit=$(COMMIT)"
+LDFLAGS=-ldflags="-s -w -X main.Version=$(VERSION) -X main.Commit=$(COMMIT) -linkmode external -extldflags -static"
 INTERNAL_PKGS=./internal/...
 
 # Docker variables
@@ -67,17 +70,19 @@ help:
 	@echo "  docs-build   - Build static site to site/"
 	@echo "  docs-deploy  - Deploy to GitHub Pages"
 
-## build: Build the application
-build:
+## build: Build the static Linux binary with Rust jsonscan
+build: jsonscan-rust
 	@echo "Building $(BINARY_NAME)..."
-	export PATH=/usr/local/go/bin:$$PATH && $(GO) build $(GOFLAGS) $(LDFLAGS) -o $(BUILD_DIR)/$(BINARY_NAME) $(CMD_DIR)
+	export PATH=/usr/local/go/bin:$$PATH && $(GO) build -a $(GOFLAGS) -tags 'netgo osusergo' $(LDFLAGS) \
+		-o $(BUILD_DIR)/$(BINARY_NAME) $(CMD_DIR)
 	@echo "Build complete: $(BUILD_DIR)/$(BINARY_NAME)"
 
+jsonscan-rust:
+	$(CARGO) build --release --locked --manifest-path $(JSONSCAN_CARGO_MANIFEST)
+
 ## build-opt: Build optimized binary
-build-opt:
-	@echo "Building optimized $(BINARY_NAME)..."
-	export PATH=/usr/local/go/bin:$$PATH && $(GO) build $(LDFLAGS) -o $(BUILD_DIR)/$(BINARY_NAME) $(CMD_DIR)
-	@echo "Optimized build complete: $(BUILD_DIR)/$(BINARY_NAME)"
+build-opt: GOFLAGS =
+build-opt: build
 
 ## run: Build and run the application
 run: build
@@ -91,18 +96,18 @@ clean:
 	@echo "Clean complete"
 
 ## test: Run all tests
-test:
+test: jsonscan-rust
 	@echo "Running tests..."
-	export PATH=/usr/local/go/bin:$$PATH && $(GO) test -v $(INTERNAL_PKGS)
+	export PATH=/usr/local/go/bin:$$PATH && $(GO) test -a -v $(INTERNAL_PKGS)
 	@echo "Tests complete"
 
 ## test-coverage: Run tests with coverage report
-test-coverage:
+test-coverage: jsonscan-rust
 	@echo "Running tests with coverage..."
 	@export PATH=/usr/local/go/bin:$$PATH; \
 	export GOCACHE=$${GOCACHE:-/tmp/go-build}; \
 	COVERPKG="$$( $(GO) list ./internal/... | paste -sd "," - )"; \
-	$(GO) test -coverpkg="$$COVERPKG" -coverprofile=coverage.out ./...
+	$(GO) test -a -coverpkg="$$COVERPKG" -coverprofile=coverage.out ./...
 	@echo ""
 	@echo "Coverage by package:"
 	export PATH=/usr/local/go/bin:$$PATH && $(GO) tool cover -func=coverage.out | grep -E "github.com"
@@ -119,18 +124,18 @@ test-coverage-html: test-coverage
 	@echo "Coverage report generated: coverage.html"
 
 ## test-race: Run tests with race detector
-test-race:
+test-race: jsonscan-rust
 	@echo "Running tests with race detector..."
-	export PATH=/usr/local/go/bin:$$PATH && $(GO) test -race $(INTERNAL_PKGS)
+	export PATH=/usr/local/go/bin:$$PATH && $(GO) test -a -race $(INTERNAL_PKGS)
 	@echo "Race detection tests complete"
 
 ## test-pkg: Run tests for specific package (usage: make test-pkg PKG=config)
-test-pkg:
+test-pkg: jsonscan-rust
 	@echo "Running tests for package $(PKG)..."
 	@export PATH=/usr/local/go/bin:$$PATH; \
 	export GOCACHE=$${GOCACHE:-/tmp/go-build}; \
 	COVERPKG="$$( $(GO) list ./internal/... | paste -sd "," - )"; \
-	$(GO) test -v -coverpkg="$$COVERPKG" -cover ./internal/$(PKG)/...
+	$(GO) test -a -v -coverpkg="$$COVERPKG" -cover ./internal/$(PKG)/...
 
 ## test-clean: Remove Go build cache
 test-clean:
@@ -140,12 +145,12 @@ test-clean:
 	@echo "Go build cache cleaned"
 
 ## test-check-coverage: Check if coverage meets threshold
-test-check-coverage:
+test-check-coverage: jsonscan-rust
 	@echo "Checking coverage threshold..."
 	@export PATH=/usr/local/go/bin:$$PATH; \
 	export GOCACHE=$${GOCACHE:-/tmp/go-build}; \
 	COVERPKG="$$( $(GO) list ./internal/... | paste -sd "," - )"; \
-	$(GO) test -coverpkg="$$COVERPKG" -coverprofile=coverage.out ./... > /dev/null
+	$(GO) test -a -coverpkg="$$COVERPKG" -coverprofile=coverage.out ./... > /dev/null
 	@export PATH=/usr/local/go/bin:$$PATH && $(GO) tool cover -func=coverage.out | grep total | awk '{print "Total coverage: " $$3}'
 	@export PATH=/usr/local/go/bin:$$PATH && $(GO) tool cover -func=coverage.out | grep total | awk '{gsub(/%/,"",$$3); if ($$3+0 < 80) {print "❌ Coverage is below 80%"; exit 1} else {print "✅ Coverage is above 80%"}}'
 
@@ -156,13 +161,13 @@ fmt:
 	@echo "Format complete"
 
 ## vet: Run go vet
-vet:
+vet: jsonscan-rust
 	@echo "Running go vet..."
 	export PATH=/usr/local/go/bin:$$PATH && $(GO) vet ./...
 	@echo "Vet complete"
 
 ## lint: Run golangci-lint
-lint:
+lint: jsonscan-rust
 	@echo "Running golangci-lint $(GOLANGCI_LINT_VERSION)..."
 	@export PATH=/usr/local/go/bin:$$(go env GOPATH)/bin:$$PATH; \
 	if ! command -v golangci-lint > /dev/null; then \
@@ -179,7 +184,7 @@ lint:
 
 .PHONY: cycloreport
 ## cycloreport: Show the highest cyclomatic complexity findings
-cycloreport:
+cycloreport: jsonscan-rust
 	@set -e; \
 	export PATH=/usr/local/go/bin:$$PATH; \
 	export PATH="$$( $(GO) env GOPATH)/bin:$$PATH"; \
@@ -211,7 +216,7 @@ install-lint:
 	@echo "golangci-lint $(GOLANGCI_LINT_VERSION) installed"
 
 ## format: Format code and run pre-commit checks
-format:
+format: jsonscan-rust
 	@echo "Running formatters..."
 	export PATH=/usr/local/go/bin:$$PATH && $(GO) fmt ./...
 	@echo "Running go vet..."

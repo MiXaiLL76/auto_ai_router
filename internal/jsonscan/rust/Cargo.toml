@@ -1,0 +1,15 @@
+[package]
+name = "jsonscan_native"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+memchr = "2.8"
+
+[profile.release]
+panic = "abort"

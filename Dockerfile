@@ -1,21 +1,18 @@
-# Build stage
-FROM golang:1.27.5-alpine AS builder
+FROM rust:1.90-bookworm AS jsonscan-builder
 
-# CGO disabled explicitly: this builder has no C toolchain and the app has no
-# cgo dependencies, so the build already behaves this way implicitly today.
-# Pinning it guarantees a fully static binary (pure-Go DNS resolver, portable
-# across libc flavors) even if a future base image or dependency adds gcc.
-# Also required for the final stage: distroless/static has no libc at all.
-ENV CGO_ENABLED=0
+WORKDIR /app/internal/jsonscan/rust
+COPY internal/jsonscan/rust/Cargo.toml internal/jsonscan/rust/Cargo.lock ./
+COPY internal/jsonscan/rust/src ./src
+RUN cargo build --release --locked
+
+FROM golang:1.27.5-bookworm AS builder
+
 # GOAMD64=v3 targets Haswell+ (AVX2, BMI2, ...) — every mainstream cloud
 # instance since ~2015. Lets the compiler/stdlib (encoding/json, compress/*,
 # crypto) use newer instructions in their hand-tuned asm paths. Do not raise
 # this if a deployment target ever includes pre-2015 hardware — the binary
 # will hit SIGILL there instead of falling back.
 ENV GOAMD64=v3
-
-# Install build dependencies
-RUN apk add --no-cache git make
 
 # Set working directory
 WORKDIR /app
@@ -28,16 +25,20 @@ RUN go mod download
 
 # Copy source code
 COPY . .
+COPY --from=jsonscan-builder /app/internal/jsonscan/rust/target/release/libjsonscan_native.a \
+    /app/internal/jsonscan/rust/target/release/libjsonscan_native.a
 
 # Build the application
 ARG VERSION=dev
 ARG COMMIT=unknown
-RUN go build -ldflags="-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT}" -o auto_ai_router ./cmd/server
+RUN CGO_ENABLED=1 go build -tags 'netgo osusergo' \
+    -ldflags="-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT} -linkmode external -extldflags -static" \
+    -o auto_ai_router ./cmd/server
 
 # distroless/static has no shell/wget/curl, so HEALTHCHECK below execs this
 # tiny binary directly instead — see cmd/healthcheck.
-RUN go build -ldflags="-s -w" -o healthcheck ./cmd/healthcheck
-RUN go build -ldflags="-s -w" -o migrate ./cmd/migrate
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o healthcheck ./cmd/healthcheck
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o migrate ./cmd/migrate
 
 # Final stage — distroless/static: no shell, no package manager, no libc,
 # just ca-certificates + tzdata + a nonroot user (uid/gid 65532) baked in.

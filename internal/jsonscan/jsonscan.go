@@ -13,10 +13,8 @@ package jsonscan
 import (
 	"bytes"
 	"encoding/json"
-	"encoding/json/jsontext"
 	"slices"
 	"strings"
-	"unicode/utf8"
 )
 
 type entry struct {
@@ -30,6 +28,9 @@ type entry struct {
 type Top struct {
 	body    []byte
 	entries []entry
+
+	numberFitKnown bool
+	numbersFit     bool
 	// escapedASCII: see EscapedASCII.
 	escapedASCII bool
 	// invalidNames: see HasInvalidNames.
@@ -48,71 +49,6 @@ type Top struct {
 // outside the float64 range (1e999) does not make the document invalid.
 func ScanTop(body []byte) (*Top, bool) {
 	return scanTop(body, false)
-}
-
-func scanTop(body []byte, float64Numbers bool) (*Top, bool) {
-	s := syntaxScanner{b: body, float64Numbers: float64Numbers}
-	s.skipSpace()
-	if s.i >= len(body) || body[s.i] != '{' {
-		return nil, false
-	}
-	s.i++
-	s.skipSpace()
-	top := &Top{body: body, entries: make([]entry, 0, 16)}
-	if s.i < len(body) && body[s.i] == '}' {
-		s.i++
-		if !s.atEnd() {
-			return nil, false
-		}
-		return top, true
-	}
-	for {
-		if s.i >= len(body) || body[s.i] != '"' {
-			return nil, false
-		}
-		keyStart := s.i
-		escaped, ok := s.skipString()
-		if !ok {
-			return nil, false
-		}
-		top.escapedNames = top.escapedNames || escaped
-		name, ok := decodeName(body[keyStart:s.i], escaped)
-		if !ok {
-			return nil, false
-		}
-		if !utf8.Valid(body[keyStart:s.i]) {
-			top.invalidNames = true
-		}
-		s.skipSpace()
-		if s.i >= len(body) || body[s.i] != ':' {
-			return nil, false
-		}
-		s.i++
-		s.skipSpace()
-		start := s.i
-		if !s.skipValue(1) {
-			return nil, false
-		}
-		top.entries = append(top.entries, entry{name: name, start: int64(start), end: int64(s.i)})
-		s.skipSpace()
-		if s.i >= len(body) {
-			return nil, false
-		}
-		switch body[s.i] {
-		case ',':
-			s.i++
-			s.skipSpace()
-		case '}':
-			s.i++
-			if !s.atEnd() {
-				return nil, false
-			}
-			top.escapedASCII = s.escapedASCII
-			return top, true
-		default:
-			return nil, false
-		}
-	}
 }
 
 // EscapedASCII reports whether any string in the document -- at any depth,
@@ -146,24 +82,7 @@ func (t *Top) HasInvalidNames() bool {
 // encoding/json, so that escapes and invalid UTF-8 come out exactly as they
 // do in a map decoded by it.
 func decodeName(quoted []byte, escaped bool) (string, bool) {
-	inner := quoted[1 : len(quoted)-1]
-	if !escaped {
-		ascii := true
-		for _, c := range inner {
-			if c >= 0x80 {
-				ascii = false
-				break
-			}
-		}
-		if ascii {
-			return string(inner), true
-		}
-	}
-	var name string
-	if err := json.Unmarshal(quoted, &name); err != nil {
-		return "", false
-	}
-	return name, true
+	return decodeNameBackend(quoted, escaped)
 }
 
 // String decodes a raw JSON string value; ok is false for any other value.
@@ -253,8 +172,8 @@ func (t *Top) Project(names ...string) (map[string]interface{}, bool) {
 		if !ok {
 			continue
 		}
-		var value interface{}
-		if err := json.Unmarshal(raw, &value); err != nil {
+		value, decoded := decodeValueBackend(raw)
+		if !decoded {
 			return nil, false
 		}
 		fields[name] = value
@@ -331,69 +250,18 @@ func (t *Top) Rewrite(edits ...Edit) []byte {
 // the new document is known while it is being written, so the next reader
 // does not have to scan it again. Bytes returns the document.
 func (t *Top) RewriteTop(edits ...Edit) *Top {
-	if t == nil {
-		return nil
-	}
-	size := len(t.body) + 2
-	lastEdit := make(map[string][]byte, len(edits))
-	for _, e := range edits {
-		size += len(e.Name) + len(e.Raw) + 8
-		lastEdit[e.Name] = e.Raw
-	}
-	out := make([]byte, 0, size)
-	out = append(out, '{')
-	entries := make([]entry, 0, len(t.entries)+len(edits))
-	lastPosition := make(map[string]int, len(t.entries))
-	for i, entry := range t.entries {
-		lastPosition[entry.name] = i
-	}
-	for i, entry := range t.entries {
-		if lastPosition[entry.name] != i {
-			continue
-		}
-		raw := t.body[entry.start:entry.end]
-		if edited, ok := lastEdit[entry.name]; ok {
-			raw = edited
-			delete(lastEdit, entry.name)
-		}
-		if raw == nil {
-			continue
-		}
-		out, entries = appendMember(out, entries, entry.name, raw)
-	}
-	for _, e := range edits {
-		// An added name takes the position of its first non-delete edit,
-		// with the value (or deletion) from its last edit.
-		if e.Raw == nil {
-			continue
-		}
-		raw := lastEdit[e.Name]
-		delete(lastEdit, e.Name)
-		if raw == nil {
-			continue
-		}
-		out, entries = appendMember(out, entries, e.Name, raw)
-	}
-	// The edits' own values are not inspected: keeping the flag set when the
-	// source had an escape, and setting it when an edit brings one in, errs
-	// on the side of "may be escaped".
-	escaped := t.escapedASCII
-	for _, e := range edits {
-		escaped = escaped || HasEscapedASCII(e.Raw)
-	}
-	// Names are written from their decoded form, so they are valid now.
-	return &Top{body: append(out, '}'), entries: entries, escapedASCII: escaped}
+	return rewriteTopBackend(t, edits)
 }
 
-func appendMember(out []byte, entries []entry, name string, raw []byte) ([]byte, []entry) {
-	if len(out) > 1 {
-		out = append(out, ',')
+// FitsFloat64 reports whether every number in the object fits in float64.
+func (t *Top) FitsFloat64() bool {
+	if t == nil {
+		return false
 	}
-	out, _ = jsontext.AppendQuote(out, name)
-	out = append(out, ':')
-	start := len(out)
-	out = append(out, raw...)
-	return out, append(entries, entry{name: name, start: int64(start), end: int64(len(out))})
+	if t.numberFitKnown {
+		return t.numbersFit
+	}
+	return FitsFloat64(t.body)
 }
 
 // Bytes returns the document the Top describes.
@@ -415,60 +283,13 @@ func (t *Top) Describes(body []byte) bool {
 // order, without decoding them. It returns false unless raw is exactly one
 // syntactically valid JSON array.
 func ScanArray(raw []byte) ([][]byte, bool) {
-	s := syntaxScanner{b: raw}
-	s.skipSpace()
-	if s.i >= len(raw) || raw[s.i] != '[' {
-		return nil, false
-	}
-	s.i++
-	s.skipSpace()
-	elements := make([][]byte, 0, 64)
-	if s.i < len(raw) && raw[s.i] == ']' {
-		s.i++
-		return elements, s.atEnd()
-	}
-	for {
-		start := s.i
-		if !s.skipValue(1) {
-			return nil, false
-		}
-		elements = append(elements, raw[start:s.i:s.i])
-		s.skipSpace()
-		if s.i >= len(raw) {
-			return nil, false
-		}
-		switch raw[s.i] {
-		case ',':
-			s.i++
-			s.skipSpace()
-		case ']':
-			s.i++
-			if !s.atEnd() {
-				return nil, false
-			}
-			return elements, true
-		default:
-			return nil, false
-		}
-	}
+	return scanArrayBackend(raw)
 }
 
 // JoinArray is the inverse of ScanArray: a JSON array of the given raw
 // elements.
 func JoinArray(elements [][]byte) []byte {
-	size := 2
-	for _, e := range elements {
-		size += len(e) + 1
-	}
-	out := make([]byte, 0, size)
-	out = append(out, '[')
-	for i, e := range elements {
-		if i > 0 {
-			out = append(out, ',')
-		}
-		out = append(out, e...)
-	}
-	return append(out, ']')
+	return SpliceArray(nil, 0, 0, elements)
 }
 
 // Object is a request body opened for editing its top-level members. It
@@ -510,7 +331,15 @@ func parseObject(body []byte, float64Numbers bool) (*Object, bool) {
 	if !ok {
 		return nil, false
 	}
-	return objectFromTop(top), true
+	return top.Object(), true
+}
+
+// Object opens an editable view of the top-level members from this scan.
+func (t *Top) Object() *Object {
+	if t == nil {
+		return nil
+	}
+	return objectFromTop(t)
 }
 
 func objectFromTop(top *Top) *Object {
@@ -537,10 +366,14 @@ func (o *Object) Changed() bool {
 	if o.top == nil {
 		return o.Fields != nil
 	}
-	return o.Fields == nil || len(o.edits()) > 0
+	return o.Fields == nil || len(o.Edits()) > 0
 }
 
-func (o *Object) edits() []Edit {
+// Edits reports the changes made to the object since opening its scan.
+func (o *Object) Edits() []Edit {
+	if o == nil || o.top == nil {
+		return nil
+	}
 	var edits []Edit
 	for _, e := range o.top.entries {
 		raw, kept := o.Fields[e.name]
@@ -600,8 +433,6 @@ func (o *Object) encode(edits []Edit) []byte {
 	return o.top.Rewrite(edits...)
 }
 
-var escapePrefix = []byte(`\u00`)
-
 // HasEscapedASCII reports whether data contains a \u00XX escape of a
 // printable ASCII character (  to \u007f).
 //
@@ -613,14 +444,78 @@ var escapePrefix = []byte(`\u00`)
 // terminal output) and of non-ASCII characters cannot spell one and are not
 // reported.
 func HasEscapedASCII(data []byte) bool {
-	for {
-		i := bytes.Index(data, escapePrefix)
-		if i < 0 {
-			return false
-		}
-		data = data[i+len(escapePrefix):]
-		if len(data) > 0 && data[0] >= '2' && data[0] <= '7' {
-			return true
+	return hasEscapedASCIIBackend(data)
+}
+
+// ObjectView represents a request-scoped object. When decoded by this
+// package's Unmarshal, its fields refer to the input buffer. Keep the input
+// unchanged while using the view and replace field values instead of editing
+// their bytes.
+type ObjectView struct {
+	Object
+}
+
+// Unmarshal decodes JSON. ObjectView indexes the input without copying it.
+// The Rust codec also reads flat structs with scalar fields and RawMessage.
+// Other destinations and unsupported inputs use the standard Go decoder.
+func Unmarshal(data []byte, dst any) error {
+	if view, ok := dst.(*ObjectView); ok && view != nil {
+		if obj, ok := ParseObject(data); ok {
+			view.Object = *obj
+			return nil
 		}
 	}
+	if unmarshalRustStruct(data, dst) {
+		return nil
+	}
+	return json.Unmarshal(data, dst)
+}
+
+// Marshal encodes JSON. For ObjectView it preserves the layout of untouched
+// fields. The Rust encoder handles flat structs with strings, booleans and
+// integers. Other values use the standard Go encoder.
+func Marshal(value any) ([]byte, error) {
+	if view, ok := value.(*ObjectView); ok && view != nil {
+		return view.MarshalJSON()
+	}
+	if data, ok := marshalRustStruct(value); ok {
+		return data, nil
+	}
+	return json.Marshal(value)
+}
+
+// UnmarshalJSON replaces the object and owns a copy of the input. Raw field
+// values remain valid after the caller reuses its input buffer.
+func (o *Object) UnmarshalJSON(data []byte) error {
+	top, ok := ScanTop(data)
+	if !ok {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(data, &fields); err != nil {
+			return err
+		}
+		*o = Object{Fields: fields}
+		return nil
+	}
+	top.body = bytes.Clone(data)
+	*o = *objectFromTop(top)
+	return nil
+}
+
+// MarshalJSON encodes this object, validating newly supplied raw values. The
+// scanner already validated the values retained from the original input.
+func (o *Object) MarshalJSON() ([]byte, error) {
+	if o == nil || o.top == nil || o.Fields == nil {
+		if o == nil {
+			return json.Marshal(nil)
+		}
+		return json.Marshal(o.Fields)
+	}
+	edits := o.Edits()
+	for _, edit := range edits {
+		if edit.Raw != nil && !validBackend(edit.Raw) {
+			// Use encoding/json's error for invalid values.
+			return json.Marshal(o.Fields)
+		}
+	}
+	return o.encode(edits), nil
 }

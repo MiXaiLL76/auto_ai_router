@@ -1624,7 +1624,7 @@ func extractStreamErrorEvent(chunk []byte) string {
 			Type  string          `json:"type"`
 			Error json.RawMessage `json:"error"`
 		}
-		if err := json.Unmarshal([]byte(payload), &evt); err != nil {
+		if err := jsonscan.Unmarshal([]byte(payload), &evt); err != nil {
 			return ""
 		}
 		hasError := len(evt.Error) > 0 && string(evt.Error) != "null"

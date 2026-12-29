@@ -22,11 +22,13 @@ High-performance proxy router for LLM APIs with automatic load balancing, rate l
 
 ## Quick Start
 
+Building on Linux requires Go 1.27, Rust 1.88 or newer, Make, and a C toolchain with static libc.
+
 ```bash
 # Build
 git clone https://github.com/MiXaiLL76/auto_ai_router.git
 cd auto_ai_router
-go build -o auto_ai_router ./cmd/server/
+make build
 
 # Run
 ./auto_ai_router -config config.yaml
