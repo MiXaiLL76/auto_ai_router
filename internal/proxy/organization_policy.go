@@ -627,6 +627,9 @@ func (p *Proxy) resolveRetryBillingPriceWithSource(
 	if price == nil {
 		return modelID, nil, "", priceSourceInfo{Source: priceSourceFile}
 	}
+	if logCtx != nil && logCtx.billingPrices.ProfileID != "" {
+		return id, price, window, priceSourceFromLogCtx(logCtx)
+	}
 	return id, price, window, priceSourceInfo{Source: priceSourceFile}
 }
 

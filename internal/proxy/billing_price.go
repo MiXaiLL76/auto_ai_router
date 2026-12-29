@@ -182,6 +182,12 @@ func (p *Proxy) requestBillingPrices(ctx *RequestLogContext) *models.BillingPric
 		}
 	}
 	ctx.billingPrices = p.priceRegistry.BillingPrices(org, team, key)
+	if b := ctx.billingPrices; b.ProfileID != "" && !ctx.OrganizationPolicy.HasCustomPricing() {
+		ctx.BillingProfileID = b.ProfileID
+		ctx.BillingProfileVersion = b.Version
+		ctx.BillingProfileSHA256 = b.SHA256
+		ctx.BillingPriceSource = priceSourceDB
+	}
 	return ctx.billingPrices
 }
 

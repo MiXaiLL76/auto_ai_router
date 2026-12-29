@@ -66,8 +66,9 @@ func (o *priceOverrides) UnmarshalJSON(data []byte) error {
 
 // BillingPrices pins the registry generation and the caller's applicable patches.
 type BillingPrices struct {
-	prices map[string]*ModelPrice
-	layers [3]modelPatches
+	ProfileID, Version, SHA256 string
+	prices                     map[string]*ModelPrice
+	layers                     [3]modelPatches
 }
 
 func (r *ModelPriceRegistry) BillingPrices(org, team, key string) *BillingPrices {
@@ -76,14 +77,13 @@ func (r *ModelPriceRegistry) BillingPrices(org, team, key string) *BillingPrices
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return &BillingPrices{
-		prices: r.prices,
-		layers: [3]modelPatches{
-			r.overrides["organizations"][org],
-			r.overrides["teams"][team],
-			r.overrides["keys"][key],
-		},
+	snapshot := r.snapshotLocked()
+	snapshot.layers = [3]modelPatches{
+		r.overrides["organizations"][org],
+		r.overrides["teams"][team],
+		r.overrides["keys"][key],
 	}
+	return &snapshot
 }
 
 // Apply patches base's cost fields with the caller's org/team/key override

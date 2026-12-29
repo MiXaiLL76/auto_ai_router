@@ -201,6 +201,9 @@ func main() {
 	// independently of the above (see litellm_db.sync_config): populated and
 	// consulted by syncAirConfig every sync cycle, gated by air_rollout.
 	priceProfileStore := models.NewPriceProfileStore()
+	if cfg.Server.DefaultPriceProfileID != "" && cfg.LiteLLMDB.SyncConfig {
+		priceRegistry.BindDefaultProfile(priceProfileStore, cfg.Server.DefaultPriceProfileID)
+	}
 	modelCatalogStore := models.NewModelCatalogStore()
 	rolloutStore := models.NewRolloutStore()
 	orgPolicyStore := models.NewOrganizationPolicyStore()
