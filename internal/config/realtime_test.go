@@ -195,6 +195,11 @@ func TestServerConfigRealtimeLimitsValidation(t *testing.T) {
 			wantErr: "realtime_max_frame_mb",
 		},
 		{
+			name:    "frame limit above the maximum",
+			mutate:  func(s *ServerConfig) { s.RealtimeMaxFrameMB = MaxRealtimeMaxFrameMB + 1 },
+			wantErr: "realtime_max_frame_mb",
+		},
+		{
 			name:    "negative session duration",
 			mutate:  func(s *ServerConfig) { s.RealtimeMaxSessionDuration = -time.Minute },
 			wantErr: "realtime_max_session_duration",

@@ -119,7 +119,7 @@ litellm_db:
 | `max_in_flight_requests`           | int      | 0           | API requests served at once; more get `503` before their body is read (0 = no cap, see below)                    |
 | `max_concurrent_realtime_sessions` | int      | 50          | Concurrent realtime sessions per router process; more get `429` before the upgrade (0 = default, -1 = unlimited) |
 | `realtime_key_session_limit`       | int      | 5           | Concurrent realtime sessions per API key per process (0 = default, -1 = unlimited, metadata can override)        |
-| `realtime_max_frame_mb`            | int      | 4           | Largest WebSocket message a realtime session accepts, in MB (0 = default, see below)                             |
+| `realtime_max_frame_mb`            | int      | 4           | Largest WebSocket message a realtime session accepts, in MB (1–1024, 0 = default, see below)                     |
 | `realtime_max_session_duration`    | duration | 15m         | Default cap on one realtime session when the model sets no `max_session_duration` (0 = default)                  |
 | `realtime_shutdown_grace`          | duration | 30s         | How long live realtime sessions get to close and book their last usage on shutdown (0 = default)                 |
 | `logging_level`                    | string   | info        | Logging level: `info`, `debug`, `error`                                                                          |
@@ -1078,7 +1078,7 @@ A realtime session is a long-lived WebSocket holding memory, CPU and a provider 
 - `realtime_key_session_limit` (default `5`) caps sessions per API key per process. The master key is exempt (only the process cap bounds it). A LiteLLM key, team or organization metadata field `realtime_session_limit` overrides the cap for that identity (key wins over team, team over organization; `0` inherits the next level, `-1` is unlimited, a malformed value is ignored and logged).
 - `realtime_session_limit` on a credential (default `10`) caps sessions on that provider account. A credential at its cap is skipped in favour of the next one; if none is free the session is refused.
 
-`realtime_max_frame_mb` (default `4`) is the largest WebSocket message the session accepts on either side, independent of `max_body_size_mb`: a body limit sized for large JSON requests must not turn into a per-session message allocation. A client message over it closes the session with WebSocket close `1009` (outcome `frame_too_large`); a provider message over it closes the session with outcome `upstream_frame_too_large`.
+`realtime_max_frame_mb` (default `4`, at most `1024`) is the largest WebSocket message the session accepts on either side, independent of `max_body_size_mb`: a body limit sized for large JSON requests must not turn into a per-session message allocation. A client message over it closes the session with WebSocket close `1009` (outcome `frame_too_large`); a provider message over it closes the session with outcome `upstream_frame_too_large`.
 
 `realtime_max_session_duration` (default `15m`) caps one session when the model does not set `max_session_duration`; a model's value wins. It stays below the gateway request timeout so the router closes the session with a clear `session_timeout` event instead of the gateway cutting it mid-stream. `realtime_shutdown_grace` (default `30s`) is how long live sessions get on shutdown to finish with the provider and book their last usage; it has to fit inside the pod's `terminationGracePeriodSeconds` after `shutdown_timeout`.
 

@@ -1370,6 +1370,12 @@ func (p *Proxy) realtimeReadLimit() int64 {
 	if mb <= 0 {
 		mb = config.DefaultRealtimeMaxFrameMB
 	}
+	// gorilla/websocket enforces SetReadLimit only when it is positive: a
+	// wrapped byte count would silently disable the cap, so clamp here too
+	// (config validation rejects values above the same bound at load time).
+	if mb > config.MaxRealtimeMaxFrameMB {
+		mb = config.MaxRealtimeMaxFrameMB
+	}
 	return int64(mb) * 1024 * 1024
 }
 

@@ -21,7 +21,7 @@ server:
   max_in_flight_requests: 0  # API requests served at once; more are answered 503 (code overloaded) with Retry-After: 1 before their body is read (default: 0, no cap; realtime sessions are not counted here)
   max_concurrent_realtime_sessions: 50  # Concurrent realtime sessions (GET /v1/realtime) per router process; more are answered 429 before the upgrade (default: 50; 0 = default, -1 = unlimited)
   realtime_key_session_limit: 5  # Concurrent realtime sessions per API key per router process; key/team/organization metadata "realtime_session_limit" overrides it (default: 5; 0 = default, -1 = unlimited; master key exempt)
-  realtime_max_frame_mb: 4  # Largest WebSocket message a realtime session accepts, in MB, independent of max_body_size_mb (default: 4; 0 = default)
+  realtime_max_frame_mb: 4  # Largest WebSocket message a realtime session accepts, in MB, independent of max_body_size_mb (default: 4; 0 = default; at most 1024)
   realtime_max_session_duration: 15m  # Default cap on one realtime session when the model sets no max_session_duration (default: 15m; 0 = default)
   realtime_shutdown_grace: 30s  # How long live realtime sessions get to close and book their last usage on shutdown (default: 30s; 0 = default)
   max_connection_lifetime: 0s  # How long a provider connection takes new requests; it closes once its last request ends, so that a proxy on the way can drain (default: 0s, reused for as long as requests come; e.g. 10m)

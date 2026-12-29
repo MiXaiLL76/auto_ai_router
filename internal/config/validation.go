@@ -243,8 +243,8 @@ func (s *ServerConfig) validate() error {
 	if s.RealtimeMaxFrameMB == 0 {
 		s.RealtimeMaxFrameMB = DefaultRealtimeMaxFrameMB
 	}
-	if s.RealtimeMaxFrameMB < 1 {
-		return fmt.Errorf("invalid realtime_max_frame_mb: %d (must be positive, 0 for default)", s.RealtimeMaxFrameMB)
+	if s.RealtimeMaxFrameMB < 1 || s.RealtimeMaxFrameMB > MaxRealtimeMaxFrameMB {
+		return fmt.Errorf("invalid realtime_max_frame_mb: %d (must be positive, 0 for default, at most %d)", s.RealtimeMaxFrameMB, MaxRealtimeMaxFrameMB)
 	}
 	if s.RealtimeMaxSessionDuration == 0 {
 		s.RealtimeMaxSessionDuration = DefaultRealtimeMaxSessionDuration

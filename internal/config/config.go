@@ -84,6 +84,10 @@ const (
 	DefaultRealtimeSessionLimit          = 10
 	DefaultRealtimeMaxFrameMB            = 4
 	DefaultRealtimeShutdownGrace         = 30 * time.Second
+	// MaxRealtimeMaxFrameMB bounds server.realtime_max_frame_mb so the
+	// byte limit cannot overflow and silently disable gorilla/websocket's
+	// positive-only read limit. 1 GiB is far above any legitimate frame.
+	MaxRealtimeMaxFrameMB = 1024
 )
 
 var DefaultErrorCodes = []int{429}
@@ -1199,7 +1203,7 @@ type ServerConfig struct {
 	MaxInFlightRequests           int                   `yaml:"max_in_flight_requests"`            // API requests served at once; more are answered 503 with Retry-After before their body is read (default: 0, no cap)
 	MaxConcurrentRealtimeSessions int                   `yaml:"max_concurrent_realtime_sessions"`  // Concurrent realtime sessions (GET /v1/realtime) served by one router process; more are answered 429 before the WebSocket upgrade (default: 50; 0 = default, -1 = unlimited)
 	RealtimeKeySessionLimit       int                   `yaml:"realtime_key_session_limit"`        // Concurrent realtime sessions per API key per router process; a key/team/organization metadata "realtime_session_limit" overrides it (default: 5; 0 = default, -1 = unlimited; master key is exempt)
-	RealtimeMaxFrameMB            int                   `yaml:"realtime_max_frame_mb"`             // Largest WebSocket message a realtime session accepts, in MB, independent of max_body_size_mb (default: 4; 0 = default)
+	RealtimeMaxFrameMB            int                   `yaml:"realtime_max_frame_mb"`             // Largest WebSocket message a realtime session accepts, in MB, independent of max_body_size_mb (default: 4; 0 = default; at most 1024)
 	RealtimeMaxSessionDuration    time.Duration         `yaml:"realtime_max_session_duration"`     // Default cap on one realtime session when the model sets no max_session_duration (default: 15m; 0 = default)
 	RealtimeShutdownGrace         time.Duration         `yaml:"realtime_shutdown_grace"`           // How long live realtime sessions get to close and book their last usage on shutdown (default: 30s; 0 = default)
 	ReadTimeout                   time.Duration         `yaml:"-"`                                 // HTTP server read timeout (equals request_timeout, not configurable via YAML)

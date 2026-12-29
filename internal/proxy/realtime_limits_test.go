@@ -67,6 +67,11 @@ func TestProxyRealtimeLimitDefaults(t *testing.T) {
 	assert.Equal(t, int64(config.DefaultRealtimeMaxFrameMB)*1024*1024, prx.realtimeReadLimit())
 	prx.realtimeMaxFrameMB = 8
 	assert.Equal(t, int64(8)*1024*1024, prx.realtimeReadLimit())
+
+	// A value that would overflow the multiplication is clamped, never
+	// negative: gorilla/websocket treats a non-positive limit as no limit.
+	prx.realtimeMaxFrameMB = 1 << 62
+	assert.Equal(t, int64(config.MaxRealtimeMaxFrameMB)*1024*1024, prx.realtimeReadLimit())
 }
 
 func TestRealtimeSessionRegistryLimits(t *testing.T) {
