@@ -80,13 +80,13 @@ end
 return 0
 `
 
-// luaRealtimeAcquireCredential admits a session against one credential's
+// luaRealtimeAcquireUpstream admits a session against one credential's
 // cluster-wide cap.
 //
 // KEYS[1] = credential zset
 // ARGV[1] = member, ARGV[2] = lease ttl ms, ARGV[3] = limit
 // Returns 1 admitted, 0 at the limit.
-const luaRealtimeAcquireCredential = `
+const luaRealtimeAcquireUpstream = `
 local key = KEYS[1]
 local member = ARGV[1]
 local ttl = tonumber(ARGV[2])
@@ -134,7 +134,7 @@ return refreshed
 
 var (
 	scriptRealtimeAcquireGlobalAndKey = valkey.NewLuaScript(luaRealtimeAcquireGlobalAndKey)
-	scriptRealtimeAcquireCredential   = valkey.NewLuaScript(luaRealtimeAcquireCredential)
+	scriptRealtimeAcquireUpstream     = valkey.NewLuaScript(luaRealtimeAcquireUpstream)
 	scriptRealtimeRelease             = valkey.NewLuaScript(luaRealtimeRelease)
 	scriptRealtimeRefresh             = valkey.NewLuaScript(luaRealtimeRefresh)
 )
@@ -235,7 +235,7 @@ func (s *valkeyRealtimeClusterStore) acquireCredential(ctx context.Context, memb
 	}
 	cmdCtx, cancel := s.commandContext(ctx)
 	defer cancel()
-	result, err := scriptRealtimeAcquireCredential.Exec(cmdCtx, s.client,
+	result, err := scriptRealtimeAcquireUpstream.Exec(cmdCtx, s.client,
 		[]string{s.credentialKey(credential)},
 		[]string{member, fmt.Sprintf("%d", s.ttl.Milliseconds()), fmt.Sprintf("%d", limit)}).ToInt64()
 	if err != nil {
