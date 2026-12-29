@@ -76,14 +76,13 @@ func (s *PostgresStore) ActivateJob(ctx context.Context, job *Job, r Reservation
 }
 
 func (s *PostgresStore) RejectJob(ctx context.Context, job *Job, code, message string) (*Job, error) {
-	tag, err := s.db.Exec(ctx, `UPDATE air_video_jobs SET state='failed',public_status='failed',error_code=$1,error_message=$2,version=version+1,updated_at=now() WHERE organization_id=$3 AND id=$4 AND version=$5 AND state='reserving'`, code, message, job.OrganizationID, job.ID, job.Version)
-	if err != nil {
-		return nil, err
-	}
-	if tag.RowsAffected() != 1 {
+	rejected, err := scanJob(s.db.QueryRow(ctx, `UPDATE air_video_jobs j SET state='releasing',public_status='failed',error_code=$1,error_message=$2,
+	  next_run_at=now(),attempts=0,lease_owner='',lease_expires_at=NULL,version=version+1,updated_at=now()
+	  WHERE organization_id=$3 AND id=$4 AND version=$5 AND state='reserving' RETURNING `+jobColumns, code, message, job.OrganizationID, job.ID, job.Version))
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrStateChanged
 	}
-	return s.GetJob(ctx, job.OrganizationID, job.ID)
+	return rejected, err
 }
 
 // HasIdempotencyKey reports whether org already has a job created with idem.
@@ -183,6 +182,10 @@ func (s *PostgresStore) Transition(ctx context.Context, job *Job, to State, u Jo
 		}
 		return old
 	}
+	status := publicStatus(to)
+	if to == job.State {
+		status = job.Status // a rejected job stays failed while its release is retried
+	}
 	resultSize := job.ResultSize
 	if u.ResultSize != nil {
 		resultSize = *u.ResultSize
@@ -194,7 +197,7 @@ func (s *PostgresStore) Transition(ctx context.Context, job *Job, to State, u Jo
 	  lease_owner=CASE WHEN $21 THEN lease_owner ELSE '' END,
 	  lease_expires_at=CASE WHEN $21 THEN lease_expires_at ELSE NULL END,updated_at=now()
       WHERE organization_id=$15 AND id=$16 AND version=$17 AND state=$18 AND lease_owner=$19`,
-		to, publicStatus(to), values(u.ProviderJobID, job.ProviderJobID), values(u.ResultURL, job.ResultURL),
+		to, status, values(u.ProviderJobID, job.ProviderJobID), values(u.ResultURL, job.ResultURL),
 		values(u.ResultContentType, job.ResultContentType), resultSize, values(u.ResultETag, job.ResultETag),
 		values(u.ReservationID, job.ReservationID), values(u.ReservationHandle, job.ReservationHandle), values(u.QuotedAmount, job.QuotedAmount), values(u.Currency, job.Currency),
 		values(u.ErrorCode, job.ErrorCode), values(u.ErrorMessage, job.ErrorMessage), next,

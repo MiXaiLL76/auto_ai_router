@@ -529,7 +529,8 @@ func TestReserveFailureKeepsJobUnlessQuotaRefused(t *testing.T) {
 		MaxAttempts: 1, Now: func() time.Time { return time.Now().Add(time.Hour) },
 	})
 	require.NoError(t, err)
-	require.NoError(t, worker.RunOnce(t.Context()))
+	require.NoError(t, worker.RunOnce(t.Context())) // rejects
+	require.NoError(t, worker.RunOnce(t.Context())) // records the failure
 	job, err = repo.GetJob(t.Context(), "org-a", job.ID)
 	require.NoError(t, err)
 	require.Equal(t, StateFailed, job.State)
@@ -538,6 +539,7 @@ func TestReserveFailureKeepsJobUnlessQuotaRefused(t *testing.T) {
 	billing.reserveErr = ErrQuota
 	_, _, err = service.Create(t.Context(), principal, "quota", request)
 	require.ErrorIs(t, err, ErrQuota)
+	require.NoError(t, worker.RunOnce(t.Context()))
 	require.Equal(t, []string{"internal_error", "insufficient_quota"}, billing.failures)
 }
 
@@ -597,6 +599,50 @@ func TestCreateAnswers402OnlyAfterSavingTheRefusal(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, StateReserving, job.State)
 	require.Empty(t, billing.failures, "a job that may still run must not be logged as failed")
+}
+
+// lostRejectReplyStore saves the refusal but loses the reply.
+type lostRejectReplyStore struct{ *MemoryStore }
+
+func (s lostRejectReplyStore) RejectJob(ctx context.Context, j *Job, code, message string) (*Job, error) {
+	if _, err := s.MemoryStore.RejectJob(ctx, j, code, message); err != nil {
+		return nil, err
+	}
+	return nil, errors.New("connection reset")
+}
+
+// A saved refusal is recorded by any later worker, however Create ended, and
+// the client sees the job as failed while the record is retried.
+func TestSavedRefusalIsRecordedAfterRestartAndRetry(t *testing.T) {
+	principal := Principal{OrganizationID: "org-a", PriceProfileID: "r8", PriceProfileSHA256: "sha", RatePerSecond: "0.07", Currency: "USD"}
+	request := CreateRequest{Model: "runway/gen4.5", Prompt: "test", DurationSeconds: 5, AspectRatio: "16:9"}
+	repo := NewMemoryStore()
+	for name, store := range map[string]Store{"saved": repo, "reply lost": lostRejectReplyStore{repo}} {
+		t.Run(name, func(t *testing.T) {
+			service, err := NewService(ServiceConfig{Store: store, Objects: NewMemoryObjectStore(), Billing: &testBilling{reserveErr: ErrQuota}})
+			require.NoError(t, err)
+			_, _, err = service.Create(t.Context(), principal, name, request)
+			require.ErrorIs(t, err, ErrQuota)
+
+			// A new worker with its own billing stands for the restarted process.
+			billing := &testBilling{settlementFailures: 1}
+			clock := time.Now().UTC()
+			worker, err := NewWorker(WorkerConfig{
+				Store: repo, Provider: &neverProvider{}, Objects: NewMemoryObjectStore(), Billing: billing,
+				Now: func() time.Time { clock = clock.Add(time.Hour); return clock },
+			})
+			require.NoError(t, err)
+			for _, want := range []State{StateReleasing, StateFailed} {
+				require.NoError(t, worker.RunOnce(t.Context()))
+				job, _, err := service.Create(t.Context(), principal, name, request)
+				require.NoError(t, err)
+				require.Equal(t, want, job.State)
+				require.Equal(t, StatusFailed, job.Status)
+			}
+			require.Equal(t, []string{"insufficient_quota"}, billing.failures)
+			require.ErrorIs(t, worker.RunOnce(t.Context()), ErrNotFound)
+		})
+	}
 }
 
 // A key without an organization owns its jobs: another key cannot see them.

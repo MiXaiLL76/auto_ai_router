@@ -92,7 +92,8 @@ func (w *Worker) process(ctx context.Context, j *Job) error {
 	case StateReserving:
 		reservation, err := w.cfg.Billing.Reserve(ctx, j, j.ID+":reserve")
 		if errors.Is(err, ErrQuota) {
-			return w.reject(ctx, j, "insufficient_quota", "usage reservation failed")
+			_, err = w.cfg.Store.RejectJob(ctx, j, "insufficient_quota", "usage reservation failed")
+			return err
 		}
 		if err != nil {
 			return w.retryOrFail(ctx, j, err)
@@ -257,16 +258,6 @@ func (w *Worker) cancel(ctx context.Context, j *Job) error {
 	return err
 }
 
-// reject ends a job that holds nothing yet. The failure is recorded only once
-// the rejection is saved: a job that is not rejected may still be charged, and
-// billing keeps one record per job.
-func (w *Worker) reject(ctx context.Context, j *Job, code, message string) error {
-	rejected, err := w.cfg.Store.RejectJob(ctx, j, code, message)
-	if err != nil {
-		return err
-	}
-	return w.cfg.Billing.Release(ctx, rejected, j.ID+":release")
-}
 func (w *Worker) release(ctx context.Context, j *Job) error {
 	if err := w.cfg.Billing.Release(ctx, j, j.ID+":release"); err != nil {
 		return w.retryOrFail(ctx, j, err)
@@ -289,8 +280,7 @@ func (w *Worker) retryOrFail(ctx context.Context, j *Job, cause error) error {
 	message := "video processing failed"
 	var err error
 	if j.State == StateReserving {
-		// Nothing is held yet, and reserving cannot move to releasing.
-		err = w.reject(ctx, j, code, message)
+		_, err = w.cfg.Store.RejectJob(ctx, j, code, message)
 	} else {
 		_, err = w.cfg.Store.Transition(ctx, j, StateReleasing, JobUpdate{ErrorCode: &code, ErrorMessage: &message})
 	}

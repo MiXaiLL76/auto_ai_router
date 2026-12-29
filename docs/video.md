@@ -122,6 +122,7 @@ Later price changes do not alter an active job.
 For completed jobs, the worker writes SpendLogs after copying the result to owned storage.
 For unfinished jobs, the worker saves any confirmed Runway charge and retries writing the SpendLog before releasing the hold.
 Runway retains credits for input moderation failures (`SAFETY.INPUT.*`) and for tasks it cancels while running.
+A job refused before submission is reported as `failed` at once and is never submitted; the worker then writes its SpendLog row, repeating only that write if it fails or AIR restarts.
 For a cancellation request, the worker reads the task, retrying transient read failures before sending the cancellation.
 If the task has already finished, the worker uses its final reported charge.
 Runway determines the refund at cancellation time and its DELETE response contains no charge.

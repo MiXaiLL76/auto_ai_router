@@ -80,7 +80,9 @@ func TestVideoBillingHoldsBudgetAcrossParallelJobs(t *testing.T) {
 	require.NoError(t, err)
 
 	// A finished job frees its hold for the next one.
-	_, err = store.RejectJob(t.Context(), held[0], "test", "done")
+	rejected, err := store.RejectJob(t.Context(), held[0], "test", "done")
+	require.NoError(t, err)
+	_, err = store.Transition(t.Context(), rejected, video.StateFailed, video.JobUpdate{})
 	require.NoError(t, err)
 	var next *video.Job
 	for i, result := range results {
@@ -188,7 +190,9 @@ func TestVideoBillingLeavesOrganizationJobsOutOfTheOwnersHolds(t *testing.T) {
 	personal := create(personalPrincipal)
 	_, err = personalBilling.Reserve(t.Context(), personal, "")
 	require.NoError(t, err, "the organization's job is not held against the owner's budget")
-	_, err = store.RejectJob(t.Context(), personal, "test", "done")
+	rejected, err := store.RejectJob(t.Context(), personal, "test", "done")
+	require.NoError(t, err)
+	_, err = store.Transition(t.Context(), rejected, video.StateFailed, video.JobUpdate{})
 	require.NoError(t, err)
 
 	// A job admitted as its owner's and reserved once its organization pays (the

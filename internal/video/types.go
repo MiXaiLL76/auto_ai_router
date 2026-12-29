@@ -291,6 +291,8 @@ func (r UploadRequest) validate() error {
 type Store interface {
 	CreateJob(context.Context, Principal, string, CreateRequest, string) (*Job, bool, error)
 	ActivateJob(context.Context, *Job, Reservation) (*Job, error)
+	// RejectJob fails a reserving job for the client and leaves it releasing, so
+	// the worker records the failure even after a restart.
 	RejectJob(context.Context, *Job, string, string) (*Job, error)
 	GetJob(context.Context, string, string) (*Job, error)
 	RequestCancel(context.Context, string, string) (*Job, error)
