@@ -32,6 +32,27 @@ func TestThoughtSignatureStripKeepsOtherBytes(t *testing.T) {
 	assert.Equal(t, want, string(StripHistoryThoughtSignatures([]byte(body))))
 }
 
+func TestThoughtSignatureStripKeepsToolData(t *testing.T) {
+	body := `{"input":[{"type":"function_call_output","call_id":"c1__thought__x","output":{"call_id":"ticket__thought__archive"}}]}`
+	want := `{"input":[{"type":"function_call_output","call_id":"c1","output":{"call_id":"ticket__thought__archive"}}]}`
+	assert.Equal(t, want, string(StripHistoryThoughtSignatures([]byte(body))))
+}
+
+func TestThoughtSignatureStripNestedMetadataIsLinear(t *testing.T) {
+	nested := `"` + strings.Repeat("x", 1<<20) + `"`
+	for range 1000 {
+		nested = `{"type":"function_call","provider_specific_fields":{"thought_signature":"x","extra":` + nested + `}}`
+	}
+	body := []byte(nested)
+	allocated := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			StripHistoryThoughtSignatures(body)
+		}
+	}).AllocedBytesPerOp()
+	assert.Less(t, allocated, int64(4*len(body)))
+}
+
 func FuzzThoughtSignatureStrip(f *testing.F) {
 	for _, body := range signedHistories {
 		f.Add([]byte(body))
@@ -129,6 +150,9 @@ func stripThoughtSignaturesByDecoding(raw []byte, parent string, stripText bool)
 						changed = true
 					}
 				}
+				continue
+			}
+			if holdsNoHistory([]byte(key)) {
 				continue
 			}
 			cleaned, childChanged, err := stripThoughtSignaturesByDecoding(value, key, stripText)

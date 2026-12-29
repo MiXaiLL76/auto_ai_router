@@ -21,14 +21,10 @@ type Member struct {
 type memberEdit uint8
 
 const (
-	memberVisited memberEdit = iota
-	memberKept
+	memberKept memberEdit = iota
 	memberReplaced
 	memberRemoved
 )
-
-// Keep leaves the member as it was, without the edits made inside its value.
-func (m *Member) Keep() { m.edit = memberKept }
 
 // Replace gives the member the value raw.
 func (m *Member) Replace(raw []byte) { m.replacement, m.edit = raw, memberReplaced }
@@ -43,6 +39,7 @@ type patch struct {
 
 type objectEditor struct {
 	syntaxScanner
+	opaque  func(name []byte) bool
 	visit   func(parent []byte, members []Member)
 	members []Member // of every open object, innermost last
 	patches []patch
@@ -51,11 +48,12 @@ type objectEditor struct {
 // EditObjects calls visit for every object of body, inner objects first, and
 // returns body with the edits visit made to their members. parent is the name
 // the object, or the arrays it is in, is stored under. An edit of a member
-// discards the edits made inside its value. members is valid only during the
+// discards the edits made inside its value. Objects inside a member opaque reports
+// true for are not visited. members is valid only during the
 // call. Untouched bytes stay as they are, and body itself is returned when
 // nothing is edited. ok is false when body is not one valid JSON value.
-func EditObjects(body []byte, visit func(parent []byte, members []Member)) (edited []byte, ok bool) {
-	e := objectEditor{syntaxScanner: syntaxScanner{b: body}, visit: visit}
+func EditObjects(body []byte, opaque func(name []byte) bool, visit func(parent []byte, members []Member)) (edited []byte, ok bool) {
+	e := objectEditor{syntaxScanner: syntaxScanner{b: body}, opaque: opaque, visit: visit}
 	e.skipSpace()
 	if !e.walk(nil, 0) || !e.atEnd() {
 		return nil, false
@@ -138,7 +136,12 @@ func (e *objectEditor) walkObject(parent []byte, depth int) bool {
 		e.i++
 		e.skipSpace()
 		m.valueStart = e.i
-		if !e.walk(m.Name, depth+1) {
+		if e.opaque(m.Name) {
+			ok = e.skipValue(depth + 1)
+		} else {
+			ok = e.walk(m.Name, depth+1)
+		}
+		if !ok {
 			return false
 		}
 		m.end, m.patchTo = e.i, len(e.patches)
@@ -171,13 +174,10 @@ func (e *objectEditor) walkObject(parent []byte, depth int) bool {
 func (e *objectEditor) record(members []Member) {
 	for i := 0; i < len(members); i++ {
 		m := &members[i]
-		if m.edit == memberVisited {
-			continue
-		}
-		e.discard(m)
 		if m.edit == memberKept {
 			continue
 		}
+		e.discard(m)
 		if m.edit == memberReplaced {
 			e.patches = append(e.patches, patch{start: m.valueStart, end: m.end, raw: m.replacement})
 			continue

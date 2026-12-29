@@ -128,6 +128,7 @@ func (route *reasoningRoute) bodyForAccount(cred *config.CredentialConfig, body 
 
 // retryProxyAfterForeignReasoning inspects the initial SSE bytes while the
 // client response can still be retried. Other streams keep the bytes read by the peek.
+// The wait for them is as long as the relay's own: until the client leaves.
 func (p *Proxy) retryProxyAfterForeignReasoning(r *http.Request, cred *config.CredentialConfig, resp *ProxyResponse, triedCreds map[string]bool) bool {
 	route := reasoningRouteFrom(r.Context())
 	if cred.Type != config.ProviderTypeProxy || route == nil || route.refused || route.cleanable == nil {
@@ -138,9 +139,7 @@ func (p *Proxy) retryProxyAfterForeignReasoning(r *http.Request, cred *config.Cr
 	}
 
 	stream := &http.Response{Body: resp.StreamBody}
-	deadline := startStreamReadDeadline(stream.Body, p.requestTimeout)
 	payload := peekStreamStartError(stream)
-	deadline.disarm()
 	resp.StreamBody = stream.Body
 	if payload == "" {
 		return false

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/models"
@@ -533,6 +534,27 @@ func TestForeignRefusalInProxyStreamCountsOneAttemptError(t *testing.T) {
 			assert.InDelta(t, 1, testutil.ToFloat64(attemptErrors)-before, 0)
 		})
 	}
+}
+
+func TestSlowProxyStreamOutlivesRequestTimeout(t *testing.T) {
+	upstream := &recordingUpstream{answer: func(body string, w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_ = http.NewResponseController(w).Flush()
+		time.Sleep(300 * time.Millisecond)
+		answerCompleted(body, w)
+	}}
+	server := upstream.server(t)
+	defer server.Close()
+	prx := NewTestProxyBuilder().WithCredentials(config.CredentialConfig{
+		Name: "upstream", Type: config.ProviderTypeProxy, BaseURL: server.URL, APIKey: "key", RPM: 100, TPM: 100000,
+	}).WithMaxProviderRetries(3).Build()
+	prx.requestTimeout = 100 * time.Millisecond
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, newRequestHeadersClientRequest("/v1/responses", foreignReasoningRequest))
+
+	require.Len(t, upstream.received(), 1)
+	assert.Contains(t, w.Body.String(), "response.completed")
 }
 
 func TestConversationAccountBodyIsNotCleanedBeforeRefusal(t *testing.T) {

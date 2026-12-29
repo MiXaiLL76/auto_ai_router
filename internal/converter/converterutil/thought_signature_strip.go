@@ -25,13 +25,22 @@ func stripThoughtSignatures(body []byte, stripText bool) []byte {
 		!bytes.Contains(body, []byte("thought_signature")) {
 		return body
 	}
-	cleaned, ok := jsonscan.EditObjects(body, func(parent []byte, members []jsonscan.Member) {
+	cleaned, ok := jsonscan.EditObjects(body, holdsNoHistory, func(parent []byte, members []jsonscan.Member) {
 		stripObjectThoughtSignatures(string(parent), members, stripText)
 	})
 	if !ok {
 		return body
 	}
 	return cleaned
+}
+
+// holdsNoHistory names the members whose values are ids, metadata or a tool's own data.
+func holdsNoHistory(name []byte) bool {
+	switch string(name) {
+	case "id", "tool_call_id", "call_id", "tool_use_id", "provider_specific_fields", "arguments", "output":
+		return true
+	}
+	return false
 }
 
 func stripObjectThoughtSignatures(parent string, members []jsonscan.Member, stripText bool) {
@@ -63,8 +72,7 @@ func stripObjectThoughtSignatures(parent string, members []jsonscan.Member, stri
 }
 
 func stripCallIDSignature(m *jsonscan.Member) {
-	m.Keep()
-	if !bytes.Contains(m.Value, []byte(ThoughtSignatureSeparator)) && bytes.IndexByte(m.Value, '\\') < 0 {
+	if m.Value[0] != '"' || !bytes.Contains(m.Value, []byte(ThoughtSignatureSeparator)) && bytes.IndexByte(m.Value, '\\') < 0 {
 		return
 	}
 	id, ok := jsonscan.String(m.Value)
@@ -79,7 +87,6 @@ func stripCallIDSignature(m *jsonscan.Member) {
 }
 
 func stripMetadataSignatures(m *jsonscan.Member, toolCall, message bool) {
-	m.Keep()
 	metadata, ok := jsonscan.ScanTop(m.Value)
 	if !ok {
 		return
