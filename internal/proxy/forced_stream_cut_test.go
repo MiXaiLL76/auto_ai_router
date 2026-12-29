@@ -16,6 +16,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter"
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // A loosely typed client sends best_of / use_beam_search as a string, which
@@ -37,7 +38,7 @@ func TestForcedStreamBlocker_StringValues(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, tc.want, forcedStreamBlocker([]byte(tc.body)))
+			assert.Equal(t, tc.want, forcedStreamBlocker(reqbody.New([]byte(tc.body))))
 		})
 	}
 }
@@ -135,15 +136,15 @@ func TestApplyForceStream_BlockerCoversResponsesBranches(t *testing.T) {
 	req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{}`))
 	body := []byte(`{"model":"m","input":"hi","use_beam_search":true}`)
 
-	native := prx.applyForceStream(credentialPreparedRequest{body: body, proxyBody: body, path: "/v1/responses", nativeResponses: true},
+	native := prx.applyForceStream(credentialPreparedRequest{body: reqbody.New(body), proxyBody: reqbody.New(body), path: "/v1/responses", nativeResponses: true},
 		false, &config.CredentialConfig{Name: "anthropic", Type: config.ProviderTypeAnthropic, BaseURL: "http://upstream"}, req, false)
 	assert.False(t, native.forcedNativeNonStream)
-	assert.Equal(t, string(body), string(native.body))
+	assert.Equal(t, string(body), string(native.body.Bytes()))
 
-	passthrough := prx.applyForceStream(credentialPreparedRequest{body: body, proxyBody: body, path: "/v1/responses", passthroughResponses: true},
+	passthrough := prx.applyForceStream(credentialPreparedRequest{body: reqbody.New(body), proxyBody: reqbody.New(body), path: "/v1/responses", passthroughResponses: true},
 		false, &config.CredentialConfig{Name: "openai", Type: config.ProviderTypeOpenAI, BaseURL: "http://upstream"}, req, false)
 	assert.False(t, passthrough.forcedPassthroughNonStream)
-	assert.Equal(t, string(body), string(passthrough.body))
+	assert.Equal(t, string(body), string(passthrough.body.Bytes()))
 }
 
 // A native Responses stream (Anthropic / Vertex / Bedrock) that ended cleanly
@@ -179,8 +180,8 @@ func TestHandleSimulatedNativeNonStream_CutStreamRetriesOnNextCredential(t *test
 	nativeBody := []byte(`{"model":"claude-haiku-4.5","input":"hi"}`)
 	prepared := &orchestratedRequest{
 		streaming: false, nativeResponses: true, forcedNativeNonStream: true,
-		body: nativeBody, responsesMetadata: &responses.ResponsesMetadata{},
-		baseBody: nativeBody, baseProxyBody: nativeBody, baseRealModelID: "claude-haiku-4.5", basePath: "/v1/responses",
+		body: reqbody.New(nativeBody), responsesMetadata: &responses.ResponsesMetadata{},
+		baseBody: reqbody.New(nativeBody), baseProxyBody: reqbody.New(nativeBody), baseRealModelID: "claude-haiku-4.5", basePath: "/v1/responses",
 		isResponsesAPI: true,
 	}
 	provResponses := &errorPropagatingProviderResponses{final: &responses.Response{
@@ -213,21 +214,24 @@ func TestForcedStreamBlockerForAttempt(t *testing.T) {
 
 	// No scan on the request (a caller outside orchestrateRequest): the body
 	// is checked as it is.
-	assert.Equal(t, "use_beam_search", forcedStreamBlockerForAttempt(newRequest().Context(), withBeam, nil))
-	assert.Equal(t, "", forcedStreamBlockerForAttempt(newRequest().Context(), clean, nil))
+	assert.Equal(t, "use_beam_search", forcedStreamBlockerForAttempt(newRequest().Context(), reqbody.New(withBeam), nil))
+	assert.Equal(t, "", forcedStreamBlockerForAttempt(newRequest().Context(), reqbody.New(clean), nil))
+
+	upper := reqbody.Parse([]byte(`{"prompt":"x","BEST_OF":3}`))
+	assert.Equal(t, "best_of", forcedStreamBlockerForAttempt(withForcedStreamBase(newRequest(), upper).Context(), upper, nil), "names match in any case")
 
 	// The base body holds a key: every attempt's body is checked.
-	keyed := withForcedStreamKeyScan(newRequest(), withBeam).Context()
-	assert.Equal(t, "use_beam_search", forcedStreamBlockerForAttempt(keyed, withBeam, nil))
-	assert.Equal(t, "", forcedStreamBlockerForAttempt(keyed, clean, nil), "an attempt whose body lost the option is not blocked")
+	keyed := withForcedStreamBase(newRequest(), reqbody.New(withBeam)).Context()
+	assert.Equal(t, "use_beam_search", forcedStreamBlockerForAttempt(keyed, reqbody.New(withBeam), nil))
+	assert.Equal(t, "", forcedStreamBlockerForAttempt(keyed, reqbody.New(clean), nil), "an attempt whose body lost the option is not blocked")
 
 	// The base body holds neither key: the attempt's body is not scanned (the
 	// keyed body stands for the scan that is skipped) ...
-	scanned := withForcedStreamKeyScan(newRequest(), clean).Context()
-	assert.Equal(t, "", forcedStreamBlockerForAttempt(scanned, clean, nil))
-	assert.Equal(t, "", forcedStreamBlockerForAttempt(scanned, withBeam, nil))
-	assert.Equal(t, "", forcedStreamBlockerForAttempt(scanned, withBeam, map[string]any{"temperature": 0.2}))
+	scanned := withForcedStreamBase(newRequest(), reqbody.New(clean)).Context()
+	assert.Equal(t, "", forcedStreamBlockerForAttempt(scanned, reqbody.New(clean), nil))
+	assert.Equal(t, "", forcedStreamBlockerForAttempt(scanned, reqbody.New(withBeam), nil))
+	assert.Equal(t, "", forcedStreamBlockerForAttempt(scanned, reqbody.New(withBeam), map[string]any{"temperature": 0.2}))
 	// ... unless the credential's default params put an option there.
-	assert.Equal(t, "use_beam_search", forcedStreamBlockerForAttempt(scanned, withBeam, map[string]any{"use_beam_search": true}))
-	assert.Equal(t, "best_of", forcedStreamBlockerForAttempt(scanned, []byte(`{"prompt":"x","best_of":3}`), map[string]any{"best_of": 3}))
+	assert.Equal(t, "use_beam_search", forcedStreamBlockerForAttempt(scanned, reqbody.New(withBeam), map[string]any{"use_beam_search": true}))
+	assert.Equal(t, "best_of", forcedStreamBlockerForAttempt(scanned, reqbody.New([]byte(`{"prompt":"x","best_of":3}`)), map[string]any{"best_of": 3}))
 }

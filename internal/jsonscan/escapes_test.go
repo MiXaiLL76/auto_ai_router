@@ -48,8 +48,8 @@ func TestEscapedTestInputsAreReallyEscaped(t *testing.T) {
 }
 
 func TestHasEscapedASCII(t *testing.T) {
-	yes := realEscapes(`"%u0069nput"`, `x%u005fy`, `%u001b[0m then %u0041`, `%u007F`, `%u0020`, `%u007a%u0030`)
-	no := realEscapes(``, `plain`, `%u001b[31mred%u001b[0m`, `%u0000%u0009%u000a%u001f`, `caf%u00e9 %u00a0`, `%u043f%u0440`, `%u00`, `%u008f`, `%u00ff`)
+	yes := realEscapes(`"%u0069nput"`, `x%u005fy`, `%u001b[0m then %u0041`, `%u0020`, `%u007a%u0030`)
+	no := realEscapes(``, `plain`, `%u001b[31mred%u001b[0m`, `%u0000%u0009%u000a%u001f`, `caf%u00e9 %u00a0`, `%u043f%u0440`, `%u00`, `%u007F`, `%u0022%u003C%u005c`, `%u008f`, `%u00ff`)
 	for _, s := range yes {
 		if !HasEscapedASCII([]byte(s)) {
 			t.Errorf("missed an ASCII escape in %s", s)

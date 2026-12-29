@@ -2,9 +2,11 @@ package jsonscan
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -94,12 +96,7 @@ var findKeyCases = []string{
 	"[{\"s\":\"\xff\xfe\",\"cc\":1}]",
 }
 
-var findKeyDeclined = []string{
-	``, `{`, `[1,]`, `{"cc":1} x`,
-	`{"cc":1,"cc":2}`, `{"a":{"x":{"cc":1}},"a":{"x":2}}`, `[{"b":1,"b":2,"cc":3}]`,
-	`[{"n":1e999,"cc":1}]`, `[{"cc":{"n":1e999}}]`,
-	"[{\"\xff\":1,\"cc\":2}]",
-}
+var findKeyDeclined = []string{``, `{`, `[1,]`, `{"cc":1} x`}
 
 func TestFindKeyMatchesDecodeAndSearch(t *testing.T) {
 	for _, doc := range findKeyCases {
@@ -112,11 +109,22 @@ func TestFindKeyMatchesDecodeAndSearch(t *testing.T) {
 			t.Errorf("FindKey must decline %q, answered %q", doc, got)
 		}
 	}
-	// A name written with an escape is declined whether or not it spells the key.
-	for _, doc := range realEscapes(`[{"c%u0063":1}]`, `[{"%u0061":1,"cc":2}]`, `[{"a":{"k%u0065y":1},"cc":2}]`) {
-		if _, ok := FindKey([]byte(doc), "cc"); ok {
-			t.Errorf("FindKey must decline a document with an escaped name: %s", doc)
+	// Repeated names count as in a decode; a number that does not fit is no obstacle.
+	for doc, want := range map[string]int{
+		`{"cc":1,"cc":2}`:                                             1,
+		`{"cc":1,"a":{"cc":3},"cc":2}`:                                2,
+		`{"a":{"x":{"cc":1}},"a":{"x":2}}`:                            0,
+		`{"a":{"cc":1},"b":{"cc":2},"c":{"cc":3},"a":1,"b":{"cc":4}}`: 2,
+		`[{"n":1e999,"cc":1}]`:                                        1,
+		realEscapes(`[{"c%u0063":1}]`)[0]:                             1,
+		realEscapes(`{"%u0451":{"cc":1},"ё":1}`)[0]:                   0,
+	} {
+		if got, ok := FindKey([]byte(doc), "cc"); !ok || len(got) != want {
+			t.Errorf("FindKey(%s) = %q, %v, want %d values", doc, got, ok, want)
 		}
+	}
+	if got, _ := FindKey([]byte(`{"cc":1,"a":{"cc":3},"cc":2}`), "cc"); string(got[0]) != "3" || string(got[1]) != "2" {
+		t.Errorf("the last value of a repeated name counts, got %q", got)
 	}
 	// Escapes in values are fine.
 	for _, doc := range realEscapes(`[{"s":"%u0063c %u001b","cc":"%u0041"}]`) {
@@ -126,21 +134,35 @@ func TestFindKeyMatchesDecodeAndSearch(t *testing.T) {
 	}
 }
 
-func TestFindKeyObjectSizeLimit(t *testing.T) {
-	build := func(n int) []byte {
-		var b strings.Builder
-		b.WriteString(`{`)
-		for i := 0; i < n; i++ {
-			b.WriteString(`"k` + strings.Repeat("x", i%7) + string(rune('a'+i%26)) + strings.Repeat("y", i/26) + `":0,`)
+func TestScanItemList(t *testing.T) {
+	for doc, want := range map[string]int{` {"role":"user"} `: 1, `[{},{}]`: 2, `[]`: 0} {
+		if items, ok := ScanItemList([]byte(doc)); !ok || len(items) != want {
+			t.Errorf("%s: %d items (%v), want %d", doc, len(items), ok, want)
 		}
-		b.WriteString(`"cc":1}`)
-		return []byte(b.String())
 	}
-	if !assertFindKeyMatchesDecoding(t, build(maxWalkObjectKeys-1), "cc") {
-		t.Fatal("an object within the limit must be walked")
+	for _, doc := range []string{`"text"`, `null`, `{"a":1} x`, `{`, ``} {
+		if _, ok := ScanItemList([]byte(doc)); ok {
+			t.Errorf("%q is not a list of items", doc)
+		}
 	}
-	if _, ok := FindKey(build(maxWalkObjectKeys+5), "cc"); ok {
-		t.Fatal("an object over the limit must be declined")
+	text := []byte(`"` + strings.Repeat("a", 1<<20) + `"`)
+	if allocs := testing.AllocsPerRun(10, func() { ScanItemList(text) }); allocs > 0 {
+		t.Errorf("%v allocations for a plain text input", allocs)
+	}
+}
+
+func TestFindKeyIsLinearInMatches(t *testing.T) {
+	var members strings.Builder
+	for i := range 200_000 {
+		fmt.Fprintf(&members, `,"k%d":{"cc":1}`, i)
+	}
+	doc := []byte(`{` + members.String()[1:] + members.String() + `}`)
+	start := time.Now()
+	if got, ok := FindKey(doc, "cc"); !ok || len(got) != 200_000 {
+		t.Fatalf("%d values, %v", len(got), ok)
+	}
+	if spent := time.Since(start); spent > 10*time.Second {
+		t.Fatalf("400,000 members took %v", spent)
 	}
 }
 
@@ -162,7 +184,16 @@ func FuzzFindKey(f *testing.F) {
 	}
 	f.Add([]byte(`{"messages":[{"content":[{"cache_control":{"type":"ephemeral"}}]}]}`), "cache_control")
 	f.Fuzz(func(t *testing.T, raw []byte, key string) {
-		assertFindKeyMatchesDecoding(t, raw, key)
+		top, ok := Normalize([]byte(`{"v":` + string(raw) + `}`))
+		if !ok || !utf8.ValidString(key) {
+			t.Skip()
+		}
+		value, _ := top.Raw("v")
+		var decoded interface{}
+		if json.Unmarshal(value, &decoded) != nil {
+			return // a number a decode refuses
+		}
+		assertFindKeyMatchesDecoding(t, value, key)
 	})
 }
 
@@ -233,20 +264,67 @@ func FuzzScanArrayMembers(f *testing.F) {
 	})
 }
 
-func TestTopEscapedASCIIMatchesByteSearch(t *testing.T) {
-	docs := append(append([]string{}, validDocs...), realEscapes(
-		`{"a":"%u001b[0m","b":"caf%u00e9"}`, `{"a":[{"k":"x%u0041"}]}`, `{"a":{"k%u0065y":1}}`, `{"%u0020":1}`, `{"a":"%u007f%u0080"}`,
-	)...)
-	for _, doc := range docs {
+func FuzzScanItemsAgainstEncodingJSON(f *testing.F) {
+	for _, doc := range findKeyCases {
+		f.Add([]byte(doc))
+	}
+	for _, doc := range findKeyDeclined {
+		f.Add([]byte(doc))
+	}
+	f.Add([]byte(` [ {"role":"user","content":[{"type":"text"}]}, {"type":"x","output":{},"type":"y"}, 1, {"\u0072ole":"tool"} ] `))
+	f.Fuzz(func(t *testing.T, doc []byte) {
+		items, ok := ScanItems(doc)
+		var want []json.RawMessage
+		err := json.Unmarshal(doc, &want)
+		if isArray := err == nil && want != nil; ok != isArray {
+			t.Fatalf("ScanItems(%q) ok=%v, encoding/json: %v", doc, ok, err)
+		}
+		if !ok {
+			return
+		}
+		if len(items) != len(want) {
+			t.Fatalf("%q: %d items, want %d", doc, len(items), len(want))
+		}
+		for i, item := range items {
+			var fields map[string]json.RawMessage
+			_ = json.Unmarshal(want[i], &fields)
+			if string(item.Raw) != string(want[i]) {
+				t.Fatalf("%q[%d] = %q, want %q", doc, i, item.Raw, want[i])
+			}
+			for name, got := range map[string][]byte{"role": item.Role(), "type": item.Type(), "content": item.Content(), "output": item.Output()} {
+				if string(got) != string(fields[name]) {
+					t.Fatalf("%q[%d].%s = %q, want %q", doc, i, name, got, fields[name])
+				}
+			}
+		}
+	})
+}
+
+func TestTopReplaceValueKeepsTheIndex(t *testing.T) {
+	for _, doc := range validDocs {
 		top, ok := ScanTop([]byte(doc))
 		if !ok {
 			continue
 		}
-		if got, want := top.EscapedASCII(), HasEscapedASCII([]byte(doc)); got != want {
-			// The byte search also fires on an escaped backslash followed by
-			// the text u00XX, which is not an escape; the scan knows better.
-			if !want || got {
-				t.Errorf("EscapedASCII(%s) = %v, byte search says %v", doc, got, want)
+		var members map[string]json.RawMessage
+		if json.Unmarshal([]byte(doc), &members) != nil {
+			continue
+		}
+		for name := range members {
+			next, ok := top.ReplaceValue(name, []byte(`{"replaced":[1,2,3]}`))
+			if !ok {
+				continue
+			}
+			fresh, ok := ScanTop(next.Bytes())
+			if !ok {
+				t.Fatalf("ReplaceValue(%q, %q) made an invalid body %q", doc, name, next.Bytes())
+			}
+			for other := range members {
+				got, _ := next.Raw(other)
+				want, _ := fresh.Raw(other)
+				if string(got) != string(want) {
+					t.Fatalf("%q after replacing %q: %q = %q, want %q", doc, name, other, got, want)
+				}
 			}
 		}
 	}

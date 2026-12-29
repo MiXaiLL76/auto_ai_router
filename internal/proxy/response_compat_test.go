@@ -11,12 +11,13 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/mixaill76/auto_ai_router/internal/config"
-	"github.com/mixaill76/auto_ai_router/internal/converter"
-	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
-	compatlitellm "github.com/mixaill76/auto_ai_router/internal/responsecompat/litellm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/converter"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+	compatlitellm "github.com/mixaill76/auto_ai_router/internal/responsecompat/litellm"
 )
 
 func TestResponseCompatibilityWriterTransformsInternalError(t *testing.T) {
@@ -89,17 +90,15 @@ func TestResponseCompatibilityWriterDetectsStreamWithWrongContentType(t *testing
 
 func TestLiteLLMRequestCompatibilityAddsEmbeddingEncodingFormat(t *testing.T) {
 	input := `[[9007199254740993, 1.0]]`
-	top, ok := jsonscan.ScanTop([]byte(`{"input":` + input + `,"model":"text-embedding-3-small"}`))
-	require.True(t, ok)
-	compatible := applyLiteLLMRequestCompatibility("/v1/embeddings", top)
-	encoding, _ := compatible.Raw("encoding_format")
+	body := reqbody.Parse([]byte(`{"input":` + input + `,"model":"text-embedding-3-small"}`))
+	compatible := applyLiteLLMRequestCompatibility("/v1/embeddings", body)
+	encoding := compatible.Raw("encoding_format")
 	assert.Equal(t, `"float"`, string(encoding))
-	rawInput, _ := compatible.Raw("input")
+	rawInput := compatible.Raw("input")
 	assert.Equal(t, input, string(rawInput))
-	assert.Same(t, top, applyLiteLLMRequestCompatibility("/v1/chat/completions", top))
+	assert.Same(t, body, applyLiteLLMRequestCompatibility("/v1/chat/completions", body))
 
-	explicit, ok := jsonscan.ScanTop([]byte(realEscapes(`{"input":"fixture","encoding%u005fformat":null}`)[0]))
-	require.True(t, ok)
+	explicit := reqbody.Parse([]byte(realEscapes(`{"input":"fixture","encoding%u005fformat":null}`)[0]))
 	assert.Same(t, explicit, applyLiteLLMRequestCompatibility("/v1/embeddings", explicit))
 	assert.Nil(t, applyLiteLLMRequestCompatibility("/v1/embeddings", nil))
 }
@@ -116,8 +115,8 @@ func TestClientRequestedStreamUsage(t *testing.T) {
 		{`{"input":{"stream_options":{"include_usage":true}}}`, false},
 		{`{"stream_options":{"include_usage":true}} trailing`, false},
 	} {
-		top, _ := jsonscan.ScanTop([]byte(realEscapes(tc.body)[0]))
-		assert.Equal(t, tc.want, clientRequestedStreamUsage(top), tc.body)
+		body := reqbody.Parse([]byte(realEscapes(tc.body)[0]))
+		assert.Equal(t, tc.want, clientRequestedStreamUsage(body), tc.body)
 	}
 }
 

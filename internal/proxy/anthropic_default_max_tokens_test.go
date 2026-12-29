@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -157,22 +158,22 @@ func TestApplyAnthropicDefaultMaxTokens(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cred := &config.CredentialConfig{Name: "c", Type: tt.provider}
-			out := prx.applyAnthropicDefaultMaxTokens(cred, &tt.prepared, tt.model, []byte(body))
+			out := prx.applyAnthropicDefaultMaxTokens(cred, &tt.prepared, tt.model, reqbody.New([]byte(body)))
 			if !tt.want {
-				assert.JSONEq(t, body, string(out))
+				assert.JSONEq(t, body, string(out.Bytes()))
 				return
 			}
 			var got map[string]any
-			require.NoError(t, json.Unmarshal(out, &got))
+			require.NoError(t, json.Unmarshal(out.Bytes(), &got))
 			assert.EqualValues(t, anthropicDefaultMaxTokensTestValue, got["max_tokens"])
 		})
 	}
 
 	t.Run("native Responses body gets max_output_tokens", func(t *testing.T) {
 		cred := &config.CredentialConfig{Name: "c", Type: config.ProviderTypeAnthropic}
-		out := prx.applyAnthropicDefaultMaxTokens(cred, &orchestratedRequest{nativeResponses: true}, "claude-opus-5-5", []byte(`{"model":"m","input":"hi"}`))
+		out := prx.applyAnthropicDefaultMaxTokens(cred, &orchestratedRequest{nativeResponses: true}, "claude-opus-5-5", reqbody.New([]byte(`{"model":"m","input":"hi"}`)))
 		var got map[string]any
-		require.NoError(t, json.Unmarshal(out, &got))
+		require.NoError(t, json.Unmarshal(out.Bytes(), &got))
 		assert.EqualValues(t, anthropicDefaultMaxTokensTestValue, got["max_output_tokens"])
 		assert.NotContains(t, got, "max_tokens")
 	})
@@ -195,7 +196,7 @@ func TestAnthropicDefaultMaxTokens_BudgetEstimateKeepsFallback(t *testing.T) {
 	require.True(t, ok)
 
 	var seenByBudget map[string]any
-	require.NoError(t, json.Unmarshal(prepared.body, &seenByBudget))
+	require.NoError(t, json.Unmarshal(prepared.body.Bytes(), &seenByBudget))
 	assert.NotContains(t, seenByBudget, "max_tokens", "the budget check must not see the router's default")
 	assert.Equal(t, 1000, prx.estimateCompletionTokens(prepared.body))
 

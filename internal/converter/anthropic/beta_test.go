@@ -6,12 +6,14 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 func TestExtractBetaHeaderPreservesUnrelatedRawNumbers(t *testing.T) {
-	cleaned, betas := ExtractBetaHeader([]byte(`{"metadata":{"n":1e999},"anthropic_beta":"test-beta"}`))
-	if string(cleaned) != `{"metadata":{"n":1e999}}` || len(betas) != 1 || betas[0] != "test-beta" {
-		t.Fatalf("ExtractBetaHeader returned %s, %q", cleaned, betas)
+	cleaned, betas := ExtractBetaHeader(reqbody.New([]byte(`{"metadata":{"n":1e999},"anthropic_beta":"test-beta"}`)))
+	if string(cleaned.Bytes()) != `{"metadata":{"n":1e999}}` || len(betas) != 1 || betas[0] != "test-beta" {
+		t.Fatalf("ExtractBetaHeader returned %s, %q", cleaned.Bytes(), betas)
 	}
 }
 
@@ -46,10 +48,10 @@ func TestExtractBetaHeader(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			body, betas := ExtractBetaHeader([]byte(tt.body))
+			body, betas := ExtractBetaHeader(reqbody.New([]byte(tt.body)))
 			assert.Equal(t, tt.wantBetas, betas)
 			var request map[string]any
-			require.NoError(t, json.Unmarshal(body, &request))
+			require.NoError(t, json.Unmarshal(body.Bytes(), &request))
 			_, hasField := request["anthropic_beta"]
 			assert.Equal(t, tt.wantField, hasField)
 		})

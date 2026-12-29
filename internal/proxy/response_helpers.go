@@ -5,21 +5,16 @@ import (
 	"compress/flate"
 	"compress/gzip"
 	"encoding/json"
-	"encoding/json/jsontext"
-	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
-	"unicode/utf8"
 
 	// Also used by request ingress sanitization below. RawMessage keeps large
 	// numbers and provider-specific fields byte-for-byte while the request map
@@ -30,6 +25,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter"
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 type usageTotalTokens struct {
@@ -297,15 +293,13 @@ func extractSessionIDFromHeaders(header http.Header) string {
 	return ""
 }
 
-func outgoingServiceTier(body []byte) (string, bool) {
-	top, ok := jsonscan.ScanTop(body)
-	if !ok {
+func outgoingServiceTier(body *reqbody.Body) (string, bool) {
+	if body.Top() == nil {
 		return "", false
 	}
 	var tier string
-	// Match decoding a single string struct field, including folded names,
-	// duplicates and null values, while leaving all other fields unread.
-	for _, raw := range top.RawFoldAll("service_tier") {
+	// The provider matches the name in any case, so the last spelling counts.
+	for _, raw := range body.Top().RawFoldAll("service_tier") {
 		if json.Unmarshal(raw, &tier) != nil {
 			return "", false
 		}
@@ -315,50 +309,24 @@ func outgoingServiceTier(body []byte) (string, bool) {
 
 var rawJSONTrue = goccyjson.RawMessage("true")
 
-// injectIncludeUsageRaw ensures reqBody["stream_options"]["include_usage"] is
-// true, merging into whatever stream_options object the client sent rather
-// than discarding it. This runs before the destination provider is resolved
-// (sanitizeAndExtractRequestBody is called at request ingress, ahead of
-// credential selection), so it cannot know yet whether a client-sent
-// provider-specific key like vLLM's continuous_usage_stats should ultimately
-// survive: that decision needs the resolved provider and is made later, in
-// converter.ProviderConverter.RequestFrom (see shouldStripStreamOptionsExtras
-// / RebuildStreamOptionsIncludeUsageOnly). Operates entirely on RawMessage
-// sub-slices so the rest of reqBody (in particular messages/input) is never
-// boxed into interface{}.
-func injectIncludeUsageRaw(reqBody map[string]goccyjson.RawMessage) error {
-	return setStreamOptionsRaw(reqBody, "include_usage")
-}
-
-// setStreamOptionsRaw sets each of keys to true in reqBody["stream_options"],
-// merging into whatever stream_options object the client sent.
-func setStreamOptionsRaw(reqBody map[string]goccyjson.RawMessage, keys ...string) error {
-	streamOptions := streamOptionsRaw(reqBody)
-	if streamOptions == nil {
-		streamOptions = make(map[string]goccyjson.RawMessage, len(keys))
+// withStreamOptions returns options, the stream_options the client sent (nil
+// when absent), with each of keys set to true. The other options stay: whether
+// a provider-specific one like vLLM's continuous_usage_stats survives needs the
+// resolved provider and is decided later (see shouldStripStreamOptionsExtras).
+// Options that already have the keys are returned as they are.
+func withStreamOptions(options []byte, keys ...string) ([]byte, error) {
+	var fields map[string]goccyjson.RawMessage
+	if goccyjson.Unmarshal(options, &fields) != nil || fields == nil {
+		fields = make(map[string]goccyjson.RawMessage, len(keys))
+	}
+	isSet := func(key string) bool { return bytes.Equal(fields[key], rawJSONTrue) }
+	if top, ok := jsonscan.ScanTop(options); ok && !top.HasDuplicates() && !slices.ContainsFunc(keys, func(key string) bool { return !isSet(key) }) {
+		return options, nil
 	}
 	for _, key := range keys {
-		streamOptions[key] = rawJSONTrue
+		fields[key] = rawJSONTrue
 	}
-
-	marshaled, err := goccyjson.Marshal(streamOptions)
-	if err != nil {
-		return err
-	}
-	reqBody["stream_options"] = marshaled
-	return nil
-}
-
-// streamOptionsRaw returns reqBody's stream_options object, nil when it is
-// absent or not an object.
-func streamOptionsRaw(reqBody map[string]goccyjson.RawMessage) map[string]goccyjson.RawMessage {
-	raw, exists := reqBody["stream_options"]
-	if !exists {
-		return nil
-	}
-	var streamOptions map[string]goccyjson.RawMessage
-	_ = goccyjson.Unmarshal(raw, &streamOptions)
-	return streamOptions
+	return goccyjson.Marshal(fields)
 }
 
 // clientControlledBillingParams are request parameters through which a client
@@ -480,7 +448,7 @@ func stripClientControlledBillingParams(reqBody map[string]goccyjson.RawMessage)
 }
 
 type sanitizedRequestBody struct {
-	Body                []byte
+	Body                *reqbody.Body
 	ModelID             string
 	Streaming           bool
 	SessionID           string
@@ -496,9 +464,6 @@ type sanitizedRequestBody struct {
 	// ServiceTiers are the client's service_tier values (top level, then
 	// extra_body), removed from Body.
 	ServiceTiers []string
-	// scan is the top-level layout of Body when it is already known (a JSON
-	// body the scanner accepted); nil otherwise.
-	scan *jsonscan.Top
 }
 
 var errInvalidMultipartRequestBody = errors.New("invalid multipart request body")
@@ -533,7 +498,6 @@ func declaredMediaType(contentType string) string {
 // derived. Multipart bodies are parsed to completion even when no rewrite is
 // needed so malformed input cannot pass through after an early model part.
 func sanitizeAndExtractRequestBody(body []byte, contentType string, isMessagesAPI bool) (sanitizedRequestBody, error) {
-	result := sanitizedRequestBody{Body: body}
 	mediaType, params, mediaTypeErr := mime.ParseMediaType(contentType)
 	if mediaTypeErr != nil {
 		if strings.EqualFold(mediaType, "multipart/form-data") ||
@@ -544,141 +508,42 @@ func sanitizeAndExtractRequestBody(body []byte, contentType string, isMessagesAP
 		return sanitizeMultipartRequestBody(body, params)
 	}
 	if len(body) == 0 {
-		return result, nil
+		return sanitizedRequestBody{Body: reqbody.New(body)}, nil
 	}
 
 	return sanitizeJSONRequestBody(body, isMessagesAPI)
 }
 
-// sanitizeJSONRequestBody reads the handful of top-level fields the router
-// acts on and removes or rewrites the ones it must. The body is scanned, not
-// decoded: the fields are read in place, and a body that has to change is
-// rebuilt by copying every untouched member as it is (jsonscan.Top.Rewrite)
-// rather than decoding and re-encoding the conversation.
-func sanitizeJSONRequestBody(body []byte, isMessagesAPI bool) (sanitizedRequestBody, error) {
-	top, ok := jsonscan.ScanTop(body)
-	if !ok {
-		// Not a JSON object by the scanner's reading. The decode-based path
-		// keeps deciding what happens to such a body, exactly as before.
-		return sanitizeJSONRequestBodyDecode(body, isMessagesAPI)
+// sanitizeJSONRequestBody puts the body in the form every later rule relies on
+// (reqbody.Parse), reads the handful of top-level fields the router acts on and
+// removes or rewrites the ones it must. A body that is not a JSON object is
+// returned as it is: existing invalid-body handling reports the missing model.
+func sanitizeJSONRequestBody(raw []byte, isMessagesAPI bool) (sanitizedRequestBody, error) {
+	body := reqbody.Parse(raw)
+	fields := body.Object()
+	if fields == nil {
+		return sanitizedRequestBody{Body: body}, nil
 	}
-	reqBody := make(map[string]goccyjson.RawMessage, 16)
-	top.Range(func(name string, raw []byte) { reqBody[name] = raw })
-	original := maps.Clone(reqBody)
-
-	result, changed, err := sanitizeRequestFields(body, reqBody, isMessagesAPI)
+	result, changed, err := sanitizeRequestFields(fields.Fields, isMessagesAPI)
 	if err != nil {
 		return result, err
 	}
-	result.scan = top
-	if !changed {
-		return result, nil
+	result.Body = body
+	if changed {
+		result.Body = body.Encode(fields)
 	}
-
-	edits := requestFieldEdits(original, reqBody)
-	// Re-encoding from decoded members also collapses duplicate names,
-	// repairs invalid UTF-8 in names, and normalizes escaped names before
-	// downstream filters look for their literal spelling.
-	if len(edits) > 0 || top.HasDuplicates() || top.HasInvalidNames() || top.HasEscapedNames() {
-		result.scan = top.RewriteTop(edits...)
-		result.Body = result.scan.Bytes()
-	}
-	// Changed is reported exactly when the decode-based path reported it,
-	// including the case where the fields already had the values the router
-	// wants and the bytes above are the client's own: callers key header
-	// clean-up off it, not only the body.
-	result.Changed = true
+	// Also when the fields already had the values the router wants: callers key
+	// header clean-up off it, not only the body.
+	result.Changed = changed || !bytes.Equal(body.Bytes(), raw)
 	return result, nil
 }
 
-// requestFieldEdits lists what sanitizeRequestFields did to the fields:
-// removals, replacements and additions, in a stable order.
-func requestFieldEdits(original, current map[string]goccyjson.RawMessage) []jsonscan.Edit {
-	var edits []jsonscan.Edit
-	for _, name := range slices.Sorted(maps.Keys(original)) {
-		now, kept := current[name]
-		switch {
-		case !kept:
-			edits = append(edits, jsonscan.Edit{Name: name})
-		case !bytes.Equal(now, original[name]):
-			if name == "stream_options" && streamOptionsIncludeUsage(original[name]) && streamOptionsIncludeUsage(now) &&
-				sameJSONObject(original[name], now) {
-				continue // already what the router asks for: keep the client's bytes
-			}
-			edits = append(edits, jsonscan.Edit{Name: name, Raw: now})
-		}
-	}
-	for _, name := range slices.Sorted(maps.Keys(current)) {
-		if _, existed := original[name]; !existed {
-			edits = append(edits, jsonscan.Edit{Name: name, Raw: current[name]})
-		}
-	}
-	return edits
-}
-
-// streamOptionsIncludeUsage reports whether raw is an object whose
-// include_usage is true.
-func streamOptionsIncludeUsage(raw []byte) bool {
-	var options map[string]goccyjson.RawMessage
-	if goccyjson.Unmarshal(raw, &options) != nil {
-		return false
-	}
-	on, isBool := rawJSONBool(options["include_usage"])
-	return isBool && on
-}
-
-// sameJSONObject reports whether client, a JSON object the client sent, says
-// exactly what rewritten says: the same value once decoded, and no repeated
-// member that a decode would have silently dropped. Used only on
-// stream_options, a few dozen bytes.
-func sameJSONObject(client, rewritten []byte) bool {
-	var cv, rv interface{}
-	if json.Unmarshal(client, &cv) != nil || json.Unmarshal(rewritten, &rv) != nil {
-		return false
-	}
-	// Invalid UTF-8 counts as a difference too: the rewritten object has it
-	// replaced, and decoding hides that.
-	top, ok := jsonscan.ScanTop(client)
-	return ok && !top.HasDuplicates() && utf8.Valid(client) && reflect.DeepEqual(cv, rv)
-}
-
-// sanitizeJSONRequestBodyDecode is the decode-based implementation: the whole
-// body is decoded into raw members and, when anything changes, encoded again.
-// It handles the bodies the scanner refuses and is the reference the scanning
-// path is tested against.
-func sanitizeJSONRequestBodyDecode(body []byte, isMessagesAPI bool) (sanitizedRequestBody, error) {
-	result := sanitizedRequestBody{Body: body}
-
-	// Parse JSON body — RawMessage sub-slices instead of interface{} boxing:
-	// only six scalar top-level fields are ever read, so the large
-	// messages/input field never needs to be decoded (see doc comment above).
-	var reqBody map[string]goccyjson.RawMessage
-	if err := goccyjson.Unmarshal(body, &reqBody); err != nil {
-		return result, nil // Existing invalid-body handling reports missing model.
-	}
-
-	result, changed, err := sanitizeRequestFields(body, reqBody, isMessagesAPI)
-	if err != nil || !changed {
-		return result, err
-	}
-	// Marshal back to JSON — untouched fields (messages/input, etc.) pass
-	// through as raw bytes, no re-encoding cost.
-	modifiedBody, err := goccyjson.Marshal(reqBody)
-	if err != nil {
-		return sanitizedRequestBody{}, err
-	}
-
-	result.Body = modifiedBody
-	result.Changed = true
-	return result, nil
-}
-
-// sanitizeRequestFields is the decision part shared by both paths: it reads
-// what the router needs from reqBody (the request's top-level members) and
-// applies the removals and rewrites to that map. changed reports whether the
-// request has to be sent on in a different form than it arrived.
-func sanitizeRequestFields(body []byte, reqBody map[string]goccyjson.RawMessage, isMessagesAPI bool) (sanitizedRequestBody, bool, error) {
-	result := sanitizedRequestBody{Body: body}
+// sanitizeRequestFields reads what the router needs from reqBody (the request's
+// top-level members) and applies the removals and rewrites to that map. changed
+// reports whether the request has to be sent on in a different form than it
+// arrived.
+func sanitizeRequestFields(reqBody map[string]goccyjson.RawMessage, isMessagesAPI bool) (sanitizedRequestBody, bool, error) {
+	result := sanitizedRequestBody{}
 
 	changed, serviceTiers, err := stripClientControlledBillingParams(reqBody)
 	if err != nil {
@@ -730,9 +595,11 @@ func sanitizeRequestFields(body []byte, reqBody map[string]goccyjson.RawMessage,
 
 	if stream && !isResponsesAPI && !isMessagesAPI {
 		// Ensure stream_options exists and include_usage is true (Chat Completions only)
-		if err := injectIncludeUsageRaw(reqBody); err != nil {
+		options, err := withStreamOptions(reqBody["stream_options"], "include_usage")
+		if err != nil {
 			return sanitizedRequestBody{}, false, err
 		}
+		reqBody["stream_options"] = options
 		changed = true
 	}
 
@@ -753,7 +620,7 @@ func sanitizeMultipartRequestBody(body []byte, params map[string]string) (saniti
 	}
 
 	reader := multipart.NewReader(bytes.NewReader(body), boundary)
-	result := sanitizedRequestBody{Body: body}
+	result := sanitizedRequestBody{Body: reqbody.New(body)}
 	parts := make([]requestMultipartPart, 0, 8)
 	for {
 		part, err := reader.NextPart()
@@ -851,25 +718,22 @@ func sanitizeMultipartRequestBody(body []byte, params map[string]string) (saniti
 	if err := writer.Close(); err != nil {
 		return sanitizedRequestBody{}, invalidMultipartError(err)
 	}
-	result.Body = rewritten.Bytes()
+	result.Body = reqbody.New(rewritten.Bytes())
 	return result, nil
 }
 
-func replaceRequestModel(body []byte, contentType, modelID string) ([]byte, error) {
+func replaceRequestModel(body *reqbody.Body, contentType, modelID string) (*reqbody.Body, error) {
 	mediaType, params, err := mime.ParseMediaType(contentType)
 	if err == nil && strings.EqualFold(mediaType, "multipart/form-data") {
-		return replaceMultipartRequestModel(body, params["boundary"], modelID)
+		replaced, err := replaceMultipartRequestModel(body.Bytes(), params["boundary"], modelID)
+		return body.With(replaced), err
 	}
 
-	var request map[string]goccyjson.RawMessage
-	if err := goccyjson.Unmarshal(body, &request); err != nil {
-		return body, nil
-	}
-	currentModel, ok := rawJSONString(request["model"])
+	currentModel, ok := rawJSONString(body.Raw("model"))
 	if !ok || currentModel == modelID {
 		return body, nil
 	}
-	return openai.ReplaceModelInBody(body, currentModel, modelID), nil
+	return openai.ReplaceModel(body, currentModel, modelID), nil
 }
 
 func replaceMultipartRequestModel(body []byte, boundary, modelID string) ([]byte, error) {
@@ -943,35 +807,12 @@ func hasMultipartClosingBoundary(body []byte, boundary string) bool {
 	return len(after) == 0 || bytes.HasPrefix(after, []byte("\r\n"))
 }
 
-// webSearchRequestUsage is extractWebSearchRequestUsage reusing the scan the
-// request already holds for this body, if it holds one.
-func webSearchRequestUsage(logCtx *RequestLogContext, body []byte, contentType string) (bool, string) {
-	if len(body) == 0 || strings.HasPrefix(strings.ToLower(contentType), "multipart/form-data") {
-		return false, ""
-	}
-	return webSearchRequestUsageFromScan(logCtx.scanBody(body))
-}
-
-func extractWebSearchRequestUsage(body []byte, contentType string) (bool, string) {
-	if len(body) == 0 || strings.HasPrefix(strings.ToLower(contentType), "multipart/form-data") {
-		return false, ""
-	}
-
-	// Only three fields are read, so only they are decoded: the body is
-	// scanned for its top-level layout and the conversation next to them is
-	// skipped. Each field is filled from every key encoding/json would match
-	// to it, in document order, which is what decoding the whole body into
-	// a struct of the three does.
-	top, _ := jsonscan.ScanTop(body)
-	return webSearchRequestUsageFromScan(top)
-}
-
-// webSearchRequestUsageFromScan is extractWebSearchRequestUsage for a JSON
-// body that has already been scanned (nil for one that is not a JSON object).
-func webSearchRequestUsageFromScan(top *jsonscan.Top) (bool, string) {
-	if top == nil {
-		// Not a JSON object. A full decode accepts one more document, the
-		// literal null, and finds nothing in it either.
+// webSearchRequestUsage reports whether the request asks for a billable web
+// search, and its context size. Each field is filled from every spelling of its
+// name encoding/json would match to it.
+func webSearchRequestUsage(body *reqbody.Body, contentType string) (bool, string) {
+	top := body.Top()
+	if top == nil || strings.HasPrefix(strings.ToLower(contentType), "multipart/form-data") {
 		return false, ""
 	}
 	var req struct {
@@ -1153,23 +994,13 @@ func extractTokensFromResponse(body []byte, credType config.ProviderType) int {
 	return extractOpenAITotalTokens(body)
 }
 
-func setStreamTrue(body []byte) []byte {
-	return updateStreamRequest(body, true, false)
+func setStreamTrue(body *reqbody.Body) *reqbody.Body {
+	return editStreamRequest(body, streamRequestEdit{forceStream: true})
 }
 
 // injectStreamOptions requests usage while preserving provider-specific options.
-func injectStreamOptions(body []byte) []byte {
-	return updateStreamRequest(body, false, true)
-}
-
-func updateStreamRequest(body []byte, forceStream, includeUsage bool) []byte {
-	out, _ := editStreamRequest(body, streamRequestEdit{forceStream: forceStream, includeUsage: includeUsage})
-	return out
-}
-
-func updateStreamRequestLegacy(body []byte, forceStream, includeUsage bool) []byte {
-	out, _ := editStreamRequestLegacy(body, streamRequestEdit{forceStream: forceStream, includeUsage: includeUsage})
-	return out
+func injectStreamOptions(body *reqbody.Body) *reqbody.Body {
+	return editStreamRequest(body, streamRequestEdit{includeUsage: true})
 }
 
 // streamRequestEdit is a change to the stream switch of a request body.
@@ -1193,76 +1024,23 @@ func (e streamRequestEdit) optionKeys() []string {
 }
 
 // editStreamRequest applies e to body, the one place a request body's stream
-// and stream_options are rewritten. Every other field keeps its bytes (large
-// integers included). ok is false, and body is returned as is, when body is
-// not a JSON object.
-func editStreamRequest(body []byte, e streamRequestEdit) (out []byte, ok bool) {
-	var fields map[string]jsontext.Value
-	if err := jsonv2.Unmarshal(body, &fields); err != nil {
-		return editStreamRequestLegacy(body, e)
+// and stream_options are rewritten. Every other field keeps its bytes. A body
+// that is not a JSON object is returned as it is.
+func editStreamRequest(body *reqbody.Body, e streamRequestEdit) *reqbody.Body {
+	var edits []jsonscan.Edit
+	if e.forceStream && !bytes.Equal(body.Raw("stream"), rawJSONTrue) {
+		edits = append(edits, jsonscan.Edit{Name: "stream", Raw: rawJSONTrue})
 	}
-	if fields == nil {
-		return body, false
-	}
-	if e.forceStream {
-		fields["stream"] = jsontext.Value("true")
-	}
+	options := body.Raw("stream_options")
 	if e.replaceOptions {
-		delete(fields, "stream_options")
+		options = nil
 	}
 	if keys := e.optionKeys(); len(keys) > 0 {
-		var options map[string]jsontext.Value
-		if raw := fields["stream_options"]; raw.Kind() == '{' {
-			if err := jsonv2.Unmarshal(raw, &options); err != nil {
-				return editStreamRequestLegacy(body, e)
-			}
-		} else {
-			options = make(map[string]jsontext.Value, len(keys))
-		}
-		for _, key := range keys {
-			options[key] = jsontext.Value("true")
-		}
-		raw, err := jsonv2.Marshal(options, json.DefaultOptionsV1())
-		if err != nil {
-			return editStreamRequestLegacy(body, e)
-		}
-		fields["stream_options"] = raw
+		// The options are decoded JSON and constants: they always encode.
+		options, _ = withStreamOptions(options, keys...)
 	}
-	modified, err := jsonv2.Marshal(fields, json.DefaultOptionsV1())
-	if err != nil {
-		return editStreamRequestLegacy(body, e)
+	if !bytes.Equal(options, body.Raw("stream_options")) {
+		edits = append(edits, jsonscan.Edit{Name: "stream_options", Raw: options})
 	}
-	return modified, true
-}
-
-// Preserve legacy handling of duplicate keys, invalid UTF-8 and suffixes
-// accepted by the original single-value decoder.
-func editStreamRequestLegacy(body []byte, e streamRequestEdit) (out []byte, ok bool) {
-	var fields map[string]any
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	if err := dec.Decode(&fields); err != nil || fields == nil {
-		return body, false
-	}
-	if e.forceStream {
-		fields["stream"] = true
-	}
-	if e.replaceOptions {
-		delete(fields, "stream_options")
-	}
-	if keys := e.optionKeys(); len(keys) > 0 {
-		options, isObject := fields["stream_options"].(map[string]any)
-		if !isObject {
-			options = make(map[string]any, len(keys))
-			fields["stream_options"] = options
-		}
-		for _, key := range keys {
-			options[key] = true
-		}
-	}
-	modified, err := json.Marshal(fields)
-	if err != nil {
-		return body, false
-	}
-	return modified, true
+	return body.Edit(edits...)
 }

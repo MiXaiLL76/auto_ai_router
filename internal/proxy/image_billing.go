@@ -13,12 +13,13 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 	"github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // Image generation/edit requests are billed per image, in three steps shared
 // by every proxy path:
 //
-//  1. imageRequestFromBody reads the request once as it arrives: the number of
+//  1. imageRequestFrom reads the request once as it arrives: the number of
 //     images asked for and the inputs per-image price tiers depend on.
 //  2. observeImageResponseBody (non-streaming) and observeImageStreamPayloads
 //     (every streaming relay) record what the provider response reported.
@@ -231,7 +232,7 @@ var imageParamsIgnoredForPricing = map[string]struct{}{
 // base64 images.
 const maxImageParamRawLen = 256
 
-// imageRequestFromBody reads an image generation/edit request in one pass.
+// imageRequestFrom reads an image generation/edit request in one pass.
 //
 // requested is the number of images it asks for: a positive "n", otherwise 1.
 // details are the request-side facts per-image price tiers need: the
@@ -239,7 +240,7 @@ const maxImageParamRawLen = 256
 // edits, how many source images were sent. Generation requests report source
 // images through the response usage instead (a generation endpoint may ignore
 // an "image" field), so they are not counted from the request.
-func imageRequestFromBody(body []byte, contentType string, edit bool) (requested int, details *converter.ImageBillingDetails) {
+func imageRequestFrom(body *reqbody.Body, contentType string, edit bool) (requested int, details *converter.ImageBillingDetails) {
 	requested = 1
 	details = &converter.ImageBillingDetails{
 		Operation:     converter.ImageOperationGeneration,
@@ -250,27 +251,23 @@ func imageRequestFromBody(body []byte, contentType string, edit bool) (requested
 	}
 
 	if strings.HasPrefix(strings.ToLower(contentType), "multipart/form-data") {
-		if n := collectMultipartImageRequest(body, contentType, edit, details); n > 0 {
+		if n := collectMultipartImageRequest(body.Bytes(), contentType, edit, details); n > 0 {
 			requested = n
 		}
 		return requested, details
 	}
 
-	object, ok := jsonscan.ParseObject(body)
-	if !ok {
-		return requested, details
-	}
-	for name, raw := range object.Fields {
+	body.Top().Range(func(name string, raw []byte) {
 		if edit && (name == "image" || name == "images") {
 			details.InputImages += jsonImageCount(raw)
-			continue
+			return
 		}
 		if _, skip := imageParamsIgnoredForPricing[name]; skip || len(raw) > maxImageParamRawLen {
-			continue
+			return
 		}
 		var value any
 		if err := json.Unmarshal(raw, &value); err != nil {
-			continue
+			return
 		}
 		if name == "n" {
 			var n int
@@ -281,7 +278,7 @@ func imageRequestFromBody(body []byte, contentType string, edit bool) (requested
 		if normalized, ok := models.NormalizeImageParamValue(value); ok {
 			details.RequestParams[name] = normalized
 		}
-	}
+	})
 	return requested, details
 }
 

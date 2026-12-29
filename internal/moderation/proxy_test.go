@@ -8,8 +8,10 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 func TestModerationUsesConfiguredProxyURL(t *testing.T) {
@@ -33,7 +35,7 @@ func TestModerationUsesConfiguredProxyURL(t *testing.T) {
 	require.NoError(t, cfg.Validate())
 	m, err := New(t.Context(), cfg)
 	require.NoError(t, err)
-	result := m.Check(t.Context(), "/v1/chat/completions", []byte(`{"messages":[{"role":"user","content":"hello"}]}`))
+	result := m.Check(t.Context(), "/v1/chat/completions", reqbody.Parse([]byte(`{"messages":[{"role":"user","content":"hello"}]}`)))
 	require.Equal(t, "allow", result.Outcome)
 	require.EqualValues(t, 1, calls.Load())
 }
@@ -62,7 +64,7 @@ func TestModerationFallbackUsesOwnProxyURL(t *testing.T) {
 	require.NoError(t, cfg.Validate())
 	m, err := New(t.Context(), cfg)
 	require.NoError(t, err)
-	result := m.Check(t.Context(), "/v1/chat/completions", []byte(`{"messages":[{"role":"user","content":"hello"}]}`))
+	result := m.Check(t.Context(), "/v1/chat/completions", reqbody.Parse([]byte(`{"messages":[{"role":"user","content":"hello"}]}`)))
 	require.Equal(t, "allow", result.Outcome)
 	require.Equal(t, "fallback", result.Model)
 	require.EqualValues(t, 1, calls.Load())

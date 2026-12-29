@@ -17,6 +17,7 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // forcedSSE frames payloads as SSE data events, without the closing [DONE].
@@ -56,32 +57,32 @@ func TestForcedStreamBlocker(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, tc.want, forcedStreamBlocker([]byte(realEscapes(tc.body)[0])))
+			assert.Equal(t, tc.want, forcedStreamBlocker(reqbody.Parse([]byte(realEscapes(tc.body)[0]))))
 		})
 	}
 }
 
-func TestForcedStreamRequestBody(t *testing.T) {
+func TestEditStreamRequest(t *testing.T) {
+	forced := func(body []byte, e streamRequestEdit) []byte {
+		e.forceStream = true
+		return editStreamRequest(reqbody.Parse(body), e).Bytes()
+	}
 	// The client's own stream_options are kept unless the caller replaces them.
-	got, ok := forcedStreamRequestBody([]byte(`{"model":"m","prompt":"x","stream":false,"stream_options":{"extra":1},"seed":9007199254740993}`),
-		forcedStreamOptions{includeUsage: true})
-	require.True(t, ok)
+	got := forced([]byte(`{"model":"m","prompt":"x","stream":false,"stream_options":{"extra":1},"seed":9007199254740993}`),
+		streamRequestEdit{includeUsage: true})
 	assert.JSONEq(t, `{"model":"m","prompt":"x","stream":true,"stream_options":{"extra":1,"include_usage":true},"seed":9007199254740993}`, string(got))
 	assert.Contains(t, string(got), "9007199254740993", "large integers keep their digits")
 	assert.Equal(t, 1, strings.Count(string(got), `"stream":`), "replaced, not duplicated")
 
-	got, ok = forcedStreamRequestBody([]byte(`{"model":"m","stream_options":{"extra":1}}`),
-		forcedStreamOptions{includeUsage: true, continuousUsage: true, replaceOptions: true})
-	require.True(t, ok)
+	got = forced([]byte(`{"model":"m","stream_options":{"extra":1}}`),
+		streamRequestEdit{includeUsage: true, continuousUsage: true, replaceOptions: true})
 	assert.JSONEq(t, `{"model":"m","stream":true,"stream_options":{"include_usage":true,"continuous_usage_stats":true}}`, string(got))
 
-	got, ok = forcedStreamRequestBody([]byte(`{"model":"m"}`), forcedStreamOptions{})
-	require.True(t, ok)
+	got = forced([]byte(`{"model":"m"}`), streamRequestEdit{})
 	assert.JSONEq(t, `{"model":"m","stream":true}`, string(got))
 
 	for _, body := range []string{`null`, `"x"`, `[1]`, `not json`} {
-		got, ok = forcedStreamRequestBody([]byte(body), forcedStreamOptions{includeUsage: true})
-		assert.False(t, ok, body)
+		got = forced([]byte(body), streamRequestEdit{includeUsage: true})
 		assert.Equal(t, body, string(got), "a body that is not a JSON object is returned as is")
 	}
 }

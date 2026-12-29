@@ -4,9 +4,11 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 func TestRequestUsesReasoning(t *testing.T) {
@@ -43,11 +45,10 @@ func TestRequestUsesReasoning(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			requested, source, thinkingMode := requestReasoningDetails([]byte(tt.body))
+			requested, source, thinkingMode := requestReasoningDetails(reqbody.Parse([]byte(tt.body)))
 			assert.Equal(t, tt.want, requested)
 			assert.Equal(t, tt.wantSource, source)
 			assert.Equal(t, tt.wantThinkingMode, thinkingMode)
-			assert.Equal(t, tt.want, requestUsesReasoning([]byte(tt.body)))
 		})
 	}
 }

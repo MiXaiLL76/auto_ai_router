@@ -15,6 +15,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/httputil"
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -516,7 +517,7 @@ func TestExecuteProxyRequestDoesNotReportProxyThrottle(t *testing.T) {
 
 	upstreamReq := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader("{}"))
 	w := httptest.NewRecorder()
-	proxyResp, err := prx.forwardToProxy(w, upstreamReq, "test-model", cred, []byte(`{}`), time.Now().UTC(), nil)
+	proxyResp, err := prx.forwardToProxy(w, upstreamReq, "test-model", cred, reqbody.New([]byte(`{}`)), time.Now().UTC(), nil)
 
 	require.NoError(t, err)
 	require.NotNil(t, proxyResp)

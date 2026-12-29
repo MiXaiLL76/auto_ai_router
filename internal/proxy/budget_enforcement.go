@@ -1,12 +1,9 @@
 package proxy
 
 import (
-	"bytes"
 	"context"
-	"encoding/json/jsontext"
-	"io"
+	"encoding/json"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +12,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter"
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 type reservedEntity struct {
@@ -161,16 +159,8 @@ var completionTokenLimitFields = [...]string{"max_completion_tokens", "max_token
 
 type completionTokenLimits [len(completionTokenLimitFields)]float64
 
-func (p *Proxy) estimateCompletionTokens(body []byte) int {
-	return p.completionTokensForLimits(scanCompletionTokenLimits(body))
-}
-
-func (p *Proxy) estimateCompletionTokensFromRaw(raw map[string]interface{}) int {
-	var limits completionTokenLimits
-	for i, key := range completionTokenLimitFields {
-		limits[i], _ = raw[key].(float64)
-	}
-	return p.completionTokensForLimits(limits)
+func (p *Proxy) estimateCompletionTokens(body *reqbody.Body) int {
+	return p.completionTokensForLimits(readCompletionTokenLimits(body))
 }
 
 func (p *Proxy) completionTokensForLimits(limits completionTokenLimits) int {
@@ -185,60 +175,17 @@ func (p *Proxy) completionTokensForLimits(limits completionTokenLimits) int {
 	return 1000
 }
 
-// Scan the request in place. Walking numeric tokens also preserves the
-// full decoder's rejection of out-of-range floats in unrelated fields.
-func scanCompletionTokenLimits(body []byte) completionTokenLimits {
-	decoder := jsontext.NewDecoder(bytes.NewBuffer(body), jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
-	if token, err := decoder.ReadToken(); err != nil || token.Kind() != '{' {
-		return completionTokenLimits{}
-	}
+func readCompletionTokenLimits(body *reqbody.Body) completionTokenLimits {
 	var limits completionTokenLimits
-	for decoder.PeekKind() != '}' {
-		key, err := decoder.ReadToken()
-		if err != nil {
-			return completionTokenLimits{}
+	for i, name := range completionTokenLimitFields {
+		if raw := body.Raw(name); raw != nil && json.Unmarshal(raw, &limits[i]) != nil {
+			limits[i] = 0
 		}
-		index := slices.Index(completionTokenLimitFields[:], key.String())
-		value, err := readCompletionLimitValue(decoder)
-		if err != nil {
-			return completionTokenLimits{}
-		}
-		if index >= 0 {
-			limits[index] = value
-		}
-	}
-	if _, err := decoder.ReadToken(); err != nil {
-		return completionTokenLimits{}
-	}
-	if _, err := decoder.ReadToken(); err != io.EOF {
-		return completionTokenLimits{}
 	}
 	return limits
 }
 
-func readCompletionLimitValue(decoder *jsontext.Decoder) (float64, error) {
-	value, err := decoder.ReadToken()
-	if err != nil {
-		return 0, err
-	}
-	if value.Kind() == jsontext.KindNumber {
-		return value.Float()
-	}
-	for decoder.StackDepth() > 1 {
-		token, err := decoder.ReadToken()
-		if err != nil {
-			return 0, err
-		}
-		if token.Kind() == jsontext.KindNumber {
-			if _, err := token.Float(); err != nil {
-				return 0, err
-			}
-		}
-	}
-	return 0, nil
-}
-
-func (p *Proxy) estimateRequestCost(logCtx *RequestLogContext, publicModelID, modelID, realModelID string, body []byte) (float64, bool) {
+func (p *Proxy) estimateRequestCost(logCtx *RequestLogContext, publicModelID, modelID, realModelID string, body *reqbody.Body) (float64, bool) {
 	if p.priceRegistry == nil {
 		return 0, false
 	}
@@ -268,18 +215,14 @@ func (p *Proxy) estimateRequestCost(logCtx *RequestLogContext, publicModelID, mo
 // reservation for the same client body. A body that is not JSON -- a multipart
 // image edit, for one -- has no prompt count to read, but still reserves the
 // default completion estimate, as it always did.
-func (p *Proxy) estimateRequestTokens(logCtx *RequestLogContext, cred *config.CredentialConfig, realModelID string, body []byte) (promptTokens, completionTokens int) {
+func (p *Proxy) estimateRequestTokens(logCtx *RequestLogContext, cred *config.CredentialConfig, realModelID string, body *reqbody.Body) (promptTokens, completionTokens int) {
 	// With local tokenization disabled, reserve for completion tokens only.
 	if !p.tiktokenEnabled {
 		return 0, p.estimateCompletionTokens(body)
 	}
-	raw, decoded := decodeRequestBody(promptBodyForEstimate(cred, realModelID, body))
-	if decoded {
-		promptTokens = estimatePromptTokensBySample(raw, realModelID)
-	}
+	promptTokens = estimatePromptTokensBySample(promptBodyForEstimate(cred, realModelID, body), realModelID)
 	promptTokens = addNativeWSHistoryTokens(logCtx.Context(), promptTokens)
-	completionTokens = p.estimateCompletionTokensFromRaw(raw)
-	return promptTokens, completionTokens
+	return promptTokens, p.estimateCompletionTokens(body)
 }
 
 func (p *Proxy) spendTrackingEnabled() bool {
@@ -353,7 +296,7 @@ func (p *Proxy) enforceBudgetAndRateLimits(
 	logCtx *RequestLogContext,
 	modelID string,
 	realModelID string,
-	body []byte,
+	body *reqbody.Body,
 ) bool {
 	if !p.checkModelPriceAvailable(w, r, logCtx, modelID, realModelID) {
 		return false
@@ -446,7 +389,7 @@ func (p *Proxy) adjustReservationForRetry(
 	logCtx *RequestLogContext,
 	cred *config.CredentialConfig,
 	modelID, realModelID string,
-	body []byte,
+	body *reqbody.Body,
 ) bool {
 	// logCtx already carries this candidate's price here: the legacy path calls
 	// adjustReservationForRetry only after useRetryCredential applied it. nil
@@ -492,7 +435,7 @@ func (p *Proxy) budgetCoversRetry(
 	logCtx *RequestLogContext,
 	cred *config.CredentialConfig,
 	modelID, realModelID string,
-	body []byte,
+	body *reqbody.Body,
 	candidatePrice *routermodels.ModelPrice,
 ) (bool, budgetRetryDecline) {
 	if logCtx == nil || logCtx.TokenInfo == nil || logCtx.Scope.Admin {

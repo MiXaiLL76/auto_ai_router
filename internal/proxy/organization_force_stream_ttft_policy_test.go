@@ -13,6 +13,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/mixaill76/auto_ai_router/internal/scope"
 	"github.com/mixaill76/auto_ai_router/internal/testhelpers"
 	"github.com/stretchr/testify/assert"
@@ -205,7 +206,7 @@ func TestNextRetryCredential_HonoursForceStreamOptOut(t *testing.T) {
 				httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
 				&RequestLogContext{Scope: scope.PublicContext()}, "gpt-4", &first,
 				&orchestratedRequest{
-					baseBody: body, baseProxyBody: body, basePath: "/v1/chat/completions",
+					baseBody: reqbody.New(body), baseProxyBody: reqbody.New(body), basePath: "/v1/chat/completions",
 					forceStreamForTTFTDisabled: c.disabled,
 				},
 				false, 1, tried, map[string]bool{"first": true},
@@ -213,7 +214,7 @@ func TestNextRetryCredential_HonoursForceStreamOptOut(t *testing.T) {
 
 			require.True(t, ready)
 			require.NoError(t, prepFault)
-			streamed := strings.Contains(string(nextReq.body), `"stream":true`)
+			streamed := strings.Contains(string(nextReq.body.Bytes()), `"stream":true`)
 			c.want(t, streamed, "nextRetryCredential's rebuilt body: stream:true present = %v, opted out = %v", streamed, c.disabled)
 		})
 	}
@@ -239,7 +240,7 @@ func TestNextCrossTypeRetryCredential_HonoursForceStreamOptOut(t *testing.T) {
 			_, nextReq, ready, _, prepFault := prx.nextCrossTypeRetryCredential(
 				httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
 				&orchestratedRequest{
-					modelID: "gpt-4", baseBody: body, baseProxyBody: body, basePath: "/v1/chat/completions",
+					modelID: "gpt-4", baseBody: reqbody.New(body), baseProxyBody: reqbody.New(body), basePath: "/v1/chat/completions",
 					forceStreamForTTFTDisabled: c.disabled,
 				},
 				&RequestLogContext{Scope: scope.PublicContext()}, &first, tried, map[string]bool{"first": true}, 1, true,
@@ -247,7 +248,7 @@ func TestNextCrossTypeRetryCredential_HonoursForceStreamOptOut(t *testing.T) {
 
 			require.True(t, ready)
 			require.NoError(t, prepFault)
-			streamed := strings.Contains(string(nextReq.body), `"stream":true`)
+			streamed := strings.Contains(string(nextReq.body.Bytes()), `"stream":true`)
 			c.want(t, streamed, "nextCrossTypeRetryCredential's rebuilt body: stream:true present = %v, opted out = %v", streamed, c.disabled)
 		})
 	}

@@ -6,6 +6,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 func TestForceWebSearchResults(t *testing.T) {
@@ -70,9 +72,9 @@ func TestForceWebSearchResults(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			body := []byte(tt.body)
-			assert.Equal(t, tt.wantHidden, WebSearchResultsHidden(body))
+			assert.Equal(t, tt.wantHidden, WebSearchResultsHidden(reqbody.Parse(body)))
 
-			got := ForceWebSearchResults(body)
+			got := ForceWebSearchResults(reqbody.Parse(body)).Bytes()
 			if tt.wantResult == nil {
 				assert.Equal(t, tt.body, string(got))
 				return
@@ -89,7 +91,7 @@ func TestForceWebSearchResults(t *testing.T) {
 				}
 			}
 			assert.Equal(t, tt.wantResult, results)
-			assert.False(t, WebSearchResultsHidden(got), "forcing must be idempotent")
+			assert.False(t, WebSearchResultsHidden(reqbody.Parse(got)), "forcing must be idempotent")
 		})
 	}
 }
@@ -98,7 +100,7 @@ func TestForceWebSearchResults_KeepsOtherFields(t *testing.T) {
 	body := []byte(`{"model":"glm","seed":12345678901234567890,"messages":[{"role":"user","content":"<b>a & b</b>"}],` +
 		`"tools":[{"type":"web_search","web_search":{"enable":true,"count":5,"search_prompt":"<keep>"}}]}`)
 
-	got := ForceWebSearchResults(body)
+	got := ForceWebSearchResults(reqbody.Parse(body)).Bytes()
 
 	assert.Contains(t, string(got), `"seed":12345678901234567890`)
 	assert.Contains(t, string(got), `"content":"<b>a & b</b>"`)

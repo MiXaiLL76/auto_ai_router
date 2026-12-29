@@ -10,6 +10,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // helper: unmarshal body into map for assertions
@@ -1070,7 +1072,7 @@ func TestConvertWebSearchTools_OtherNonFunctionToolsDropped(t *testing.T) {
 // reached this way (DeepSeek, etc.) reject "developer" outright.
 func TestNormalizeDeveloperRole_DowngradesToSystem(t *testing.T) {
 	body := []byte(`{"model":"deepseek-v4-flash-0731","messages":[{"role":"developer","content":"You are a pirate."},{"role":"user","content":"Hello"}]}`)
-	result := bodyToMap(t, NormalizeDeveloperRole(body))
+	result := bodyToMap(t, NormalizeDeveloperRole(reqbody.Parse(body)).Bytes())
 
 	messages := result["messages"].([]interface{})
 	require.Len(t, messages, 2)
@@ -1085,7 +1087,7 @@ func TestNormalizeDeveloperRole_DowngradesToSystem(t *testing.T) {
 // to rename.
 func TestNormalizeDeveloperRole_LeavesOtherRolesUntouched(t *testing.T) {
 	body := []byte(`{"model":"gpt-4o","messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"},{"role":"assistant","content":"hey"}]}`)
-	result := NormalizeDeveloperRole(body)
+	result := NormalizeDeveloperRole(reqbody.Parse(body)).Bytes()
 	assert.JSONEq(t, string(body), string(result))
 }
 
@@ -1094,7 +1096,7 @@ func TestNormalizeDeveloperRole_LeavesOtherRolesUntouched(t *testing.T) {
 // instead of erroring or fabricating a messages array.
 func TestNormalizeDeveloperRole_NoMessagesArray(t *testing.T) {
 	body := []byte(`{"model":"gpt-4o","input":"hi"}`)
-	result := NormalizeDeveloperRole(body)
+	result := NormalizeDeveloperRole(reqbody.Parse(body)).Bytes()
 	assert.JSONEq(t, string(body), string(result))
 }
 
@@ -1312,7 +1314,7 @@ func TestZAIPreservesHistoryReasoning(t *testing.T) {
 			[]byte(`{"thinking":{"clear\u005fthinking":true}}`), false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, ZAIPreservesHistoryReasoning(tt.baseURL, tt.model, tt.body))
+			assert.Equal(t, tt.want, ZAIPreservesHistoryReasoning(tt.baseURL, tt.model, reqbody.Parse(tt.body)))
 		})
 	}
 }
@@ -1323,7 +1325,7 @@ func TestDropReasoningContent(t *testing.T) {
 	body := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"},` +
 		`{"role":"assistant","content":"391","reasoning_content":"17*23=391","thinking_blocks":[{"type":"thinking","thinking":"17*23=391"}]}],` +
 		`"max_completion_tokens":10}`)
-	got := bodyToMap(t, DropReasoningContent(body))
+	got := bodyToMap(t, DropReasoningContent(reqbody.Parse(body)).Bytes())
 	assert.Equal(t, []any{
 		map[string]any{"role": "user", "content": "hi"},
 		map[string]any{"role": "assistant", "content": "391",
@@ -1333,11 +1335,11 @@ func TestDropReasoningContent(t *testing.T) {
 
 	// A user message's reasoning_content is not the history's reasoning.
 	userOnly := []byte(`{"messages":[{"role":"user","content":"hi","reasoning_content":"keep"}]}`)
-	assert.Equal(t, string(userOnly), string(DropReasoningContent(userOnly)))
+	assert.Equal(t, string(userOnly), string(DropReasoningContent(reqbody.Parse(userOnly)).Bytes()))
 
 	// A body without the field is returned as the same bytes.
 	plain := []byte(`{"messages":[{"role":"assistant","content":"ok"}]}`)
-	assert.Equal(t, string(plain), string(DropReasoningContent(plain)))
+	assert.Equal(t, string(plain), string(DropReasoningContent(reqbody.Parse(plain)).Bytes()))
 }
 
 func TestReasoningToReasoningContent(t *testing.T) {
@@ -1404,7 +1406,7 @@ func TestReasoningToReasoningContent(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			body := []byte(`{"model":"mistral-large-4-0","messages":[{"role":"user","content":"17*23?"},` + tt.assistant + `]}`)
-			result := bodyToMap(t, ReasoningToReasoningContent(body))
+			result := bodyToMap(t, ReasoningToReasoningContent(reqbody.Parse(body)).Bytes())
 			messages := result["messages"].([]any)
 			assert.Equal(t, map[string]any{"role": "user", "content": "17*23?"}, messages[0])
 			assert.Equal(t, tt.want, messages[1])
@@ -1463,7 +1465,7 @@ func TestReasoningToReasoningContentKeepBlocks(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			body := []byte(`{"model":"glm-5.4","messages":[{"role":"user","content":"17*23?"},` + tt.assistant + `]}`)
-			result := bodyToMap(t, ReasoningToReasoningContentKeepBlocks(body))
+			result := bodyToMap(t, ReasoningToReasoningContentKeepBlocks(reqbody.Parse(body)).Bytes())
 			messages := result["messages"].([]any)
 			assert.Equal(t, map[string]any{"role": "user", "content": "17*23?"}, messages[0])
 			assert.Equal(t, tt.want, messages[1])
@@ -1484,7 +1486,7 @@ func TestReasoningToReasoningContent_DropsEmptiedAssistantMessage(t *testing.T) 
 			assert.Equal(t, []any{
 				map[string]any{"role": "user", "content": "hi"},
 				map[string]any{"role": "user", "content": "again"},
-			}, bodyToMap(t, ReasoningToReasoningContent(body))["messages"])
+			}, bodyToMap(t, ReasoningToReasoningContent(reqbody.Parse(body)).Bytes())["messages"])
 		})
 	}
 }
@@ -1494,14 +1496,14 @@ func TestReasoningToReasoningContent_DropsEmptiedAssistantMessage(t *testing.T) 
 func TestReasoningToReasoningContent_RewritesOnlyChangedMessages(t *testing.T) {
 	user := `{ "role" : "user", "content" : "line 1\nline 2" }`
 	body := []byte(`{"model":"m","messages":[` + user + `,{"role":"assistant","content":"391","reasoning":"why"}]}`)
-	result := ReasoningToReasoningContent(body)
+	result := ReasoningToReasoningContent(reqbody.Parse(body)).Bytes()
 	assert.Contains(t, string(result), user)
 	assert.Equal(t, map[string]any{"role": "assistant", "content": "391", "reasoning_content": "why"},
 		bodyToMap(t, result)["messages"].([]any)[1])
 
 	invalid := []byte("{\"model\":\"m\",\"seed\":9007199254740993,\"messages\":[{\"role\":\"user\",\"content\":\"\xff\"},{\"role\":\"assistant\",\"content\":\"391\",\"reasoning\":\"why\"}]}")
-	assert.Contains(t, string(ReasoningToReasoningContent(invalid)), `"reasoning_content":"why"`)
-	repaired := ReasoningToReasoningContent(invalid)
+	assert.Contains(t, string(ReasoningToReasoningContent(reqbody.Parse(invalid)).Bytes()), `"reasoning_content":"why"`)
+	repaired := ReasoningToReasoningContent(reqbody.Parse(invalid)).Bytes()
 	assert.True(t, utf8.Valid(repaired), "%q", repaired)
 	assert.NotContains(t, string(repaired), `"reasoning":`)
 	assert.Contains(t, string(repaired), `"seed":9007199254740993`)
@@ -1516,7 +1518,7 @@ func TestReasoningToReasoningContent_ReturnsOtherBodiesAsIs(t *testing.T) {
 		"invalid JSON":              `{"messages":[{"role":"assistant","reasoning":`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, []byte(body), ReasoningToReasoningContent([]byte(body)))
+			assert.Equal(t, []byte(body), ReasoningToReasoningContent(reqbody.Parse([]byte(body))).Bytes())
 		})
 	}
 }
@@ -1538,7 +1540,7 @@ func TestStripCacheControl(t *testing.T) {
 		"named twice":     {`{"messages":[{"role":"user",` + cc + `,"content":"hi",` + cc + `}]}`, `{"messages":[{"role":"user","content":"hi"}]}`},
 	} {
 		t.Run(name, func(t *testing.T) {
-			assert.JSONEq(t, tc.want, string(StripCacheControl([]byte(tc.body))))
+			assert.JSONEq(t, tc.want, string(StripCacheControl(reqbody.Parse([]byte(tc.body))).Bytes()))
 		})
 	}
 }
@@ -1558,7 +1560,7 @@ func TestStripCacheControl_ReturnsOtherBodiesAsIs(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			in := []byte(body)
-			got := StripCacheControl(in)
+			got := StripCacheControl(reqbody.Parse(in)).Bytes()
 			require.Equal(t, body, string(got))
 			assert.Same(t, &in[0], &got[0], "the body itself, not a copy")
 		})
@@ -1567,15 +1569,15 @@ func TestStripCacheControl_ReturnsOtherBodiesAsIs(t *testing.T) {
 
 func TestStripCacheControl_KeepsOtherBytes(t *testing.T) {
 	user := `{ "role" : "user", "content" : "line 1\nline 2 \u003cb\u003e" }`
-	got := string(StripCacheControl([]byte(`{"seed":9007199254740993,"messages":[` + user +
-		`,{"role":"user","content":"x","cache_control":{"type":"ephemeral"}}]}`)))
+	got := string(StripCacheControl(reqbody.Parse([]byte(`{"seed":9007199254740993,"messages":[` + user +
+		`,{"role":"user","content":"x","cache_control":{"type":"ephemeral"}}]}`))).Bytes())
 	assert.Contains(t, got, user)
 	assert.Contains(t, got, `"seed":9007199254740993`)
 	assert.NotContains(t, got, "cache_control")
 }
 
 func TestStripCacheControl_RepairsInvalidUTF8(t *testing.T) {
-	got := StripCacheControl([]byte("{\"seed\":9007199254740993,\"messages\":[{\"role\":\"user\",\"content\":\"a\xff\xfeb\",\"cache_control\":null}]}"))
+	got := StripCacheControl(reqbody.Parse([]byte("{\"seed\":9007199254740993,\"messages\":[{\"role\":\"user\",\"content\":\"a\xff\xfeb\",\"cache_control\":null}]}"))).Bytes()
 	assert.Equal(t, "{\"seed\":9007199254740993,\"messages\":[{\"role\":\"user\",\"content\":\"a\uFFFD\uFFFDb\"}]}", string(got))
 }
 

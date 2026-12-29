@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	converterutil "github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // forcedToolChoiceRejected matches the models that answer a forced tool_choice
@@ -28,30 +29,28 @@ const (
 // is forced when the converter turns it into {"type":"any"} or {"type":"tool"}
 // (mapToolChoice and expandAllowedTools for Chat, the field itself for Messages,
 // responsesToolChoiceToAnthropic for Responses), so choices a converter drops pass.
-func ValidateToolChoice(body []byte, model string, api RequestAPI) error {
+func ValidateToolChoice(body *reqbody.Body, model string, api RequestAPI) error {
 	if !forcedToolChoiceRejected.MatchString(strings.ToLower(model)) {
 		return nil
 	}
-	var request struct {
-		Tools      []json.RawMessage `json:"tools"`
-		ToolChoice interface{}       `json:"tool_choice"`
-		ExtraBody  struct {
-			ToolChoice interface{} `json:"tool_choice"`
-		} `json:"extra_body"`
+	var tools []json.RawMessage
+	var toolChoice interface{}
+	var extraBody struct {
+		ToolChoice interface{} `json:"tool_choice"`
 	}
-	if json.Unmarshal(body, &request) != nil || len(request.Tools) == 0 {
+	if !decodeFields(body, map[string]any{"tools": &tools, "tool_choice": &toolChoice, "extra_body": &extraBody}) || len(tools) == 0 {
 		return nil // malformed: fails later with its own error; no tools: tool_choice is dropped
 	}
 	var forced bool
 	switch api {
 	case MessagesAPI:
-		forced = anthropicToolChoiceForced(request.ToolChoice)
+		forced = anthropicToolChoiceForced(toolChoice)
 	case ResponsesAPI:
-		forced = responsesToolChoiceForced(request.ToolChoice)
+		forced = responsesToolChoiceForced(toolChoice)
 	default:
-		choice := mapToolChoice(request.ToolChoice)
-		if request.ExtraBody.ToolChoice != nil { // OpenAIToAnthropic lets extra_body win
-			choice = request.ExtraBody.ToolChoice
+		choice := mapToolChoice(toolChoice)
+		if extraBody.ToolChoice != nil { // OpenAIToAnthropic lets extra_body win
+			choice = extraBody.ToolChoice
 		}
 		forced = anthropicToolChoiceForced(choice)
 	}
@@ -60,6 +59,20 @@ func ValidateToolChoice(body []byte, model string, api RequestAPI) error {
 			`this model does not support a forced tool_choice ("required", "any" or a named tool): use "auto" and name the tool in the prompt`)
 	}
 	return nil
+}
+
+// decodeFields decodes the named top-level members of body into the values they
+// map to, matching the names as encoding/json matches struct fields. It returns
+// false when one of them does not decode.
+func decodeFields(body *reqbody.Body, fields map[string]any) bool {
+	for name, into := range fields {
+		for _, raw := range body.Top().RawFoldAll(name) {
+			if json.Unmarshal(raw, into) != nil {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // anthropicToolChoiceForced reports whether an Anthropic tool_choice forces a tool call,

@@ -14,6 +14,7 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	anthropicconv "github.com/mixaill76/auto_ai_router/internal/converter/anthropic"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/mixaill76/auto_ai_router/internal/requestid"
 )
 
@@ -52,7 +53,7 @@ func isVisionDescribeRequest(ctx context.Context) bool {
 
 // visionFallbackResult is what applyVisionFallback did to the body.
 type visionFallbackResult struct {
-	body      []byte
+	body      *reqbody.Body
 	rewritten bool   // body differs from the input
 	rejected  bool   // mode reject and the body carries images
 	outcome   string // HeaderVisionFallback value; "" when no image was rewritten
@@ -68,29 +69,30 @@ type visionFallbackResult struct {
 // answers from the conversation of any vLLM-only model. Bodies without images or
 // markers, models that support images (or never declared supports_vision) and models
 // served by any non-vLLM credential are returned unchanged.
-func (p *Proxy) applyVisionFallback(w http.ResponseWriter, r *http.Request, body []byte, modelID string, format visionBodyFormat) visionFallbackResult {
+func (p *Proxy) applyVisionFallback(w http.ResponseWriter, r *http.Request, body *reqbody.Body, modelID string, format visionBodyFormat) visionFallbackResult {
 	unchanged := visionFallbackResult{body: body}
 	if p.modelManager == nil {
 		return unchanged
 	}
-	hasImage := bytes.Contains(body, []byte("image"))
-	hasMarker := bytes.Contains(body, []byte(visionMarkerNeedle))
-	if !hasImage && !hasMarker {
-		return unchanged
-	}
 	supported, known := p.modelManager.SupportsVision(modelID)
 	textOnly := known && !supported
-	if !textOnly && !hasMarker {
+	onlyVLLM := p.servedOnlyByVLLM(modelID)
+	// Asked before the body is searched: most models are neither.
+	if !textOnly && !onlyVLLM {
 		return unchanged
 	}
-	if !p.servedOnlyByVLLM(modelID) {
+	hasMarker := body.Contains(visionMarkerNeedle)
+	if !hasMarker && (!textOnly || !body.Contains("image")) {
+		return unchanged
+	}
+	if !onlyVLLM {
 		if textOnly {
 			p.warnVisionFlagIgnored(r.Context(), modelID)
 		}
 		return unchanged
 	}
 
-	root, err := decodeVisionBody(body)
+	root, err := decodeVisionRequest(body, format)
 	if err != nil {
 		return unchanged
 	}
@@ -108,12 +110,12 @@ func (p *Proxy) applyVisionFallback(w http.ResponseWriter, r *http.Request, body
 		return unchanged
 	}
 
-	newBody, err := marshalVisionJSON(root)
+	items, err := marshalVisionJSON(root[visionItemsKey(format)])
 	if err != nil {
 		p.logger.WarnContext(r.Context(), "Vision fallback: failed to encode rewritten body", "error", err)
 		return unchanged
 	}
-	result.body = newBody
+	result.body = body.Set(visionItemsKey(format), items)
 	result.rewritten = true
 	return result
 }
@@ -189,12 +191,8 @@ func (p *Proxy) servedOnlyByVLLM(modelID string) bool {
 	if len(names) == 0 || p.balancer == nil {
 		return false
 	}
-	types := make(map[string]config.ProviderType)
-	for _, cred := range p.balancer.GetCredentialsSnapshot() {
-		types[cred.Name] = cred.Type
-	}
 	for _, name := range names {
-		if types[name] != config.ProviderTypeVLLM {
+		if cred := p.balancer.CredentialByName(name); cred == nil || cred.Type != config.ProviderTypeVLLM {
 			return false
 		}
 	}
@@ -226,16 +224,16 @@ func (p *Proxy) warnVisionDescribeModelBlind(ctx context.Context, modelID string
 }
 
 // applyVisionFallbackToBase runs applyVisionFallback on the orchestrator's base
-// body and returns the rewritten body, or nil when the body is unchanged. It writes
+// body and returns the rewritten body, or baseBody itself when it is unchanged. It writes
 // the 400 response and returns false when the request is rejected.
 func (p *Proxy) applyVisionFallbackToBase(
 	w http.ResponseWriter,
 	r *http.Request,
 	logCtx *RequestLogContext,
-	baseBody []byte,
+	baseBody *reqbody.Body,
 	modelID string,
 	format visionBodyFormat,
-) ([]byte, bool) {
+) (*reqbody.Body, bool) {
 	if logCtx.IsProxyRequest {
 		r = r.WithContext(context.WithValue(r.Context(), visionPeerRequestKey{}, true))
 	}
@@ -254,7 +252,7 @@ func (p *Proxy) applyVisionFallbackToBase(
 		return nil, false
 	}
 	if !vision.rewritten {
-		return nil, true
+		return baseBody, true
 	}
 	logCtx.visionInject = vision.inject
 	if vision.outcome == "" {
@@ -473,6 +471,31 @@ func visionTextPart(format visionBodyFormat, text string) map[string]any {
 		return map[string]any{"type": "input_text", "text": text}
 	}
 	return map[string]any{"type": "text", "text": text}
+}
+
+// visionOptionFields are the request options visionInjectAllowed and visionChoiceCount read.
+var visionOptionFields = []string{"response_format", "tool_choice", "text", "output_format", "output_config", "n"}
+
+// decodeVisionRequest decodes the conversation and visionOptionFields of a request body.
+func decodeVisionRequest(body *reqbody.Body, format visionBodyFormat) (map[string]any, error) {
+	root := make(map[string]any)
+	for _, name := range append([]string{visionItemsKey(format)}, visionOptionFields...) {
+		if raw := body.Raw(name); raw != nil {
+			value, err := decodeVisionValue(raw)
+			if err != nil {
+				return nil, err
+			}
+			root[name] = value
+		}
+	}
+	return root, nil
+}
+
+func decodeVisionValue(raw []byte) (value any, err error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber() // keep numbers (seed, max_tokens, logit_bias...) exactly as sent
+	err = dec.Decode(&value)
+	return value, err
 }
 
 func decodeVisionBody(body []byte) (map[string]any, error) {

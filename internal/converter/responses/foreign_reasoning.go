@@ -5,57 +5,34 @@ import (
 	"strings"
 
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // DropReasoningHistory removes from a Responses input what binds it to the
 // account that produced it: reasoning only that account can read (encrypted,
 // id-only, rs_ references) and the ids of reasoning, messages and tool calls.
 // Plain-text reasoning stays, without its id and encrypted_content.
-func DropReasoningHistory(body []byte) []byte {
-	top, ok := jsonscan.ScanTop(body)
-	if !ok {
-		return body
-	}
-	inputRaw, offset, ok := top.RawSpan("input")
-	if !ok || len(inputRaw) == 0 || inputRaw[0] != '[' {
-		return body
-	}
-	items, types, ok := jsonscan.ScanArrayMembers(inputRaw, "type")
-	if !ok {
-		return body
-	}
-	kept := make([][]byte, 0, len(items))
-	changed := false
-	for i, item := range items {
-		itemType, typeOK := codexItemType(types[i])
-		if !typeOK {
-			return body
-		}
+func DropReasoningHistory(body *reqbody.Body) *reqbody.Body {
+	return body.EditItems("input", func(scanned jsonscan.Item) []byte {
+		itemType, _ := jsonscan.String(scanned.Type())
 		if !accountBoundID[itemType] && itemType != "item_reference" && itemType != "" {
-			kept = append(kept, item)
-			continue
+			return scanned.Raw
 		}
-		itemTop, scanned := jsonscan.ScanTop(item)
+		item, ok := jsonscan.ScanTop(scanned.Raw)
+		if !ok {
+			return scanned.Raw
+		}
 		switch {
-		case !scanned:
-			kept = append(kept, item)
-		case itemType == "reasoning" && hasEncryptedContent(itemTop) && nonEmptyArray(itemTop, "content"):
-			kept = append(kept, itemTop.Rewrite(jsonscan.Edit{Name: "id"}, jsonscan.Edit{Name: "encrypted_content"}))
-			changed = true
-		case itemType == "reasoning" && !portableReasoning(itemTop),
-			(itemType == "item_reference" || itemType == "") && referencesReasoning(itemTop):
-			changed = true
-		case accountBoundID[itemType] && itemTop.Has("id"):
-			kept = append(kept, itemTop.Rewrite(jsonscan.Edit{Name: "id"}))
-			changed = true
-		default:
-			kept = append(kept, item)
+		case itemType == "reasoning" && hasEncryptedContent(item) && nonEmptyArray(item, "content"):
+			return item.Rewrite(jsonscan.Edit{Name: "id"}, jsonscan.Edit{Name: "encrypted_content"})
+		case itemType == "reasoning" && !portableReasoning(item),
+			(itemType == "item_reference" || itemType == "") && referencesReasoning(item):
+			return nil
+		case accountBoundID[itemType] && item.Has("id"):
+			return item.Rewrite(jsonscan.Edit{Name: "id"})
 		}
-	}
-	if !changed {
-		return body
-	}
-	return jsonscan.SpliceArray(body, offset, len(inputRaw), kept)
+		return scanned.Raw
+	})
 }
 
 // accountBoundID lists the item types whose id only the account that issued it accepts.

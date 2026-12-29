@@ -9,6 +9,9 @@ import (
 	"slices"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody/bodytest"
 )
 
 // The request rules in this package used to decode the body (into
@@ -169,7 +172,7 @@ var requestRules = []requestRule{
 	{"ReplaceBodyParam(gpt-5.2)", func(b []byte) []byte { return ReplaceBodyParam("gpt-5.2", b) }, func(b []byte) []byte { return legacyReplaceBodyParam("gpt-5.2", b) }},
 	{"ReplaceBodyParam(gpt-4o)", func(b []byte) []byte { return ReplaceBodyParam("gpt-4o", b) }, func(b []byte) []byte { return legacyReplaceBodyParam("gpt-4o", b) }},
 	{"ConvertWebSearchTools", ConvertWebSearchTools, legacyConvertWebSearchTools},
-	{"NormalizeDeveloperRole", NormalizeDeveloperRole, normalizeDeveloperRoleDecode},
+	{"NormalizeDeveloperRole", bodytest.OnBytes(NormalizeDeveloperRole), normalizeDeveloperRoleDecode},
 }
 
 var requestRuleBodies = []string{
@@ -206,6 +209,7 @@ var requestRuleBodies = []string{
 
 func assertRequestRulesMatchLegacy(t testing.TB, body []byte) {
 	t.Helper()
+	body = reqbody.Parse(body).Bytes()
 	for _, rule := range requestRules {
 		got, want := rule.now(bytes.Clone(body)), rule.legacy(bytes.Clone(body))
 		if !sameDecodedJSON(got, want) {

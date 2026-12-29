@@ -8,37 +8,35 @@ import (
 	"slices"
 
 	goccyjson "github.com/goccy/go-json"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
-// promptSessionRequest is the part of a request body the prompt-hash session ID is built from.
-type promptSessionRequest struct {
-	CacheControl map[string]any       `json:"cache_control"`
-	Tools        any                  `json:"tools"`
-	System       any                  `json:"system"`
-	Instructions any                  `json:"instructions"`
-	Messages     goccyjson.RawMessage `json:"messages"`
-	Input        goccyjson.RawMessage `json:"input"`
-}
-
 // bindPromptSession sets a prompt-hash session ID on a cache_control request without one.
-func (p *Proxy) bindPromptSession(logCtx *RequestLogContext, body []byte) {
+func (p *Proxy) bindPromptSession(logCtx *RequestLogContext, body *reqbody.Body) {
 	if !p.stickyPromptHash || p.sessionStore == nil || logCtx.SessionID != "" ||
-		!bytes.Contains(body, []byte(`"cache_control"`)) {
+		!body.Contains(`"cache_control"`) {
 		return
 	}
-	var req promptSessionRequest
-	if goccyjson.Unmarshal(body, &req) != nil ||
-		(logCtx.CacheMarkersIn.Total() == 0 && req.CacheControl["type"] != "ephemeral") {
-		return
+	member := func(name string) (value any) {
+		if raw := body.Top().RawFold(name); raw != nil && goccyjson.Unmarshal(raw, &value) != nil {
+			return nil
+		}
+		return value
 	}
-	turn := append(firstUserTurn(req.Messages, false), firstUserTurn(req.Input, true)...)
+	if logCtx.CacheMarkersIn.Total() == 0 {
+		if cacheControl, _ := member("cache_control").(map[string]any); cacheControl["type"] != "ephemeral" {
+			return
+		}
+	}
+	turn := append(firstUserTurn(body.Top().RawFold("messages"), false), firstUserTurn(body.Top().RawFold("input"), true)...)
 	if len(turn) == 0 {
 		return
 	}
 	prefix, _ := json.Marshal(normalizePrompt([]any{
-		logCtx.Token, req.Tools,
-		map[string]any{"role": "system", "content": req.System},
-		map[string]any{"role": "system", "content": req.Instructions},
+		logCtx.Token, member("tools"),
+		map[string]any{"role": "system", "content": member("system")},
+		map[string]any{"role": "system", "content": member("instructions")},
 		turn,
 	}))
 	sum := sha256.Sum256(prefix)

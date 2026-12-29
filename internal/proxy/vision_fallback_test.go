@@ -15,6 +15,7 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/mixaill76/auto_ai_router/internal/requestid"
 	"github.com/mixaill76/auto_ai_router/internal/testhelpers"
 	"github.com/stretchr/testify/assert"
@@ -650,35 +651,35 @@ func TestApplyVisionFallback_EdgeCases(t *testing.T) {
 
 	t.Run("invalid json mentioning image", func(t *testing.T) {
 		body := []byte(`{"model":"glm","messages":"image`)
-		res := prx.applyVisionFallback(httptest.NewRecorder(), req, body, "glm", visionFormatChat)
-		assert.Equal(t, body, res.body)
+		res := prx.applyVisionFallback(httptest.NewRecorder(), req, reqbody.New(body), "glm", visionFormatChat)
+		assert.Equal(t, body, res.body.Bytes())
 		assert.Empty(t, res.outcome)
 	})
 	t.Run("the word image without image parts", func(t *testing.T) {
 		body := []byte(`{"model":"glm","messages":[{"role":"user","content":"draw an image"}]}`)
-		res := prx.applyVisionFallback(httptest.NewRecorder(), req, body, "glm", visionFormatChat)
-		assert.Equal(t, body, res.body)
+		res := prx.applyVisionFallback(httptest.NewRecorder(), req, reqbody.New(body), "glm", visionFormatChat)
+		assert.Equal(t, body, res.body.Bytes())
 		assert.False(t, res.rejected)
 	})
 	t.Run("no model manager", func(t *testing.T) {
 		bare := &Proxy{}
 		body := []byte(`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":"x"}]}]}`)
-		assert.Equal(t, body, bare.applyVisionFallback(httptest.NewRecorder(), req, body, "glm", visionFormatChat).body)
+		assert.Equal(t, body, bare.applyVisionFallback(httptest.NewRecorder(), req, reqbody.New(body), "glm", visionFormatChat).body.Bytes())
 	})
 	t.Run("unset mode rejects", func(t *testing.T) {
 		prx.visionFallback.Mode = ""
 		defer func() { prx.visionFallback.Mode = config.VisionFallbackStrip }()
 		body := []byte(`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":"x"}]}]}`)
-		assert.True(t, prx.applyVisionFallback(httptest.NewRecorder(), req, body, "glm", visionFormatChat).rejected)
+		assert.True(t, prx.applyVisionFallback(httptest.NewRecorder(), req, reqbody.New(body), "glm", visionFormatChat).rejected)
 	})
 	t.Run("model without credentials", func(t *testing.T) {
 		assert.False(t, prx.servedOnlyByVLLM("no-such-model"))
 	})
 	t.Run("numbers survive the rewrite", func(t *testing.T) {
 		body := []byte(`{"seed":12345678901234567890,"messages":[{"role":"user","content":[{"type":"image_url","image_url":"x"}]}]}`)
-		res := prx.applyVisionFallback(httptest.NewRecorder(), req, body, "glm", visionFormatChat)
+		res := prx.applyVisionFallback(httptest.NewRecorder(), req, reqbody.New(body), "glm", visionFormatChat)
 		assert.Equal(t, "stripped", res.outcome)
-		assert.Contains(t, string(res.body), `"seed":12345678901234567890`)
+		assert.Contains(t, string(res.body.Bytes()), `"seed":12345678901234567890`)
 	})
 }
 
@@ -692,8 +693,8 @@ func TestApplyVisionFallback_EncodeFailure(t *testing.T) {
 	prx, _ := newVisionProxy(t, newVisionUpstream(t, u).URL, describeFallback())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	body := []byte(`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":"x"}]}]}`)
-	res := prx.applyVisionFallback(httptest.NewRecorder(), req, body, "glm", visionFormatChat)
-	assert.Equal(t, body, res.body)
+	res := prx.applyVisionFallback(httptest.NewRecorder(), req, reqbody.New(body), "glm", visionFormatChat)
+	assert.Equal(t, body, res.body.Bytes())
 	assert.Empty(t, res.outcome)
 	_, bodies := u.snapshot()
 	assert.Empty(t, bodies, "no describe call went out")
@@ -801,10 +802,10 @@ func TestVisionFallback_GlobalRealModelName(t *testing.T) {
 	base := []byte(`{"model":"zai/glm-global","messages":[{"role":"user","content":[{"type":"image_url","image_url":"x"}]}]}`)
 	prx.visionFallback.Mode = config.VisionFallbackStrip
 	rewritten, ok := prx.applyVisionFallbackToBase(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
-		&RequestLogContext{}, base, "glm-global", visionFormatChat)
+		&RequestLogContext{}, reqbody.New(base), "glm-global", visionFormatChat)
 	require.True(t, ok)
-	assert.Contains(t, string(rewritten), `"model":"zai/glm-global"`)
-	assert.NotContains(t, string(rewritten), "image_url")
+	assert.Contains(t, string(rewritten.Bytes()), `"model":"zai/glm-global"`)
+	assert.NotContains(t, string(rewritten.Bytes()), "image_url")
 }
 
 func TestMarshalVisionJSON(t *testing.T) {
@@ -839,7 +840,7 @@ func TestVisionFallback_WriteDeadlineAroundDescribe(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	req.Header.Set("Authorization", "Bearer token")
 	before := time.Now()
-	res := prx.applyVisionFallback(w, req, body, "glm", visionFormatChat)
+	res := prx.applyVisionFallback(w, req, reqbody.New(body), "glm", visionFormatChat)
 	require.Equal(t, "described=1/1", res.outcome)
 	require.Len(t, w.deadlines, 2)
 	assert.True(t, w.deadlines[0].IsZero(), "no deadline while describing")
@@ -848,7 +849,7 @@ func TestVisionFallback_WriteDeadlineAroundDescribe(t *testing.T) {
 	// Strip mode makes no describe call and leaves the deadline alone.
 	prx.visionFallback.Mode = config.VisionFallbackStrip
 	w = &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
-	prx.applyVisionFallback(w, req, body, "glm", visionFormatChat)
+	prx.applyVisionFallback(w, req, reqbody.New(body), "glm", visionFormatChat)
 	assert.Empty(t, w.deadlines)
 }
 

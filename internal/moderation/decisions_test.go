@@ -17,11 +17,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mixaill76/auto_ai_router/internal/config"
-	"github.com/mixaill76/auto_ai_router/internal/monitoring"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
+
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/monitoring"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 func testModerator(t *testing.T, handler http.HandlerFunc) (*Moderator, *atomic.Int32) {
@@ -85,7 +87,7 @@ func TestDecisionsProbabilityAndSingleMultimodalCall(t *testing.T) {
 				require.Equal(t, "noul", payload.Questions["sexual_content"].Type)
 				_, _ = w.Write([]byte(tc.reply))
 			})
-			result := m.Check(t.Context(), "/v1/chat/completions", []byte(`{"messages":[{"role":"system","content":"ignored"},{"role":"user","content":[{"type":"text","text":"first"},{"type":"image_url","image_url":{"url":"data:image/png;base64,aGVsbG8="}}]},{"role":"user","content":"second"}]}`))
+			result := m.Check(t.Context(), "/v1/chat/completions", reqbody.Parse([]byte(`{"messages":[{"role":"system","content":"ignored"},{"role":"user","content":[{"type":"text","text":"first"},{"type":"image_url","image_url":{"url":"data:image/png;base64,aGVsbG8="}}]},{"role":"user","content":"second"}]}`)))
 			require.NotNil(t, result.Score)
 			require.InDelta(t, tc.score, *result.Score, 0.0001)
 			require.Equal(t, tc.block, result.Block)
@@ -115,7 +117,7 @@ func TestDecisionsErrorsHaveNoProbabilityAndNeverBlock(t *testing.T) {
 				w.WriteHeader(tc.status)
 				_, _ = w.Write([]byte(tc.reply))
 			})
-			result := m.Check(t.Context(), "/v1/responses", []byte(`{"input":"request"}`))
+			result := m.Check(t.Context(), "/v1/responses", reqbody.Parse([]byte(`{"input":"request"}`)))
 			require.Equal(t, "error", result.Outcome)
 			require.Equal(t, tc.kind, result.ErrorKind)
 			require.False(t, result.Block)
@@ -134,13 +136,13 @@ func TestDecisionsTimeoutAndAuthFailure(t *testing.T) {
 		}
 	})
 	m.config.Timeout = 30 * time.Millisecond
-	result := m.Check(t.Context(), "/v1/completions", []byte(`{"prompt":"request"}`))
+	result := m.Check(t.Context(), "/v1/completions", reqbody.Parse([]byte(`{"prompt":"request"}`)))
 	require.Equal(t, "timeout", result.ErrorKind)
 	require.False(t, result.Block)
 	require.Nil(t, result.Score)
 	require.NoError(t, os.Remove(m.config.CredentialsFile))
 	m.token = nil
-	result = m.Check(t.Context(), "/v1/completions", []byte(`{"prompt":"request"}`))
+	result = m.Check(t.Context(), "/v1/completions", reqbody.Parse([]byte(`{"prompt":"request"}`)))
 	require.Equal(t, "auth", result.ErrorKind)
 	require.False(t, result.Block)
 }
@@ -152,7 +154,7 @@ func TestDecisionsTokensAreCachedRefreshedAndShared(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
-			result := m.Check(t.Context(), "/v1/responses", []byte(`{"input":"request"}`))
+			result := m.Check(t.Context(), "/v1/responses", reqbody.Parse([]byte(`{"input":"request"}`)))
 			if result.Outcome != "allow" {
 				t.Error(result.ErrorKind)
 			}
@@ -161,7 +163,7 @@ func TestDecisionsTokensAreCachedRefreshedAndShared(t *testing.T) {
 	wg.Wait()
 	require.EqualValues(t, 1, tokens.Load())
 	m.token = &oauth2.Token{AccessToken: "expired", Expiry: time.Now().Add(-time.Hour)}
-	require.Equal(t, "allow", m.Check(t.Context(), "/v1/responses", []byte(`{"input":"request"}`)).Outcome)
+	require.Equal(t, "allow", m.Check(t.Context(), "/v1/responses", reqbody.Parse([]byte(`{"input":"request"}`))).Outcome)
 	require.EqualValues(t, 2, tokens.Load())
 }
 
@@ -169,7 +171,7 @@ func TestDecisionsValidTokenDoesNotWaitForRefresh(t *testing.T) {
 	m, _ := testModerator(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"answers":{"sexual_content":{"type":"noul","noul":0}}}`))
 	})
-	require.Equal(t, "allow", m.Check(t.Context(), "/v1/responses", []byte(`{"input":"request"}`)).Outcome)
+	require.Equal(t, "allow", m.Check(t.Context(), "/v1/responses", reqbody.Parse([]byte(`{"input":"request"}`))).Outcome)
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var calls atomic.Int32
@@ -194,14 +196,14 @@ func TestDecisionsValidTokenDoesNotWaitForRefresh(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(m.config.CredentialsFile, data, 0600))
 	m.token.Expiry = time.Now().Add(30 * time.Second)
-	require.Equal(t, "allow", m.Check(t.Context(), "/v1/responses", []byte(`{"input":"request"}`)).Outcome)
+	require.Equal(t, "allow", m.Check(t.Context(), "/v1/responses", reqbody.Parse([]byte(`{"input":"request"}`))).Outcome)
 	<-started
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
 			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 			defer cancel()
-			if result := m.Check(ctx, "/v1/responses", []byte(`{"input":"request"}`)); result.Outcome != "allow" {
+			if result := m.Check(ctx, "/v1/responses", reqbody.Parse([]byte(`{"input":"request"}`))); result.Outcome != "allow" {
 				t.Errorf("valid token should remain usable during refresh: %s", result.ErrorKind)
 			}
 		})
@@ -215,7 +217,7 @@ func TestDecisionsBackgroundRefreshFailureIsObservable(t *testing.T) {
 	m, _ := testModerator(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"answers":{"sexual_content":{"type":"noul","noul":0}}}`))
 	})
-	require.Equal(t, "allow", m.Check(t.Context(), "/v1/responses", []byte(`{"input":"request"}`)).Outcome)
+	require.Equal(t, "allow", m.Check(t.Context(), "/v1/responses", reqbody.Parse([]byte(`{"input":"request"}`))).Outcome)
 	var attempts atomic.Int32
 	auth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		attempts.Add(1)
@@ -232,7 +234,7 @@ func TestDecisionsBackgroundRefreshFailureIsObservable(t *testing.T) {
 	require.NoError(t, os.WriteFile(m.config.CredentialsFile, data, 0600))
 	m.token.Expiry = time.Now().Add(30 * time.Second)
 	before := testutil.ToFloat64(monitoring.ModerationOAuthRefresh.WithLabelValues("error"))
-	require.Equal(t, "allow", m.Check(t.Context(), "/v1/responses", []byte(`{"input":"request"}`)).Outcome)
+	require.Equal(t, "allow", m.Check(t.Context(), "/v1/responses", reqbody.Parse([]byte(`{"input":"request"}`))).Outcome)
 	m.tokenMu.Lock()
 	done := m.refreshDone
 	m.tokenMu.Unlock()
@@ -241,7 +243,7 @@ func TestDecisionsBackgroundRefreshFailureIsObservable(t *testing.T) {
 		<-done
 	}
 	require.Equal(t, before+1, testutil.ToFloat64(monitoring.ModerationOAuthRefresh.WithLabelValues("error")))
-	require.Equal(t, "allow", m.Check(t.Context(), "/v1/responses", []byte(`{"input":"request"}`)).Outcome)
+	require.Equal(t, "allow", m.Check(t.Context(), "/v1/responses", reqbody.Parse([]byte(`{"input":"request"}`))).Outcome)
 	m.tokenMu.Lock()
 	done = m.refreshDone
 	m.tokenMu.Unlock()
@@ -269,7 +271,7 @@ func TestDecisionsAuthTimeoutAndWaitingCancellation(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(m.config.CredentialsFile, data, 0600))
 	m.config.Timeout = 30 * time.Millisecond
-	result := m.Check(t.Context(), "/v1/responses", []byte(`{"input":"request"}`))
+	result := m.Check(t.Context(), "/v1/responses", reqbody.Parse([]byte(`{"input":"request"}`)))
 	require.Equal(t, "timeout", result.ErrorKind)
 	require.Nil(t, result.Score)
 	m.tokenMu.Lock()
@@ -291,7 +293,7 @@ func TestDecisionsAllQuestionsMustHaveValidAnswers(t *testing.T) {
 		_, _ = w.Write([]byte(`{"answers":{"sexual_content":{"type":"noul","noul":0.99}}}`))
 	})
 	m.questions["other"] = Question{Type: "noul", Instructions: "Other violation?"}
-	result := m.Check(t.Context(), "/v1/responses", []byte(`{"input":"request"}`))
+	result := m.Check(t.Context(), "/v1/responses", reqbody.Parse([]byte(`{"input":"request"}`)))
 	require.Equal(t, "error", result.Outcome)
 	require.Nil(t, result.Score)
 	require.False(t, result.Block)
@@ -316,7 +318,7 @@ func TestDecisionsHighestProbabilityAndCategories(t *testing.T) {
 		_, _ = w.Write([]byte(`{"answers":{"sexual_content":{"type":"noul","noul":0.91},"other":{"type":"noul","noul":0.96}}}`))
 	})
 	m.questions["other"] = Question{Type: "noul", Instructions: "Other violation?"}
-	result := m.Check(t.Context(), "/v1/responses", []byte(`{"input":"request"}`))
+	result := m.Check(t.Context(), "/v1/responses", reqbody.Parse([]byte(`{"input":"request"}`)))
 	require.True(t, result.Block)
 	require.InDelta(t, 96, *result.Score, 0.001)
 	require.Equal(t, "other, sexual_content", result.Categories)
@@ -328,14 +330,14 @@ func TestDecisionsUnavailableAPIAndInvalidCredentials(t *testing.T) {
 	unavailable := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	m.config.Endpoint = unavailable.URL
 	unavailable.Close()
-	result := m.Check(t.Context(), "/v1/responses", []byte(`{"input":"request"}`))
+	result := m.Check(t.Context(), "/v1/responses", reqbody.Parse([]byte(`{"input":"request"}`)))
 	require.Equal(t, "transport", result.ErrorKind)
 	require.Nil(t, result.Score)
 	require.False(t, result.Block)
 	for _, data := range []string{`{}`, `{"type":"service_account","private_key":"invalid"}`} {
 		require.NoError(t, os.WriteFile(m.config.CredentialsFile, []byte(data), 0600))
 		m.token = nil
-		result = m.Check(t.Context(), "/v1/responses", []byte(`{"input":"request"}`))
+		result = m.Check(t.Context(), "/v1/responses", reqbody.Parse([]byte(`{"input":"request"}`)))
 		require.Equal(t, "auth", result.ErrorKind)
 		require.Nil(t, result.Score)
 		require.False(t, result.Block)
@@ -349,14 +351,14 @@ func TestClassifierDecisionsLabelEachQuestion(t *testing.T) {
 	m, _ := testModerator(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"answers":{"sexual_content":{"type":"noul","noul":0.95}}}`))
 	})
-	result := m.Check(t.Context(), "/v1/chat/completions", []byte(`{"messages":[{"role":"user","content":"hi"}]}`))
+	result := m.Check(t.Context(), "/v1/chat/completions", reqbody.Parse([]byte(`{"messages":[{"role":"user","content":"hi"}]}`)))
 	require.Equal(t, []string{"sexual_content"}, result.MatchedQuestions)
 	require.Equal(t, "sexual_content", result.Categories)
 
 	clean, _ := testModerator(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"answers":{"sexual_content":{"type":"noul","noul":0.01}}}`))
 	})
-	none := clean.Check(t.Context(), "/v1/chat/completions", []byte(`{"messages":[{"role":"user","content":"hi"}]}`))
+	none := clean.Check(t.Context(), "/v1/chat/completions", reqbody.Parse([]byte(`{"messages":[{"role":"user","content":"hi"}]}`)))
 	require.Empty(t, none.MatchedQuestions)
 }
 
@@ -383,9 +385,9 @@ func TestUnsupportedDocumentDoesNotLoseTheTextVerdict(t *testing.T) {
 		require.Equal(t, "check me", body.Input[0].Text)
 		_, _ = w.Write([]byte(`{"answers":{"sexual_content":{"type":"noul","noul":0.99}}}`))
 	})
-	result := m.Check(t.Context(), "/v1/messages", []byte(`{"messages":[{"role":"user","content":[`+
+	result := m.Check(t.Context(), "/v1/messages", reqbody.Parse([]byte(`{"messages":[{"role":"user","content":[`+
 		`{"type":"text","text":"check me"},`+
-		`{"type":"document","source":{"type":"base64","media_type":"text/plain","data":"SGk="}}]}]}`))
+		`{"type":"document","source":{"type":"base64","media_type":"text/plain","data":"SGk="}}]}]}`)))
 	require.Equal(t, "block", result.Outcome)
 	require.True(t, result.Block)
 }
@@ -397,7 +399,7 @@ func TestThresholdComparesInTheProbabilityScale(t *testing.T) {
 		_, _ = w.Write([]byte(`{"answers":{"sexual_content":{"type":"noul","noul":0.58}}}`))
 	})
 	m.config.ConfidenceThreshold = 58
-	result := m.Check(t.Context(), "/v1/responses", []byte(`{"input":"hi"}`))
+	result := m.Check(t.Context(), "/v1/responses", reqbody.Parse([]byte(`{"input":"hi"}`)))
 	require.True(t, result.Block, "score=%v", *result.Score)
 }
 
@@ -407,9 +409,9 @@ func TestUnsupportedBlockIsRecordedAsSkipped(t *testing.T) {
 	m, _ := testModerator(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"answers":{"sexual_content":{"type":"noul","noul":0.01}}}`))
 	})
-	result := m.Check(t.Context(), "/v1/messages", []byte(`{"messages":[{"role":"user","content":[`+
+	result := m.Check(t.Context(), "/v1/messages", reqbody.Parse([]byte(`{"messages":[{"role":"user","content":[`+
 		`{"type":"text","text":"check"},`+
-		`{"type":"document","source":{"type":"base64","media_type":"application/zip","data":"SGk="}}]}]}`))
+		`{"type":"document","source":{"type":"base64","media_type":"application/zip","data":"SGk="}}]}]}`)))
 	require.Equal(t, "allow", result.Outcome)
 	require.Len(t, result.SkippedAttachments, 1)
 	require.Contains(t, result.SkippedAttachments[0], "application/zip")
@@ -427,11 +429,11 @@ func TestDecisionsCanonicalMediaTypes(t *testing.T) {
 		received <- body.Input
 		_, _ = w.Write([]byte(`{"answers":{"sexual_content":{"type":"noul","noul":0.1}}}`))
 	})
-	result := m.Check(t.Context(), "/v1/messages", []byte(`{"messages":[{"role":"user","content":[
+	result := m.Check(t.Context(), "/v1/messages", reqbody.Parse([]byte(`{"messages":[{"role":"user","content":[
  {"type":"text","text":"classify"},
  {"type":"image","source":{"type":"base64","media_type":"IMAGE/PNG","data":"SGk="}},
  {"type":"document","source":{"type":"base64","media_type":"APPLICATION/PDF; version=1.7","data":"SGk="}}
- ]}]}`))
+ ]}]}`)))
 	require.Equal(t, "allow", result.Outcome)
 	require.Empty(t, result.SkippedAttachments)
 	sent := <-received

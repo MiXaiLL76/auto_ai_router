@@ -17,8 +17,10 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
+	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 	"github.com/mixaill76/auto_ai_router/internal/loopgate"
 	"github.com/mixaill76/auto_ai_router/internal/proxy/modelutils"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/mixaill76/auto_ai_router/internal/sse"
 	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
 )
@@ -77,13 +79,14 @@ type loopGateRespawn func(restart int, presencePenalty float64) (io.ReadCloser, 
 // is gone, so a drained stream never starts a generation nobody reads; a
 // restart counts toward the credential's RPM, fail2ban and the attempt error
 // metric like any other request.
-func (p *Proxy) loopGateRespawner(client, req *http.Request, body []byte, cred *config.CredentialConfig, modelID string) loopGateRespawn {
+func (p *Proxy) loopGateRespawner(client, req *http.Request, body *reqbody.Body, cred *config.CredentialConfig, modelID string) loopGateRespawn {
+	body = body.Keep() // restarts come after the request bodies are released
 	return func(attempt int, presencePenalty float64) (io.ReadCloser, error) {
 		newBody, err := loopGateRestartBody(body, presencePenalty, attempt, rand.Int64N(1<<31))
 		if err != nil {
 			return nil, err
 		}
-		resp, err := p.resendToCredential(client.Context(), req, newBody, cred, modelID)
+		resp, err := p.resendToCredential(client.Context(), req, newBody.Bytes(), cred, modelID)
 		if err != nil {
 			return nil, err
 		}
@@ -101,41 +104,30 @@ func (p *Proxy) loopGateRespawner(client, req *http.Request, body []byte, cred *
 // through as raw bytes. The client's presence_penalty is kept when it is
 // higher than the gate's. A client seed becomes seed+restart, so the attempts
 // stay reproducible yet differ; without one, randomSeed is used.
-func loopGateRestartBody(body []byte, presencePenalty float64, restart int, randomSeed int64) ([]byte, error) {
-	top, err := loopGateJSONObject(body)
-	if err != nil {
-		return nil, err
+func loopGateRestartBody(body *reqbody.Body, presencePenalty float64, restart int, randomSeed int64) (*reqbody.Body, error) {
+	if body.Top() == nil {
+		return nil, errNotJSONObject
 	}
 	var clientPenalty float64
-	if raw, ok := top["presence_penalty"]; ok && json.Unmarshal(raw, &clientPenalty) == nil {
+	if raw := body.Raw("presence_penalty"); json.Unmarshal(raw, &clientPenalty) == nil {
 		presencePenalty = max(presencePenalty, clientPenalty)
 	}
 	seed := randomSeed
 	var clientSeed int64
-	if raw, ok := top["seed"]; ok && !isJSONNull(raw) && json.Unmarshal(raw, &clientSeed) == nil {
+	if raw := body.Raw("seed"); !isJSONNull(raw) && json.Unmarshal(raw, &clientSeed) == nil {
 		seed = clientSeed + int64(restart)
 	}
-	top["seed"] = json.RawMessage(strconv.FormatInt(seed, 10))
 	penalty, err := json.Marshal(presencePenalty)
 	if err != nil {
 		return nil, err
 	}
-	top["presence_penalty"] = penalty
-	return json.Marshal(top)
+	return body.Edit(
+		jsonscan.Edit{Name: "seed", Raw: strconv.AppendInt(nil, seed, 10)},
+		jsonscan.Edit{Name: "presence_penalty", Raw: penalty},
+	), nil
 }
 
-// loopGateJSONObject decodes the top-level keys of a JSON object request
-// body, leaving every value as raw bytes.
-func loopGateJSONObject(body []byte) (map[string]json.RawMessage, error) {
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal(body, &top); err != nil {
-		return nil, fmt.Errorf("decode request body: %w", err)
-	}
-	if top == nil {
-		return nil, errors.New("request body is not a JSON object")
-	}
-	return top, nil
-}
+var errNotJSONObject = errors.New("request body is not a JSON object")
 
 // loopGateObserver runs the loop gate detector over one streamed chat
 // completion. It sits on the upstream body as an io.Reader and sees every SSE

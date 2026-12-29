@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -16,6 +17,8 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody/bodytest"
 )
 
 func TestStripRunningUsage(t *testing.T) {
@@ -56,18 +59,18 @@ func TestLoopGateUsageStripReader_LongAndSplitLines(t *testing.T) {
 }
 
 func TestLoopGateRunningUsageBody(t *testing.T) {
-	got, clientAsked, err := loopGateRunningUsageBody([]byte(`{"model":"m","stream":true,"stream_options":{"include_usage":true},"messages":[]}`))
+	got, clientAsked, err := bodytest.Bytes3(loopGateRunningUsageBody(reqbody.Parse([]byte(`{"model":"m","stream":true,"stream_options":{"include_usage":true},"messages":[]}`))))
 	require.NoError(t, err)
 	assert.False(t, clientAsked)
 	assert.JSONEq(t, `{"model":"m","stream":true,"stream_options":{"include_usage":true,"continuous_usage_stats":true},"messages":[]}`, string(got))
 
 	in := []byte(`{"model":"m","stream":true,"stream_options":{"include_usage":true,"continuous_usage_stats":true}}`)
-	got, clientAsked, err = loopGateRunningUsageBody(in)
+	got, clientAsked, err = bodytest.Bytes3(loopGateRunningUsageBody(reqbody.Parse(in)))
 	require.NoError(t, err)
 	assert.True(t, clientAsked)
 	assert.Equal(t, string(in), string(got))
 
-	_, _, err = loopGateRunningUsageBody([]byte(`[]`))
+	_, _, err = bodytest.Bytes3(loopGateRunningUsageBody(reqbody.Parse([]byte(`[]`))))
 	assert.Error(t, err)
 }
 
@@ -172,6 +175,28 @@ func TestLoopGate_ClientAskedRunningUsageKeepsIt(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, 31, strings.Count(w.Body.String(), `"usage":{`), "every chunk keeps the running usage the client asked for")
+}
+
+// The body needs no rewrite on its way here, so the restart shares it with the
+// request that has already released its bodies.
+func TestLoopGate_RestartsRequestSentAsItCame(t *testing.T) {
+	resetLoopGateEnforceMetrics()
+	var script *scriptedVLLM
+	var url string
+	script, url = newScriptedVLLM(t, func(n int, w http.ResponseWriter, r *http.Request) bool {
+		bodies, _ := script.snapshot()
+		return writeLoopGateUsageStream(w, r, bodies[n], "c"+strconv.Itoa(n+1), n == 0)
+	})
+	prx := newLoopGateProxyWithGate(t, url, enforceGate(0, 3))
+
+	w := postChat(t, prx, `{"model":"qwen","stream":true,"stream_options":{"include_usage":true,"continuous_usage_stats":true},"messages":[{"role":"user","content":"hi"}]}`)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	bodies, _ := script.snapshot()
+	require.Len(t, bodies, 2, "restarted once")
+	assert.Equal(t, bodies[0]["messages"], bodies[1]["messages"])
+	assert.Contains(t, bodies[1], "seed")
+	assert.Contains(t, w.Body.String(), `"id":"c2"`)
 }
 
 func TestLoopGateObserver_KeepaliveWhileRestartIsOnItsWay(t *testing.T) {

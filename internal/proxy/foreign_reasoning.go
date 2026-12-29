@@ -10,6 +10,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // foreignHistoryRefusals are the ways a provider refuses history another account produced.
@@ -77,7 +78,7 @@ func (req *credentialPreparedRequest) cleanForeignHistory(ctx context.Context, c
 }
 
 // clientBodyWithoutForeignReasoning is withoutForeignReasoning for the body the client sent, a Responses one only on /v1/responses.
-func clientBodyWithoutForeignReasoning(ctx context.Context, cred *config.CredentialConfig, body []byte, deepSeek bool) []byte {
+func clientBodyWithoutForeignReasoning(ctx context.Context, cred *config.CredentialConfig, body *reqbody.Body, deepSeek bool) *reqbody.Body {
 	if route := reasoningRouteFrom(ctx); route == nil || !route.responses {
 		return body
 	}
@@ -86,7 +87,7 @@ func clientBodyWithoutForeignReasoning(ctx context.Context, cred *config.Credent
 
 // withoutForeignReasoning returns the Responses body cred may receive; the conversation's account and an AIR peer get it whole.
 // DeepSeek asks another account for the reasoning text of the tool calls instead, so it is filled in.
-func withoutForeignReasoning(ctx context.Context, cred *config.CredentialConfig, body []byte, deepSeek bool) []byte {
+func withoutForeignReasoning(ctx context.Context, cred *config.CredentialConfig, body *reqbody.Body, deepSeek bool) *reqbody.Body {
 	route := reasoningRouteFrom(ctx)
 	if route == nil {
 		return body
@@ -95,7 +96,7 @@ func withoutForeignReasoning(ctx context.Context, cred *config.CredentialConfig,
 	if cred.Type == config.ProviderTypeAIR {
 		return body
 	}
-	return route.bodyForAccount(cred, body, func(body []byte) []byte {
+	return route.bodyForAccount(cred, body, func(body *reqbody.Body) *reqbody.Body {
 		body = responses.DropReasoningHistory(body)
 		if deepSeek {
 			body = responses.FillReasoningText(body)
@@ -105,7 +106,7 @@ func withoutForeignReasoning(ctx context.Context, cred *config.CredentialConfig,
 }
 
 // withoutForeignSignatures removes Gemini signatures from tool calls and text history.
-func withoutForeignSignatures(ctx context.Context, cred *config.CredentialConfig, body []byte) []byte {
+func withoutForeignSignatures(ctx context.Context, cred *config.CredentialConfig, body *reqbody.Body) *reqbody.Body {
 	switch cred.EffectiveProviderType() {
 	case config.ProviderTypeVertexAI, config.ProviderTypeGemini:
 		route := reasoningRouteFrom(ctx)
@@ -118,9 +119,9 @@ func withoutForeignSignatures(ctx context.Context, cred *config.CredentialConfig
 }
 
 // bodyForAccount leaves the conversation's account its body as is: whether clean changes it is found out only after a refusal.
-func (route *reasoningRoute) bodyForAccount(cred *config.CredentialConfig, body []byte, clean func([]byte) []byte) []byte {
+func (route *reasoningRoute) bodyForAccount(cred *config.CredentialConfig, body *reqbody.Body, clean func(*reqbody.Body) *reqbody.Body) *reqbody.Body {
 	if route.owns(cred) {
-		route.cleanable = func() bool { return !bytes.Equal(body, clean(body)) }
+		route.cleanable = func() bool { return clean(body) != body }
 		return body
 	}
 	return clean(body)

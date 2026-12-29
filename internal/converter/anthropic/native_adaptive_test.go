@@ -6,10 +6,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
-	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
+	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody/bodytest"
 )
 
 var nativeAdaptiveEffortLevels = []string{"low", "medium", "high", "xhigh", "max"}
@@ -75,7 +78,7 @@ func testValidateThinkingControls(t *testing.T, nativeAdaptiveModel string) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := ValidateThinkingControls([]byte(tt.body), tt.model, tt.api)
+			err := ValidateThinkingControls(reqbody.Parse([]byte(tt.body)), tt.model, tt.api)
 			if tt.wantParam == "" {
 				assert.NoError(t, err)
 				return
@@ -92,7 +95,7 @@ func testValidateThinkingControls(t *testing.T, nativeAdaptiveModel string) {
 				MessagesAPI:  `{"thinking":{"type":"adaptive"},"output_config":{"effort":"` + effort + `"}}`,
 				ResponsesAPI: `{"reasoning":{"effort":"` + effort + `"}}`,
 			}[api]
-			assert.NoError(t, ValidateThinkingControls([]byte(body), nativeAdaptiveModel, api), "%s on api %d", effort, api)
+			assert.NoError(t, ValidateThinkingControls(reqbody.Parse([]byte(body)), nativeAdaptiveModel, api), "%s on api %d", effort, api)
 		}
 	}
 }
@@ -290,7 +293,7 @@ func testNormalizeMessagesForPassthrough_NativeAdaptive(t *testing.T, nativeAdap
 	t.Run("adaptive stays adaptive", func(t *testing.T) {
 		for _, effort := range nativeAdaptiveEffortLevels {
 			body := `{"model":"` + nativeAdaptiveModel + `","max_tokens":1000,"thinking":{"type":"adaptive"},"output_config":{"effort":"` + effort + `"},"messages":[]}`
-			normalized, err := NormalizeMessagesForPassthrough([]byte(body), nativeAdaptiveModel, true)
+			normalized, err := bodytest.Bytes2(NormalizeMessagesForPassthrough(reqbody.Parse([]byte(body)), nativeAdaptiveModel, true, nil))
 			require.NoError(t, err)
 			request := decodeAnthropicRequest(t, normalized)
 			assert.Equal(t, map[string]interface{}{"type": "adaptive"}, request["thinking"], effort)
@@ -303,7 +306,7 @@ func testNormalizeMessagesForPassthrough_NativeAdaptive(t *testing.T, nativeAdap
 
 	t.Run("effort inside thinking moves to output_config", func(t *testing.T) {
 		body := `{"model":"` + nativeAdaptiveModel + `","max_tokens":1000,"thinking":{"type":"adaptive","effort":"high"},"messages":[]}`
-		normalized, err := NormalizeMessagesForPassthrough([]byte(body), nativeAdaptiveModel, true)
+		normalized, err := bodytest.Bytes2(NormalizeMessagesForPassthrough(reqbody.Parse([]byte(body)), nativeAdaptiveModel, true, nil))
 		require.NoError(t, err)
 		request := decodeAnthropicRequest(t, normalized)
 		assert.Equal(t, map[string]interface{}{"type": "adaptive"}, request["thinking"])
@@ -319,7 +322,7 @@ func testNormalizeMessagesForPassthrough_NativeAdaptive(t *testing.T, nativeAdap
 			`"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}`,
 		} {
 			body := `{"model":"` + nativeAdaptiveModel + `","max_tokens":1000,"temperature":0.3,` + controls + `,"messages":[]}`
-			normalized, err := NormalizeMessagesForPassthrough([]byte(body), nativeAdaptiveModel, true)
+			normalized, err := bodytest.Bytes2(NormalizeMessagesForPassthrough(reqbody.Parse([]byte(body)), nativeAdaptiveModel, true, nil))
 			require.NoError(t, err)
 			request := decodeAnthropicRequest(t, normalized)
 			assert.Equal(t, 0.3, request["temperature"], controls)
@@ -329,14 +332,14 @@ func testNormalizeMessagesForPassthrough_NativeAdaptive(t *testing.T, nativeAdap
 
 	t.Run("effort without thinking passes as sent", func(t *testing.T) {
 		body := `{"model":"` + nativeAdaptiveModel + `","max_tokens":1000,"output_config":{"effort":"low"},"messages":[]}`
-		normalized, err := NormalizeMessagesForPassthrough([]byte(body), nativeAdaptiveModel, true)
+		normalized, err := bodytest.Bytes2(NormalizeMessagesForPassthrough(reqbody.Parse([]byte(body)), nativeAdaptiveModel, true, nil))
 		require.NoError(t, err)
 		assert.JSONEq(t, body, string(normalized))
 	})
 
 	t.Run("no controls pass as sent", func(t *testing.T) {
 		body := `{"model":"` + nativeAdaptiveModel + `","max_tokens":1000,"messages":[]}`
-		normalized, err := NormalizeMessagesForPassthrough([]byte(body), nativeAdaptiveModel, false)
+		normalized, err := bodytest.Bytes2(NormalizeMessagesForPassthrough(reqbody.Parse([]byte(body)), nativeAdaptiveModel, false, nil))
 		require.NoError(t, err)
 		assert.JSONEq(t, body, string(normalized))
 	})

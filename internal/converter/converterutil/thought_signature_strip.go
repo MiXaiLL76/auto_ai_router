@@ -6,32 +6,28 @@ import (
 	"strings"
 
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
-// StripThoughtSignaturesFromToolIDs removes Gemini-only call ID suffixes before
+// StripThoughtSignatures removes Gemini-only call ID suffixes before
 // sending a conversation to a different provider. It also removes the matching
 // Gemini metadata from Chat tool calls. Everything else keeps its bytes.
-func StripThoughtSignaturesFromToolIDs(body []byte) []byte {
+func StripThoughtSignatures(body *reqbody.Body) *reqbody.Body {
 	return stripThoughtSignatures(body, false)
 }
 
 // StripHistoryThoughtSignatures also removes signatures attached to assistant text.
-func StripHistoryThoughtSignatures(body []byte) []byte {
+func StripHistoryThoughtSignatures(body *reqbody.Body) *reqbody.Body {
 	return stripThoughtSignatures(body, true)
 }
 
-func stripThoughtSignatures(body []byte, stripText bool) []byte {
-	if !bytes.Contains(body, []byte(ThoughtSignatureSeparator)) &&
-		!bytes.Contains(body, []byte("thought_signature")) {
+func stripThoughtSignatures(body *reqbody.Body, stripText bool) *reqbody.Body {
+	if !body.Contains(ThoughtSignatureSeparator) && !body.Contains("thought_signature") {
 		return body
 	}
-	cleaned, ok := jsonscan.EditObjects(body, holdsNoHistory, func(parent []byte, members []jsonscan.Member) {
+	return body.EditObjects(holdsNoHistory, func(parent []byte, members []jsonscan.Member) {
 		stripObjectThoughtSignatures(string(parent), members, stripText)
 	})
-	if !ok {
-		return body
-	}
-	return cleaned
 }
 
 // holdsNoHistory names the members whose values are ids, metadata or a tool's own data.

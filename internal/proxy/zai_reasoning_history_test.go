@@ -9,10 +9,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mixaill76/auto_ai_router/internal/config"
-	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // An Anthropic client replays its earlier thinking in the history. Z.AI
@@ -79,7 +81,7 @@ func TestEstimateRequestCostCountsReasoningZAIIsSent(t *testing.T) {
 	prx.priceRegistry = registry
 	estimate := func(baseURL, model string, body []byte) float64 {
 		logCtx := &RequestLogContext{Credential: &config.CredentialConfig{Type: config.ProviderTypeOpenAI, BaseURL: baseURL}}
-		cost, ok := prx.estimateRequestCost(logCtx, model, model, model, body)
+		cost, ok := prx.estimateRequestCost(logCtx, model, model, model, reqbody.Parse(body))
 		require.True(t, ok)
 		return cost
 	}

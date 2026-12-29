@@ -9,6 +9,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/kafkalog"
 	"github.com/mixaill76/auto_ai_router/internal/moderation"
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 const (
@@ -21,7 +22,7 @@ const (
 // for moderation without changing the request forwarded upstream.
 type moderationInput struct {
 	eventID     string
-	body        []byte
+	body        *reqbody.Body
 	checked     bool
 	observation *kafkalog.ModerationObservation
 	// oversized marks a native WebSocket turn too large to screen whole. The
@@ -39,7 +40,7 @@ type moderationInputKey struct{}
 // target model routes through a provider moderation.providers allows. The
 // per-request limits (see native WebSocket) belong to exactly these requests --
 // a moderator configured for one organization must not narrow anybody else's.
-func (p *Proxy) moderatesRequest(r *http.Request, logCtx *RequestLogContext, body []byte, modelID string) bool {
+func (p *Proxy) moderatesRequest(r *http.Request, logCtx *RequestLogContext, body *reqbody.Body, modelID string) bool {
 	if p.moderation == nil || !p.moderation.AppliesTo(r.URL.Path) || logCtx.TokenInfo == nil || logCtx.TokenInfo.IsMasterKey {
 		return false
 	}
@@ -110,7 +111,7 @@ func (p *Proxy) modelMatchesModerationProviders(modelID string) bool {
 	return false
 }
 
-func (p *Proxy) rejectModeratedRequest(w http.ResponseWriter, r *http.Request, logCtx *RequestLogContext, body []byte, modelID string) bool {
+func (p *Proxy) rejectModeratedRequest(w http.ResponseWriter, r *http.Request, logCtx *RequestLogContext, body *reqbody.Body, modelID string) bool {
 	input, _ := r.Context().Value(moderationInputKey{}).(moderationInput)
 	if input.body != nil {
 		body = input.body

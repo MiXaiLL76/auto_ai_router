@@ -14,6 +14,7 @@ import (
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/queries"
 	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -174,7 +175,7 @@ func TestOrganizationTariffScheduleApplies(t *testing.T) {
 	require.NotNil(t, policy)
 	logCtx.OrganizationPolicy = policy
 	dbgW := httptest.NewRecorder()
-	_, _, _, admitted := prx.admitOrganizationModel(dbgW, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`)), []byte(`{"model":"public/shared","messages":[]}`), "public/shared", logCtx)
+	_, _, _, admitted := prx.admitOrganizationModel(dbgW, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`)), reqbody.New([]byte(`{"model":"public/shared","messages":[]}`)), "public/shared", logCtx)
 	require.True(t, admitted, "response: %s", dbgW.Body.String())
 	require.NotNil(t, logCtx.ModelPrice)
 	assert.Equal(t, "night", logCtx.PriceWindow)

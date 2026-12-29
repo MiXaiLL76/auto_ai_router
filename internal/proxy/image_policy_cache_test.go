@@ -18,14 +18,16 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+	"github.com/valkey-io/valkey-go"
+
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/imagepolicycache"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
 	"github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/mixaill76/auto_ai_router/internal/requestid"
 	"github.com/mixaill76/auto_ai_router/internal/upstreamerror"
-	"github.com/stretchr/testify/require"
-	"github.com/valkey-io/valkey-go"
 )
 
 func TestRequestImageParts(t *testing.T) {
@@ -50,7 +52,7 @@ func TestRequestImageParts(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, len(requestImageParts(tc.path, []byte(tc.body))) > 0)
+			require.Equal(t, tc.want, len(requestImageParts(tc.path, reqbody.Parse([]byte(tc.body)))) > 0)
 		})
 	}
 }
@@ -86,6 +88,13 @@ func (c *memoryImagePolicyCache) Remember(_ context.Context, key imagepolicycach
 	}
 	c.keys[key] = true
 	return nil
+}
+
+func TestRequestImageParts_NamesInAnyCase(t *testing.T) {
+	body := `{"Image":"https://example.com/a.png","IMAGES":["https://example.com/b.png"]}`
+	require.Len(t, requestImageParts("/v1/images/edits", reqbody.Parse([]byte(body))), 2)
+	body = `{"messages":[{"content":[{"type":"image_url"}]},{"Content":[{"Type":"image_url"}]}]}`
+	require.Len(t, requestImageParts("/v1/chat/completions", reqbody.Parse([]byte(body))), 2)
 }
 
 func TestProxyRequest_CachedImagePolicyRefusalContentPolicyCapture(t *testing.T) {

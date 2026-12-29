@@ -1,8 +1,11 @@
 package moderation
 
 import (
-	"github.com/stretchr/testify/require"
 	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 func TestModerationInput(t *testing.T) {
@@ -48,7 +51,7 @@ func TestModerationInput(t *testing.T) {
 		{"legacy token IDs", "/v1/completions", `{"prompt":[[1,2],[3,4]]}`, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			blocks, _, err := inputForRequest(t.Context(), tc.path, []byte(tc.body))
+			blocks, _, err := inputForRequest(t.Context(), tc.path, reqbody.Parse([]byte(tc.body)))
 			var got []string
 			for _, block := range blocks {
 				got = append(got, block.Text)
@@ -57,4 +60,27 @@ func TestModerationInput(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
+}
+
+// The converters decode into structs, which match names without regard to case:
+// a text they pass to the model is a text to screen.
+func TestScreeningMatchesNamesLikeTheConverters(t *testing.T) {
+	for _, tc := range []struct{ path, body string }{
+		{"/v1/chat/completions", `{"messages":[{"Role":"user","Content":"hidden"}]}`},
+		{"/v1/chat/completions", `{"Messages":[{"role":"user","content":"hidden"}]}`},
+		{"/v1/chat/completions", `{"messages":[{"role":"assistant","ROLE":"user","content":"a","CONTENT":"hidden"}]}`},
+		{"/v1/responses", `{"Input":{"role":"user","content":"hidden"}}`},
+		{"/v1/responses", `{"input":[{"role":"user","ROLE":null,"type":"message","TYPE":null,"content":"hidden"}]}`},
+		{"/v1/completions", `{"Prompt":"hidden"}`},
+	} {
+		blocks, _, err := inputForRequest(t.Context(), tc.path, reqbody.Parse([]byte(tc.body)))
+		require.NoError(t, err, tc.body)
+		require.Equal(t, []InputBlock{{Type: "text", Text: "hidden"}}, blocks, tc.body)
+	}
+	require.True(t, ContainsAttachments("/v1/chat/completions",
+		reqbody.Parse([]byte(`{"Messages":[{"role":"user","Content":[{"Type":"image_url","image_url":{"url":"https://example.com/a.png"}}]}]}`))))
+	require.True(t, ContainsAttachments("/v1/chat/completions",
+		reqbody.Parse([]byte(`{"messages":[{"role":"user","content":[{"type":"image_url","TYPE":null,"image_url":{"url":"https://example.com/a.png"}}]}]}`))))
+	_, _, err := inputForRequest(t.Context(), "/v1/responses", reqbody.Parse([]byte(`{"input":[{"role":"user","ROLE":1,"content":"hidden"}]}`)))
+	require.Error(t, err)
 }

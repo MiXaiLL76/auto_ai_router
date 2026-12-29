@@ -15,6 +15,7 @@ import (
 	"fmt"
 
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // ErrNothingToRun is returned when a step's tool calls are none of the
@@ -138,29 +139,21 @@ type Cycle struct {
 	// runner executes the tools.
 	runner Runner
 	// body is the current request body (rewritten between steps).
-	body []byte
-	// messages is the conversation so far.
-	messages []map[string]any
+	body *reqbody.Body
 	// results maps a tool call id to the result already produced for it, so
 	// a replayed step does not run the tool (or charge it) twice.
 	results map[string]string
 }
 
 // NewCycle prepares a cycle for a request body.
-func NewCycle(body []byte, runner Runner) (*Cycle, error) {
-	cycle := &Cycle{runner: runner, body: body, results: make(map[string]string)}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &fields); err != nil {
-		return nil, fmt.Errorf("toolloop: parsing request body: %w", err)
+func NewCycle(body *reqbody.Body, runner Runner) (*Cycle, error) {
+	if body.Top() == nil {
+		return nil, errors.New("toolloop: the request body is not a JSON object")
 	}
-	rawMessages, ok := fields["messages"]
-	if !ok {
-		return cycle, nil
+	if _, ok := body.Items("messages"); !ok && body.Has("messages") {
+		return nil, errors.New("toolloop: messages is not an array")
 	}
-	if err := json.Unmarshal(rawMessages, &cycle.messages); err != nil {
-		return nil, fmt.Errorf("toolloop: parsing messages: %w", err)
-	}
-	return cycle, nil
+	return &Cycle{runner: runner, body: body, results: make(map[string]string)}, nil
 }
 
 // NextBody builds the body for the next upstream call: the conversation with
@@ -170,7 +163,7 @@ func NewCycle(body []byte, runner Runner) (*Cycle, error) {
 // left alone: the upstream serves them, and the router does not run a
 // client's tools on its behalf. They are not given a result either -- the
 // model asked for them, and the answer is the client's to give.
-func (cycle *Cycle) NextBody(ctx context.Context, responseBody []byte) ([]byte, error) {
+func (cycle *Cycle) NextBody(ctx context.Context, responseBody []byte) (*reqbody.Body, error) {
 	var response openai.OpenAIResponse
 	if err := json.Unmarshal(responseBody, &response); err != nil {
 		return nil, fmt.Errorf("toolloop: parsing response: %w", err)
@@ -194,8 +187,7 @@ func (cycle *Cycle) NextBody(ctx context.Context, responseBody []byte) ([]byte, 
 		// same way, and the client would be billed for the request twice.
 		return nil, ErrNothingToRun
 	}
-	cycle.messages = appendToolResults(cycle.messages, assistant, results)
-	return cycle.bodyWithMessages()
+	return cycle.appendToolResults(assistant, results)
 }
 
 // callsFromResponse reads every tool call out of a Chat Completions response.
@@ -220,43 +212,30 @@ func callsFromResponse(response openai.OpenAIResponse) []ToolCall {
 //
 // The tools the model asked for are still run: their results are the very
 // thing the model needs to answer with.
-func (cycle *Cycle) FinalBody(ctx context.Context, responseBody []byte) ([]byte, error) {
+func (cycle *Cycle) FinalBody(ctx context.Context, responseBody []byte) (*reqbody.Body, error) {
 	next, err := cycle.NextBody(ctx, responseBody)
 	if err != nil {
 		return nil, err
 	}
-	return cycle.withoutTools(next)
+	// The model must answer now, not call a tool again.
+	cycle.body = next.Without("tools", "tool_choice")
+	return cycle.body, nil
 }
 
 // FinalBodyFromToolCalls is the streaming counterpart of FinalBody.
-func (cycle *Cycle) FinalBodyFromToolCalls(ctx context.Context, calls []ToolCall) ([]byte, error) {
+func (cycle *Cycle) FinalBodyFromToolCalls(ctx context.Context, calls []ToolCall) (*reqbody.Body, error) {
 	next, err := cycle.NextBodyFromToolCalls(ctx, calls)
 	if err != nil {
 		return nil, err
 	}
-	return cycle.withoutTools(next)
-}
-
-// withoutTools removes the tools from a request body: the model must answer
-// now, not call a tool again.
-func (cycle *Cycle) withoutTools(body []byte) ([]byte, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &fields); err != nil {
-		return nil, fmt.Errorf("toolloop: parsing request body: %w", err)
-	}
-	delete(fields, "tools")
-	delete(fields, "tool_choice")
-	final, err := json.Marshal(fields)
-	if err != nil {
-		return nil, fmt.Errorf("toolloop: encoding request body: %w", err)
-	}
-	cycle.body = final
-	return final, nil
+	// The model must answer now, not call a tool again.
+	cycle.body = next.Without("tools", "tool_choice")
+	return cycle.body, nil
 }
 
 // NextBodyFromToolCalls builds the next request body from a streamed tool
 // call, the streaming counterpart of NextBody.
-func (cycle *Cycle) NextBodyFromToolCalls(ctx context.Context, calls []ToolCall) ([]byte, error) {
+func (cycle *Cycle) NextBodyFromToolCalls(ctx context.Context, calls []ToolCall) (*reqbody.Body, error) {
 	assistant := map[string]any{"role": "assistant"}
 	toolCalls := make([]map[string]any, 0, len(calls))
 	results := make([]map[string]any, 0, len(calls))
@@ -287,27 +266,7 @@ func (cycle *Cycle) NextBodyFromToolCalls(ctx context.Context, calls []ToolCall)
 		return nil, ErrNothingToRun
 	}
 	assistant["tool_calls"] = toolCalls
-	cycle.messages = appendToolResults(cycle.messages, assistant, results)
-	return cycle.bodyWithMessages()
-}
-
-// bodyWithMessages writes the conversation back into the request body.
-func (cycle *Cycle) bodyWithMessages() ([]byte, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(cycle.body, &fields); err != nil {
-		return nil, fmt.Errorf("toolloop: parsing request body: %w", err)
-	}
-	encodedMessages, err := json.Marshal(cycle.messages)
-	if err != nil {
-		return nil, fmt.Errorf("toolloop: encoding messages: %w", err)
-	}
-	fields["messages"] = encodedMessages
-	next, err := json.Marshal(fields)
-	if err != nil {
-		return nil, fmt.Errorf("toolloop: encoding request body: %w", err)
-	}
-	cycle.body = next
-	return next, nil
+	return cycle.appendToolResults(assistant, results)
 }
 
 // ToolCall is a tool call the model made.
@@ -400,11 +359,20 @@ func toolResultMessage(toolCallID, name, content string) map[string]any {
 }
 
 // appendToolResults appends the assistant's message and the tool results to
-// the conversation.
-func appendToolResults(messages []map[string]any, assistant map[string]any, results []map[string]any) []map[string]any {
-	out := make([]map[string]any, 0, len(messages)+1+len(results))
-	out = append(out, messages...)
-	out = append(out, assistant)
-	out = append(out, results...)
-	return out
+// the conversation in the request body.
+func (cycle *Cycle) appendToolResults(assistant map[string]any, results []map[string]any) (*reqbody.Body, error) {
+	items, _ := cycle.body.Items("messages")
+	messages := make([][]byte, 0, len(items)+1+len(results))
+	for _, item := range items {
+		messages = append(messages, item.Raw)
+	}
+	for _, message := range append([]map[string]any{assistant}, results...) {
+		encoded, err := json.Marshal(message)
+		if err != nil {
+			return nil, fmt.Errorf("toolloop: encoding messages: %w", err)
+		}
+		messages = append(messages, encoded)
+	}
+	cycle.body = cycle.body.SetItems("messages", messages)
+	return cycle.body, nil
 }

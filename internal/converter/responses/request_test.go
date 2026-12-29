@@ -5,9 +5,12 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody/bodytest"
 )
 
 func TestIsResponsesAPI(t *testing.T) {
@@ -50,7 +53,7 @@ func TestIsResponsesAPI(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := IsResponsesAPI([]byte(tt.body))
+			result := IsResponsesAPI(reqbody.Parse([]byte(tt.body)))
 			assert.Equal(t, tt.expected, result)
 		})
 	}
@@ -860,7 +863,7 @@ func TestPrepareCodexPassthrough_DropsReasoningNone(t *testing.T) {
 		"reasoning": {"effort": "none"}
 	}`)
 
-	result := PrepareCodexPassthrough(body, false)
+	result := PrepareCodexPassthrough(reqbody.Parse(body), false).Bytes()
 
 	var parsed map[string]interface{}
 	require.NoError(t, json.Unmarshal(result, &parsed))
@@ -876,7 +879,7 @@ func TestPrepareCodexPassthrough_KeepsReasoningNoneWhereItIsASetting(t *testing.
 			body := []byte(`{"model": "` + model + `", "input": "Say pong", "reasoning": {"effort": "none"}}`)
 
 			var parsed map[string]interface{}
-			require.NoError(t, json.Unmarshal(PrepareCodexPassthrough(body, false), &parsed))
+			require.NoError(t, json.Unmarshal(PrepareCodexPassthrough(reqbody.Parse(body), false).Bytes(), &parsed))
 
 			require.Contains(t, parsed, "reasoning")
 			assert.Equal(t, "none", parsed["reasoning"].(map[string]interface{})["effort"])
@@ -886,7 +889,7 @@ func TestPrepareCodexPassthrough_KeepsReasoningNoneWhereItIsASetting(t *testing.
 		body := []byte(`{"model": "gpt-5.2-codex", "input": "Say pong", "reasoning": {"effort": "none"}}`)
 
 		var parsed map[string]interface{}
-		require.NoError(t, json.Unmarshal(PrepareCodexPassthrough(body, false), &parsed))
+		require.NoError(t, json.Unmarshal(PrepareCodexPassthrough(reqbody.Parse(body), false).Bytes(), &parsed))
 
 		assert.NotContains(t, parsed, "reasoning")
 	})
@@ -924,7 +927,7 @@ func TestPrepareCodexPassthrough_RecoversReasoningSummaryFromContent(t *testing.
 		]
 	}`)
 
-	result := PrepareCodexPassthrough(body, false)
+	result := PrepareCodexPassthrough(reqbody.Parse(body), false).Bytes()
 
 	var parsed map[string]interface{}
 	require.NoError(t, json.Unmarshal(result, &parsed))
@@ -955,7 +958,7 @@ func TestPrepareCodexPassthrough_KeepsValidReasoningSummary(t *testing.T) {
 		]
 	}`)
 
-	result := PrepareCodexPassthrough(body, false)
+	result := PrepareCodexPassthrough(reqbody.Parse(body), false).Bytes()
 
 	var parsed map[string]interface{}
 	require.NoError(t, json.Unmarshal(result, &parsed))
@@ -981,7 +984,7 @@ func TestPrepareCodexPassthrough_DropsUnrecoverableReasoning(t *testing.T) {
 		]
 	}`)
 
-	result := PrepareCodexPassthrough(body, false)
+	result := PrepareCodexPassthrough(reqbody.Parse(body), false).Bytes()
 
 	var parsed map[string]interface{}
 	require.NoError(t, json.Unmarshal(result, &parsed))
@@ -1004,7 +1007,7 @@ func TestPrepareCodexPassthrough_AddsSummaryToEncryptedOnlyReasoning(t *testing.
 		]
 	}`)
 
-	result := PrepareCodexPassthrough(body, false)
+	result := PrepareCodexPassthrough(reqbody.Parse(body), false).Bytes()
 
 	var parsed map[string]interface{}
 	require.NoError(t, json.Unmarshal(result, &parsed))
@@ -1031,7 +1034,7 @@ func TestPrepareCodexPassthrough_KeepsEmptyValidSummary(t *testing.T) {
 		]
 	}`)
 
-	result := PrepareCodexPassthrough(body, false)
+	result := PrepareCodexPassthrough(reqbody.Parse(body), false).Bytes()
 
 	var parsed map[string]interface{}
 	require.NoError(t, json.Unmarshal(result, &parsed))
@@ -1064,11 +1067,11 @@ func TestRequestToChat_TextFormat(t *testing.T) {
 func TestExtractResponsesMetadata_TextFormat(t *testing.T) {
 	format := map[string]interface{}{"type": "json_schema", "name": "person", "strict": true, "schema": map[string]interface{}{"type": "object"}}
 
-	meta := ExtractResponsesMetadata([]byte(`{"model":"m","input":"hi","text":{"format":{"type":"json_schema","name":"person","strict":true,"schema":{"type":"object"}},"verbosity":"low"}}`))
+	meta := ExtractResponsesMetadata(reqbody.Parse([]byte(`{"model":"m","input":"hi","text":{"format":{"type":"json_schema","name":"person","strict":true,"schema":{"type":"object"}},"verbosity":"low"}}`)))
 	assert.Equal(t, map[string]interface{}{"format": format}, meta.Text, "only the format is echoed")
 
-	assert.Nil(t, ExtractResponsesMetadata([]byte(`{"model":"m","input":"hi","text":{"verbosity":"low"}}`)).Text)
-	assert.Nil(t, ExtractResponsesMetadata([]byte(`{"model":"m","input":"hi"}`)).Text)
+	assert.Nil(t, ExtractResponsesMetadata(reqbody.Parse([]byte(`{"model":"m","input":"hi","text":{"verbosity":"low"}}`))).Text)
+	assert.Nil(t, ExtractResponsesMetadata(reqbody.Parse([]byte(`{"model":"m","input":"hi"}`))).Text)
 
 	for _, malformed := range []string{
 		`"json_object"`,
@@ -1080,7 +1083,7 @@ func TestExtractResponsesMetadata_TextFormat(t *testing.T) {
 		`{"type":"json_schema","name":"p","schema":{"type":"object"},"strict":"yes"}`,
 		`{"type":"json_schema","name":"p","schema":{"type":"object"},"description":1}`,
 	} {
-		meta := ExtractResponsesMetadata([]byte(`{"model":"m","input":"hi","text":{"format":` + malformed + `}}`))
+		meta := ExtractResponsesMetadata(reqbody.Parse([]byte(`{"model":"m","input":"hi","text":{"format":` + malformed + `}}`)))
 		assert.Nil(t, meta.Text, "malformed format %s is not echoed", malformed)
 	}
 	for _, valid := range []string{
@@ -1088,7 +1091,7 @@ func TestExtractResponsesMetadata_TextFormat(t *testing.T) {
 		`{"type":"json_object"}`,
 		`{"type":"json_schema","name":"p","schema":{},"strict":null,"description":null}`,
 	} {
-		meta := ExtractResponsesMetadata([]byte(`{"model":"m","input":"hi","text":{"format":` + valid + `}}`))
+		meta := ExtractResponsesMetadata(reqbody.Parse([]byte(`{"model":"m","input":"hi","text":{"format":` + valid + `}}`)))
 		assert.NotNil(t, meta.Text, "format %s is echoed", valid)
 	}
 }
@@ -1642,7 +1645,7 @@ func TestPrependHistoryToInput_WithReasoning(t *testing.T) {
 		},
 	}
 
-	result, err := PrependHistoryToInput([]byte(currentBody), nil, prevOutput)
+	result, err := bodytest.Bytes2(PrependHistoryToInput(reqbody.Parse([]byte(currentBody)), nil, prevOutput))
 	require.NoError(t, err)
 
 	var parsed map[string]interface{}
@@ -1675,7 +1678,7 @@ func TestPrependHistoryToInput_ReasoningEncryptedContent(t *testing.T) {
 		},
 	}
 
-	result, err := PrependHistoryToInput([]byte(currentBody), nil, prevOutput)
+	result, err := bodytest.Bytes2(PrependHistoryToInput(reqbody.Parse([]byte(currentBody)), nil, prevOutput))
 	require.NoError(t, err)
 
 	var parsed map[string]interface{}
@@ -1703,7 +1706,7 @@ func TestPrepareCodexPassthrough_RestoredEncryptedReasoningSummary(t *testing.T)
 		EncryptedContent: "encrypted-reasoning",
 	}}
 
-	restored, err := PrependHistoryToInput(body, history, previousOutput)
+	restored, err := bodytest.Bytes2(PrependHistoryToInput(reqbody.Parse(body), history, previousOutput))
 	require.NoError(t, err)
 
 	latestReasoning := map[string]interface{}{
@@ -1718,7 +1721,7 @@ func TestPrepareCodexPassthrough_RestoredEncryptedReasoningSummary(t *testing.T)
 	assert.Equal(t, latestReasoning, assembled["input"].([]interface{})[4])
 
 	var upstream map[string]interface{}
-	require.NoError(t, json.Unmarshal(PrepareCodexPassthrough(restored, true), &upstream))
+	require.NoError(t, json.Unmarshal(PrepareCodexPassthrough(reqbody.Parse(restored), true).Bytes(), &upstream))
 	assert.NotContains(t, upstream, "previous_response_id")
 	input := upstream["input"].([]interface{})
 	require.Len(t, input, 6)
@@ -1831,7 +1834,7 @@ func TestPrependHistoryToInput_WithComputerCallRoundTrip(t *testing.T) {
 		},
 	}
 
-	result, err := PrependHistoryToInput([]byte(currentBody), nil, prevOutput)
+	result, err := bodytest.Bytes2(PrependHistoryToInput(reqbody.Parse([]byte(currentBody)), nil, prevOutput))
 	require.NoError(t, err)
 
 	var parsed map[string]interface{}
@@ -2129,14 +2132,14 @@ func TestPrepareCodexPassthrough_InstructionsFromContentParts(t *testing.T) {
 		{"role":"system","content":"Be brief."}
 	]}`)
 	var parsed map[string]interface{}
-	require.NoError(t, json.Unmarshal(PrepareCodexPassthrough(body, false), &parsed))
+	require.NoError(t, json.Unmarshal(PrepareCodexPassthrough(reqbody.Parse(body), false).Bytes(), &parsed))
 	assert.Equal(t, "Answer in French.\nBe brief.", parsed["instructions"])
 }
 
 func TestPrepareCodexPassthrough_DropsInstructionsWithoutText(t *testing.T) {
 	body := []byte(`{"model":"gpt-5.4","input":"hi","instructions":[{"role":"developer","content":[{"type":"input_image","image_url":"https://x/y.png"}]}]}`)
 	var parsed map[string]interface{}
-	require.NoError(t, json.Unmarshal(PrepareCodexPassthrough(body, false), &parsed))
+	require.NoError(t, json.Unmarshal(PrepareCodexPassthrough(reqbody.Parse(body), false).Bytes(), &parsed))
 	assert.NotContains(t, parsed, "instructions")
 }
 

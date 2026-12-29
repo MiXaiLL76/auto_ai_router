@@ -112,7 +112,7 @@ func TestSanitizeMultipartRequestBodyRemovesEveryClientServiceTierForm(t *testin
 	require.True(t, result.Changed)
 	assert.Equal(t, "gpt-image-1", result.ModelID)
 
-	gotBoundary, parts := parseMultipartTestBody(t, result.Body, contentType)
+	gotBoundary, parts := parseMultipartTestBody(t, result.Body.Bytes(), contentType)
 	assert.Equal(t, boundary, gotBoundary)
 	require.Equal(t, []string{"model", "image", "extra_body", "prompt", "image", "mask", "prompt"}, multipartPartNames(parts))
 
@@ -147,7 +147,7 @@ func TestSanitizeMultipartRequestBodyReturnsOriginalBytesWhenUnchanged(t *testin
 	result, err := sanitizeAndExtractRequestBody(body, contentType, false)
 	require.NoError(t, err)
 	assert.False(t, result.Changed)
-	assert.Equal(t, body, result.Body)
+	assert.Equal(t, body, result.Body.Bytes())
 	assert.Equal(t, "gpt-4", result.ModelID)
 }
 
@@ -185,7 +185,7 @@ func TestSanitizeMultipartRequestBodyRejectsMalformedInput(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			result, err := sanitizeAndExtractRequestBody(tt.body, tt.contentType, false)
 			assert.ErrorIs(t, err, errInvalidMultipartRequestBody)
-			assert.Empty(t, result.Body)
+			assert.Empty(t, result.Body.Bytes())
 		})
 	}
 }
@@ -195,7 +195,7 @@ func TestSanitizeRequestBodyUsesParsedMediaType(t *testing.T) {
 	result, err := sanitizeAndExtractRequestBody(body, "application/json; profile=multipart/form-data", false)
 	require.NoError(t, err)
 	assert.True(t, result.Changed)
-	assert.NotContains(t, string(result.Body), `"service_tier"`)
+	assert.NotContains(t, string(result.Body.Bytes()), `"service_tier"`)
 }
 
 func TestMultipartPartNameMatchingIsNotRecursiveOrCaseInsensitive(t *testing.T) {
@@ -207,7 +207,7 @@ func TestMultipartPartNameMatchingIsNotRecursiveOrCaseInsensitive(t *testing.T) 
 	result, err := sanitizeAndExtractRequestBody(body, contentType, false)
 	require.NoError(t, err)
 	assert.False(t, result.Changed)
-	_, parts := parseMultipartTestBody(t, result.Body, contentType)
+	_, parts := parseMultipartTestBody(t, result.Body.Bytes(), contentType)
 	assert.Equal(t, []string{"model", "metadata.service_tier", "Service_Tier"}, multipartPartNames(parts))
 	assert.True(t, strings.Contains(string(parts[1].data), "keep"))
 }

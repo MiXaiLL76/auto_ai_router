@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
-// requestReasoningDetails and extractWebSearchRequestUsage used to decode the
+// requestReasoningDetails and webSearchRequestUsage used to decode the
 // whole request body. They now read it through jsonscan and decode only the
 // fields they use. The functions below are the previous implementations,
 // kept as the reference the new ones are held to.
@@ -97,7 +99,7 @@ var requestScanEquivalenceBodies = []string{
 func TestScanBasedRequestHelpersMatchFullDecode(t *testing.T) {
 	for _, body := range requestScanEquivalenceBodies {
 		b := []byte(body)
-		gotReq, gotSrc, gotMode := requestReasoningDetails(b)
+		gotReq, gotSrc, gotMode := requestReasoningDetails(reqbody.Parse(b))
 		wantReq, wantSrc, wantMode := legacyRequestReasoningDetails(b)
 		if gotReq != wantReq || gotSrc != wantSrc || gotMode != wantMode {
 			// The single allowed difference, see the test below.
@@ -106,10 +108,10 @@ func TestScanBasedRequestHelpersMatchFullDecode(t *testing.T) {
 					body, gotReq, gotSrc, gotMode, wantReq, wantSrc, wantMode)
 			}
 		}
-		gotWS, gotSize := extractWebSearchRequestUsage(b, "application/json")
+		gotWS, gotSize := webSearchRequestUsage(reqbody.Parse(b), "application/json")
 		wantWS, wantSize := legacyExtractWebSearchRequestUsage(b, "application/json")
 		if gotWS != wantWS || gotSize != wantSize {
-			t.Errorf("extractWebSearchRequestUsage(%q) = (%v, %q), full decode says (%v, %q)",
+			t.Errorf("webSearchRequestUsage(%q) = (%v, %q), full decode says (%v, %q)",
 				body, gotWS, gotSize, wantWS, wantSize)
 		}
 	}
@@ -117,13 +119,13 @@ func TestScanBasedRequestHelpersMatchFullDecode(t *testing.T) {
 
 func TestScanBasedRequestHelpersFindSomething(t *testing.T) {
 	// Guards the equivalence test against both sides being trivially empty.
-	if ok, source, mode := requestReasoningDetails([]byte(`{"extra_body":{"thinking":{"type":"enabled"}}}`)); !ok || source != "extra_body.thinking" || mode != thinkingModeEnabled {
+	if ok, source, mode := requestReasoningDetails(reqbody.Parse([]byte(`{"extra_body":{"thinking":{"type":"enabled"}}}`))); !ok || source != "extra_body.thinking" || mode != thinkingModeEnabled {
 		t.Fatalf("reasoning = (%v, %q, %q)", ok, source, mode)
 	}
-	if ok, size := extractWebSearchRequestUsage([]byte(`{"tools":[{"type":"web_search","search_context_size":"high"}]}`), "application/json"); !ok || size != "high" {
+	if ok, size := webSearchRequestUsage(reqbody.Parse([]byte(`{"tools":[{"type":"web_search","search_context_size":"high"}]}`)), "application/json"); !ok || size != "high" {
 		t.Fatalf("web search = (%v, %q)", ok, size)
 	}
-	if ok, _ := extractWebSearchRequestUsage([]byte(`{"tools":[{"type":"web_search"}]}`), "multipart/form-data; boundary=x"); ok {
+	if ok, _ := webSearchRequestUsage(reqbody.Parse([]byte(`{"tools":[{"type":"web_search"}]}`)), "multipart/form-data; boundary=x"); ok {
 		t.Fatal("multipart bodies are not inspected")
 	}
 }
@@ -131,18 +133,18 @@ func TestScanBasedRequestHelpersFindSomething(t *testing.T) {
 // The one deliberate difference: a number outside the float64 range in a
 // field the reasoning check does not read. A decode into interface{} fails on
 // it, so the old check reported "no reasoning" for the whole request; the new
-// one never reads that number. extractWebSearchRequestUsage decoded into a
+// one never reads that number. webSearchRequestUsage decoded into a
 // struct and never converted unrelated numbers, so it has no such difference.
 func TestRequestReasoningDetailsOutOfRangeNumberElsewhere(t *testing.T) {
 	body := []byte(`{"reasoning_effort":"high","temperature":1e999}`)
 	if ok, _, _ := legacyRequestReasoningDetails(body); ok {
 		t.Fatal("reference changed: a full decode used to fail on 1e999")
 	}
-	if ok, source, _ := requestReasoningDetails(body); !ok || source != "reasoning_effort" {
+	if ok, source, _ := requestReasoningDetails(reqbody.Parse(body)); !ok || source != "reasoning_effort" {
 		t.Fatalf("requestReasoningDetails = (%v, %q), want the reasoning_effort it was sent", ok, source)
 	}
 	// In a field it does read, the value still fails to decode.
-	if ok, _, _ := requestReasoningDetails([]byte(`{"reasoning_effort":"high","thinking_budget":1e999}`)); ok {
+	if ok, _, _ := requestReasoningDetails(reqbody.Parse([]byte(`{"reasoning_effort":"high","thinking_budget":1e999}`))); ok {
 		t.Fatal("an undecodable reasoning field must keep reporting no reasoning")
 	}
 }
@@ -152,12 +154,12 @@ func FuzzScanBasedRequestHelpers(f *testing.F) {
 		f.Add([]byte(body))
 	}
 	f.Fuzz(func(t *testing.T, body []byte) {
-		gotWS, gotSize := extractWebSearchRequestUsage(body, "application/json")
+		gotWS, gotSize := webSearchRequestUsage(reqbody.Parse(body), "application/json")
 		wantWS, wantSize := legacyExtractWebSearchRequestUsage(body, "application/json")
 		if gotWS != wantWS || gotSize != wantSize {
-			t.Fatalf("extractWebSearchRequestUsage(%q) = (%v, %q), full decode says (%v, %q)", body, gotWS, gotSize, wantWS, wantSize)
+			t.Fatalf("webSearchRequestUsage(%q) = (%v, %q), full decode says (%v, %q)", body, gotWS, gotSize, wantWS, wantSize)
 		}
-		gotReq, gotSrc, gotMode := requestReasoningDetails(body)
+		gotReq, gotSrc, gotMode := requestReasoningDetails(reqbody.Parse(body))
 		wantReq, wantSrc, wantMode := legacyRequestReasoningDetails(body)
 		if gotReq == wantReq && gotSrc == wantSrc && gotMode == wantMode {
 			return

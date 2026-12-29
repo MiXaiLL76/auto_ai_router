@@ -8,6 +8,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody/bodytest"
 )
 
 var signedHistories = []string{
@@ -27,15 +30,15 @@ func TestThoughtSignatureStripMatchesDecoding(t *testing.T) {
 }
 
 func TestThoughtSignatureStripKeepsOtherBytes(t *testing.T) {
-	body := `{ "z":1.50, "messages":[{"role":"tool","tool_call_id":"c1__thought__x","content":"<\u0061>"}],"a":2 }`
-	want := `{ "z":1.50, "messages":[{"role":"tool","tool_call_id":"c1","content":"<\u0061>"}],"a":2 }`
-	assert.Equal(t, want, string(StripHistoryThoughtSignatures([]byte(body))))
+	body := `{ "z":1.50, "messages":[{"role":"tool","tool_call_id":"c1__thought__x","content":"<\u003e>"}],"a":2 }`
+	want := `{ "z":1.50, "messages":[{"role":"tool","tool_call_id":"c1","content":"<\u003e>"}],"a":2 }`
+	assert.Equal(t, want, string(bodytest.OnBytes(StripHistoryThoughtSignatures)([]byte(body))))
 }
 
 func TestThoughtSignatureStripKeepsToolData(t *testing.T) {
 	body := `{"input":[{"type":"function_call_output","call_id":"c1__thought__x","output":{"call_id":"ticket__thought__archive"}}]}`
 	want := `{"input":[{"type":"function_call_output","call_id":"c1","output":{"call_id":"ticket__thought__archive"}}]}`
-	assert.Equal(t, want, string(StripHistoryThoughtSignatures([]byte(body))))
+	assert.Equal(t, want, string(bodytest.OnBytes(StripHistoryThoughtSignatures)([]byte(body))))
 }
 
 func TestThoughtSignatureStripNestedMetadataIsLinear(t *testing.T) {
@@ -47,7 +50,7 @@ func TestThoughtSignatureStripNestedMetadataIsLinear(t *testing.T) {
 	allocated := testing.Benchmark(func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			StripHistoryThoughtSignatures(body)
+			bodytest.OnBytes(StripHistoryThoughtSignatures)(body)
 		}
 	}).AllocedBytesPerOp()
 	assert.Less(t, allocated, int64(4*len(body)))
@@ -72,7 +75,7 @@ func requireSameStrip(t *testing.T, body []byte) {
 		if cleaned, changed, err := stripThoughtSignaturesByDecoding(body, "", stripText); err == nil && changed {
 			want = cleaned
 		}
-		got := stripThoughtSignatures(body, stripText)
+		got := stripThoughtSignatures(reqbody.Parse(body), stripText).Bytes()
 		if !json.Valid(body) {
 			require.Equal(t, string(body), string(got))
 			continue

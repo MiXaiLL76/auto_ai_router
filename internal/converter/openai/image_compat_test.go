@@ -5,17 +5,19 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 func TestImageMiniJSONPreservesInvalidInput(t *testing.T) {
 	for _, body := range []string{`{"quality":`, `null`, `{"quality":123}`, `{"quality":"custom"}`} {
-		require.Equal(t, body, string(RewriteImageMiniJSON([]byte(body), "gpt-image-1-mini", false)))
+		require.Equal(t, body, string(RewriteImageMiniJSON(reqbody.Parse([]byte(body)), "gpt-image-1-mini", false).Bytes()))
 	}
 }
 
 func TestImageMiniJSONModelScope(t *testing.T) {
 	for _, model := range []string{"gpt-image-1-mini", "openai/gpt-image-1-mini", "gpt-image-1", "gpt-image-2", "gemini-3.1-flash-image"} {
-		body := RewriteImageMiniJSON([]byte(`{"quality":"hd","input_fidelity":"high","extra":{"id":9007199254740993}}`), model, true)
+		body := RewriteImageMiniJSON(reqbody.Parse([]byte(`{"quality":"hd","input_fidelity":"high","extra":{"id":9007199254740993}}`)), model, true).Bytes()
 		var fields map[string]json.RawMessage
 		require.NoError(t, json.Unmarshal(body, &fields))
 		require.JSONEq(t, `{"id":9007199254740993}`, string(fields["extra"]))
@@ -32,10 +34,10 @@ func TestImageMiniJSONModelScope(t *testing.T) {
 func TestImageRequestRewritesPreserveRawInput(t *testing.T) {
 	const image = `[{"data" : "<inline>", "id":9007199254740993}]`
 	body := realEscapes(`{"image":` + image + `,"qual%u0069ty":"hd","input_fidelity":"high"}`)[0]
-	require.Equal(t, `{"image":`+image+`,"quality":"high"}`, string(RewriteImageMiniJSON([]byte(body), "gpt-image-1-mini", true)))
+	require.Equal(t, `{"image":`+image+`,"quality":"high"}`, string(RewriteImageMiniJSON(reqbody.Parse([]byte(body)), "gpt-image-1-mini", true).Bytes()))
 
 	body = realEscapes(`{"image":` + image + `,"water%u006dark":true}`)[0]
-	require.Equal(t, `{"image":`+image+`,"watermark":false}`, string(DisableImageWatermark([]byte(body))))
+	require.Equal(t, `{"image":`+image+`,"watermark":false}`, string(DisableImageWatermark(reqbody.Parse([]byte(body))).Bytes()))
 }
 
 func TestAddsImageWatermarkModelScope(t *testing.T) {
@@ -65,17 +67,17 @@ func TestDisableImageWatermark(t *testing.T) {
 		{"overrides non-boolean value", `{"model":"m","watermark":"yes"}`, `{"model":"m","watermark":false}`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			require.JSONEq(t, tt.want, string(DisableImageWatermark([]byte(tt.body))))
+			require.JSONEq(t, tt.want, string(DisableImageWatermark(reqbody.Parse([]byte(tt.body))).Bytes()))
 		})
 	}
 
 	t.Run("already disabled is returned byte-identical", func(t *testing.T) {
 		body := `{"model":"m", "watermark": false}`
-		require.Equal(t, body, string(DisableImageWatermark([]byte(body))))
+		require.Equal(t, body, string(DisableImageWatermark(reqbody.Parse([]byte(body))).Bytes()))
 	})
 
 	t.Run("other fields are preserved exactly", func(t *testing.T) {
-		body := DisableImageWatermark([]byte(`{"seed":9007199254740993,"image":["https://img.example/a.png"],"sequential_image_generation_options":{"max_images":3}}`))
+		body := DisableImageWatermark(reqbody.Parse([]byte(`{"seed":9007199254740993,"image":["https://img.example/a.png"],"sequential_image_generation_options":{"max_images":3}}`))).Bytes()
 		var fields map[string]json.RawMessage
 		require.NoError(t, json.Unmarshal(body, &fields))
 		require.Equal(t, `9007199254740993`, string(fields["seed"]))
@@ -86,7 +88,7 @@ func TestDisableImageWatermark(t *testing.T) {
 
 	t.Run("non-object bodies are untouched", func(t *testing.T) {
 		for _, body := range []string{``, `null`, `[1,2]`, `{"watermark":`, "--boundary\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\np\r\n--boundary--"} {
-			require.Equal(t, body, string(DisableImageWatermark([]byte(body))))
+			require.Equal(t, body, string(DisableImageWatermark(reqbody.Parse([]byte(body))).Bytes()))
 		}
 	})
 }

@@ -29,7 +29,7 @@ import (
 
 	json "github.com/goccy/go-json"
 
-	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/mixaill76/auto_ai_router/internal/sse"
 )
 
@@ -45,11 +45,6 @@ var errForcedStreamTruncated = fmt.Errorf("forced stream: upstream stream ended 
 // from.
 var errForcedStreamEmpty = errors.New("forced stream: no reassemblable content in upstream stream")
 
-var (
-	forcedStreamBestOfKey     = []byte(`"best_of"`)
-	forcedStreamBeamSearchKey = []byte(`"use_beam_search"`)
-)
-
 // forcedStreamBlocker names the option of a non-streamed chat completion or
 // completion request that rules out sending it upstream as a stream, "" when
 // there is none:
@@ -61,12 +56,8 @@ var (
 // The request worked non-streamed, so it stays non-streamed: it only misses
 // the TTFT (force_stream_for_ttft) or is observed instead of gated (the loop
 // gate's force_stream).
-func forcedStreamBlocker(body []byte) string {
-	// Most requests have neither key and skip indexing the object.
-	if !forcedStreamHasKeys(body) {
-		return ""
-	}
-	top, _ := jsonscan.ScanTop(body)
+func forcedStreamBlocker(body *reqbody.Body) string {
+	top := body.Top()
 	// A loosely typed client sends the value as a string ("3", "true"), which
 	// the provider coerces: it counts as the number or the boolean it spells.
 	if bestOf, err := strconv.ParseFloat(forcedStreamScalar(top.RawFold("best_of")), 64); err == nil && bestOf > 1 {
@@ -78,33 +69,31 @@ func forcedStreamBlocker(body []byte) string {
 	return ""
 }
 
-// forcedStreamKeysContextKey carries, for one client request, whether its body
-// holds either option key of forcedStreamBlocker at all.
-type forcedStreamKeysContextKey struct{}
+// forcedStreamBaseContextKey carries the base body of one client request.
+type forcedStreamBaseContextKey struct{}
 
-// forcedStreamHasKeys reports whether body holds either option key anywhere
-// in its bytes: the scan forcedStreamBlocker starts with.
-func forcedStreamHasKeys(body []byte) bool {
-	return bytes.Contains(body, forcedStreamBestOfKey) || bytes.Contains(body, forcedStreamBeamSearchKey) || jsonscan.HasEscapedASCII(body)
+// forcedStreamHasKeys reports whether body has either option.
+func forcedStreamHasKeys(body *reqbody.Body) bool {
+	return body.Top().RawFold("best_of") != nil || body.Top().RawFold("use_beam_search") != nil
 }
 
-// withForcedStreamKeyScan scans the request's base body for the option keys
-// once and keeps the answer on the request: every attempt of the request
-// (first credential, retries, fallbacks) prepares its body from that base
-// body, and the scan of a long chat history is the cost of the check.
-func withForcedStreamKeyScan(r *http.Request, baseBody []byte) *http.Request {
-	return r.WithContext(context.WithValue(r.Context(), forcedStreamKeysContextKey{}, forcedStreamHasKeys(baseBody)))
+// withForcedStreamBase keeps the request's base body on the request: every
+// attempt of the request (first credential, retries, fallbacks) prepares its
+// body from it, so whether the option keys occur at all is asked of the base
+// body and answered once.
+func withForcedStreamBase(r *http.Request, baseBody *reqbody.Body) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), forcedStreamBaseContextKey{}, baseBody))
 }
 
 // forcedStreamBlockerForAttempt is forcedStreamBlocker for the body one
 // attempt sends, without the scan when the request's base body is known to
-// hold neither key (withForcedStreamKeyScan). The router does not write these
+// hold neither key (withForcedStreamBase). The router does not write these
 // keys into a body itself, except from the credential's default params, which
 // the caller passes when they were applied to body (added; nil otherwise): a
 // default that sets one of the keys is checked on body as before. Without the
-// request's scan the body is checked as before too.
-func forcedStreamBlockerForAttempt(ctx context.Context, body []byte, added map[string]any) string {
-	if has, known := ctx.Value(forcedStreamKeysContextKey{}).(bool); known && !has {
+// base body, or once it is released, the body is checked as before too.
+func forcedStreamBlockerForAttempt(ctx context.Context, body *reqbody.Body, added map[string]any) string {
+	if base, _ := ctx.Value(forcedStreamBaseContextKey{}).(*reqbody.Body); len(base.Bytes()) > 0 && !forcedStreamHasKeys(base) {
 		_, bestOf := added["best_of"]
 		_, beam := added["use_beam_search"]
 		if !bestOf && !beam {
@@ -122,32 +111,6 @@ func forcedStreamScalar(raw json.RawMessage) string {
 		return strings.TrimSpace(s)
 	}
 	return string(bytes.TrimSpace(raw))
-}
-
-// forcedStreamOptions is how a non-streamed request is rewritten into a
-// streamed one.
-type forcedStreamOptions struct {
-	// includeUsage asks for the usage chunk (stream_options.include_usage):
-	// without it an OpenAI-wire stream carries no usage, and neither does the
-	// rebuilt answer.
-	includeUsage bool
-	// continuousUsage asks vLLM for the running usage on every chunk.
-	continuousUsage bool
-	// replaceOptions drops the stream_options the client sent first.
-	replaceOptions bool
-}
-
-// forcedStreamRequestBody returns body with "stream": true and the
-// stream_options opts asks for. stream and stream_options are replaced, never
-// added twice. ok is false, and body is returned as is, when body is not a
-// JSON object.
-func forcedStreamRequestBody(body []byte, opts forcedStreamOptions) (out []byte, ok bool) {
-	return editStreamRequest(body, streamRequestEdit{
-		forceStream:     true,
-		includeUsage:    opts.includeUsage,
-		continuousUsage: opts.continuousUsage,
-		replaceOptions:  opts.replaceOptions,
-	})
 }
 
 // streamReadDeadline bounds the read of an upstream body by request_timeout:

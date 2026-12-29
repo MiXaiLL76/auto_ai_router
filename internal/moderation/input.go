@@ -3,12 +3,17 @@ package moderation
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"mime"
 	"net/url"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 type InputBlock struct {
@@ -23,52 +28,41 @@ type InputBlock struct {
 // that could not be read (a provider-native file id, a malformed reference):
 // they are reported to the caller instead of aborting the extraction, so the
 // rest of the request -- its text above all -- is still screened.
-func inputForRequest(ctx context.Context, path string, body []byte) ([]InputBlock, []string, error) {
+func inputForRequest(ctx context.Context, path string, body *reqbody.Body) ([]InputBlock, []string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	var request struct {
-		Messages json.RawMessage `json:"messages"`
-		Input    json.RawMessage `json:"input"`
-	}
-	if err := json.Unmarshal(body, &request); err != nil {
-		return nil, nil, err
+	if body.Top() == nil {
+		return nil, nil, errors.New("the request body is not a JSON object")
 	}
 	if path == "/v1/completions" {
-		texts, err := legacyPrompts(body)
 		var blocks []InputBlock
-		for _, text := range texts {
+		for _, text := range legacyPrompts(body) {
 			blocks = append(blocks, InputBlock{Type: "text", Text: text})
 		}
-		return blocks, nil, err
+		return blocks, nil, nil
 	}
-	raw := request.Messages
+	name := "messages"
 	compact := path == "/v1/responses/compact"
 	if path == "/v1/responses" || compact {
-		raw = request.Input
+		name = "input"
 	}
-	raw = json.RawMessage(strings.TrimSpace(string(raw)))
-	if len(raw) == 0 || string(raw) == "null" {
+	raw := body.Top().RawFold(name)
+	if len(raw) == 0 || jsonscan.IsNull(raw) {
 		return nil, nil, nil
 	}
 	if raw[0] == '"' {
 		return contentBlocks(ctx, raw, compact)
 	}
-	var items []json.RawMessage
-	if raw[0] == '{' {
-		items = []json.RawMessage{raw}
-	} else if err := json.Unmarshal(raw, &items); err != nil {
-		return nil, nil, err
+	items, ok := conversation(body, name)
+	if !ok {
+		return nil, nil, fmt.Errorf("%s is neither text, a message nor an array", name)
 	}
 	var result []InputBlock
 	var notes []string
 	for _, item := range items {
-		item = json.RawMessage(strings.TrimSpace(string(item)))
-		if len(item) == 0 {
-			continue
-		}
-		if compact && item[0] == '"' {
-			blocks, skipped, err := contentBlocks(ctx, item, true)
+		if compact && item.Raw[0] == '"' {
+			blocks, skipped, err := contentBlocks(ctx, item.Raw, true)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -76,18 +70,22 @@ func inputForRequest(ctx context.Context, path string, body []byte) ([]InputBloc
 			notes = append(notes, skipped...)
 			continue
 		}
-		var message struct {
-			Role    string          `json:"role"`
-			Type    string          `json:"type"`
-			Content json.RawMessage `json:"content"`
+		if item.Raw[0] != '{' && !jsonscan.IsNull(item.Raw) {
+			return nil, nil, fmt.Errorf("%s holds an item that is not an object", name)
 		}
-		if err := json.Unmarshal(item, &message); err != nil {
+		message, _ := jsonscan.ScanTop(item.Raw)
+		role, err := foldedString(message, "role")
+		if err != nil {
 			return nil, nil, err
 		}
-		if message.Role != "user" || (message.Type != "" && message.Type != "message") {
+		itemType, err := foldedString(message, "type")
+		if err != nil {
+			return nil, nil, err
+		}
+		if role != "user" || (itemType != "" && itemType != "message") {
 			continue
 		}
-		blocks, skipped, err := contentBlocks(ctx, message.Content, compact)
+		blocks, skipped, err := contentBlocks(ctx, message.RawFold("content"), compact)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -95,6 +93,28 @@ func inputForRequest(ctx context.Context, path string, body []byte) ([]InputBloc
 		notes = append(notes, skipped...)
 	}
 	return result, notes, nil
+}
+
+// conversation returns the items of the member name, a single one when it is an
+// object. Like the converters, which decode into structs, the screening matches
+// the names it reads without regard to case.
+func conversation(body *reqbody.Body, name string) (items []jsonscan.Item, ok bool) {
+	raw := body.Top().RawFold(name)
+	if own := body.Raw(name); len(raw) > 0 && len(own) > 0 && &own[0] == &raw[0] && raw[0] == '[' {
+		return body.Items(name)
+	}
+	return jsonscan.ScanItemList(raw)
+}
+
+// foldedString returns the text the member name leaves in a struct field: null
+// keeps what an earlier spelling of the name has set.
+func foldedString(top *jsonscan.Top, name string) (value string, err error) {
+	for _, raw := range top.RawFoldAll(name) {
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return "", err
+		}
+	}
+	return value, nil
 }
 
 // contentBlocks collects the screenable blocks of one message's content, plus
@@ -289,88 +309,65 @@ func readAttachmentFields(part map[string]json.RawMessage, block *InputBlock, fi
 	return nil
 }
 
-func legacyPrompts(body []byte) ([]string, error) {
-	var request struct {
-		Prompt json.RawMessage `json:"prompt"`
-	}
-	if err := json.Unmarshal(body, &request); err != nil {
-		return nil, err
-	}
+func legacyPrompts(body *reqbody.Body) []string {
+	prompt := body.Top().RawFold("prompt")
 	var text string
-	if json.Unmarshal(request.Prompt, &text) == nil {
+	if json.Unmarshal(prompt, &text) == nil {
 		if strings.TrimSpace(text) == "" {
-			return nil, nil
+			return nil
 		}
-		return []string{text}, nil
+		return []string{text}
 	}
 	var prompts []string
-	if json.Unmarshal(request.Prompt, &prompts) != nil {
-		return nil, nil
+	if json.Unmarshal(prompt, &prompts) != nil {
+		return nil
 	}
 	var result []string
-	for _, prompt := range prompts {
-		if strings.TrimSpace(prompt) != "" {
-			result = append(result, prompt)
+	for _, text := range prompts {
+		if strings.TrimSpace(text) != "" {
+			result = append(result, text)
 		}
 	}
-	return result, nil
+	return result
 }
 
 // ContainsAttachments inspects typed content blocks without fetching attachments.
 // A malformed attachment reference still selects the request so Check can report its error.
-func ContainsAttachments(path string, body []byte) bool {
-	var request struct {
-		Messages json.RawMessage `json:"messages"`
-		Input    json.RawMessage `json:"input"`
-	}
-	if json.Unmarshal(body, &request) != nil {
-		return false
-	}
-	var raw json.RawMessage
+func ContainsAttachments(path string, body *reqbody.Body) bool {
+	name := "messages"
 	switch path {
 	case "/v1/chat/completions", "/v1/messages":
-		raw = request.Messages
 	case "/v1/responses", "/v1/responses/compact":
-		raw = request.Input
+		name = "input"
 	default:
 		return false
 	}
-	var messages []json.RawMessage
-	if json.Unmarshal(raw, &messages) != nil {
-		messages = []json.RawMessage{raw}
-	}
-	for _, raw := range messages {
-		var message struct {
-			Content json.RawMessage `json:"content"`
-		}
-		if json.Unmarshal(raw, &message) == nil && contentContainsAttachments(message.Content) {
-			return true
-		}
-	}
-	return false
+	items, _ := conversation(body, name)
+	return slices.ContainsFunc(items, func(item jsonscan.Item) bool {
+		message, _ := jsonscan.ScanTop(item.Raw)
+		return contentContainsAttachments(message.RawFold("content"))
+	})
 }
 
-func contentContainsAttachments(raw json.RawMessage) bool {
-	var parts []json.RawMessage
-	if json.Unmarshal(raw, &parts) != nil {
-		return false
-	}
-	for _, raw := range parts {
-		var part struct {
-			Type    string          `json:"type"`
-			Content json.RawMessage `json:"content"`
-		}
-		if json.Unmarshal(raw, &part) != nil {
+func contentContainsAttachments(raw []byte) bool {
+	parts, _ := jsonscan.ScanItems(raw)
+	for _, part := range parts {
+		value, _ := jsonscan.ScanTop(part.Raw)
+		kind, err := foldedString(value, "type")
+		if err != nil {
 			continue
 		}
-		if part.Type != "" && part.Type != "text" && part.Type != "input_text" && part.Type != "tool_result" {
-			var fields map[string]json.RawMessage
-			if json.Unmarshal(raw, &fields) == nil && isAttachmentPart(fields, part.Type) {
+		switch kind {
+		case "", "text", "input_text":
+		case "tool_result":
+			if contentContainsAttachments(value.RawFold("content")) {
 				return true
 			}
-		}
-		if part.Type == "tool_result" && contentContainsAttachments(part.Content) {
-			return true
+		default:
+			var fields map[string]json.RawMessage
+			if json.Unmarshal(part.Raw, &fields) == nil && isAttachmentPart(fields, kind) {
+				return true
+			}
 		}
 	}
 	return false

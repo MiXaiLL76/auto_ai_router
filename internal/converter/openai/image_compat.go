@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 func IsGptImage1MiniModel(modelID string) bool {
@@ -40,39 +41,27 @@ func AddsImageWatermark(modelID string) bool {
 // overriding any client-supplied value. Other fields are forwarded byte-for-byte;
 // bodies that are not a JSON object are returned unchanged — multipart edits get
 // the same opt-out from RewriteImageEditMultipart.
-func DisableImageWatermark(body []byte) []byte {
-	top, ok := jsonscan.ScanTop(body)
-	if !ok {
+func DisableImageWatermark(body *reqbody.Body) *reqbody.Body {
+	if string(body.Raw("watermark")) == "false" {
 		return body
 	}
-	if current, _ := top.Raw("watermark"); string(current) == "false" {
-		return body
-	}
-	return top.Rewrite(jsonscan.Edit{Name: "watermark", Raw: []byte("false")})
+	return body.Edit(jsonscan.Edit{Name: "watermark", Raw: []byte("false")})
 }
 
-func RewriteImageMiniJSON(body []byte, modelID string, edit bool) []byte {
+func RewriteImageMiniJSON(body *reqbody.Body, modelID string, edit bool) *reqbody.Body {
 	if !IsGptImage1MiniModel(modelID) {
 		return body
 	}
-	top, ok := jsonscan.ScanTop(body)
-	if !ok {
-		return body
-	}
 	var edits []jsonscan.Edit
-	raw, _ := top.Raw("quality")
 	var quality string
-	if json.Unmarshal(raw, &quality) == nil {
+	if json.Unmarshal(body.Raw("quality"), &quality) == nil {
 		if normalized := normalizeImageMiniQuality(quality); normalized != quality {
 			value, _ := json.Marshal(normalized)
 			edits = append(edits, jsonscan.Edit{Name: "quality", Raw: value})
 		}
 	}
-	if edit && top.Has("input_fidelity") {
+	if edit && body.Has("input_fidelity") {
 		edits = append(edits, jsonscan.Edit{Name: "input_fidelity"})
 	}
-	if len(edits) == 0 {
-		return body
-	}
-	return top.Rewrite(edits...)
+	return body.Edit(edits...)
 }

@@ -636,7 +636,7 @@ func chatForceStatelessResponses(raw map[string]interface{}) {
 
 // chatRequestWantsReasoning reports whether raw is a request this codebase already
 // knows or can tell is going to a reasoning-capable model: the model belongs to one of
-// the families ReplaceBodyParam already treats as reasoning-capable (openai.
+// the families openai.ClientParamRules already treats as reasoning-capable (openai.
 // IsReasoningModel -- covers the common, intended case: responses_only exists
 // specifically for o1-pro/o3-pro/gpt-5-pro/gpt-6/*-codex-style deployments), or the
 // client explicitly asked for reasoning (a non-empty "reasoning_effort", not yet

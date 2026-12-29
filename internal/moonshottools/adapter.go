@@ -1,10 +1,11 @@
 package moonshottools
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // The names of the function tools the adapter installs in place of the
@@ -90,36 +91,6 @@ type chatFunction struct {
 	Parameters  map[string]any `json:"parameters,omitempty"`
 }
 
-// chatRequest is the part of a Chat Completions request body the adapter
-// reads and rewrites. Everything else in the body is preserved verbatim.
-type chatRequest struct {
-	Model    string     `json:"model,omitempty"`
-	Messages []chatMsg  `json:"messages,omitempty"`
-	Tools    []chatTool `json:"tools,omitempty"`
-}
-
-// chatMsg is one message of the conversation. Only the fields the adapter
-// needs are modelled; the rest of the message is carried as raw JSON when
-// the body is rewritten.
-type chatMsg struct {
-	Role             string          `json:"role"`
-	Content          json.RawMessage `json:"content,omitempty"`
-	Name             string          `json:"name,omitempty"`
-	ToolCallID       string          `json:"tool_call_id,omitempty"`
-	ToolCalls        []chatToolCall  `json:"tool_calls,omitempty"`
-	ReasoningContent string          `json:"reasoning_content,omitempty"`
-}
-
-// chatToolCall is one tool call the model made.
-type chatToolCall struct {
-	ID       string `json:"id"`
-	Type     string `json:"type"`
-	Function struct {
-		Name      string `json:"name"`
-		Arguments string `json:"arguments"`
-	} `json:"function"`
-}
-
 // responsesTool is the shape of one entry of a Responses API tools array.
 //
 // The Responses API names a function tool flatly -- {"type":"function",
@@ -167,13 +138,27 @@ func responsesFunctionTool(tool chatTool) responsesTool {
 // It returns a nil plan when the request has no tools at all or none of them
 // is a built-in the adapter owns -- the overwhelmingly common case, and the
 // one that must cost nothing.
-func PlanTools(body []byte) *ToolPlan {
-	var request chatRequest
-	if err := json.Unmarshal(body, &request); err != nil {
+func PlanTools(body *reqbody.Body) *ToolPlan {
+	if !exposesAny(body) {
 		return nil
 	}
+	var tools []chatTool
+	if json.Unmarshal(body.Raw("tools"), &tools) != nil {
+		return nil
+	}
+	return planTools(tools)
+}
+
+// exposesAny is false for a body that names none of the tools the adapter
+// installs or intercepts: each of their names contains "web_".
+// TestEveryExposedToolNameContainsThePrefilter pins that to the name lists.
+func exposesAny(body *reqbody.Body) bool {
+	return body.Contains("web_")
+}
+
+func planTools(tools []chatTool) *ToolPlan {
 	plan := &ToolPlan{}
-	for _, tool := range request.Tools {
+	for _, tool := range tools {
 		switch tool.Type {
 		case BuiltinWebSearch, BuiltinWebSearchPreview:
 			plan.NeedsSearch = true
@@ -321,23 +306,14 @@ func (a SearchProArguments) ToSearchProRequest() SearchProRequest {
 //
 // The body is returned unchanged when it has no built-in tool the adapter
 // owns.
-func RewriteRequest(body []byte) ([]byte, *ToolPlan, error) {
+func RewriteRequest(body *reqbody.Body) (*reqbody.Body, *ToolPlan) {
 	plan := PlanTools(body)
 	if plan.Empty() {
-		return body, nil, nil
-	}
-
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &fields); err != nil {
-		return nil, nil, fmt.Errorf("moonshottools: parsing request body: %w", err)
-	}
-	rawTools, ok := fields["tools"]
-	if !ok {
-		return body, nil, nil
+		return body, nil
 	}
 	var tools []chatTool
-	if err := json.Unmarshal(rawTools, &tools); err != nil {
-		return nil, nil, fmt.Errorf("moonshottools: parsing tools: %w", err)
+	if json.Unmarshal(body.Raw("tools"), &tools) != nil {
+		return body, nil
 	}
 
 	rewritten := make([]chatTool, 0, len(tools)+3)
@@ -353,16 +329,13 @@ func RewriteRequest(body []byte) ([]byte, *ToolPlan, error) {
 			rewritten = append(rewritten, tool)
 		}
 	}
-	encoded, err := json.Marshal(rewritten)
-	if err != nil {
-		return nil, nil, fmt.Errorf("moonshottools: encoding tools: %w", err)
-	}
-	fields["tools"] = encoded
-	result, err := json.Marshal(fields)
-	if err != nil {
-		return nil, nil, fmt.Errorf("moonshottools: encoding request body: %w", err)
-	}
-	return result, plan, nil
+	return withTools(body, rewritten), plan
+}
+
+// withTools returns body with tools in place of the ones it has.
+func withTools(body *reqbody.Body, tools any) *reqbody.Body {
+	encoded, _ := json.Marshal(tools) //nolint:errcheck // tools are decoded JSON and constants
+	return body.Set("tools", encoded)
 }
 
 // HasBuiltInTool reports whether a Responses API request body asks for one of
@@ -371,26 +344,8 @@ func RewriteRequest(body []byte) ([]byte, *ToolPlan, error) {
 // It is what the router's passthrough branch asks: a request that carries a
 // built-in search must not be forwarded as it is (the provider refuses it),
 // while every other /v1/responses request keeps the passthrough path.
-func HasBuiltInTool(body []byte) bool {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &fields); err != nil {
-		return false
-	}
-	rawTools, ok := fields["tools"]
-	if !ok {
-		return false
-	}
-	var tools []responsesTool
-	if err := json.Unmarshal(rawTools, &tools); err != nil {
-		return false
-	}
-	for _, tool := range tools {
-		switch tool.Type {
-		case BuiltinWebSearch, BuiltinWebSearchPreview, BuiltinMoonshotSearchPro, BuiltinWebFetch:
-			return true
-		}
-	}
-	return false
+func HasBuiltInTool(body *reqbody.Body) bool {
+	return !PlanTools(body).Empty()
 }
 
 // ExposesTool reports whether the request offers the model any tool this
@@ -415,24 +370,12 @@ func HasBuiltInTool(body []byte) bool {
 // Only the tools are decoded, and only after a cheap substring check says
 // there is something to decode: this runs on the hot path, and the messages
 // of a long conversation are the bulk of the body.
-func ExposesTool(body []byte) bool {
-	// Every name this adapter installs or intercepts contains "web_", and a
-	// request that offers none of them cannot contain it either. The check is
-	// free and keeps the decode -- and its allocation -- off the requests that
-	// are the whole point of the gate: the ones with no tools of ours.
-	// TestEveryExposedToolNameContainsThePrefilter pins that assumption to the
-	// name lists, so adding a tool that breaks it fails a test rather than
-	// silently reopening the buffering.
-	if !bytes.Contains(body, []byte("web_")) {
+func ExposesTool(body *reqbody.Body) bool {
+	var tools []chatTool
+	if !exposesAny(body) || json.Unmarshal(body.Raw("tools"), &tools) != nil {
 		return false
 	}
-	var request struct {
-		Tools []chatTool `json:"tools,omitempty"`
-	}
-	if err := json.Unmarshal(body, &request); err != nil {
-		return false
-	}
-	for _, tool := range request.Tools {
+	for _, tool := range tools {
 		switch tool.Type {
 		case BuiltinWebSearch, BuiltinWebSearchPreview, BuiltinMoonshotSearchPro, BuiltinWebFetch:
 			return true
@@ -454,18 +397,13 @@ func ExposesTool(body []byte) bool {
 // Chat Completions drops every built-in tool, so the takeover has to happen
 // before it -- the adapter's replacement is an ordinary function tool, which
 // the conversion keeps.
-func RewriteResponsesRequest(body []byte) ([]byte, *ToolPlan, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &fields); err != nil {
-		return nil, nil, fmt.Errorf("moonshottools: parsing request body: %w", err)
-	}
-	rawTools, ok := fields["tools"]
-	if !ok {
-		return body, nil, nil
+func RewriteResponsesRequest(body *reqbody.Body) (*reqbody.Body, *ToolPlan) {
+	if !exposesAny(body) {
+		return body, nil
 	}
 	var tools []responsesTool
-	if err := json.Unmarshal(rawTools, &tools); err != nil {
-		return nil, nil, fmt.Errorf("moonshottools: parsing tools: %w", err)
+	if json.Unmarshal(body.Raw("tools"), &tools) != nil {
+		return body, nil
 	}
 
 	plan := &ToolPlan{}
@@ -491,16 +429,10 @@ func RewriteResponsesRequest(body []byte) ([]byte, *ToolPlan, error) {
 			rewritten = append(rewritten, tool)
 		}
 	}
-	encoded, err := json.Marshal(rewritten)
-	if err != nil {
-		return nil, nil, fmt.Errorf("moonshottools: encoding tools: %w", err)
+	if plan.Empty() {
+		return body, nil
 	}
-	fields["tools"] = encoded
-	result, err := json.Marshal(fields)
-	if err != nil {
-		return nil, nil, fmt.Errorf("moonshottools: encoding request body: %w", err)
-	}
-	return result, plan, nil
+	return withTools(body, rewritten), plan
 }
 
 // searchFunctionTool builds the function tool that replaces the built-in

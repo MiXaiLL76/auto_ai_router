@@ -6,6 +6,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
 )
 
@@ -17,7 +18,7 @@ func TestAnalyzeInputMedia_ChatImages(t *testing.T) {
 		`{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}},` +
 		`{"type":"image_url","image_url":{"url":"https://example.com/cat.jpg"}}]}]}`)
 
-	media := analyzeInputMedia(body, visionFormatChat)
+	media := analyzeInputMedia(reqbody.New(body), visionFormatChat)
 	require.NotNil(t, media)
 
 	assert.Equal(t, 2, media.imageCount())
@@ -36,7 +37,7 @@ func TestAnalyzeInputMedia_MessagesBlocks(t *testing.T) {
 		`{"type":"image","source":{"type":"url","url":"https://example.com/x.png"}}]},` +
 		`{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}}]}]}`)
 
-	media := analyzeInputMedia(body, visionFormatMessages)
+	media := analyzeInputMedia(reqbody.New(body), visionFormatMessages)
 	require.NotNil(t, media)
 
 	assert.Equal(t, 2, media.imageCount(), "the nested tool-result image counts too")
@@ -49,9 +50,9 @@ func TestAnalyzeInputMedia_MessagesBlocks(t *testing.T) {
 // TestAnalyzeInputMedia_None is the common case: a text-only request costs one
 // substring scan and nothing else.
 func TestAnalyzeInputMedia_None(t *testing.T) {
-	assert.Nil(t, analyzeInputMedia([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`), visionFormatChat))
+	assert.Nil(t, analyzeInputMedia(reqbody.New([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)), visionFormatChat))
 	assert.Nil(t, analyzeInputMedia(nil, visionFormatChat))
-	assert.Nil(t, analyzeInputMedia([]byte(`not json`), visionFormatChat))
+	assert.Nil(t, analyzeInputMedia(reqbody.New([]byte(`not json`)), visionFormatChat))
 }
 
 // TestInputMedia_SHA256 pins the fingerprint: the same picture in two requests
@@ -65,7 +66,7 @@ func TestInputMedia_SHA256(t *testing.T) {
 		`{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,` + jpeg + `"}},` +
 		`{"type":"image_url","image_url":{"url":"https://example.com/cat.jpg"}}]}]}`)
 
-	first := analyzeInputMedia(body, visionFormatChat)
+	first := analyzeInputMedia(reqbody.New(body), visionFormatChat)
 	require.NotNil(t, first)
 	// The event waits for the background pass: sha256s() starts it if it has
 	// not begun and returns the finished hashes.
@@ -74,13 +75,13 @@ func TestInputMedia_SHA256(t *testing.T) {
 	assert.Len(t, hashes[0], 64)
 
 	// The same picture in another request fingerprints the same.
-	second := analyzeInputMedia(body, visionFormatChat)
+	second := analyzeInputMedia(reqbody.New(body), visionFormatChat)
 	require.NotNil(t, second)
 	assert.Equal(t, hashes, second.sha256s())
 
 	// A different picture does not.
-	other := analyzeInputMedia([]byte(`{"messages":[{"content":[`+
-		`{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,//8="}}]}]}`), visionFormatChat)
+	other := analyzeInputMedia(reqbody.New([]byte(`{"messages":[{"content":[`+
+		`{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,//8="}}]}]}`)), visionFormatChat)
 	require.NotNil(t, other)
 	assert.NotEqual(t, hashes[1], other.sha256s()[0])
 }
@@ -139,9 +140,9 @@ func TestInputMedia_SameBytesDifferentBase64Spelling(t *testing.T) {
 	unpadded := `{"messages":[{"content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AQI"}}]}]}`
 	source := `{"messages":[{"content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AQI="}}]}]}`
 
-	a := analyzeInputMedia([]byte(padded), visionFormatChat)
-	b := analyzeInputMedia([]byte(unpadded), visionFormatChat)
-	c := analyzeInputMedia([]byte(source), visionFormatMessages)
+	a := analyzeInputMedia(reqbody.New([]byte(padded)), visionFormatChat)
+	b := analyzeInputMedia(reqbody.New([]byte(unpadded)), visionFormatChat)
+	c := analyzeInputMedia(reqbody.New([]byte(source)), visionFormatMessages)
 	require.NotNil(t, a)
 	require.NotNil(t, b)
 	require.NotNil(t, c)
@@ -154,7 +155,7 @@ func TestInputMedia_SameBytesDifferentBase64Spelling(t *testing.T) {
 func TestInputMedia_FileBackedImageIsNotAURL(t *testing.T) {
 	body := []byte(`{"input":[{"role":"user","content":[` +
 		`{"type":"input_image","file_id":"file-123"}]}]}`)
-	media := analyzeInputMedia(body, visionFormatResponses)
+	media := analyzeInputMedia(reqbody.New(body), visionFormatResponses)
 	require.NotNil(t, media)
 	assert.Equal(t, 1, media.imageCount())
 	assert.Equal(t, 0, media.imageURLs, "a file id is not a URL")
@@ -166,7 +167,7 @@ func TestInputMedia_FileBackedImageIsNotAURL(t *testing.T) {
 func TestInputMedia_ResponsesInputObject(t *testing.T) {
 	body := []byte(`{"input":{"role":"user","content":[` +
 		`{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="}]}}`)
-	media := analyzeInputMedia(body, visionFormatResponses)
+	media := analyzeInputMedia(reqbody.New(body), visionFormatResponses)
 	require.NotNil(t, media)
 	assert.Equal(t, 1, media.imageCount())
 	assert.Equal(t, []string{"image/png"}, media.imageFormats())
@@ -176,7 +177,7 @@ func TestInputMedia_ResponsesInputObject(t *testing.T) {
 // the logged format is the MIME type, not the scheme.
 func TestInputMedia_UppercaseDataURL(t *testing.T) {
 	body := []byte(`{"messages":[{"content":[{"type":"image_url","image_url":{"url":"DATA:image/png;base64,AAAA"}}]}]}`)
-	media := analyzeInputMedia(body, visionFormatChat)
+	media := analyzeInputMedia(reqbody.New(body), visionFormatChat)
 	require.NotNil(t, media)
 	assert.Equal(t, []string{"image/png"}, media.imageFormats())
 	assert.Equal(t, 1, media.imageCount())
@@ -189,7 +190,7 @@ func TestInputMedia_EmptyDataURLHasNoHash(t *testing.T) {
 	body := []byte(`{"messages":[{"content":[` +
 		`{"type":"image_url","image_url":{"url":"data:image/png;base64,"}},` +
 		`{"type":"image_url","image_url":{"url":"data:image/png,"}}]}]}`)
-	media := analyzeInputMedia(body, visionFormatChat)
+	media := analyzeInputMedia(reqbody.New(body), visionFormatChat)
 	require.NotNil(t, media)
 	assert.Equal(t, 2, media.imageCount(), "both parts are images of the request")
 	assert.Empty(t, media.sha256s(), "no payload, no fingerprint -- never the empty string's hash")
@@ -201,7 +202,7 @@ func TestInputMedia_EmptyDataURLHasNoHash(t *testing.T) {
 func TestInputMedia_NonBase64DataURLNotHashed(t *testing.T) {
 	body := []byte(`{"messages":[{"content":[` +
 		`{"type":"image_url","image_url":{"url":"data:text/plain,hello"}}]}]}`)
-	media := analyzeInputMedia(body, visionFormatChat)
+	media := analyzeInputMedia(reqbody.New(body), visionFormatChat)
 	require.NotNil(t, media)
 	assert.Equal(t, 1, media.imageCount())
 	assert.Empty(t, media.sha256s())

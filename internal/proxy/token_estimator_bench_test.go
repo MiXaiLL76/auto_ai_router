@@ -5,6 +5,8 @@ import (
 	stdjson "encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // --- stdlib-only baselines ---
@@ -188,7 +190,7 @@ func BenchmarkEstimatePromptTokensForModel(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		estimatePromptTokensForModel(chatBody5632Tokens, "gpt-4o-mini")
+		estimatePromptTokensForModel(reqbody.Parse(chatBody5632Tokens), "gpt-4o-mini")
 	}
 }
 
@@ -204,6 +206,6 @@ func BenchmarkSetPromptTokensEstimate_ArmedNeverCalled(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		logCtx := &RequestLogContext{}
-		prx.setPromptTokensEstimate(logCtx, chatBody5632Tokens, "gpt-4o-mini")
+		prx.setPromptTokensEstimate(logCtx, reqbody.Parse(chatBody5632Tokens), "gpt-4o-mini")
 	}
 }

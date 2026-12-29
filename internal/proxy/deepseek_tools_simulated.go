@@ -7,6 +7,7 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/mixaill76/auto_ai_router/internal/toolloop"
 )
 
@@ -29,7 +30,7 @@ func (p *Proxy) deepSeekSimulatedLoop(
 	prepared *orchestratedRequest,
 	cred *config.CredentialConfig,
 	modelID, realModelID string,
-	requestBody []byte,
+	requestBody *reqbody.Body,
 	assembled []byte,
 	start time.Time,
 	attemptedCreds map[string]bool,
@@ -61,7 +62,7 @@ func (p *Proxy) deepSeekSimulatedLoop(
 		// router's own function must never reach the client, which never
 		// declared it.
 		last := step == p.deepSeekToolsMaxSteps-1
-		var next []byte
+		var next *reqbody.Body
 		var err error
 		if last {
 			next, err = cycle.FinalBody(r.Context(), current)
@@ -119,7 +120,7 @@ func (p *Proxy) deepSeekSimulatedStep(
 	prepared *orchestratedRequest,
 	cred *config.CredentialConfig,
 	modelID, realModelID string,
-	body []byte,
+	body *reqbody.Body,
 	start time.Time,
 	attemptedCreds map[string]bool,
 ) ([]byte, *toolloop.Usage, error) {

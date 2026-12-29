@@ -8,6 +8,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody/bodytest"
 )
 
 func TestRequestToChat_InputAudioURL(t *testing.T) {
@@ -139,7 +141,7 @@ func TestPrepareCodexPassthrough_InputAudioLegacyForm(t *testing.T) {
 	assertCodexPassthroughMatchesDecode(t, body)
 
 	var parsed map[string]interface{}
-	require.NoError(t, json.Unmarshal(PrepareCodexPassthrough(body, false), &parsed))
+	require.NoError(t, json.Unmarshal(PrepareCodexPassthrough(reqbody.Parse(body), false).Bytes(), &parsed))
 	parts := parsed["input"].([]interface{})[0].(map[string]interface{})["content"].([]interface{})
 	require.Len(t, parts, 2)
 	audio := parts[1].(map[string]interface{})
@@ -155,7 +157,7 @@ func TestPrepareCodexPassthrough_InputAudioAlreadyURL(t *testing.T) {
 	body := []byte(`{"model":"gpt-5","input":[{"role":"user","content":[
 		{"type":"input_audio","audio_url":"data:audio/wav;base64,QkFTRTY0"}
 	]}]}`)
-	got := PrepareCodexPassthrough(body, false)
+	got := PrepareCodexPassthrough(reqbody.Parse(body), false).Bytes()
 	assert.Equal(t, string(body), string(got), "an input_audio part already in the audio_url form must be forwarded untouched")
 }
 
@@ -166,7 +168,7 @@ func TestPrepareCodexPassthrough_InputAudioEscapedASCII(t *testing.T) {
 	assertCodexPassthroughMatchesDecode(t, body)
 
 	var parsed map[string]interface{}
-	require.NoError(t, json.Unmarshal(PrepareCodexPassthrough(body, false), &parsed))
+	require.NoError(t, json.Unmarshal(PrepareCodexPassthrough(reqbody.Parse(body), false).Bytes(), &parsed))
 	parts := parsed["input"].([]interface{})[0].(map[string]interface{})["content"].([]interface{})
 	audio := parts[0].(map[string]interface{})
 	assert.Equal(t, "data:audio/wav;base64,QkFTRTY0", audio["audio_url"])
@@ -236,7 +238,7 @@ func TestPrependHistoryToInput_PreservesVideoOutputItems(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(prevResponse), &prev))
 
 	body := []byte(`{"model":"gpt-6.3-astra","input":[{"role":"user","content":"what happens next?"}]}`)
-	restored, err := PrependHistoryToInput(body, nil, prev.Output)
+	restored, err := bodytest.Bytes2(PrependHistoryToInput(reqbody.Parse(body), nil, prev.Output))
 	require.NoError(t, err)
 
 	var parsed map[string]interface{}
@@ -263,7 +265,7 @@ func TestPrependHistoryToInput_PreservesVideoInputItems(t *testing.T) {
 		{"role":"user","content":"next question"}
 	]`)
 	body := []byte(`{"model":"gpt-6.3-astra","input":[{"role":"user","content":"follow up"}]}`)
-	restored, err := PrependHistoryToInput(body, history, nil)
+	restored, err := bodytest.Bytes2(PrependHistoryToInput(reqbody.Parse(body), history, nil))
 	require.NoError(t, err)
 
 	var parsed map[string]interface{}
@@ -283,7 +285,7 @@ func TestExtractInputArray_PreservesVideoItemsRaw(t *testing.T) {
 		{"type":"video_read_call_output","call_id":"call_vr","execution":"client","output":[{"type":"input_text","text":"frame-data"}]},
 		{"role":"user","content":"next"}
 	]}`)
-	extracted := ExtractInputArray(body)
+	extracted := ExtractInputArray(reqbody.Parse(body))
 	require.NotEmpty(t, extracted)
 
 	var got []interface{}
@@ -336,7 +338,7 @@ func TestPrepareCodexPassthrough_InputAudioNestedLegacyForm(t *testing.T) {
 	assertCodexPassthroughMatchesDecode(t, body)
 
 	var parsed map[string]interface{}
-	require.NoError(t, json.Unmarshal(PrepareCodexPassthrough(body, false), &parsed))
+	require.NoError(t, json.Unmarshal(PrepareCodexPassthrough(reqbody.Parse(body), false).Bytes(), &parsed))
 	parts := parsed["input"].([]interface{})[0].(map[string]interface{})["content"].([]interface{})
 	audio := parts[1].(map[string]interface{})
 	assert.Equal(t, "data:audio/wav;base64,QkFTRTY0", audio["audio_url"])
@@ -364,9 +366,9 @@ func TestPrepareCodexPassthrough_TopLevelInputAudio(t *testing.T) {
 			} {
 				body := []byte(`{"model":"gpt-5","input":` + test.input + `}`)
 				assertCodexPassthroughMatchesDecode(t, body)
-				got := PrepareCodexPassthrough(body, false)
+				got := PrepareCodexPassthrough(reqbody.Parse(body), false).Bytes()
 				require.JSONEq(t, `{"model":"gpt-5","input":`+test.want+`}`, string(got))
-				assert.Equal(t, got, PrepareCodexPassthrough(got, false))
+				assert.Equal(t, got, PrepareCodexPassthrough(reqbody.Parse(got), false).Bytes())
 			}
 		})
 	}

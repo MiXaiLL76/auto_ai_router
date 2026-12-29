@@ -1,12 +1,16 @@
 package responses
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+)
 
 func TestDropReasoningHistoryKeepsTextOfEncryptedReasoning(t *testing.T) {
-	out := DropReasoningHistory([]byte(`{"model":"m","input":[` +
+	out := DropReasoningHistory(reqbody.Parse([]byte(`{"model":"m","input":[` +
 		`{"role":"user","content":"hi"},` +
 		`{"type":"reasoning","id":"r_1","summary":[],"content":[{"type":"reasoning_text","text":"think"}],"encrypted_content":"3f2c0a5e-ref"},` +
-		`{"type":"function_call","id":"fc_1","call_id":"c","name":"f","arguments":"{}"}]}`))
+		`{"type":"function_call","id":"fc_1","call_id":"c","name":"f","arguments":"{}"}]}`))).Bytes()
 	input := decodeInput(t, out)
 	if len(input) != 3 {
 		t.Fatalf("expected 3 items: %s", out)
@@ -53,13 +57,13 @@ func TestFillReasoningText(t *testing.T) {
 			if tc.want != "" {
 				want = `{"model":"m","input":[` + tc.want + `],"stream":true}`
 			}
-			if got := string(FillReasoningText([]byte(body))); got != want {
+			if got := string(FillReasoningText(reqbody.Parse([]byte(body))).Bytes()); got != want {
 				t.Fatalf("got  %s\nwant %s", got, want)
 			}
 		})
 	}
 	for _, body := range []string{`{"model":"m","input":"hi"}`, `{"model":"m"}`, `not json`} {
-		if got := string(FillReasoningText([]byte(body))); got != body {
+		if got := string(FillReasoningText(reqbody.Parse([]byte(body))).Bytes()); got != body {
 			t.Fatalf("body changed: %s -> %s", body, got)
 		}
 	}

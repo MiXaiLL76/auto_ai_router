@@ -33,9 +33,8 @@ type syntaxScanner struct {
 	// ASCII character (see HasEscapedASCII), i.e. when some key or value in
 	// the document may be spelled differently from its text.
 	escapedASCII bool
-	// float64Numbers makes a number that does not fit float64 a syntax
-	// error, as it is an error for a decode into interface{}.
-	float64Numbers bool
+	// wideNumbers is set when a number does not fit float64.
+	wideNumbers bool
 }
 
 func (s *syntaxScanner) skipSpace() {
@@ -76,7 +75,7 @@ func (s *syntaxScanner) skipString() (escaped, ok bool) {
 				if i+6 > len(b) || !isHex(b[i+2]) || !isHex(b[i+3]) || !isHex(b[i+4]) || !isHex(b[i+5]) {
 					return escaped, false
 				}
-				if b[i+2] == '0' && b[i+3] == '0' && b[i+4] >= '2' && b[i+4] <= '7' {
+				if b[i+2] == '0' && b[i+3] == '0' && isEscapedWordByte(b[i+4], b[i+5]) {
 					s.escapedASCII = true
 				}
 				i += 6
@@ -226,7 +225,13 @@ func (s *syntaxScanner) skipValue(depth int) bool {
 		}
 	case c == '-' || isDigit(c):
 		start := s.i
-		return s.skipNumber() && (!s.float64Numbers || FitsFloat64(s.b[start:s.i]))
+		if !s.skipNumber() {
+			return false
+		}
+		if !FitsFloat64(s.b[start:s.i]) {
+			s.wideNumbers = true
+		}
+		return true
 	case c == 't':
 		return s.skipLiteral("true")
 	case c == 'f':

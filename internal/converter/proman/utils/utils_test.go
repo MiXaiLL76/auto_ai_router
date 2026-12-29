@@ -6,9 +6,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 func TestIsCredential(t *testing.T) {
@@ -181,7 +183,7 @@ func TestUnsupportedRequest(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, UnsupportedRequest([]byte(tt.body), tt.model))
+			assert.Equal(t, tt.want, UnsupportedRequest(reqbody.Parse([]byte(tt.body)), tt.model))
 		})
 	}
 }

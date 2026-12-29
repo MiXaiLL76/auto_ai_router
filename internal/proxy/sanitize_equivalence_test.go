@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // sanitizeJSONRequestBody rebuilds a changed body by copying its untouched
@@ -47,29 +48,45 @@ func sameJSONDocument(a, b []byte) bool {
 	return aok && bok && reflect.DeepEqual(av, bv)
 }
 
+// sanitizeByDecoding is the previous implementation: the whole body is decoded
+// into raw members and, when anything changes, encoded again.
+func sanitizeByDecoding(body []byte, isMessagesAPI bool) (sanitizedRequestBody, []byte, error) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil || fields == nil {
+		return sanitizedRequestBody{}, body, nil
+	}
+	result, changed, err := sanitizeRequestFields(fields, isMessagesAPI)
+	if err != nil || !changed {
+		return result, body, err
+	}
+	result.Changed = true
+	out, err := json.Marshal(fields)
+	return result, out, err
+}
+
 func assertSanitizeMatchesDecode(t testing.TB, body []byte, isMessagesAPI bool) {
 	t.Helper()
+	body = reqbody.Parse(body).Bytes()
 	got, gotErr := sanitizeJSONRequestBody(body, isMessagesAPI)
-	want, wantErr := sanitizeJSONRequestBodyDecode(body, isMessagesAPI)
+	want, wantBody, wantErr := sanitizeByDecoding(body, isMessagesAPI)
 	if (gotErr == nil) != (wantErr == nil) {
 		t.Fatalf("error %v, decode path says %v\nbody %.300q", gotErr, wantErr, body)
 	}
-	gotBody, wantBody := got.Body, want.Body
-	// The scan handed on with the body must be a scan of that very body, and
-	// say what a fresh scan of it says.
-	if got.scan != nil {
+	gotBody := got.Body.Bytes()
+	// The scan handed on with the body must say what a fresh scan of it says.
+	if got.Body.Top() != nil {
 		fresh, ok := jsonscan.ScanTop(gotBody)
-		if !ok || !got.scan.Describes(gotBody) {
-			t.Fatalf("scan does not describe the returned body %.300q", gotBody)
+		if !ok {
+			t.Fatalf("not a JSON object: %.300q", gotBody)
 		}
 		var a, b []string
-		got.scan.Range(func(name string, raw []byte) { a = append(a, name+"="+string(raw)) })
+		got.Body.Top().Range(func(name string, raw []byte) { a = append(a, name+"="+string(raw)) })
 		fresh.Range(func(name string, raw []byte) { b = append(b, name+"="+string(raw)) })
 		if !reflect.DeepEqual(a, b) {
 			t.Fatalf("scan layout differs from a fresh scan of %.300q", gotBody)
 		}
 	}
-	got.Body, want.Body, got.scan, want.scan = nil, nil, nil, nil
+	got.Body = nil
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("result %+v, decode path says %+v\nbody %.300q", got, want, body)
 	}
@@ -133,15 +150,15 @@ func TestSanitizeJSONRequestBodyKeepsClientBytesWhenNothingChanges(t *testing.T)
 	if err != nil || !got.Changed || !got.Streaming {
 		t.Fatalf("got %+v, err %v", got, err)
 	}
-	if &got.Body[0] != &body[0] || len(got.Body) != len(body) {
+	if &got.Body.Bytes()[0] != &body[0] || len(got.Body.Bytes()) != len(body) {
 		t.Fatal("expected the request body to be passed on without a copy")
 	}
 	// One that does not: only the small member is replaced, the rest is copied as sent.
 	body = []byte(`{"model":"m","messages":[ {"role":"user","content":"a  b"} ],"stream":true}`)
 	got, _ = sanitizeJSONRequestBody(body, false)
 	want := `{"model":"m","messages":[ {"role":"user","content":"a  b"} ],"stream":true,"stream_options":{"include_usage":true}}`
-	if string(got.Body) != want {
-		t.Fatalf("got  %s\nwant %s", got.Body, want)
+	if string(got.Body.Bytes()) != want {
+		t.Fatalf("got  %s\nwant %s", got.Body.Bytes(), want)
 	}
 }
 

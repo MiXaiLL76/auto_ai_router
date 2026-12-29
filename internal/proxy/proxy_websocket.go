@@ -7,7 +7,10 @@ import (
 	"sync"
 
 	"github.com/gorilla/websocket"
+
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
+	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 var wsUpgrader = websocket.Upgrader{
@@ -262,37 +265,32 @@ outerLoop:
 			return
 		}
 
-		var reqMap map[string]interface{}
-		if err := json.Unmarshal(msg, &reqMap); err != nil {
-			p.logger.WarnContext(r.Context(), "ws: invalid JSON in client message", "error", err)
+		body := reqbody.Parse(msg)
+		if body.Top() == nil {
+			p.logger.WarnContext(r.Context(), "ws: client message is not a JSON object")
 			sendWSError(conn, "invalid_request", "Invalid JSON")
 			continue
 		}
 
-		msgType, _ := reqMap["type"].(string)
+		msgType, _ := jsonscan.String(body.Raw("type"))
 		if msgType != "response.create" {
 			p.logger.WarnContext(r.Context(), "ws: unexpected message type from client", "type", msgType)
 			sendWSError(conn, "invalid_request", "Expected type: response.create")
 			continue
 		}
 
-		if model, _ := reqMap["model"].(string); p.modelManager != nil && p.modelManager.IsWebSocketResponses(model) {
+		if model, _ := jsonscan.String(body.Raw("model")); p.modelManager != nil && p.modelManager.IsWebSocketResponses(model) {
 			p.handleNativeResponsesWebSocket(conn, r, msg)
 			return
 		}
 
 		// Remove the protocol-level "type" field before forwarding.
-		delete(reqMap, "type")
+		body = body.Without("type")
 
 		// isStoreFalse is true only when the client explicitly sent store:false.
 		// An absent "store" field defaults to true (persistent store), not false.
-		isStoreFalse := false
-		if storeRaw, exists := reqMap["store"]; exists {
-			if b, ok := storeRaw.(bool); ok && !b {
-				isStoreFalse = true
-			}
-		}
-		prevRespID, _ := reqMap["previous_response_id"].(string)
+		isStoreFalse := string(body.Raw("store")) == "false"
+		prevRespID, _ := jsonscan.String(body.Raw("previous_response_id"))
 		ctx := p.withScopedInput(r.Context(), msg)
 
 		// Handle connection-local cache for store:false continuations.
@@ -313,67 +311,44 @@ outerLoop:
 			// function_call in the previous response. Mismatched call_ids indicate
 			// a broken continuation; reject early and evict the stale cache entry so
 			// a retry correctly returns previous_response_not_found.
-			if inputRaw, ok := reqMap["input"]; ok {
-				if inputArr, ok := inputRaw.([]interface{}); ok {
-					allowedCallIDs := make(map[string]bool)
-					for _, outItem := range previous.response.Output {
-						if outItem.Type == "function_call" && outItem.CallID != "" {
-							allowedCallIDs[outItem.CallID] = true
-						}
-					}
-					for _, item := range inputArr {
-						itemMap, ok := item.(map[string]interface{})
-						if !ok {
-							continue
-						}
-						if itemType, _ := itemMap["type"].(string); itemType == "function_call_output" {
-							callID, _ := itemMap["call_id"].(string)
-							if callID != "" && !allowedCallIDs[callID] {
-								cacheMu.Lock()
-								delete(localCache, prevRespID)
-								cacheMu.Unlock()
-								sendWSError(conn, "invalid_request_error",
-									"No matching function call for call_id: "+callID)
-								continue outerLoop
-							}
-						}
-					}
+			allowedCallIDs := make(map[string]bool)
+			for _, outItem := range previous.response.Output {
+				if outItem.Type == "function_call" && outItem.CallID != "" {
+					allowedCallIDs[outItem.CallID] = true
+				}
+			}
+			items, _ := body.Items("input")
+			for _, item := range items {
+				if itemType, _ := jsonscan.String(item.Type()); itemType != "function_call_output" {
+					continue
+				}
+				output, _ := jsonscan.ScanTop(item.Raw)
+				rawID, _ := output.Raw("call_id")
+				if callID, _ := jsonscan.String(rawID); callID != "" && !allowedCallIDs[callID] {
+					cacheMu.Lock()
+					delete(localCache, prevRespID)
+					cacheMu.Unlock()
+					sendWSError(conn, "invalid_request_error",
+						"No matching function call for call_id: "+callID)
+					continue outerLoop
 				}
 			}
 
 			// Restore input and output locally; store:false has no persistent history.
-			delete(reqMap, "previous_response_id")
-			bodyTmp, err := json.Marshal(reqMap)
-			if err != nil {
-				sendWSError(conn, "internal_error", "Failed to marshal request")
-				continue
-			}
-			merged, err := responses.PrependHistoryToInput(bodyTmp, previous.input, previous.response.Output)
+			body, err = responses.PrependHistoryToInput(body.Without("previous_response_id"), previous.input, previous.response.Output)
 			if err != nil {
 				sendWSError(conn, "invalid_request_error", "Failed to restore conversation input")
-				continue
-			}
-			if err := json.Unmarshal(merged, &reqMap); err != nil {
-				sendWSError(conn, "internal_error", "Failed to decode conversation input")
 				continue
 			}
 		}
 
 		// Always stream over WebSocket.
-		reqMap["stream"] = true
-
-		bodyBytes, err := json.Marshal(reqMap)
-		if err != nil {
-			p.logger.ErrorContext(r.Context(), "ws: failed to marshal request",
-				"error_code", http.StatusInternalServerError, "error", err)
-			sendWSError(conn, "internal_error", "Failed to marshal request")
-			continue
-		}
+		body = setStreamTrue(body)
 
 		internalReq, err := http.NewRequestWithContext(
 			ctx, http.MethodPost,
 			"http://internal/v1/responses",
-			bytes.NewReader(bodyBytes),
+			bytes.NewReader(body.Bytes()),
 		)
 		if err != nil {
 			p.logger.ErrorContext(r.Context(), "ws: failed to create internal request",
@@ -442,7 +417,7 @@ outerLoop:
 			if wsWriter.finalResp != nil {
 				localCache[wsWriter.finalResp.ID] = cachedResponse{
 					response: wsWriter.finalResp,
-					input:    responses.ExtractInputArray(bodyBytes),
+					input:    responses.ExtractInputArray(body),
 				}
 			}
 			// Evict the previous response when a continuation fails so that

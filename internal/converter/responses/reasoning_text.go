@@ -5,54 +5,41 @@ import (
 	"strings"
 
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 var placeholderReasoning = []byte(`{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":" "}]}`)
 
 // FillReasoningText opens every assistant turn that calls a tool after the last user message with the non-empty
 // reasoning_text DeepSeek's thinking mode requires of an account that did not make the calls: the summary text, else " ".
-func FillReasoningText(body []byte) []byte {
-	top, ok := jsonscan.ScanTop(body)
-	if !ok {
-		return body
-	}
-	inputRaw, offset, ok := top.RawSpan("input")
-	if !ok || len(inputRaw) == 0 || inputRaw[0] != '[' {
-		return body
-	}
-	items, types, ok := jsonscan.ScanArrayMembers(inputRaw, "type")
-	if !ok {
-		return body
-	}
+func FillReasoningText(body *reqbody.Body) *reqbody.Body {
+	items, _ := body.Items("input")
 	kinds := make([]string, len(items))
 	assistant := make([]bool, len(items))
 	loopStart := 0
-	for i := range items {
-		if kinds[i], ok = codexItemType(types[i]); !ok {
-			return body
-		}
+	for i, item := range items {
+		kinds[i], _ = jsonscan.String(item.Type())
 		switch kinds[i] {
 		case "reasoning", "function_call", "custom_tool_call":
 			assistant[i] = true
 		case "message", "":
-			if itemTop, scanned := jsonscan.ScanTop(items[i]); scanned {
-				raw, _ := itemTop.Raw("role")
-				switch role, _ := jsonscan.String(raw); role {
-				case "user":
-					loopStart = i + 1
-				case "assistant":
-					assistant[i] = true
-				}
+			switch role, _ := jsonscan.String(item.Role()); role {
+			case "user":
+				loopStart = i + 1
+			case "assistant":
+				assistant[i] = true
 			}
 		}
 	}
 	out := make([][]byte, 0, len(items)+1)
-	out = append(out, items[:loopStart]...)
+	for _, item := range items[:loopStart] {
+		out = append(out, item.Raw)
+	}
 	changed, covered, leading, opensWithReasoning, turnStart := false, false, false, false, -1
 	for i := loopStart; i < len(items); i++ {
 		if !assistant[i] {
 			turnStart = -1
-			out = append(out, items[i])
+			out = append(out, items[i].Raw)
 			continue
 		}
 		if turnStart < 0 {
@@ -60,7 +47,7 @@ func FillReasoningText(body []byte) []byte {
 		}
 		switch kinds[i] {
 		case "reasoning":
-			covered = covered || leading && hasReasoningText(items[i])
+			covered = covered || leading && hasReasoningText(items[i].Raw)
 		case "function_call", "custom_tool_call":
 			if !covered {
 				if opensWithReasoning {
@@ -76,12 +63,12 @@ func FillReasoningText(body []byte) []byte {
 		default:
 			leading = false
 		}
-		out = append(out, items[i])
+		out = append(out, items[i].Raw)
 	}
 	if !changed {
 		return body
 	}
-	return jsonscan.SpliceArray(body, offset, len(inputRaw), out)
+	return body.SetItems("input", out)
 }
 
 type reasoningTexts struct {
@@ -108,7 +95,7 @@ func hasReasoningText(item []byte) bool {
 		return false
 	}
 	for i, part := range parts {
-		if partType, _ := codexItemType(types[i]); partType != "reasoning_text" {
+		if partType, _ := jsonscan.String(types[i]); partType != "reasoning_text" {
 			continue
 		}
 		if partTop, ok := jsonscan.ScanTop(part); ok {

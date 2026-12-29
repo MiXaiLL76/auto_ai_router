@@ -3,8 +3,9 @@ package anthropic
 import (
 	"testing"
 
-	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 func TestInspectMessagesTools(t *testing.T) {
@@ -23,9 +24,8 @@ func TestInspectMessagesTools(t *testing.T) {
 		{"ordinary tools", `{"tools":[{"name":"wait","input_schema":{"type":"object","properties":{"status":{"type":"wait_20261101"}}}}],"messages":[{"content":[{"type":"tool_use","input":{"type":"tool_result","status":"running"}},{"type":"tool_result","content":"status"}]}]}`, MessagesToolFields{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			top, ok := jsonscan.ScanTop([]byte(tc.body))
-			require.True(t, ok)
-			got, err := InspectMessagesTools(top)
+			body := reqbody.Parse([]byte(tc.body))
+			got, err := InspectMessagesTools(body)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got)
 		})
@@ -34,9 +34,8 @@ func TestInspectMessagesTools(t *testing.T) {
 
 func TestInspectMessagesToolsRejectsInvalidStatus(t *testing.T) {
 	for _, fields := range []string{`"status":"done"`, `"status":null`, `"status":true`, `"status":"failed","is_error":false`} {
-		top, ok := jsonscan.ScanTop([]byte(`{"tools":[{"type":"wait_20261101"}],"messages":[{"content":[{"type":"tool_result",` + fields + `}]}]}`))
-		require.True(t, ok)
-		_, err := InspectMessagesTools(top)
+		body := reqbody.Parse([]byte(`{"tools":[{"type":"wait_20261101"}],"messages":[{"content":[{"type":"tool_result",` + fields + `}]}]}`))
+		_, err := InspectMessagesTools(body)
 		require.ErrorContains(t, err, "status")
 	}
 }

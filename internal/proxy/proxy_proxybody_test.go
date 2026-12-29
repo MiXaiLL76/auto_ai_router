@@ -417,13 +417,13 @@ func TestProxyBody_OrchestratedRequest_ProxyBodySet(t *testing.T) {
 
 		// body must contain the real provider name
 		var bodyParsed map[string]interface{}
-		require.NoError(t, json.Unmarshal(prepared.body, &bodyParsed))
+		require.NoError(t, json.Unmarshal(prepared.body.Bytes(), &bodyParsed))
 		assert.Equal(t, modelReal, bodyParsed["model"],
 			"prepared.body must contain the real provider model name")
 
 		// proxyBody must contain the original alias
 		var proxyBodyParsed map[string]interface{}
-		require.NoError(t, json.Unmarshal(prepared.proxyBody, &proxyBodyParsed))
+		require.NoError(t, json.Unmarshal(prepared.proxyBody.Bytes(), &proxyBodyParsed))
 		assert.Equal(t, modelAlias, proxyBodyParsed["model"],
 			"prepared.proxyBody must restore the alias name for proxy forwarding")
 	})

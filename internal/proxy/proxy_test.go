@@ -687,7 +687,7 @@ func TestExtractModelFromBody(t *testing.T) {
 		assert.True(t, result.Streaming)
 
 		var bodyMap map[string]interface{}
-		err = json.Unmarshal(result.Body, &bodyMap)
+		err = json.Unmarshal(result.Body.Bytes(), &bodyMap)
 		assert.NoError(t, err)
 
 		_, hasStreamOptions := bodyMap["stream_options"]
@@ -704,7 +704,7 @@ func TestExtractModelFromBody(t *testing.T) {
 			if tt.checkModifiedBody && result.Streaming {
 				// For streaming requests, verify stream_options.include_usage is set to true
 				var bodyMap map[string]interface{}
-				err := json.Unmarshal(result.Body, &bodyMap)
+				err := json.Unmarshal(result.Body.Bytes(), &bodyMap)
 				assert.NoError(t, err)
 
 				streamOptions, ok := bodyMap["stream_options"].(map[string]interface{})
@@ -732,7 +732,7 @@ func TestExtractModelFromBody(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, "gemini-2.5-flash-image-preview", result.ModelID)
 		assert.False(t, result.Streaming)
-		assert.Equal(t, buf.Bytes(), result.Body)
+		assert.Equal(t, buf.Bytes(), result.Body.Bytes())
 	})
 }
 

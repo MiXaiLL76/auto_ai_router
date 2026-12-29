@@ -134,7 +134,7 @@ func TestSanitizeJSONRequestBody_StripsClientControlledBillingParams(t *testing.
 	require.True(t, result.Changed)
 	assert.Equal(t, "grok-4.7", result.ModelID)
 	var got map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal(result.Body, &got))
+	require.NoError(t, json.Unmarshal(result.Body.Bytes(), &got))
 	assert.NotContains(t, got, "deferred")
 	assert.NotContains(t, got, "service_tier")
 	assert.NotContains(t, got, "search_parameters")
@@ -157,7 +157,7 @@ func TestSanitizeMultipartRequestBody_StripsDeferredAndSearchParameters(t *testi
 
 	require.NoError(t, err)
 	require.True(t, result.Changed)
-	_, parts := parseMultipartTestBody(t, result.Body, contentType)
+	_, parts := parseMultipartTestBody(t, result.Body.Bytes(), contentType)
 	require.Equal(t, []string{"model", "extra_body", "prompt"}, multipartPartNames(parts))
 	assert.JSONEq(t, `{"keep":"yes"}`, string(parts[1].data))
 }

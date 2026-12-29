@@ -21,6 +21,8 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter"
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
+	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // Fixed OpenAI Chat Completions framing tokens around messages and the assistant reply.
@@ -44,88 +46,86 @@ const (
 var openAIInjectedPromptFields = []string{"tools", "functions", "response_format"}
 
 // estimatePromptTokens estimates the number of prompt tokens from the request body.
-func estimatePromptTokens(body []byte) int {
+func estimatePromptTokens(body *reqbody.Body) int {
 	return estimatePromptTokensForModel(body, "")
 }
 
-func estimatePromptTokensForModel(body []byte, model string) int {
-	if len(body) == 0 {
+func estimatePromptTokensForModel(body *reqbody.Body, model string) int {
+	if body.Top() == nil {
 		return 0
 	}
-
-	raw, ok := decodeRequestBody(body)
-	if !ok {
-		return 0
-	}
-	return estimatePromptTokensFromRaw(raw, model)
+	return estimatePromptTokensWithCodec(body, promptTokenizer(body, model))
 }
 
-// estimatePromptTokensFromRaw is estimatePromptTokensForModel for an already decoded body.
-func estimatePromptTokensFromRaw(raw map[string]interface{}, model string) int {
+// promptTokenizer returns the tokenizer of model, by default the model the body names.
+func promptTokenizer(body *reqbody.Body, model string) tokenizer.Codec {
 	if model == "" {
-		model, _ = raw["model"].(string)
+		model, _ = jsonscan.String(body.Raw("model"))
 	}
-
-	return estimatePromptTokensWithCodec(raw, tokenizerForModel(model))
+	return tokenizerForModel(model)
 }
 
 // estimatePromptTokensBySample is the prompt-token estimate that tokenizes the prompt
 // text in full only when it is short; otherwise it tokenizes evenly spaced windows of it
 // and scales their tokens per byte to the whole text.
-func estimatePromptTokensBySample(raw map[string]interface{}, model string) int {
-	if model == "" {
-		model, _ = raw["model"].(string)
+func estimatePromptTokensBySample(body *reqbody.Body, model string) int {
+	if body.Top() == nil {
+		return 0
 	}
 	sample := &promptSampleCodec{}
-	total := estimatePromptTokensWithCodec(raw, sample)
+	total := estimatePromptTokensWithCodec(body, sample)
 	if sample.bytes == 0 {
 		return total
 	}
-	return total - sample.sizeTokens + sample.tokens(tokenizerForModel(model))
+	return total - sample.sizeTokens + sample.tokens(promptTokenizer(body, model))
 }
 
-func estimatePromptTokensWithCodec(raw map[string]interface{}, enc tokenizer.Codec) int {
-	if tokens := countOpenAIChatPromptTokensFromRaw(enc, raw); tokens > 0 {
+func estimatePromptTokensWithCodec(body *reqbody.Body, enc tokenizer.Codec) int {
+	if tokens := countOpenAIChatPromptTokens(enc, body); tokens > 0 {
 		return tokens
 	}
-	if tokens := countSystemOnePromptTokens(enc, raw); tokens > 0 {
+	if tokens := countSystemOnePromptTokens(enc, body); tokens > 0 {
 		return tokens
 	}
-	if tokens := countPromptTextTokens(enc, raw); tokens > 0 {
+	if tokens := countPromptTextTokens(enc, body); tokens > 0 {
 		return tokens
 	}
 	return 1
 }
 
-func decodeRequestBody(body []byte) (map[string]interface{}, bool) {
-	var raw map[string]interface{}
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, false
+// decodeMember returns the decoded top-level member name, nil when it is absent.
+func decodeMember(body *reqbody.Body, name string) (value interface{}) {
+	if raw := body.Raw(name); raw != nil {
+		_ = json.Unmarshal(raw, &value)
 	}
-	return raw, true
+	return value
 }
 
-func countOpenAIChatPromptTokensFromRaw(enc tokenizer.Codec, raw map[string]interface{}) int {
-	messages, ok := raw["messages"].([]interface{})
+func countOpenAIChatPromptTokens(enc tokenizer.Codec, body *reqbody.Body) int {
+	messages, ok := body.Items("messages")
 	if !ok {
 		return 0
 	}
 
 	total := openAIChatReplyPrimer
 	for _, item := range messages {
-		msg, ok := item.(map[string]interface{})
-		if !ok {
+		var msg map[string]interface{}
+		if json.Unmarshal(item.Raw, &msg) != nil || msg == nil {
 			continue
 		}
 		total += countOpenAIMessageTokens(enc, msg)
 	}
 
+	return total + countInjectedPromptTokens(enc, body)
+}
+
+func countInjectedPromptTokens(enc tokenizer.Codec, body *reqbody.Body) int {
+	total := 0
 	for _, key := range openAIInjectedPromptFields {
-		if value, exists := raw[key]; exists {
-			total += countCompactJSONTokens(enc, value)
+		if body.Has(key) {
+			total += countCompactJSONTokens(enc, decodeMember(body, key))
 		}
 	}
-
 	return total
 }
 
@@ -134,39 +134,40 @@ func countOpenAIChatPromptTokensFromRaw(enc tokenizer.Codec, raw map[string]inte
 // plus every question with its nested instructions and criteria, as compact
 // JSON, so the estimate grows with both the input and the number of questions.
 // 0 for a body with neither field, i.e. another API's.
-func countSystemOnePromptTokens(enc tokenizer.Codec, raw map[string]interface{}) int {
-	state, hasState := raw["state"]
-	questions, hasQuestions := raw["questions"]
-	if !hasState && !hasQuestions {
+func countSystemOnePromptTokens(enc tokenizer.Codec, body *reqbody.Body) int {
+	if !body.Has("state") && !body.Has("questions") {
 		return 0
 	}
 	total := 0
-	switch v := state.(type) {
+	switch v := decodeMember(body, "state").(type) {
 	case nil:
 	case string:
 		total += countTextTokens(enc, v)
 	default:
 		total += countCompactJSONTokens(enc, v)
 	}
-	if questions != nil {
+	if questions := decodeMember(body, "questions"); questions != nil {
 		total += countCompactJSONTokens(enc, questions)
 	}
 	return total
 }
 
-func countPromptTextTokens(enc tokenizer.Codec, raw map[string]interface{}) int {
+func countPromptTextTokens(enc tokenizer.Codec, body *reqbody.Body) int {
 	total := 0
 	for _, key := range []string{"input", "instructions", "prompt", "system"} {
-		if value, exists := raw[key]; exists {
-			total += countPromptValueTokens(enc, value)
+		items, ok := body.Items(key)
+		if !ok {
+			total += countPromptValueTokens(enc, decodeMember(body, key))
+			continue
+		}
+		for _, item := range items {
+			var value interface{}
+			if json.Unmarshal(item.Raw, &value) == nil {
+				total += countPromptValueTokens(enc, value)
+			}
 		}
 	}
-	for _, key := range openAIInjectedPromptFields {
-		if value, exists := raw[key]; exists {
-			total += countCompactJSONTokens(enc, value)
-		}
-	}
-	return total
+	return total + countInjectedPromptTokens(enc, body)
 }
 
 func countPromptValueTokens(enc tokenizer.Codec, value interface{}) int {
@@ -583,14 +584,14 @@ func (p *Proxy) newCompletionTokenAccumulator(model string, logCtx *RequestLogCo
 }
 
 // setPromptTokensEstimate arms logCtx's lazy local-tokenizer fallback estimate for the
-// given request body/model. The estimator itself (full body JSON decode + tiktoken BPE)
+// given request body/model. The estimator itself (full body tokenization)
 // only runs if a consumer later calls logCtx.promptTokensEstimate() — i.e. only when the
 // provider genuinely didn't report usage. body must not be mutated by the caller after
 // this point (verified true at every current call site: the retry loops that could
 // reassign body/proxyBody have already broken out by the time streaming starts).
 // No-op (leaves the estimator unarmed, so promptTokensEstimate() returns 0) when
 // tiktoken_enabled=false.
-func (p *Proxy) setPromptTokensEstimate(logCtx *RequestLogContext, body []byte, model string) {
+func (p *Proxy) setPromptTokensEstimate(logCtx *RequestLogContext, body *reqbody.Body, model string) {
 	if logCtx == nil || !p.tiktokenEnabled {
 		return
 	}
@@ -598,6 +599,7 @@ func (p *Proxy) setPromptTokensEstimate(logCtx *RequestLogContext, body []byte, 
 	logCtx.promptTokensEstimateReady = false
 	logCtx.promptTokensEstimateVal = 0
 	cred := logCtx.Credential
+	body = body.Keep()
 	logCtx.promptTokensEstimateFn = func() int {
 		tokens := estimatePromptTokensForModel(promptBodyForEstimate(cred, model, body), model)
 		tokens = addNativeWSHistoryTokens(logCtx.Context(), tokens)
@@ -612,7 +614,7 @@ func (p *Proxy) setPromptTokensEstimate(logCtx *RequestLogContext, body []byte, 
 // not preserve the history's reasoning drops that text, so it is not counted
 // either (openai.ZAIPreservesHistoryReasoning). Every other body is counted as
 // is.
-func promptBodyForEstimate(cred *config.CredentialConfig, model string, body []byte) []byte {
+func promptBodyForEstimate(cred *config.CredentialConfig, model string, body *reqbody.Body) *reqbody.Body {
 	if cred == nil {
 		return body
 	}

@@ -1,12 +1,12 @@
 package anthropic
 
 import (
-	"encoding/json"
 	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 const minTextTokensWithThinking = 1024
@@ -87,18 +87,24 @@ var nativeAdaptiveEfforts = map[string]bool{"low": true, "medium": true, "high":
 // "low" to "max" (Chat and Responses may also send "minimal", converted to "low").
 // Upstream 400 bodies reach the client masked and are retried on other credentials, so
 // the router answers these itself. body is the client request in the api shape.
-func ValidateThinkingControls(body []byte, model string, api RequestAPI) error {
+func ValidateThinkingControls(body *reqbody.Body, model string, api RequestAPI) error {
 	if !IsNativeAdaptiveModel(model) {
 		return nil
 	}
 	var request struct {
-		Thinking        interface{}            `json:"thinking"`
-		ReasoningEffort interface{}            `json:"reasoning_effort"`
-		Reasoning       interface{}            `json:"reasoning"`
-		OutputConfig    interface{}            `json:"output_config"`
-		ExtraBody       map[string]interface{} `json:"extra_body"`
+		Thinking        interface{}
+		ReasoningEffort interface{}
+		Reasoning       interface{}
+		OutputConfig    interface{}
+		ExtraBody       map[string]interface{}
 	}
-	if json.Unmarshal(body, &request) != nil {
+	if !decodeFields(body, map[string]any{
+		"thinking":         &request.Thinking,
+		"reasoning_effort": &request.ReasoningEffort,
+		"reasoning":        &request.Reasoning,
+		"output_config":    &request.OutputConfig,
+		"extra_body":       &request.ExtraBody,
+	}) {
 		return nil // malformed: fails later with its own error
 	}
 	// Every effort the request carries is checked, whichever of them the converter

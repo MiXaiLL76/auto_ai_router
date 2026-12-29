@@ -2,50 +2,56 @@ package jsonscan
 
 import (
 	"bytes"
+	"cmp"
+	"math"
+	"slices"
 	"strconv"
-	"unicode/utf8"
 )
-
-// maxWalkObjectKeys bounds the duplicate-name check FindKey makes on every
-// object it walks (each new name is compared with the names before it). An
-// object with more members than this is not walked; FindKey reports that it
-// cannot answer and the caller decodes instead.
-const maxWalkObjectKeys = 128
 
 // FindKey walks a JSON value and returns the raw value of every object
 // member named key, at any depth, in document order. It does not descend
-// into the values it returns.
+// into the values it returns. ok is false when raw is not one valid JSON value.
 //
 // It exists to replace "decode the value into interface{} and search the
 // result" where the search is for one key: nothing is allocated for the
-// parts of the document that do not match.
-//
-// ok is false whenever the walk cannot promise the answer a decode-and-search
-// would give, and the caller should then do exactly that instead:
-//   - raw is not one valid JSON value;
-//   - some object has two members with the same name (a decode keeps only
-//     the last, so anything under the earlier one would be found here but
-//     not there), or has more than maxWalkObjectKeys members;
-//   - some object name is written with an escape or is not valid UTF-8 (it
-//     may then equal key, or another name, without being the same bytes);
-//   - some number does not fit float64 (a decode into interface{} fails).
+// parts of the document that do not match. Of a name repeated in one object
+// the last value counts.
 func FindKey(raw []byte, key string) (values [][]byte, ok bool) {
-	w := keyWalker{syntaxScanner: syntaxScanner{b: raw, float64Numbers: true}, key: key}
+	w := keyWalker{syntaxScanner: syntaxScanner{b: raw}, key: key}
+	if len(raw) > math.MaxUint32 {
+		return nil, false
+	}
 	w.skipSpace()
 	if !w.walk(0) || !w.atEnd() {
 		return nil, false
 	}
-	return w.found, true
+	return w.effective(), true
 }
 
 type keyWalker struct {
 	syntaxScanner
-	key   string
-	found [][]byte
-	// names holds the raw names (without quotes) of the members seen so far
-	// in every object currently open, innermost last; an object's names start
-	// at the index its frame recorded.
-	names [][]byte
+	key     string
+	found   [][]byte
+	dropped []span // of found: values under a member a later one replaced
+}
+
+// span is a range of positions. A document of 4 GB or more is not scanned.
+type span struct{ from, to uint32 }
+
+// effective returns what was found without the dropped values.
+func (w *keyWalker) effective() [][]byte {
+	if len(w.dropped) == 0 {
+		return w.found
+	}
+	slices.SortFunc(w.dropped, func(a, b span) int { return cmp.Compare(a.from, b.from) })
+	kept, next := w.found[:0], uint32(0)
+	for _, d := range w.dropped {
+		if d.from > next {
+			kept = append(kept, w.found[next:d.from]...)
+		}
+		next = max(next, d.to)
+	}
+	return append(kept, w.found[next:]...)
 }
 
 func (w *keyWalker) walk(depth int) bool {
@@ -63,33 +69,26 @@ func (w *keyWalker) walk(depth int) bool {
 			w.i++
 			return true
 		}
-		frame := len(w.names)
+		var holders map[string]span // members with a find in them
 		for {
 			if w.i >= len(w.b) || w.b[w.i] != '"' {
 				return false
 			}
-			nameStart := w.i + 1
-			escaped, ok := w.skipString()
-			if !ok || escaped {
+			name, ok := w.skipName()
+			if !ok {
 				return false
 			}
-			name := w.b[nameStart : w.i-1]
-			if !utf8.Valid(name) || len(w.names)-frame >= maxWalkObjectKeys {
-				return false
-			}
-			for _, earlier := range w.names[frame:] {
-				if bytes.Equal(earlier, name) {
-					return false
-				}
-			}
-			w.names = append(w.names, name)
-
 			w.skipSpace()
 			if w.i >= len(w.b) || w.b[w.i] != ':' {
 				return false
 			}
 			w.i++
 			w.skipSpace()
+			if old, repeated := holders[string(name)]; repeated {
+				w.dropped = append(w.dropped, old)
+				delete(holders, string(name))
+			}
+			from := len(w.found)
 			if string(name) == w.key {
 				start := w.i
 				if !w.skipValue(depth + 1) {
@@ -98,6 +97,12 @@ func (w *keyWalker) walk(depth int) bool {
 				w.found = append(w.found, w.b[start:w.i:w.i])
 			} else if !w.walk(depth + 1) {
 				return false
+			}
+			if len(w.found) > from {
+				if holders == nil {
+					holders = make(map[string]span, 1)
+				}
+				holders[string(name)] = span{from: uint32(from), to: uint32(len(w.found))} //nolint:gosec // FindKey bounds the document
 			}
 			w.skipSpace()
 			if w.i >= len(w.b) {
@@ -109,7 +114,6 @@ func (w *keyWalker) walk(depth int) bool {
 				w.skipSpace()
 			case '}':
 				w.i++
-				w.names = w.names[:frame]
 				return true
 			default:
 				return false
@@ -159,6 +163,104 @@ func FitsFloat64(literal []byte) bool {
 	}
 	_, err := strconv.ParseFloat(string(literal), 64)
 	return err == nil
+}
+
+// Item is one element of an array with the places of the members the request
+// rules ask about. A member is nil when the element has none of that name or is
+// not an object; of repeated members the last one counts.
+type Item struct {
+	Raw                         []byte
+	role, kind, content, output span
+}
+
+func (item *Item) Role() []byte    { return item.member(item.role) }
+func (item *Item) Type() []byte    { return item.member(item.kind) }
+func (item *Item) Content() []byte { return item.member(item.content) }
+func (item *Item) Output() []byte  { return item.member(item.output) }
+
+func (item *Item) member(at span) []byte {
+	if at.to == 0 {
+		return nil
+	}
+	return item.Raw[at.from:at.to:at.to]
+}
+
+// ScanItems returns the elements of a JSON array in a single pass. It returns
+// false unless raw is exactly one syntactically valid JSON array.
+func ScanItems(raw []byte) ([]Item, bool) {
+	s := syntaxScanner{b: raw}
+	s.skipSpace()
+	if s.i >= len(raw) || raw[s.i] != '[' || len(raw) > math.MaxUint32 {
+		return nil, false
+	}
+	s.i++
+	s.skipSpace()
+	items := make([]Item, 0, min(64, len(raw)/512+1))
+	var item Item
+	start := 0
+	visit := func(name, value []byte) { item.set(name, s.i-start, len(value)) }
+	if s.i < len(raw) && raw[s.i] == ']' {
+		s.i++
+		return items, s.atEnd()
+	}
+	for {
+		start = s.i
+		item = Item{}
+		if s.i < len(raw) && raw[s.i] == '{' {
+			if !s.skipObject(visit) {
+				return nil, false
+			}
+		} else if !s.skipValue(1) {
+			return nil, false
+		}
+		item.Raw = raw[start:s.i:s.i]
+		items = append(items, item)
+		s.skipSpace()
+		if s.i >= len(raw) {
+			return nil, false
+		}
+		switch raw[s.i] {
+		case ',':
+			s.i++
+			s.skipSpace()
+		case ']':
+			s.i++
+			return items, s.atEnd()
+		default:
+			return nil, false
+		}
+	}
+}
+
+// ScanItemList is ScanItems that also takes a single object, as a list of one.
+func ScanItemList(raw []byte) ([]Item, bool) {
+	s := syntaxScanner{b: raw}
+	s.skipSpace()
+	if s.i >= len(raw) || raw[s.i] != '{' || len(raw) > math.MaxUint32 {
+		return ScanItems(raw)
+	}
+	start := s.i
+	var item Item
+	if !s.skipObject(func(name, value []byte) { item.set(name, s.i-start, len(value)) }) {
+		return nil, false
+	}
+	item.Raw = raw[start:s.i:s.i]
+	return []Item{item}, s.atEnd()
+}
+
+// set records the member name, whose value of size bytes ends at end in the element.
+func (item *Item) set(name []byte, end, size int) {
+	at := span{from: uint32(end - size), to: uint32(end)} //nolint:gosec // ScanItems bounds the document
+	switch string(name) {
+	case "role":
+		item.role = at
+	case "type":
+		item.kind = at
+	case "content":
+		item.content = at
+	case "output":
+		item.output = at
+	}
 }
 
 // ScanArrayMembers is ScanArray that also reports, for every element that is
@@ -218,52 +320,49 @@ func ScanArrayMembers(raw []byte, member string) (elements, values [][]byte, ok 
 }
 
 // skipObjectFinding consumes an object that is an element of the array being
-// scanned (so one level deep) and returns the raw value of its last member
-// named member, nil if it has none.
+// scanned and returns the raw value of its last member named member, nil if it
+// has none.
 func (s *syntaxScanner) skipObjectFinding(member string) (value []byte, ok bool) {
+	ok = s.skipObject(func(name, raw []byte) {
+		if string(name) == member {
+			value = raw
+		}
+	})
+	return value, ok
+}
+
+// skipObject consumes an object that is an element of the array being scanned
+// (so one level deep) and calls visit with the decoded name and the raw value
+// of each member, in document order.
+func (s *syntaxScanner) skipObject(visit func(name, raw []byte)) bool {
 	s.i++ // '{'
 	s.skipSpace()
 	if s.i < len(s.b) && s.b[s.i] == '}' {
 		s.i++
-		return nil, true
+		return true
 	}
 	for {
 		if s.i >= len(s.b) || s.b[s.i] != '"' {
-			return nil, false
+			return false
 		}
-		nameStart := s.i
-		escaped, strOK := s.skipString()
-		if !strOK {
-			return nil, false
-		}
-		quoted := s.b[nameStart:s.i]
-		matches := false
-		if !escaped && len(quoted) == len(member)+2 && string(quoted[1:len(quoted)-1]) == member {
-			matches = true
-		} else if escaped {
-			// An escaped spelling is decoded; rare, and exact.
-			name, nameOK := decodeName(quoted, true)
-			if !nameOK {
-				return nil, false
-			}
-			matches = name == member
+		name, ok := s.skipName()
+		if !ok {
+			return false
 		}
 		s.skipSpace()
 		if s.i >= len(s.b) || s.b[s.i] != ':' {
-			return nil, false
+			return false
 		}
 		s.i++
 		s.skipSpace()
 		start := s.i
 		if !s.skipValue(2) {
-			return nil, false
+			return false
 		}
-		if matches {
-			value = s.b[start:s.i:s.i]
-		}
+		visit(name, s.b[start:s.i:s.i])
 		s.skipSpace()
 		if s.i >= len(s.b) {
-			return nil, false
+			return false
 		}
 		switch s.b[s.i] {
 		case ',':
@@ -271,9 +370,23 @@ func (s *syntaxScanner) skipObjectFinding(member string) (value []byte, ok bool)
 			s.skipSpace()
 		case '}':
 			s.i++
-			return value, true
+			return true
 		default:
-			return nil, false
+			return false
 		}
 	}
+}
+
+// skipName consumes the name of a member and returns it decoded.
+func (s *syntaxScanner) skipName() (name []byte, ok bool) {
+	start := s.i
+	escaped, ok := s.skipString()
+	if !ok {
+		return nil, false
+	}
+	if escaped {
+		decoded, ok := decodeName(s.b[start:s.i], true)
+		return []byte(decoded), ok
+	}
+	return s.b[start+1 : s.i-1], true
 }

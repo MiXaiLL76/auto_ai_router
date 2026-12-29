@@ -2,9 +2,11 @@ package anthropic
 
 import (
 	"bytes"
+	"slices"
 
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // MessagesToolFields identifies fields that a round trip through Chat would lose.
@@ -15,31 +17,28 @@ type MessagesToolFields struct {
 
 // InspectMessagesTools reads only tool definitions and top-level tool results.
 // The same words inside a schema, a tool input or a quoted transcript do not count.
-func InspectMessagesTools(top *jsonscan.Top) (MessagesToolFields, error) {
+func InspectMessagesTools(body *reqbody.Body) (MessagesToolFields, error) {
 	var fields MessagesToolFields
-	tools, _ := top.Raw("tools")
-	if top.EscapedASCII() || bytes.Contains(tools, []byte("wait_20261101")) {
-		_, types, _ := jsonscan.ScanArrayMembers(tools, "type")
-		for _, raw := range types {
-			if kind, _ := rawJSONStringValue(raw); kind == "wait_20261101" {
-				fields.Async = true
-				break
-			}
-		}
+	if body.Contains("wait_20261101") {
+		tools, _ := body.Items("tools")
+		fields.Async = slices.ContainsFunc(tools, func(tool jsonscan.Item) bool {
+			kind, _ := jsonscan.String(tool.Type())
+			return kind == "wait_20261101"
+		})
 	}
 
-	messages, _ := top.Raw("messages")
-	if !top.EscapedASCII() && !mayHaveToolResultFields(messages) {
+	if !body.Contains("tool_result") || !body.Contains(`"status"`) && !body.Contains(`"is_error"`) {
 		return fields, nil
 	}
-	_, contents, _ := jsonscan.ScanArrayMembers(messages, "content")
-	for _, content := range contents {
-		if !top.EscapedASCII() && !mayHaveToolResultFields(content) {
+	messages, _ := body.Items("messages")
+	for _, message := range messages {
+		content := message.Content()
+		if !mayHaveToolResultFields(content) {
 			continue
 		}
 		blocks, types, _ := jsonscan.ScanArrayMembers(content, "type")
 		for i, raw := range types {
-			if kind, _ := rawJSONStringValue(raw); kind != "tool_result" {
+			if kind, _ := jsonscan.String(raw); kind != "tool_result" {
 				continue
 			}
 			block, _ := jsonscan.ScanTop(blocks[i])
@@ -50,7 +49,7 @@ func InspectMessagesTools(top *jsonscan.Top) (MessagesToolFields, error) {
 				}
 			}
 			if value, ok := block.Raw("status"); ok {
-				status, _ := rawJSONStringValue(value)
+				status, _ := jsonscan.String(value)
 				if status != "running" && status != "completed" && status != "failed" {
 					return fields, converterutil.NewRequestValidationError("messages", "tool_result.status must be running, completed or failed")
 				}

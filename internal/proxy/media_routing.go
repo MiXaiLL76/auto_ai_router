@@ -25,7 +25,6 @@ package proxy
 // explains that the router does not provide the Files API.
 
 import (
-	"bytes"
 	"net/http"
 	"strings"
 
@@ -34,6 +33,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 	"github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // mediaNeeds is what a request requires of the credential that serves it.
@@ -54,19 +54,6 @@ func (n mediaNeeds) needsVideoClient() bool {
 	return n.videoReadClient || n.videoInputClient
 }
 
-// mediaDetectionTokens is the substring prefilter in front of the scan: every
-// key/type the detector reacts to contains one of them. An escaped-ASCII body
-// skips the prefilter (jsonscan.HasEscapedASCII), because \u escapes hide the
-// spelling.
-var mediaDetectionTokens = [][]byte{
-	[]byte("input_audio"),
-	[]byte("video_read"),
-	[]byte("video_metadata_call"),
-	[]byte("input_video"),
-	[]byte("video_url"),
-	[]byte(`"video"`),
-}
-
 // detectMediaNeeds reads the media a request requires from the body, after
 // PrependHistoryToInput has folded the stored conversation into it. It
 // understands both wire shapes the router accepts:
@@ -78,27 +65,25 @@ var mediaDetectionTokens = [][]byte{
 //   - both: the tools[] array (a video_read tool with execution).
 //
 // A missing execution field means client, the default mode of the tool.
-func detectMediaNeeds(body []byte) mediaNeeds {
+func detectMediaNeeds(body *reqbody.Body) mediaNeeds {
 	var needs mediaNeeds
-	if len(body) == 0 {
+	// Every type the detector reacts to contains one of these words.
+	if !body.Contains("video") && !body.Contains("input_audio") {
 		return needs
 	}
-	if !mediaBodyMentions(body) {
-		return needs
-	}
-	top, ok := jsonscan.ScanTop(body)
-	if !ok {
-		return needs
-	}
+	top := body.Top()
 	// RequestToChat also accepts structured instructions as input items.
 	if raw, ok := top.Raw("instructions"); ok {
 		scanMediaInput(raw, &needs)
 		needs.instructionsMedia = needs.any()
 	}
-	if raw, ok := top.Raw("messages"); ok {
-		scanMediaMessages(raw, &needs)
+	messages, _ := body.Items("messages")
+	for _, message := range messages {
+		scanMediaParts(message.Content(), &needs, 0)
 	}
-	if raw, ok := top.Raw("input"); ok {
+	if items, ok := body.Items("input"); ok {
+		scanMediaInputItems(items, &needs)
+	} else if raw, ok := top.Raw("input"); ok {
 		scanMediaInput(raw, &needs)
 	}
 	if raw, ok := top.Raw("tools"); ok {
@@ -107,77 +92,42 @@ func detectMediaNeeds(body []byte) mediaNeeds {
 	return needs
 }
 
-// mediaBodyMentions is the cheap prefilter: without any of the tokens (and
-// without escaped ASCII, which can spell any of them) the body cannot carry a
-// media part the detector knows.
-func mediaBodyMentions(body []byte) bool {
-	if jsonscan.HasEscapedASCII(body) {
-		return true
-	}
-	for _, token := range mediaDetectionTokens {
-		if bytes.Contains(body, token) {
-			return true
-		}
-	}
-	return false
-}
-
-// scanMediaMessages walks Chat/Messages messages[].content[] parts.
-func scanMediaMessages(raw []byte, needs *mediaNeeds) {
-	messages, ok := jsonscan.ScanArray(raw)
-	if !ok {
-		return
-	}
-	for _, messageRaw := range messages {
-		message, ok := jsonscan.ScanTop(messageRaw)
-		if !ok {
-			continue
-		}
-		if content, ok := message.Raw("content"); ok {
-			scanMediaParts(content, needs, 0)
-		}
-	}
-}
-
-// scanMediaInput walks Responses input (array or single item object): each
-// item's content[] parts and the video history item types.
+// scanMediaInput reads a value shaped like the Responses input: an array of
+// items or a single item object.
 func scanMediaInput(raw []byte, needs *mediaNeeds) {
-	if items, ok := jsonscan.ScanArray(raw); ok {
-		for _, itemRaw := range items {
-			scanMediaInputItem(itemRaw, needs)
-		}
-		return
-	}
-	scanMediaInputItem(raw, needs)
+	items, _ := jsonscan.ScanItemList(raw)
+	scanMediaInputItems(items, needs)
 }
 
-func scanMediaInputItem(raw []byte, needs *mediaNeeds) {
-	item, ok := jsonscan.ScanTop(raw)
-	if !ok {
-		return
+// scanMediaInputItems reads each item's content[] and output[] parts and the
+// video history item types.
+func scanMediaInputItems(items []jsonscan.Item, needs *mediaNeeds) {
+	for _, item := range items {
+		scanMediaInputItem(item, needs)
 	}
-	itemType := rawTopString(item, "type")
+}
+
+func scanMediaInputItem(item jsonscan.Item, needs *mediaNeeds) {
+	itemType, _ := rawStringValue(item.Type())
 	switch itemType {
 	case "input_audio":
 		needs.audio = true
 	case "input_video_reference":
-		markVideoExecution(rawTopString(item, "execution"), needs)
+		markVideoExecution(mediaExecution(item.Raw), needs)
 	case "video_url", "input_video":
 		needs.videoInputClient = true
 	case "video_metadata_call", "video_metadata_call_output", "video_read_call", "video_read_call_output":
-		markVideoExecution(rawTopString(item, "execution"), needs)
+		markVideoExecution(mediaExecution(item.Raw), needs)
 	}
 	// A message item's content[] parts; also catches an item that is itself a
 	// content part ({"type":"input_audio",...}) and a content array nested in
 	// output[] (tool results).
-	if content, ok := item.Raw("content"); ok {
-		scanMediaParts(content, needs, 0)
-	}
+	scanMediaParts(item.Content(), needs, 0)
 	// A function_call_output item may carry an array of content parts in
-	// "output" (Responses); a string output is rejected by ScanArray.
-	if output, ok := item.Raw("output"); ok {
+	// "output" (Responses); a string output holds none.
+	if len(item.Output()) > 0 {
 		var parts mediaNeeds
-		scanMediaParts(output, &parts, 0)
+		scanMediaParts(item.Output(), &parts, 0)
 		needs.audio = needs.audio || parts.audio
 		needs.toolOutputAudio = needs.toolOutputAudio || (itemType == "function_call_output" && parts.audio)
 		needs.videoReadClient = needs.videoReadClient || parts.videoReadClient
@@ -189,23 +139,17 @@ func scanMediaInputItem(raw []byte, needs *mediaNeeds) {
 // scanMediaParts reads one content array (and nested content arrays, e.g. an
 // Anthropic tool_result's content).
 func scanMediaParts(raw []byte, needs *mediaNeeds, depth int) {
-	if depth > 4 {
+	if depth > 4 || len(raw) == 0 || raw[0] != '[' {
 		return
 	}
-	parts, ok := jsonscan.ScanArray(raw)
-	if !ok {
-		return
-	}
-	for _, partRaw := range parts {
-		part, ok := jsonscan.ScanTop(partRaw)
-		if !ok {
-			continue
-		}
-		switch rawTopString(part, "type") {
+	parts, _ := jsonscan.ScanItems(raw)
+	for _, part := range parts {
+		partType, _ := rawStringValue(part.Type())
+		switch partType {
 		case "input_audio":
 			needs.audio = true
 		case "input_video_reference":
-			markVideoExecution(rawTopString(part, "execution"), needs)
+			markVideoExecution(mediaExecution(part.Raw), needs)
 		case "video_url", "input_video":
 			needs.videoInputClient = true
 		case "video":
@@ -213,10 +157,14 @@ func scanMediaParts(raw []byte, needs *mediaNeeds, depth int) {
 			// it; MessagesToChat preserves it as a {"type":"video"} part).
 			needs.videoInputClient = true
 		}
-		if nested, ok := part.Raw("content"); ok {
-			scanMediaParts(nested, needs, depth+1)
-		}
+		scanMediaParts(part.Content(), needs, depth+1)
 	}
+}
+
+// mediaExecution returns the "execution" of an item or a content part.
+func mediaExecution(raw []byte) string {
+	top, _ := jsonscan.ScanTop(raw)
+	return rawTopString(top, "execution")
 }
 
 // scanMediaTools walks the top-level tools array for a video_read tool.
@@ -414,7 +362,7 @@ type mediaRoutingRequest struct {
 	needs               mediaNeeds
 	permanentExclusions map[string]bool
 	isResponsesAPI      bool
-	body                []byte
+	body                *reqbody.Body
 }
 
 func (p *Proxy) applyMediaRouting(

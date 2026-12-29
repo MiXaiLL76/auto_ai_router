@@ -9,6 +9,7 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -202,7 +203,7 @@ func TestExtractWebSearchRequestUsage(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			gotOn, gotSize := extractWebSearchRequestUsage([]byte(tt.body), "application/json")
+			gotOn, gotSize := webSearchRequestUsage(reqbody.Parse([]byte(tt.body)), "application/json")
 			if gotOn != tt.wantOn || gotSize != tt.wantSize {
 				t.Fatalf("unexpected web search usage: got (%v,%q), want (%v,%q)", gotOn, gotSize, tt.wantOn, tt.wantSize)
 			}
@@ -212,7 +213,7 @@ func TestExtractWebSearchRequestUsage(t *testing.T) {
 
 func TestInjectStreamOptions_AddsIncludeUsage(t *testing.T) {
 	body := []byte(`{"model":"gpt-4","messages":[{"role":"user","content":"hi"}]}`)
-	modified := injectStreamOptions(body)
+	modified := injectStreamOptions(reqbody.Parse(body)).Bytes()
 
 	var raw map[string]interface{}
 	if err := json.Unmarshal(modified, &raw); err != nil {
@@ -236,7 +237,7 @@ func TestInjectStreamOptions_AddsIncludeUsage(t *testing.T) {
 // shouldStripStreamOptionsExtras), not here.
 func TestInjectStreamOptions_UpdatesExisting(t *testing.T) {
 	body := []byte(`{"stream_options":{"include_usage":false,"foo":1}}`)
-	modified := injectStreamOptions(body)
+	modified := injectStreamOptions(reqbody.Parse(body)).Bytes()
 
 	var raw map[string]interface{}
 	if err := json.Unmarshal(modified, &raw); err != nil {
@@ -257,7 +258,7 @@ func TestInjectStreamOptions_UpdatesExisting(t *testing.T) {
 
 func TestInjectStreamOptions_ReplacesNonMap(t *testing.T) {
 	body := []byte(`{"stream_options":"bad"}`)
-	modified := injectStreamOptions(body)
+	modified := injectStreamOptions(reqbody.Parse(body)).Bytes()
 
 	var raw map[string]interface{}
 	if err := json.Unmarshal(modified, &raw); err != nil {
@@ -275,7 +276,7 @@ func TestInjectStreamOptions_ReplacesNonMap(t *testing.T) {
 
 func TestInjectStreamOptions_InvalidJSON(t *testing.T) {
 	body := []byte(`{"stream_options":`)
-	modified := injectStreamOptions(body)
+	modified := injectStreamOptions(reqbody.Parse(body)).Bytes()
 	if !bytes.Equal(modified, body) {
 		t.Fatalf("expected invalid json to be returned as-is")
 	}
@@ -294,7 +295,7 @@ func TestSanitizeAndExtractRequestBody_DoesNotInjectStreamOptionsForMessagesAPI(
 	require.NoError(t, err)
 
 	var raw map[string]interface{}
-	require.NoError(t, json.Unmarshal(result.Body, &raw))
+	require.NoError(t, json.Unmarshal(result.Body.Bytes(), &raw))
 	assert.NotContains(t, raw, "stream_options")
 }
 
@@ -308,7 +309,7 @@ func TestSanitizeAndExtractRequestBody_InjectsStreamOptionsForChatCompletions(t 
 	require.NoError(t, err)
 
 	var raw map[string]interface{}
-	require.NoError(t, json.Unmarshal(result.Body, &raw))
+	require.NoError(t, json.Unmarshal(result.Body.Bytes(), &raw))
 	assert.Contains(t, raw, "stream_options")
 }
 
@@ -327,7 +328,7 @@ func TestSanitizeAndExtractRequestBody_PreservesClientStreamOptionsAtIngress(t *
 	require.NoError(t, err)
 
 	var raw map[string]interface{}
-	require.NoError(t, json.Unmarshal(result.Body, &raw))
+	require.NoError(t, json.Unmarshal(result.Body.Bytes(), &raw))
 	streamOptions, ok := raw["stream_options"].(map[string]interface{})
 	require.True(t, ok, "expected stream_options map, got %T", raw["stream_options"])
 	assert.Equal(t, map[string]interface{}{"include_usage": true, "continuous_usage_stats": true}, streamOptions)
@@ -349,7 +350,7 @@ func TestSanitizeAndExtractRequestBody_StripsUnusedClientMetadata(t *testing.T) 
 	assert.Equal(t, "legacy-sess", result.SessionID, "expected litellm_session_id (checked first) to still be captured before removal")
 
 	var raw map[string]interface{}
-	require.NoError(t, json.Unmarshal(result.Body, &raw))
+	require.NoError(t, json.Unmarshal(result.Body.Bytes(), &raw))
 	assert.NotContains(t, raw, "session_id")
 	assert.NotContains(t, raw, "litellm_session_id")
 	assert.NotContains(t, raw, "inference_geo")
@@ -416,24 +417,27 @@ func TestExtractTokenUsageFromPayloads_NoUsageReturnsNil(t *testing.T) {
 	}
 }
 
-func TestUpdateStreamRequestCompatibility(t *testing.T) {
+func TestEditStreamRequestCompatibility(t *testing.T) {
+	both := func(body []byte) []byte {
+		return editStreamRequest(reqbody.Parse(body), streamRequestEdit{forceStream: true, includeUsage: true}).Bytes()
+	}
 	body := []byte(`{"messages":[{"seed":9007199254740993,"content":"<tag>"}],"stream":false,"stream_options":{"include_usage":false,"provider_extra":9007199254740993}}`)
-	got := updateStreamRequest(body, true, true)
+	got := both(body)
 	require.JSONEq(t, `{"messages":[{"seed":9007199254740993,"content":"<tag>"}],"stream":true,"stream_options":{"include_usage":true,"provider_extra":9007199254740993}}`, string(got))
 	require.Equal(t, 2, bytes.Count(got, []byte("9007199254740993")))
 
-	legacy := []byte(`{"stream":false,"stream_options":{"extra":1,"extra":2}} trailing`)
-	require.Equal(t, `{"stream":true,"stream_options":{"extra":2,"include_usage":true}}`, string(updateStreamRequest(legacy, true, true)))
-	require.Equal(t, `{"messages":[{"value":2}],"stream":true}`, string(setStreamTrue([]byte(`{"messages":[{"value":1,"value":2}]}`))))
-	require.Equal(t, "null", string(updateStreamRequest([]byte("null"), true, true)))
+	repeated := []byte(`{"stream":false,"stream_options":{"extra":1,"extra":2}}`)
+	require.Equal(t, `{"stream":true,"stream_options":{"extra":2,"include_usage":true}}`, string(both(repeated)))
+	require.Equal(t, `{"messages":[{"value":1,"value":2}],"stream":true}`, string(setStreamTrue(reqbody.Parse([]byte(`{"messages":[{"value":1,"value":2}]}`))).Bytes()))
+	require.Equal(t, "null", string(both([]byte("null"))))
 }
 
 func TestRewriteStreamBodiesKeepsDistinctBodies(t *testing.T) {
 	req := credentialPreparedRequest{
-		body:      []byte(`{"model":"primary"}`),
-		proxyBody: []byte(`{"model":"fallback"}`),
+		body:      reqbody.New([]byte(`{"model":"primary"}`)),
+		proxyBody: reqbody.New([]byte(`{"model":"fallback"}`)),
 	}
 	req.rewriteStreamBodies(setStreamTrue)
-	require.JSONEq(t, `{"model":"primary","stream":true}`, string(req.body))
-	require.JSONEq(t, `{"model":"fallback","stream":true}`, string(req.proxyBody))
+	require.JSONEq(t, `{"model":"primary","stream":true}`, string(req.body.Bytes()))
+	require.JSONEq(t, `{"model":"fallback","stream":true}`, string(req.proxyBody.Bytes()))
 }

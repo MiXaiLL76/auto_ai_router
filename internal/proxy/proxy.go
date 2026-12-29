@@ -35,7 +35,6 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/deepseektools"
 	"github.com/mixaill76/auto_ai_router/internal/httputil"
 	"github.com/mixaill76/auto_ai_router/internal/imagepolicycache"
-	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 	"github.com/mixaill76/auto_ai_router/internal/kafkalog"
 	"github.com/mixaill76/auto_ai_router/internal/limit"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
@@ -48,6 +47,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/moonshottools"
 	"github.com/mixaill76/auto_ai_router/internal/proxy/modelutils"
 	"github.com/mixaill76/auto_ai_router/internal/ratelimit"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/mixaill76/auto_ai_router/internal/requestid"
 	compatlitellm "github.com/mixaill76/auto_ai_router/internal/responsecompat/litellm"
 	"github.com/mixaill76/auto_ai_router/internal/responsestore"
@@ -443,7 +443,7 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 	}
 }
 
-func unsupportedCredentialRequest(cred *config.CredentialConfig, body []byte, selectedModel string) (string, string) {
+func unsupportedCredentialRequest(cred *config.CredentialConfig, body *reqbody.Body, selectedModel string) (string, string) {
 	if promanutils.IsCredential(cred) {
 		return promanutils.UnsupportedRequest(body, selectedModel), "ProMan"
 	}
@@ -473,11 +473,6 @@ func (logCtx *RequestLogContext) spendModelGroup() string {
 // RequestLogContext holds all data needed for logging a request to LiteLLM DB
 // Filled throughout request processing and logged at the end via defer
 type RequestLogContext struct {
-	// bodyScan is the most recent scan of a request body made for this
-	// request (see scanBody). Several steps ask about the same body one after
-	// another; the scan is made once and reused while the body is the same
-	// slice.
-	bodyScan            *jsonscan.Top
 	RequestID           string        // Internal request UUID; may be adopted from a trusted inbound traceparent (see requestid.Middleware), so two distinct requests can share this value
 	EventID             string        // Always server-minted, never client-influenced; used as AirEventID so spend-log collision resolution stays meaningful even when RequestID collides
 	ClientResponseID    string        // ID returned to the client
@@ -1965,7 +1960,7 @@ func (p *Proxy) executeProxyRequest(
 	r *http.Request,
 	cred *config.CredentialConfig,
 	modelID string,
-	body []byte,
+	body *reqbody.Body,
 	start time.Time,
 	logCtx *RequestLogContext,
 ) (*ProxyResponse, error) {
@@ -2004,8 +1999,8 @@ func (p *Proxy) executeProxyRequest(
 	if r.URL.Path == "/v1/messages" {
 		body, anthropicBetas = anthropicconv.ExtractBetaHeader(body)
 	}
-	body = forceWebSearchResultsForPath(logCtx, r.URL.Path, body)
-	proxyReq, err := http.NewRequestWithContext(httputil.WithProxyURL(upstreamCtx, cred.ProxyURL), r.Method, targetURL, bytes.NewReader(body)) //nolint:gosec // G704: targetURL's host is proxyBaseURL from a configured credential, not attacker-controlled — only the path/query comes from the incoming request
+	body = forceWebSearchResultsForPath(r.URL.Path, body)
+	proxyReq, err := http.NewRequestWithContext(httputil.WithProxyURL(upstreamCtx, cred.ProxyURL), r.Method, targetURL, bytes.NewReader(body.Bytes())) //nolint:gosec // G704: targetURL's host is proxyBaseURL from a configured credential, not attacker-controlled — only the path/query comes from the incoming request
 	if err != nil {
 		p.logger.ErrorContext(r.Context(), "Failed to create proxy request", "error", upstreamErrorForLog(err, targetURL), "url", security.RedactURLForLog(targetURL))
 		return nil, err
@@ -2167,7 +2162,7 @@ func (p *Proxy) forwardToProxy(
 	r *http.Request,
 	modelID string,
 	cred *config.CredentialConfig,
-	body []byte,
+	body *reqbody.Body,
 	start time.Time,
 	logCtx *RequestLogContext,
 ) (*ProxyResponse, error) {
@@ -2373,7 +2368,7 @@ func (p *Proxy) sendToCredential(
 	cred *config.CredentialConfig,
 	prepared *orchestratedRequest,
 	modelID, realModelID string,
-	body []byte,
+	body *reqbody.Body,
 	streaming, isEmbeddings, isImageEdit bool,
 	attempt int,
 	start time.Time,
@@ -2394,7 +2389,7 @@ func (p *Proxy) sendToCredential(
 	// Create converter and build request body / target URL.
 	// nativeResponses path uses ProviderResponses (Vertex AI, Anthropic) directly.
 	// All other paths use the Chat Completions ProviderConverter.
-	var requestBody []byte
+	var requestBody *reqbody.Body
 	var conv *converter.ProviderConverter
 	var provResponses responses.ProviderResponses
 	var targetURL string
@@ -2427,7 +2422,9 @@ func (p *Proxy) sendToCredential(
 			return credentialSendOutcome{}, true, false, false, "", nil
 		}
 		var convErr error
-		requestBody, _, convErr = provResponses.RequestFrom(body)
+		var converted []byte
+		converted, _, convErr = provResponses.RequestFrom(body.Bytes())
+		requestBody = reqbody.New(converted)
 		if convErr != nil {
 			var validationErr *converterutil.RequestValidationError
 			if errors.As(convErr, &validationErr) {
@@ -2477,7 +2474,7 @@ func (p *Proxy) sendToCredential(
 			// just the passthrough case. Without it, the default-provider
 			// branch's `!c.mode.IsResponsesAPI` check (converter.go)
 			// mistakes it for a Chat-shaped body and runs
-			// ConvertWebSearchTools/ForceWebSearchResults on it, which
+			// the Chat tool rules (openai.RequestRules.ChatTools) on it, which
 			// silently drops every non-function/non-web_search hosted
 			// tool (code_interpreter, file_search, image_generation, mcp,
 			// custom, ...) and its tool_choice -- tools the Responses API
@@ -2596,7 +2593,7 @@ func (p *Proxy) sendToCredential(
 			logCtx.CacheControlOutcome = prepared.cacheControlOutcome
 		case p.stickyAutoCacheCtrl && prepared.stickyCacheEligible && !prepared.autoCacheControlDisabled:
 			var outcome anthropicconv.CacheControlOutcome
-			requestBody, outcome = anthropicconv.InjectCacheControlOutcome(requestBody)
+			requestBody, outcome = anthropicconv.InjectCacheControl(requestBody)
 			logCtx.CacheControlOutcome = string(outcome)
 		default:
 			// Not eligible for auto-injection: the returned (possibly
@@ -2606,7 +2603,7 @@ func (p *Proxy) sendToCredential(
 			// true regardless of eligibility. CacheControlRouterInjected
 			// would be a lie (we deliberately didn't send that body); report
 			// CacheControlNone for it and for CacheControlNone itself.
-			_, outcome := anthropicconv.InjectCacheControlOutcome(requestBody)
+			_, outcome := anthropicconv.InjectCacheControl(requestBody)
 			if outcome == anthropicconv.CacheControlClientSupplied {
 				logCtx.CacheControlOutcome = string(outcome)
 			} else {
@@ -2627,8 +2624,7 @@ func (p *Proxy) sendToCredential(
 	}
 	logCtx.loopGateFormat, logCtx.loopGateSettings = p.loopGateAttemptFormat(r.Context(), cred, modelID,
 		loopGateUpstreamFormat(cred, r.URL.Path, prepared.passthroughResponses, prepared.passthroughMessages))
-	var loopGateForced *loopGateForcedStream
-	requestBody, loopGateForced = p.loopGateUpstreamBody(r.Context(), logCtx, cred, modelID, streaming, requestBody)
+	requestBody, loopGateForced := p.loopGateUpstreamBody(r.Context(), logCtx, cred, modelID, streaming, requestBody)
 	switch cred.EffectiveProviderType() {
 	case config.ProviderTypeAnthropic, config.ProviderTypeCometAPI, config.ProviderTypeProMan, config.ProviderTypeBedrock:
 		// Counted here, after loopGateUpstreamBody, not right after the
@@ -2679,7 +2675,7 @@ func (p *Proxy) sendToCredential(
 			upstreamCtx = httputil.WithServiceTier(upstreamCtx, tier)
 		}
 	}
-	proxyReq, reqErr := http.NewRequestWithContext(httputil.WithProxyURL(upstreamCtx, cred.ProxyURL), r.Method, targetURL, bytes.NewReader(requestBody)) //nolint:gosec // G704: targetURL's host comes from the matched credential's base URL, not the incoming request
+	proxyReq, reqErr := http.NewRequestWithContext(httputil.WithProxyURL(upstreamCtx, cred.ProxyURL), r.Method, targetURL, bytes.NewReader(requestBody.Bytes())) //nolint:gosec // G704: targetURL's host comes from the matched credential's base URL, not the incoming request
 	if reqErr != nil {
 		// Fatal: request creation error
 		p.logger.ErrorContext(r.Context(), "Failed to create proxy request", "error", upstreamErrorForLog(reqErr, targetURL), "url", security.RedactURLForLog(targetURL))
@@ -2749,7 +2745,7 @@ func (p *Proxy) sendToCredential(
 	if p.logger.Enabled(context.Background(), slog.LevelDebug) {
 		p.logger.DebugContext(r.Context(), "Proxy request details",
 			"target_url", security.RedactURLForLog(targetURL), "credential", cred.Name,
-			"request_body", logger.SanitizeRequestBodyForLog(requestBody, 500))
+			"request_body", logger.SanitizeRequestBodyForLog(requestBody.Bytes(), 500))
 	}
 
 	var configuredHeaders map[string]bool
@@ -2826,7 +2822,7 @@ func (p *Proxy) sendToCredential(
 			template:   proxyReq,
 			model:      realModelID,
 			bodies:     fanOut,
-			request:    body,
+			request:    body.Bytes(),
 			credential: cred.Name,
 			limitModel: modelID,
 		}, embedFanOutReplies)
@@ -2961,7 +2957,7 @@ func (p *Proxy) sendToCredential(
 		conv:             conv,
 		provResponses:    provResponses,
 		targetURL:        targetURL,
-		requestBody:      requestBody,
+		requestBody:      requestBody.Bytes(),
 		proxyReq:         proxyReq,
 		loopGateForced:   loopGateForced,
 		fanOutInputFault: fanOutInputFault,
@@ -3074,7 +3070,7 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 	r = prepared.request
 	logCtx.Request = r
 	body := prepared.body
-	var proxyBody []byte
+	var proxyBody *reqbody.Body
 	modelID := prepared.modelID
 	realModelID := prepared.realModelID
 	streaming := prepared.streaming
@@ -3133,13 +3129,13 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 	isImageEdit := strings.Contains(r.URL.Path, "/images/edits")
 	logCtx.IsImageGeneration = isImageGeneration || isImageEdit
 	if logCtx.IsImageGeneration {
-		logCtx.ImageCount, logCtx.imageBillingRequest = imageRequestFromBody(body, r.Header.Get("Content-Type"), isImageEdit)
+		logCtx.ImageCount, logCtx.imageBillingRequest = imageRequestFrom(body, r.Header.Get("Content-Type"), isImageEdit)
 	}
-	if webSearchRequested, webSearchContextSize := webSearchRequestUsage(logCtx, body, r.Header.Get("Content-Type")); webSearchRequested {
+	if webSearchRequested, webSearchContextSize := webSearchRequestUsage(body, r.Header.Get("Content-Type")); webSearchRequested {
 		logCtx.WebSearchRequested = true
 		logCtx.WebSearchContextSize = webSearchContextSize
 	}
-	logCtx.HideWebSearchResults = webSearchResultsHiddenFromClient(logCtx, r.URL.Path, body)
+	logCtx.HideWebSearchResults = webSearchResultsHiddenFromClient(r.URL.Path, body)
 
 	if !p.applyCredentialCompatibilityRouting(w, r, prepared, logCtx, start) {
 		return
@@ -3551,8 +3547,8 @@ dispatch:
 		// and consumed further down in the shared !proxyResp.IsStreaming logging block.
 		var nonStreamingTokenUsage *converter.TokenUsage
 		if proxyResp.IsStreaming {
+			sentBody, sentProxyBody := body.Keep(), proxyBody.Keep()
 			prepared.releaseBodies()
-			logCtx.bodyScan = nil
 			p.logger.DebugContext(r.Context(), "Response is streaming (no retry for streaming)",
 				"credential", cred.Name, "status", proxyResp.StatusCode)
 			streamCompleted := false
@@ -3608,7 +3604,7 @@ dispatch:
 				if logCtx.IsProxyRequest && logCtx.ActualCredentialName != "" {
 					w.Header().Set("X-Credential-Name", logCtx.ActualCredentialName)
 				}
-				p.setPromptTokensEstimate(logCtx, body, realModelID)
+				p.setPromptTokensEstimate(logCtx, sentBody, realModelID)
 				fakeResp := &http.Response{
 					StatusCode: proxyResp.StatusCode,
 					Header:     proxyResp.Headers,
@@ -3633,7 +3629,7 @@ dispatch:
 				if proxyResp.StatusCode >= 200 && proxyResp.StatusCode < 300 {
 					p.markAudioUsageExcludesCachedForClient(w, logCtx)
 				}
-				p.setPromptTokensEstimate(logCtx, body, realModelID)
+				p.setPromptTokensEstimate(logCtx, sentBody, realModelID)
 				fakeResp := &http.Response{
 					StatusCode: proxyResp.StatusCode,
 					Header:     proxyResp.Headers,
@@ -3658,7 +3654,7 @@ dispatch:
 				if proxyResp.StatusCode >= 200 && proxyResp.StatusCode < 300 {
 					p.markAudioUsageContractForClient(w, logCtx, tokenUsageOptions.AudioInputIncludesCachedAudio)
 				}
-				p.setPromptTokensEstimate(logCtx, body, realModelID)
+				p.setPromptTokensEstimate(logCtx, sentBody, realModelID)
 				fakeResp := &http.Response{
 					StatusCode: proxyResp.StatusCode,
 					Header:     proxyResp.Headers,
@@ -3676,7 +3672,7 @@ dispatch:
 				if tokenizerModelID == "" {
 					tokenizerModelID = modelID
 				}
-				p.setPromptTokensEstimate(logCtx, proxyBody, tokenizerModelID)
+				p.setPromptTokensEstimate(logCtx, sentProxyBody, tokenizerModelID)
 				streamUsage, err := p.writeProxyStreamingResponseWithTokens(
 					w, proxyResp, r, cred, modelID, tokenizerModelID, logCtx, tokenUsageOptions,
 				)
@@ -4758,10 +4754,10 @@ dispatch:
 	p.setResponseCostHeader(w, logCtx)
 
 	if isStreamingResp {
+		sentBody := body.Keep()
 		prepared.releaseBodies()
-		logCtx.bodyScan = nil
 		p.writeDirectStreamingResponse(w, r, resp, prepared, cred, provResponses, logCtx,
-			modelID, realModelID, targetURL, body, start, attemptedCreds, saveResponseFn)
+			modelID, realModelID, targetURL, sentBody, start, attemptedCreds, saveResponseFn)
 	} else {
 		p.writeDirectBufferedResponse(w, r, resp.StatusCode, finalResponseBody, cred, modelID, logCtx)
 	}
@@ -4803,7 +4799,7 @@ func (p *Proxy) writeDirectStreamingResponse(
 	provResponses responses.ProviderResponses,
 	logCtx *RequestLogContext,
 	modelID, realModelID, targetURL string,
-	body []byte,
+	body *reqbody.Body,
 	start time.Time,
 	attemptedCreds map[string]bool,
 	saveResponseFn func(*responses.Response),
@@ -4815,12 +4811,12 @@ func (p *Proxy) writeDirectStreamingResponse(
 			httputil.RetryAfterSeconds(resp.Header.Get("Retry-After")),
 			"url", security.RedactURLForLog(targetURL),
 			"request_id", logCtx.RequestID)
-		body := maskedUpstreamErrorBody(resp.StatusCode, logCtx.RequestID)
+		errBody := maskedUpstreamErrorBody(resp.StatusCode, logCtx.RequestID)
 		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(errBody)))
 		dropRepresentationIntegrityHeaders(w.Header())
 		w.WriteHeader(resp.StatusCode)
-		_, _ = w.Write(body)
+		_, _ = w.Write(errBody)
 		logCtx.Status = "failure"
 		logCtx.HTTPStatus = resp.StatusCode
 		// No raw body captured here (streamed, not buffered) — same limitation
@@ -5205,7 +5201,7 @@ func (p *Proxy) prepareDirectBufferedResponse(
 	provResponses responses.ProviderResponses,
 	logCtx *RequestLogContext,
 	modelID, realModelID, targetURL string,
-	body []byte,
+	body *reqbody.Body,
 	start time.Time,
 	attemptedCreds map[string]bool,
 	saveResponseFn func(*responses.Response),

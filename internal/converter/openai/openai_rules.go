@@ -8,9 +8,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // ModelParamsMapping defines parameter transformations for a model family.
@@ -20,41 +20,6 @@ type ModelParamsMapping struct {
 	KeysToReplace map[string]string
 	// KeysToRemove lists parameters to strip from the request body.
 	KeysToRemove []string
-}
-
-// UpdateJSONField applies parameter transformations (rename + remove) to a JSON body.
-//
-// Only the top-level members are looked at: the ones the mapping names are
-// renamed or removed, every other member (the conversation among them) is
-// passed on as the client sent it, without being decoded.
-func UpdateJSONField(body []byte, mapping ModelParamsMapping) []byte {
-	obj, ok := jsonscan.ParseObject(body)
-	if !ok {
-		return body
-	}
-	if !utf8.Valid(body) {
-		return updateJSONFieldDecode(body, mapping)
-	}
-	applyMapping(obj.Fields, mapping)
-	return obj.Encode()
-}
-
-// updateJSONFieldDecode is UpdateJSONField by decoding the whole body and
-// encoding it again. Besides applying the mapping, that round trip replaces
-// invalid UTF-8 in the body's strings -- whether or not the mapping changed
-// anything. A body that has any still goes through it, so what is sent on
-// is what always was.
-func updateJSONFieldDecode(body []byte, mapping ModelParamsMapping) []byte {
-	var data map[string]any
-	if err := json.Unmarshal(body, &data); err != nil {
-		return body
-	}
-	applyMapping(data, mapping)
-	updatedBody, err := json.Marshal(data)
-	if err != nil {
-		return body
-	}
-	return updatedBody
 }
 
 // applyMapping renames mapping.KeysToReplace and removes mapping.KeysToRemove in data.
@@ -125,6 +90,15 @@ func ReplaceModelInBody(body []byte, oldModel, newModel string) []byte {
 	return replaceModelFieldViaParse(body, oldModel, newToken)
 }
 
+// ReplaceModel is ReplaceModelInBody for a request body.
+func ReplaceModel(body *reqbody.Body, oldModel, newModel string) *reqbody.Body {
+	if current, ok := jsonscan.String(body.Raw("model")); !ok || current != oldModel {
+		return body
+	}
+	newToken, _ := json.Marshal(newModel) //nolint:errcheck // json.Marshal on a plain string never fails //
+	return body.Set("model", newToken)
+}
+
 var quotedModelKeyBytes = []byte(`"model"`)
 
 // replaceModelFieldViaParse is ReplaceModelInBody's fallback for a body whose
@@ -187,31 +161,20 @@ func ResponsesDefaultParams(defaults map[string]any) map[string]any {
 // where a deployment's litellm_params are merged under the request kwargs. Values
 // already in the body keep their exact bytes; the body is returned as is when there is
 // nothing to add or it is not a JSON object.
-func ApplyDefaultParams(body []byte, defaults map[string]any) []byte {
-	if len(defaults) == 0 || len(body) == 0 {
+func ApplyDefaultParams(body *reqbody.Body, defaults map[string]any) *reqbody.Body {
+	obj := body.Object()
+	if len(defaults) == 0 || obj == nil {
 		return body
 	}
-	obj, ok := jsonscan.ParseObject(body)
-	if !ok {
-		return body
-	}
-	top := obj.Fields
-	changed := false
 	for key, value := range defaults {
-		if clientSetParam(top, key) {
+		if clientSetParam(obj.Fields, key) {
 			continue
 		}
-		raw, err := json.Marshal(value)
-		if err != nil {
-			continue
+		if raw, err := json.Marshal(value); err == nil {
+			obj.Fields[key] = raw
 		}
-		top[key] = raw
-		changed = true
 	}
-	if !changed {
-		return body
-	}
-	return obj.Encode()
+	return body.Encode(obj)
 }
 
 // clientSetParam reports whether the request already carries key or a synonym of it.
@@ -439,7 +402,7 @@ func reasoningOff(modelID string, effort any) bool {
 
 // chatReasoningEffort returns the effort a Chat Completions body carries: the
 // top-level reasoning_effort, else the nested reasoning.effort (the same fields
-// MapReasoningEffort rewrites). nil when neither is set.
+// mapReasoningEffortFields rewrites). nil when neither is set.
 func chatReasoningEffort(data map[string]json.RawMessage) any {
 	var effort any
 	if raw, ok := data["reasoning_effort"]; ok {
@@ -457,23 +420,10 @@ func chatReasoningEffort(data map[string]json.RawMessage) any {
 	return reasoning.Effort
 }
 
-// ReplaceBodyParam applies the reasoning model rules to a Chat Completions body: it
-// renames max_tokens to max_completion_tokens, drops chatLogprobsParams, and drops
-// samplingParams unless the request runs with reasoning off. Bodies for other models
-// are returned unchanged.
-func ReplaceBodyParam(modelID string, body []byte) []byte {
-	if !IsReasoningModel(modelID) {
-		return body
-	}
-	obj, ok := jsonscan.ParseObject(body)
-	if !ok {
-		return body
-	}
-	replaceBodyParamFields(modelID, obj.Fields)
-	return obj.Encode()
-}
-
-// replaceBodyParamFields is ReplaceBodyParam on a request's top-level members.
+// replaceBodyParamFields applies the reasoning model rules to a Chat Completions
+// request's top-level members: it renames max_tokens to max_completion_tokens, drops
+// chatLogprobsParams, and drops samplingParams unless the request runs with reasoning
+// off. Requests for other models are left as they are.
 func replaceBodyParamFields(modelID string, data map[string]json.RawMessage) {
 	if !IsReasoningModel(modelID) {
 		return
@@ -498,92 +448,17 @@ func replaceBodyParamFields(modelID string, data map[string]json.RawMessage) {
 // generic path (DeepSeek and other OpenAI-compatible backends) only
 // recognize the classic role set and reject "developer" outright. Returns
 // body unchanged if there's no "messages" array or nothing to rename.
-//
-// The body is scanned, not decoded: only a message whose text contains the
-// word "developer" (or an escape that could spell it) is decoded to look at
-// its role, and only a renamed message is re-encoded.
-func NormalizeDeveloperRole(body []byte) []byte {
-	if !bytes.Contains(body, developerWord) && !jsonscan.HasEscapedASCII(body) {
+func NormalizeDeveloperRole(body *reqbody.Body) *reqbody.Body {
+	if !body.Contains("developer") {
 		return body
 	}
-	obj, ok := jsonscan.ParseObject(body)
-	if !ok {
-		return body
-	}
-	messages, ok := jsonscan.ScanArray(obj.Fields["messages"])
-	if !ok {
-		return body // absent or not an array
-	}
-	changed := false
-	for i, raw := range messages {
-		if len(raw) == 0 || raw[0] != '{' ||
-			(!bytes.Contains(raw, developerWord) && !jsonscan.HasEscapedASCII(raw)) {
-			continue
+	return body.EditItems("messages", func(item jsonscan.Item) []byte {
+		if role, _ := jsonscan.String(item.Role()); role != "developer" {
+			return item.Raw
 		}
-		var msg map[string]any
-		if err := json.Unmarshal(raw, &msg); err != nil {
-			return normalizeDeveloperRoleDecode(body)
-		}
-		if role, ok := msg["role"].(string); !ok || role != "developer" {
-			continue
-		}
-		msg["role"] = "system"
-		encoded, err := json.Marshal(msg)
-		if err != nil {
-			return body
-		}
-		messages[i] = encoded
-		changed = true
-	}
-	if !changed {
-		return body
-	}
-	if !utf8.Valid(body) {
-		return normalizeDeveloperRoleDecode(body) // see updateJSONFieldDecode
-	}
-	obj.Fields["messages"] = jsonscan.JoinArray(messages)
-	return obj.Encode()
-}
-
-var developerWord = []byte("developer")
-
-// normalizeDeveloperRoleDecode applies the same rename by decoding the whole
-// body and encoding it again.
-func normalizeDeveloperRoleDecode(body []byte) []byte {
-	var data map[string]any
-	if err := json.Unmarshal(body, &data); err != nil {
-		return body
-	}
-
-	messagesRaw, ok := data["messages"]
-	if !ok {
-		return body
-	}
-	messages, ok := messagesRaw.([]any)
-	if !ok {
-		return body
-	}
-
-	changed := false
-	for _, m := range messages {
-		msg, ok := m.(map[string]any)
-		if !ok {
-			continue
-		}
-		if role, ok := msg["role"].(string); ok && role == "developer" {
-			msg["role"] = "system"
-			changed = true
-		}
-	}
-	if !changed {
-		return body
-	}
-
-	result, err := json.Marshal(data)
-	if err != nil {
-		return body
-	}
-	return result
+		message, _ := jsonscan.ScanTop(item.Raw)
+		return message.Rewrite(jsonscan.Edit{Name: "role", Raw: []byte(`"system"`)})
+	})
 }
 
 // DeepSeekNativeWebSearchTool and DeepSeekNativeReadURLTool are the type names
@@ -611,17 +486,11 @@ func IsDeepSeekFlashModelID(modelID string) bool {
 
 // HasDeepSeekNativeTool reports whether a Chat Completions request body
 // declares one of DeepSeek's native server tools.
-func HasDeepSeekNativeTool(body []byte) bool {
-	if !bytes.Contains(body, []byte(`deepseek_web_search`)) &&
-		!bytes.Contains(body, []byte(`deepseek_read_url`)) &&
-		!jsonscan.HasEscapedASCII(body) {
+func HasDeepSeekNativeTool(body *reqbody.Body) bool {
+	if !body.Contains(DeepSeekNativeWebSearchTool) && !body.Contains(DeepSeekNativeReadURLTool) {
 		return false
 	}
-	obj, ok := jsonscan.ParseObject(body)
-	if !ok {
-		return false
-	}
-	return hasDeepSeekNativeToolField(obj.Fields["tools"])
+	return hasDeepSeekNativeToolField(body.Raw("tools"))
 }
 
 // hasDeepSeekNativeToolField inspects a decoded tools field.
@@ -640,8 +509,8 @@ func hasDeepSeekNativeToolField(raw json.RawMessage) bool {
 	return false
 }
 
-// ConvertWebSearchTools normalises non-function tools in an OpenAI Chat
-// Completions request body.
+// convertWebSearchToolsFields normalises non-function tools in the top-level
+// members of an OpenAI Chat Completions request.
 //
 //   - For OpenAI search-preview models, web_search / web_search_preview are
 //     converted to the legacy top-level web_search_options parameter
@@ -657,47 +526,15 @@ func hasDeepSeekNativeToolField(raw json.RawMessage) bool {
 //     also removed so the provider defaults to "auto" (unless it references
 //     a preserved web_search tool, see above).
 //
-// The rules read four top-level fields (model, tools, tool_choice,
-// web_search_options); only those are decoded, and only the ones a rule
-// changed are written back. The conversation is never decoded.
-// convertWebSearchToolsDecode is the whole-body implementation and the
-// reference this one is tested against.
-func ConvertWebSearchTools(body []byte) []byte {
-	return ConvertWebSearchToolsForModel(body, false)
-}
-
-// ConvertWebSearchToolsForModel is ConvertWebSearchTools with DeepSeek's
-// native server tools allowed: on a credential that can run them
-// (deepseek_tools + a DeepSeek model), deepseek_web_search and
-// deepseek_read_url are passed through instead of being dropped, and the
-// built-in web_search / web_search_preview / web_fetch tools and
-// web_search_options go away (DeepSeek rejects them together with the native
-// tools). False keeps the previous behaviour for every other credential.
-func ConvertWebSearchToolsForModel(body []byte, allowDeepSeekNative bool) []byte {
-	// Both keys the rules act on must be present literally, or be spelled
-	// with an escape.
-	if !bytes.Contains(body, []byte(`"tools"`)) &&
-		!bytes.Contains(body, []byte(`"tool_choice"`)) &&
-		!jsonscan.HasEscapedASCII(body) {
-		return body
-	}
-	obj, ok := jsonscan.ParseObject(body)
-	if !ok {
-		return body
-	}
-	if !convertWebSearchToolsFieldsForModel(obj.Fields, allowDeepSeekNative) {
-		return body
-	}
-	if !utf8.Valid(body) {
-		return convertWebSearchToolsDecodeForModel(body, allowDeepSeekNative) // see updateJSONFieldDecode
-	}
-	return obj.Encode()
-}
-
-// convertWebSearchToolsFields is ConvertWebSearchTools on a request's
-// top-level members. It reports whether it changed them; when it does not,
-// they are left exactly as they were.
-func convertWebSearchToolsFieldsForModel(fields map[string]json.RawMessage, allowDeepSeekNative bool) bool {
+// With allowDeepSeekNative, on a credential that can run them (deepseek_tools +
+// a DeepSeek model), deepseek_web_search and deepseek_read_url are passed
+// through instead of being dropped, and the built-in web_search /
+// web_search_preview / web_fetch tools and web_search_options go away (DeepSeek
+// rejects them together with the native tools).
+//
+// It reports whether it changed the members; when it does not, they are left
+// exactly as they were.
+func convertWebSearchToolsFields(fields map[string]json.RawMessage, allowDeepSeekNative bool) bool {
 	// The four fields the rules read, decoded as a whole-body decode would
 	// have decoded them.
 	data := make(map[string]any, 4)
@@ -712,7 +549,7 @@ func convertWebSearchToolsFieldsForModel(fields map[string]json.RawMessage, allo
 		}
 		data[key] = value
 	}
-	if !convertWebSearchToolsInForModel(data, allowDeepSeekNative) {
+	if !convertWebSearchToolsIn(data, allowDeepSeekNative) {
 		return false
 	}
 	// tools and web_search_options are rebuilt by the rules and written back
@@ -740,31 +577,9 @@ func convertWebSearchToolsFieldsForModel(fields map[string]json.RawMessage, allo
 	return true
 }
 
-// convertWebSearchToolsDecode applies the same rules by decoding the whole
-// body and encoding it again.
-func convertWebSearchToolsDecode(body []byte) []byte {
-	return convertWebSearchToolsDecodeForModel(body, false)
-}
-
-func convertWebSearchToolsDecodeForModel(body []byte, allowDeepSeekNative bool) []byte {
-	var data map[string]any
-	if err := json.Unmarshal(body, &data); err != nil {
-		return body
-	}
-	if !convertWebSearchToolsInForModel(data, allowDeepSeekNative) {
-		return body
-	}
-	result, err := json.Marshal(data)
-	if err != nil {
-		return body
-	}
-	return result
-}
-
-// convertWebSearchToolsIn applies ConvertWebSearchTools' rules to a decoded
-// request (or to just the four fields the rules read) and reports whether
-// they changed anything.
-func convertWebSearchToolsInForModel(data map[string]any, allowDeepSeekNative bool) bool {
+// convertWebSearchToolsIn applies the rules of convertWebSearchToolsFields to
+// the decoded fields they read and reports whether they changed anything.
+func convertWebSearchToolsIn(data map[string]any, allowDeepSeekNative bool) bool {
 	modelID, _ := data["model"].(string)
 	preserveWebSearch := !isOpenAIModel(modelID) || !isWebSearchModel(modelID)
 
@@ -949,18 +764,7 @@ func IsGptImage1Model(modelID string) bool {
 	return matchModelFamily(modelID, "gpt-image-1")
 }
 
-// StripResponseFormat removes the response_format field from a JSON request body.
-// Used for model families (e.g. gpt-image-1) that reject this parameter.
-func StripResponseFormat(body []byte) []byte {
-	return UpdateJSONField(body, ModelParamsMapping{
-		KeysToRemove: []string{"response_format"},
-	})
-}
-
-var cacheSaltFields = []string{"cache_salt", "litellm_provider"}
-
-// StripCacheSalt removes the LiteLLM/router-only fields a client may send
-// from a JSON request body: cache_salt and litellm_provider.
+// cacheSaltFields are the LiteLLM/router-only fields a client may send.
 //
 // Neither is part of OpenAI's own Chat Completions API, and strict
 // OpenAI-wire-protocol servers reject them with a 400 -- cache_salt as
@@ -973,21 +777,11 @@ var cacheSaltFields = []string{"cache_salt", "litellm_provider"}
 // not something the model reads, so relaying them only risks a 400. Only
 // self-hosted vLLM is confirmed to actually support cache_salt, for its own
 // prefix-cache partitioning (see ProviderConverter.shouldStripCacheSalt).
-func StripCacheSalt(body []byte) []byte {
-	// This runs on every request through the default (OpenAI-compatible)
-	// branch, so skip the unmarshal/marshal round trip in the common case
-	// where neither field is present at all.
-	if !bytes.Contains(body, []byte(`"cache_salt"`)) && !bytes.Contains(body, []byte(`"litellm_provider"`)) {
-		return body
-	}
-	return UpdateJSONField(body, ModelParamsMapping{
-		KeysToRemove: cacheSaltFields,
-	})
-}
+var cacheSaltFields = []string{"cache_salt", "litellm_provider"}
 
 var streamOptionsIncludeUsageOnly = json.RawMessage(`{"include_usage":true}`)
 
-// RebuildStreamOptionsIncludeUsageOnly replaces the stream_options object
+// rebuildStreamOptionsFields replaces the stream_options object
 // with exactly {"include_usage": true} when present, discarding any other
 // keys. The ingress sanitizer guarantees stream_options exists with
 // include_usage=true for every streaming Chat Completions request but
@@ -995,49 +789,11 @@ var streamOptionsIncludeUsageOnly = json.RawMessage(`{"include_usage":true}`)
 // continuous_usage_stats extension) -- that's fine for a genuine self-hosted
 // vLLM destination, which understands the key, but api.openai.com and other
 // strict OpenAI-compatible servers reject an unrecognized key outright with
-// a 400 ("stream_options: Extra inputs are not permitted"). Callers decide
-// when to call this based on the resolved provider (see
-// ProviderConverter.shouldStripStreamOptionsExtras); it's a no-op if
-// stream_options isn't present.
-func RebuildStreamOptionsIncludeUsageOnly(body []byte) []byte {
-	if !bytes.Contains(body, []byte(`"stream_options"`)) {
-		return body
-	}
-	obj, ok := jsonscan.ParseObject(body)
-	if !ok {
-		return body
-	}
-	if _, exists := obj.Fields["stream_options"]; !exists {
-		return body
-	}
-	// A body that already carries exactly this object comes back as it is.
-	rebuildStreamOptionsFields(obj.Fields)
-	return obj.Encode()
-}
-
-// rebuildStreamOptionsFields is RebuildStreamOptionsIncludeUsageOnly on a
-// request's top-level members.
+// a 400 ("stream_options: Extra inputs are not permitted").
 func rebuildStreamOptionsFields(fields map[string]json.RawMessage) {
 	if _, exists := fields["stream_options"]; exists {
 		fields["stream_options"] = streamOptionsIncludeUsageOnly
 	}
-}
-
-// StripStreamOptions removes the stream_options field from a JSON request
-// body entirely, unlike RebuildStreamOptionsIncludeUsageOnly. Used for the
-// native Anthropic Messages API (/v1/messages), which -- unlike the OpenAI
-// wire protocol bucket -- doesn't merely reject unrecognized keys inside
-// stream_options, it has no stream_options concept at all and rejects the
-// whole field outright with a 400 ("stream_options: Extra inputs are not
-// permitted"). Native Anthropic streaming always includes usage regardless,
-// so there's no include_usage equivalent to preserve here.
-func StripStreamOptions(body []byte) []byte {
-	if !bytes.Contains(body, []byte(`"stream_options"`)) {
-		return body
-	}
-	return UpdateJSONField(body, ModelParamsMapping{
-		KeysToRemove: []string{"stream_options"},
-	})
 }
 
 // IsOpenRouterHost reports whether baseURL points at OpenRouter's own API
@@ -1123,7 +879,7 @@ var zaiGLMVersionPattern = regexp.MustCompile(`^glm-(\d+)(?:\.(\d+))?`)
 // where it would keep it by default. Without that field, an unparsed or absent
 // thinking object and a model the pattern does not match both leave the
 // defaults above.
-func ZAIPreservesHistoryReasoning(baseURL, model string, body []byte) bool {
+func ZAIPreservesHistoryReasoning(baseURL, model string, body *reqbody.Body) bool {
 	if clearThinking, present := zaiClearThinking(body); present {
 		return !clearThinking
 	}
@@ -1136,22 +892,11 @@ func ZAIPreservesHistoryReasoning(baseURL, model string, body []byte) bool {
 // zaiClearThinking reads thinking.clear_thinking out of the body. present is
 // false when the body has no boolean clear_thinking (no thinking object, no
 // such field, or a non-boolean value).
-func zaiClearThinking(body []byte) (value, present bool) {
-	if !bytes.Contains(body, clearThinkingKey) && !jsonscan.HasEscapedASCII(body) {
-		return false, false
-	}
-	top, ok := jsonscan.ScanTop(body)
-	if !ok {
-		return false, false
-	}
-	raw, found := top.Raw("thinking")
-	if !found {
-		return false, false
-	}
+func zaiClearThinking(body *reqbody.Body) (value, present bool) {
 	var thinking struct {
 		ClearThinking *bool `json:"clear_thinking"`
 	}
-	if json.Unmarshal(raw, &thinking) != nil || thinking.ClearThinking == nil {
+	if json.Unmarshal(body.Raw("thinking"), &thinking) != nil || thinking.ClearThinking == nil {
 		return false, false
 	}
 	return *thinking.ClearThinking, true
@@ -1207,10 +952,9 @@ func parseBaseURL(baseURL string) (host, path string, ok bool) {
 // refusal or reasoning (its thinking was redacted or empty) is dropped:
 // Mistral rejects such an assistant message. Other fields and messages are left as they are.
 //
-// The body is scanned, not decoded, as in NormalizeDeveloperRole: only a
-// message that names one of the two fields (or has an escape that could spell
-// it) is decoded, and only a changed message is re-encoded.
-func ReasoningToReasoningContent(body []byte) []byte {
+// Only a message that names one of the two fields is decoded, and only a changed
+// message is re-encoded.
+func ReasoningToReasoningContent(body *reqbody.Body) *reqbody.Body {
 	return rewriteReasoningContent(body, true)
 }
 
@@ -1220,7 +964,7 @@ func ReasoningToReasoningContent(body []byte) []byte {
 // history reasoning is not counted in the input without reasoning_content),
 // while a later round trip to Claude still needs the blocks whole. A message
 // that already has reasoning_content keeps it, and nothing is dropped.
-func ReasoningToReasoningContentKeepBlocks(body []byte) []byte {
+func ReasoningToReasoningContentKeepBlocks(body *reqbody.Body) *reqbody.Body {
 	return rewriteReasoningContent(body, false)
 }
 
@@ -1228,124 +972,47 @@ func ReasoningToReasoningContentKeepBlocks(body []byte) []byte {
 // It is how the prompt estimate stops counting history reasoning a Z.AI
 // request does not preserve (see ZAIPreservesHistoryReasoning); the request
 // itself keeps the field.
-func DropReasoningContent(body []byte) []byte {
-	if !bytes.Contains(body, reasoningContentKey) && !jsonscan.HasEscapedASCII(body) {
+func DropReasoningContent(body *reqbody.Body) *reqbody.Body {
+	if !body.Contains("reasoning_content") {
 		return body
 	}
-	obj, ok := jsonscan.ParseObject(body)
-	if !ok {
-		return body
-	}
-	messages, ok := jsonscan.ScanArray(obj.Fields["messages"])
-	if !ok {
-		return body // absent or not an array
-	}
-	changed := false
-	kept := messages[:0]
-	for _, raw := range messages {
-		if len(raw) == 0 || raw[0] != '{' ||
-			(!bytes.Contains(raw, reasoningContentKey) && !jsonscan.HasEscapedASCII(raw)) {
-			kept = append(kept, raw)
-			continue
+	return body.EditItems("messages", func(item jsonscan.Item) []byte {
+		if role, _ := jsonscan.String(item.Role()); role != "assistant" || !bytes.Contains(item.Raw, []byte("reasoning_content")) {
+			return item.Raw
 		}
-		var message map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &message); err != nil {
-			return body
+		message, _ := jsonscan.ScanTop(item.Raw)
+		if !message.Has("reasoning_content") {
+			return item.Raw
 		}
-		var role string
-		_ = json.Unmarshal(message["role"], &role)
-		if _, present := message["reasoning_content"]; role != "assistant" || !present {
-			kept = append(kept, raw)
-			continue
-		}
-		delete(message, "reasoning_content")
-		changed = true
-		encoded, err := json.Marshal(message)
-		if err != nil {
-			return body
-		}
-		kept = append(kept, encoded)
-	}
-	if !changed {
-		return body
-	}
-	obj.Fields["messages"] = jsonscan.JoinArray(kept)
-	return obj.Encode()
-}
-
-func rewriteReasoningContent(body []byte, dropBlocks bool) []byte {
-	if !mayCarryReasoningFields(body) {
-		return body
-	}
-	obj, ok := jsonscan.ParseObject(body)
-	if !ok {
-		return body
-	}
-	messages, ok := jsonscan.ScanArray(obj.Fields["messages"])
-	if !ok {
-		return body // absent or not an array
-	}
-	changed := false
-	kept := messages[:0]
-	for _, raw := range messages {
-		if len(raw) == 0 || raw[0] != '{' || !mayCarryReasoningFields(raw) {
-			kept = append(kept, raw)
-			continue
-		}
-		var message map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &message); err != nil {
-			return body
-		}
-		if !moveReasoningToReasoningContent(message, dropBlocks) {
-			kept = append(kept, raw)
-			continue
-		}
-		changed = true
-		if dropBlocks && isEmptyAssistantMessage(message) {
-			continue
-		}
-		encoded, err := json.Marshal(message)
-		if err != nil {
-			return body
-		}
-		kept = append(kept, encoded)
-	}
-	if !changed {
-		return body
-	}
-	if !utf8.Valid(body) {
-		return reasoningToReasoningContentDecode(body, dropBlocks) // see updateJSONFieldDecode
-	}
-	obj.Fields["messages"] = jsonscan.JoinArray(kept)
-	return obj.Encode()
+		return message.Rewrite(jsonscan.Edit{Name: "reasoning_content"})
+	})
 }
 
 var (
-	thinkingBlocksKey   = []byte(`"thinking_blocks"`)
-	reasoningKey        = []byte(`"reasoning"`)
-	reasoningContentKey = []byte(`"reasoning_content"`)
-	clearThinkingKey    = []byte(`"clear_thinking"`)
+	thinkingBlocksKey = []byte(`"thinking_blocks"`)
+	reasoningKey      = []byte(`"reasoning"`)
 )
 
-func mayCarryReasoningFields(data []byte) bool {
-	return bytes.Contains(data, thinkingBlocksKey) || bytes.Contains(data, reasoningKey) || jsonscan.HasEscapedASCII(data)
-}
-
-// reasoningToReasoningContentDecode applies the same move to body decoded
-// and encoded again, which replaces invalid UTF-8 in every string; numbers
-// keep their literals, as in StripServerToolCalls.
-func reasoningToReasoningContentDecode(body []byte, dropBlocks bool) []byte {
-	var data any
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.UseNumber()
-	if err := decoder.Decode(&data); err != nil {
+func rewriteReasoningContent(body *reqbody.Body, dropBlocks bool) *reqbody.Body {
+	if !body.Contains(string(thinkingBlocksKey)) && !body.Contains(string(reasoningKey)) {
 		return body
 	}
-	repaired, err := json.Marshal(data)
-	if err != nil {
-		return body
-	}
-	return rewriteReasoningContent(repaired, dropBlocks)
+	return body.EditItems("messages", func(item jsonscan.Item) []byte {
+		if role, _ := jsonscan.String(item.Role()); role != "assistant" {
+			return item.Raw
+		}
+		if !bytes.Contains(item.Raw, thinkingBlocksKey) && !bytes.Contains(item.Raw, reasoningKey) {
+			return item.Raw
+		}
+		message, _ := jsonscan.ParseObject(item.Raw)
+		if !moveReasoningToReasoningContent(message.Fields, dropBlocks) {
+			return item.Raw
+		}
+		if dropBlocks && isEmptyAssistantMessage(message.Fields) {
+			return nil
+		}
+		return message.Encode()
+	})
 }
 
 // moveReasoningToReasoningContent applies the move to one message and reports
@@ -1455,34 +1122,32 @@ var cacheControlKey = []byte(`"cache_control"`)
 // repeated prefix without it. Nothing deeper is touched: a tool's parameters
 // may name a property cache_control, and a tool call's arguments are the
 // model's own text.
-//
-// The body is scanned, not decoded, and everything but the markers keeps its
-// bytes; a changed body that is not valid UTF-8 is repaired, as the other rules
-// repair it.
-func StripCacheControl(body []byte) []byte {
+func StripCacheControl(body *reqbody.Body) *reqbody.Body {
+	if !body.Contains(`"cache_control"`) {
+		return body
+	}
+	obj := body.Object()
+	if obj == nil {
+		return body
+	}
 	fromFunction := func(tool map[string]json.RawMessage) {
 		if function, ok := withoutCacheControl(tool["function"], nil); ok {
 			tool["function"] = function
 		}
 	}
-	stripped, changed := withoutCacheControl(body, func(request map[string]json.RawMessage) {
-		stripCacheControlItems(request, "messages", func(message map[string]json.RawMessage) {
-			stripCacheControlItems(message, "content", nil)
-			stripCacheControlItems(message, "tool_calls", fromFunction)
-		})
-		stripCacheControlItems(request, "tools", fromFunction)
+	delete(obj.Fields, "cache_control")
+	stripCacheControlItems(obj.Fields, "messages", func(message map[string]json.RawMessage) {
+		stripCacheControlItems(message, "content", nil)
+		stripCacheControlItems(message, "tool_calls", fromFunction)
 	})
-	if changed && !utf8.Valid(stripped) {
-		// One U+FFFD per invalid byte, as encoding/json writes it.
-		return []byte(string([]rune(string(stripped))))
-	}
-	return stripped
+	stripCacheControlItems(obj.Fields, "tools", fromFunction)
+	return body.Encode(obj)
 }
 
 // withoutCacheControl removes cache_control from one raw object, lets nested
 // clean the members that may hold it too, and reports whether anything changed.
 func withoutCacheControl(raw []byte, nested func(fields map[string]json.RawMessage)) ([]byte, bool) {
-	if !bytes.Contains(raw, cacheControlKey) && !jsonscan.HasEscapedASCII(raw) {
+	if !bytes.Contains(raw, cacheControlKey) {
 		return raw, false
 	}
 	obj, ok := jsonscan.ParseObject(raw)
@@ -1517,80 +1182,28 @@ func stripCacheControlItems(fields map[string]json.RawMessage, name string, nest
 	}
 }
 
-// StripOpenRouterOnlyFields removes the `plugins` and `provider` fields from
-// a JSON request body. Both are genuine OpenRouter-only request parameters --
+// openRouterOnlyFields are genuine OpenRouter-only request parameters --
 // `plugins` enables OpenRouter's paid web-search plugin, `provider` picks or
 // orders which upstream vendor OpenRouter routes the request to -- that no
 // other OpenAI-wire-protocol server is confirmed to understand. A strict
 // server rejects an unrecognized field outright with a 400; a lenient one
 // just ignores it, which for `plugins` is worse than an error: the client
-// asked (and may be billed) for a feature that silently never ran. Callers
-// decide when to call this based on the resolved provider (see
-// ProviderConverter.shouldStripOpenRouterOnlyFields); it's a no-op if
-// neither field is present.
-func StripOpenRouterOnlyFields(body []byte) []byte {
-	if !bytes.Contains(body, []byte(`"plugins"`)) && !bytes.Contains(body, []byte(`"provider"`)) {
-		return body
-	}
-	return UpdateJSONField(body, ModelParamsMapping{
-		KeysToRemove: []string{"plugins", "provider"},
-	})
-}
+// asked (and may be billed) for a feature that silently never ran.
+var openRouterOnlyFields = []string{"plugins", "provider"}
 
-// StripVLLMOnlySamplingParams removes chat_template_kwargs, repetition_penalty,
-// and length_penalty from a JSON request body. All three are vLLM/HF-generate
-// sampling extensions, not part of OpenAI's own Chat Completions API -- AIR
-// itself supports configuring them as per-model defaults for vLLM deployments
-// (see litellmdb ChatTemplateKwargs/RepetitionPenalty), but every other
-// OpenAI-wire-protocol destination is confirmed to reject all three outright
-// with a 400 ("Unknown parameter: '<field>'.", confirmed directly against
-// api.openai.com), same as cache_salt/stream_options/plugins.
-func StripVLLMOnlySamplingParams(body []byte) []byte {
-	if !bytes.Contains(body, []byte(`"chat_template_kwargs"`)) &&
-		!bytes.Contains(body, []byte(`"repetition_penalty"`)) &&
-		!bytes.Contains(body, []byte(`"length_penalty"`)) {
-		return body
-	}
-	return UpdateJSONField(body, ModelParamsMapping{
-		KeysToRemove: []string{"chat_template_kwargs", "repetition_penalty", "length_penalty"},
-	})
-}
+// vllmOnlySamplingParams are vLLM/HF-generate sampling extensions, not part of
+// OpenAI's own Chat Completions API -- AIR itself supports configuring them as
+// per-model defaults for vLLM deployments (see litellmdb
+// ChatTemplateKwargs/RepetitionPenalty), but every other OpenAI-wire-protocol
+// destination is confirmed to reject all three outright with a 400 ("Unknown
+// parameter: '<field>'.", confirmed directly against api.openai.com), same as
+// cache_salt/stream_options/plugins.
+var vllmOnlySamplingParams = []string{"chat_template_kwargs", "repetition_penalty", "length_penalty"}
 
-// StripContextManagement removes context_management from a Chat Completions
-// body. It is a field of Anthropic's Messages API and of the Responses API
-// that the conversions to Chat Completions copy. Callers decide when to call
-// this based on the destination (see
-// ProviderConverter.shouldStripContextManagement).
-func StripContextManagement(body []byte) []byte {
-	if !bytes.Contains(body, []byte(`"context_management"`)) {
-		return body
-	}
-	return UpdateJSONField(body, ModelParamsMapping{
-		KeysToRemove: []string{"context_management"},
-	})
-}
-
-// ReplaceResponsesBodyParam applies the reasoning model rules to a Responses API body:
-// unless the request runs with reasoning off it drops responsesSamplingParams and the
-// logprobs include value. Bodies for other models, or with nothing to drop, are
-// returned unchanged.
-func ReplaceResponsesBodyParam(modelID string, body []byte) []byte {
-	if !IsReasoningModel(modelID) {
-		return body
-	}
-	obj, ok := jsonscan.ParseObject(body)
-	if !ok {
-		return body
-	}
-	replaceResponsesBodyParamFields(modelID, obj.Fields)
-	if !obj.Changed() {
-		return body
-	}
-	return obj.Encode()
-}
-
-// replaceResponsesBodyParamFields is ReplaceResponsesBodyParam on a
-// request's top-level members.
+// replaceResponsesBodyParamFields applies the reasoning model rules to a Responses
+// API request's top-level members: unless the request runs with reasoning off it drops
+// responsesSamplingParams and the logprobs include value. Requests for other models are
+// left as they are.
 func replaceResponsesBodyParamFields(modelID string, data map[string]json.RawMessage) {
 	if !IsReasoningModel(modelID) {
 		return

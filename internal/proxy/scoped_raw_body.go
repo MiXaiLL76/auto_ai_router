@@ -2,11 +2,11 @@ package proxy
 
 import (
 	"context"
-	"encoding/json"
 	"time"
 	"unicode/utf8"
 
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // Leave room for record framing below franz-go's default 1,000,012 byte
@@ -40,9 +40,9 @@ func (p *Proxy) withScopedInput(ctx context.Context, body []byte) context.Contex
 		return ctx
 	}
 	input := scopedInput{received: time.Now()}
-	if len(body) <= maxScopedEventBytes && json.Valid(body) {
-		if sanitized, err := sanitizeAndExtractRequestBody(body, "application/json", false); err == nil {
-			input.body = sanitized.Body
+	if len(body) <= maxScopedEventBytes {
+		if sanitized, err := sanitizeAndExtractRequestBody(body, "application/json", false); err == nil && sanitized.Body.Top() != nil {
+			input.body = sanitized.Body.Bytes()
 		}
 	}
 	return context.WithValue(ctx, scopedInputKey{}, input)
@@ -116,7 +116,7 @@ func rawBodyWindow(info *litellmdb.TokenInfo, now time.Time) (time.Time, scopedR
 
 // Keep the ordinary, redacted snapshot independent so a stream that outlives
 // its window can still publish normal failure diagnostics.
-func (p *Proxy) captureScopedBody(ctx *RequestLogContext, body []byte) {
+func (p *Proxy) captureScopedBody(ctx *RequestLogContext, request *reqbody.Body) {
 	if !p.rawBodyStoreRawBody || ctx.IsProxyRequest ||
 		p.rawBodyLog == nil || !p.rawBodyLog.IsEnabled() {
 		return
@@ -135,6 +135,7 @@ func (p *Proxy) captureScopedBody(ctx *RequestLogContext, body []byte) {
 	if !now.Before(until) {
 		return
 	}
+	body := request.Bytes()
 	if original {
 		if len(input.body) == 0 {
 			p.logger.WarnContext(ctx.Context(), "Skipping invalid or oversized scoped input", "request_id", ctx.RequestID)

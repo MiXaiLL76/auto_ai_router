@@ -9,6 +9,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter"
 	"github.com/mixaill76/auto_ai_router/internal/deepseektools"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/mixaill76/auto_ai_router/internal/sse"
 	"github.com/mixaill76/auto_ai_router/internal/toolloop"
 )
@@ -51,7 +52,7 @@ func (p *Proxy) runDeepSeekStreamToolLoop(
 	prepared *orchestratedRequest,
 	cred *config.CredentialConfig,
 	modelID, realModelID string,
-	body []byte,
+	body *reqbody.Body,
 	resp *http.Response,
 	start time.Time,
 	attemptedCreds map[string]bool,
@@ -91,7 +92,7 @@ func (p *Proxy) runDeepSeekStreamToolLoopBuffered(
 	prepared *orchestratedRequest,
 	cred *config.CredentialConfig,
 	modelID, realModelID string,
-	body []byte,
+	body *reqbody.Body,
 	resp *http.Response,
 	start time.Time,
 	attemptedCreds map[string]bool,
@@ -180,7 +181,7 @@ func (p *Proxy) runDeepSeekStreamToolLoopBuffered(
 		// router's own function must never reach the client, which never
 		// declared it.
 		last := step == p.deepSeekToolsMaxSteps-1
-		var next []byte
+		var next *reqbody.Body
 		var err error
 		if last {
 			next, err = cycle.FinalBodyFromToolCalls(r.Context(), calls)
@@ -228,7 +229,7 @@ func (p *Proxy) runDeepSeekStreamToolStep(
 	prepared *orchestratedRequest,
 	cred *config.CredentialConfig,
 	modelID, realModelID string,
-	body []byte,
+	body *reqbody.Body,
 	start time.Time,
 	attemptedCreds map[string]bool,
 ) ([]byte, *toolloop.Usage, error) {

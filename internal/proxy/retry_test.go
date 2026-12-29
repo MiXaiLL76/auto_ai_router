@@ -11,11 +11,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mixaill76/auto_ai_router/internal/config"
-	pricingmodels "github.com/mixaill76/auto_ai_router/internal/models"
-	"github.com/mixaill76/auto_ai_router/internal/testhelpers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	pricingmodels "github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+	"github.com/mixaill76/auto_ai_router/internal/testhelpers"
 )
 
 func TestShouldRetryWithFallback_RateLimitError(t *testing.T) {
@@ -392,14 +394,14 @@ func TestTryFallbackProxy_Success(t *testing.T) {
 	success, reason := prx.TryFallbackProxy(
 		w,
 		req,
-		"gpt-4",              // modelID
-		"primary",            // originalCredName
-		nil,                  // commitCred
-		http.StatusOK,        // originalStatus
-		RetryReasonRateLimit, // originalReason
-		bodyBytes,            // body
-		time.Now().UTC(),     // start
-		nil,                  // logCtx
+		"gpt-4",                  // modelID
+		"primary",                // originalCredName
+		nil,                      // commitCred
+		http.StatusOK,            // originalStatus
+		RetryReasonRateLimit,     // originalReason
+		reqbody.Parse(bodyBytes), // body
+		time.Now().UTC(),         // start
+		nil,                      // logCtx
 	)
 
 	// Assertions
@@ -449,7 +451,7 @@ func TestTryFallbackProxy_ExhaustedSetsRetryAfterFromBan(t *testing.T) {
 	w := httptest.NewRecorder()
 	success, _ := prx.TryFallbackProxy(
 		w, req, "gpt-4", "primary", nil, http.StatusTooManyRequests, RetryReasonRateLimit,
-		bodyBytes, time.Now().UTC(), nil,
+		reqbody.Parse(bodyBytes), time.Now().UTC(), nil,
 	)
 
 	assert.True(t, success)
@@ -490,7 +492,7 @@ func TestTryFallbackProxy_ExhaustedSetsRetryAfter_EvenWithoutActiveBan(t *testin
 	w := httptest.NewRecorder()
 	success, _ := prx.TryFallbackProxy(
 		w, req, "gpt-4", "primary", nil, http.StatusTooManyRequests, RetryReasonRateLimit,
-		bodyBytes, time.Now().UTC(), nil,
+		reqbody.Parse(bodyBytes), time.Now().UTC(), nil,
 	)
 
 	assert.True(t, success)
@@ -528,7 +530,7 @@ func TestTryFallbackProxy_ExhaustedPreservesUpstreamRetryAfter(t *testing.T) {
 	w := httptest.NewRecorder()
 	_, _ = prx.TryFallbackProxy(
 		w, req, "gpt-4", "primary", nil, http.StatusTooManyRequests, RetryReasonRateLimit,
-		bodyBytes, time.Now().UTC(), nil,
+		reqbody.Parse(bodyBytes), time.Now().UTC(), nil,
 	)
 
 	assert.Equal(t, "42", w.Header().Get("Retry-After"), "must not override the upstream's own Retry-After")
@@ -635,7 +637,7 @@ func TestTryFallbackProxy_NoFallbackAvailable(t *testing.T) {
 		nil,
 		http.StatusOK,
 		RetryReasonRateLimit,
-		bodyBytes,
+		reqbody.Parse(bodyBytes),
 		time.Now().UTC(),
 		nil,
 	)
@@ -785,7 +787,7 @@ func TestTryFallbackProxy_SameCredentialAsOriginal(t *testing.T) {
 		nil,
 		http.StatusOK,
 		RetryReasonRateLimit,
-		bodyBytes,
+		reqbody.Parse(bodyBytes),
 		time.Now().UTC(),
 		nil,
 	)

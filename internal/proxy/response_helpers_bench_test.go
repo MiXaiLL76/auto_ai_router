@@ -1,10 +1,13 @@
 package proxy
 
 import (
-	stdjson "encoding/json"
+	"bytes"
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // extractMetadataFromBodyOld reproduces the pre-fix extractMetadataFromBody
@@ -22,7 +25,7 @@ func extractMetadataFromBodyOld(body []byte, contentType string) (string, bool, 
 	}
 
 	var reqBody map[string]interface{}
-	if err := stdjson.Unmarshal(body, &reqBody); err != nil {
+	if err := json.Unmarshal(body, &reqBody); err != nil {
 		return "", false, "", body
 	}
 
@@ -77,7 +80,7 @@ func extractMetadataFromBodyOld(body []byte, contentType string) (string, bool, 
 		}
 	}
 
-	modifiedBody, err := stdjson.Marshal(reqBody)
+	modifiedBody, err := json.Marshal(reqBody)
 	if err != nil {
 		return model, stream, sessionID, body
 	}
@@ -160,6 +163,38 @@ func BenchmarkExtractMetadataFromBody(b *testing.B) {
 	})
 }
 
+// legacyEditStreamRequest is editStreamRequest by decoding the whole body and
+// encoding it again.
+func legacyEditStreamRequest(body []byte, e streamRequestEdit) []byte {
+	var fields map[string]any
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(&fields); err != nil || fields == nil {
+		return body
+	}
+	if e.forceStream {
+		fields["stream"] = true
+	}
+	if e.replaceOptions {
+		delete(fields, "stream_options")
+	}
+	if keys := e.optionKeys(); len(keys) > 0 {
+		options, isObject := fields["stream_options"].(map[string]any)
+		if !isObject {
+			options = make(map[string]any, len(keys))
+			fields["stream_options"] = options
+		}
+		for _, key := range keys {
+			options[key] = true
+		}
+	}
+	modified, err := json.Marshal(fields)
+	if err != nil {
+		return body
+	}
+	return modified
+}
+
 func BenchmarkRewriteStreamBodies(b *testing.B) {
 	request := func(size int) []byte {
 		return []byte(`{"model":"test","messages":[{"role":"user","content":"` +
@@ -187,19 +222,19 @@ func BenchmarkRewriteStreamBodies(b *testing.B) {
 		b.Run(tc.name+"/before", func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				req := credentialPreparedRequest{body: tc.body, proxyBody: tc.body}
-				req.body = updateStreamRequestLegacy(req.body, true, false)
-				req.proxyBody = updateStreamRequestLegacy(req.proxyBody, true, false)
-				req.body = updateStreamRequestLegacy(req.body, false, true)
-				req.proxyBody = updateStreamRequestLegacy(req.proxyBody, false, true)
+				req := credentialPreparedRequest{body: reqbody.New(tc.body), proxyBody: reqbody.New(tc.body)}
+				req.body = reqbody.New(legacyEditStreamRequest(req.body.Bytes(), streamRequestEdit{forceStream: true}))
+				req.proxyBody = reqbody.New(legacyEditStreamRequest(req.proxyBody.Bytes(), streamRequestEdit{forceStream: true}))
+				req.body = reqbody.New(legacyEditStreamRequest(req.body.Bytes(), streamRequestEdit{includeUsage: true}))
+				req.proxyBody = reqbody.New(legacyEditStreamRequest(req.proxyBody.Bytes(), streamRequestEdit{includeUsage: true}))
 			}
 		})
 		b.Run(tc.name+"/after", func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				req := credentialPreparedRequest{body: tc.body, proxyBody: tc.body}
-				req.rewriteStreamBodies(func(body []byte) []byte {
-					return updateStreamRequest(body, true, true)
+				req := credentialPreparedRequest{body: reqbody.New(tc.body), proxyBody: reqbody.New(tc.body)}
+				req.rewriteStreamBodies(func(body *reqbody.Body) *reqbody.Body {
+					return editStreamRequest(body, streamRequestEdit{forceStream: true, includeUsage: true})
 				})
 			}
 		})

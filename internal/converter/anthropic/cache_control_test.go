@@ -6,7 +6,19 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody/bodytest"
 )
+
+func injectCacheControl(body []byte) []byte {
+	out, _ := injectCacheControlOutcome(body)
+	return out
+}
+
+func injectCacheControlOutcome(body []byte) ([]byte, CacheControlOutcome) {
+	return bodytest.Bytes2(InjectCacheControl(reqbody.Parse(body)))
+}
 
 func parseBody(t *testing.T, body []byte) map[string]interface{} {
 	t.Helper()
@@ -23,9 +35,9 @@ func TestInjectCacheControlOutcome_ToolMessageMarker(t *testing.T) {
 		]
 	}`)
 
-	result, outcome := InjectCacheControlOutcome(body)
+	result, outcome := InjectCacheControl(reqbody.New(body))
 	assert.Equal(t, CacheControlClientSupplied, outcome)
-	assert.Equal(t, body, result)
+	assert.Equal(t, body, result.Bytes())
 }
 
 func TestInjectCacheControl_SingleTurn(t *testing.T) {
@@ -38,7 +50,7 @@ func TestInjectCacheControl_SingleTurn(t *testing.T) {
 		]
 	}`)
 
-	result := InjectCacheControl(body)
+	result := injectCacheControl(body)
 	m := parseBody(t, result)
 	messages := m["messages"].([]interface{})
 
@@ -66,7 +78,7 @@ func TestInjectCacheControl_MultiTurn(t *testing.T) {
 		]
 	}`)
 
-	result := InjectCacheControl(body)
+	result := injectCacheControl(body)
 	m := parseBody(t, result)
 	messages := m["messages"].([]interface{})
 
@@ -103,7 +115,7 @@ func TestInjectCacheControl_ArrayContent(t *testing.T) {
 		]
 	}`)
 
-	result := InjectCacheControl(body)
+	result := injectCacheControl(body)
 	m := parseBody(t, result)
 	messages := m["messages"].([]interface{})
 
@@ -125,7 +137,7 @@ func TestInjectCacheControl_AlreadyPresent(t *testing.T) {
 		]
 	}`)
 
-	result := InjectCacheControl(body)
+	result := injectCacheControl(body)
 	// Must be identical bytes (same JSON).
 	m := parseBody(t, result)
 	messages := m["messages"].([]interface{})
@@ -147,7 +159,7 @@ func TestInjectCacheControl_NoSystem(t *testing.T) {
 		]
 	}`)
 
-	result := InjectCacheControl(body)
+	result := injectCacheControl(body)
 	m := parseBody(t, result)
 	messages := m["messages"].([]interface{})
 
@@ -170,7 +182,7 @@ func TestInjectCacheControl_NativeSystemField(t *testing.T) {
 		]
 	}`)
 
-	result := InjectCacheControl(body)
+	result := injectCacheControl(body)
 	m := parseBody(t, result)
 
 	sysContent := m["system"].([]interface{})
@@ -194,17 +206,17 @@ func TestInjectCacheControl_NativeSystemFieldAlreadyMarked(t *testing.T) {
 		]
 	}`)
 
-	assert.Equal(t, body, InjectCacheControl(body))
+	assert.Equal(t, body, injectCacheControl(body))
 }
 
 func TestInjectCacheControl_InvalidJSON(t *testing.T) {
 	body := []byte(`not json`)
-	assert.Equal(t, body, InjectCacheControl(body))
+	assert.Equal(t, body, injectCacheControl(body))
 }
 
 func TestInjectCacheControl_EmptyMessages(t *testing.T) {
 	body := []byte(`{"model":"claude","messages":[]}`)
-	assert.Equal(t, body, InjectCacheControl(body))
+	assert.Equal(t, body, injectCacheControl(body))
 }
 
 // Found in production: cache_control_outcome='client_supplied' on ~87% of a
@@ -228,11 +240,11 @@ func TestInjectCacheControlOutcome_EmptyCacheControlObjectIsNotAMarker(t *testin
 		]
 	}`)
 
-	result, outcome := InjectCacheControlOutcome(body)
+	result, outcome := InjectCacheControl(reqbody.New(body))
 	assert.Equal(t, CacheControlRouterInjected, outcome,
 		"an empty cache_control object is not a real marker: the router must still inject its own")
 
-	m := parseBody(t, result)
+	m := parseBody(t, result.Bytes())
 	messages := m["messages"].([]interface{})
 	sysContent := messages[0].(map[string]interface{})["content"].([]interface{})
 	assert.Equal(t, map[string]interface{}{"type": "ephemeral"}, sysContent[0].(map[string]interface{})["cache_control"])
@@ -249,7 +261,7 @@ func TestInjectCacheControlOutcome_NullCacheControlIsNotAMarker(t *testing.T) {
 		]
 	}`)
 
-	_, outcome := InjectCacheControlOutcome(body)
+	_, outcome := InjectCacheControl(reqbody.New(body))
 	assert.Equal(t, CacheControlRouterInjected, outcome)
 }
 
@@ -264,7 +276,7 @@ func TestInjectCacheControlOutcome_NonEphemeralCacheControlIsNotAMarker(t *testi
 		]
 	}`)
 
-	_, outcome := InjectCacheControlOutcome(body)
+	_, outcome := InjectCacheControl(reqbody.New(body))
 	assert.Equal(t, CacheControlRouterInjected, outcome,
 		"only type:ephemeral is a real Anthropic cache_control marker")
 }
@@ -278,7 +290,7 @@ func TestInjectCacheControlOutcome_NativeSystemFieldEmptyCacheControlObjectIsNot
 		]
 	}`)
 
-	_, outcome := InjectCacheControlOutcome(body)
+	_, outcome := InjectCacheControl(reqbody.New(body))
 	assert.Equal(t, CacheControlRouterInjected, outcome)
 }
 
@@ -295,7 +307,7 @@ func TestInjectCacheControlOutcome_RealMarkerStillDetectedAsClientSupplied(t *te
 		]
 	}`)
 
-	result, outcome := InjectCacheControlOutcome(body)
+	result, outcome := InjectCacheControl(reqbody.New(body))
 	assert.Equal(t, CacheControlClientSupplied, outcome)
-	assert.Equal(t, body, result, "client_supplied must leave the body untouched")
+	assert.Equal(t, body, result.Bytes(), "client_supplied must leave the body untouched")
 }

@@ -8,13 +8,15 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mixaill76/auto_ai_router/internal/config"
-	pricing "github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	pricing "github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
-func TestImageBillingRequestFromBody_JSON(t *testing.T) {
+func TestImageBillingRequestFrom_JSON(t *testing.T) {
 	inline := `"data:image/png;base64,` + strings.Repeat("A", 4096) + `"`
 	body := `{
 		"model": "m", "prompt": "a cat", "user": "someone@example.com",
@@ -26,7 +28,7 @@ func TestImageBillingRequestFromBody_JSON(t *testing.T) {
 		"long": "` + strings.Repeat("x", 300) + `"
 	}`
 
-	requested, edit := imageRequestFromBody([]byte(body), "application/json", true)
+	requested, edit := imageRequestFrom(reqbody.Parse([]byte(body)), "application/json", true)
 	assert.Equal(t, 2, requested)
 	assert.Equal(t, "edit", edit.Operation)
 	assert.Equal(t, 3, edit.InputImages, "two usable image entries plus one images object")
@@ -38,7 +40,7 @@ func TestImageBillingRequestFromBody_JSON(t *testing.T) {
 		"n":                   "2",
 	}, edit.RequestParams)
 
-	_, generation := imageRequestFromBody([]byte(body), "application/json", false)
+	_, generation := imageRequestFrom(reqbody.Parse([]byte(body)), "application/json", false)
 	assert.Equal(t, "generation", generation.Operation)
 	assert.Zero(t, generation.InputImages, "generation reports source images through the response")
 	assert.NotContains(t, generation.RequestParams, "image")
@@ -46,14 +48,14 @@ func TestImageBillingRequestFromBody_JSON(t *testing.T) {
 	assert.NotContains(t, generation.RequestParams, "user")
 }
 
-func TestImageBillingRequestFromBody_JSONDuplicateFields(t *testing.T) {
+func TestImageBillingRequestFrom_JSONDuplicateFields(t *testing.T) {
 	inline := `"data:image/png;base64,` + strings.Repeat("A", 64<<10) + `"`
 	body := realEscapes(`{"image":["discarded","discarded"],"im%u0061ge":[` + inline + `,null,{},42],"n":4,"%u006e":2}`)[0]
-	requested, details := imageRequestFromBody([]byte(body), "application/json", true)
+	requested, details := imageRequestFrom(reqbody.Parse([]byte(body)), "application/json", true)
 	assert.Equal(t, 2, requested)
 	assert.Equal(t, 2, details.InputImages)
 	assert.Equal(t, map[string]string{"n": "2"}, details.RequestParams)
-	requested, details = imageRequestFromBody([]byte(body+` {}`), "application/json", true)
+	requested, details = imageRequestFrom(reqbody.Parse([]byte(body+` {}`)), "application/json", true)
 	assert.Equal(t, 1, requested)
 	assert.Zero(t, details.InputImages)
 }
@@ -74,7 +76,7 @@ func TestImageBillingResponseScansInlineImageAndUsage(t *testing.T) {
 	assert.Empty(t, facts.OutputPixels)
 }
 
-func TestImageBillingRequestFromBody_Multipart(t *testing.T) {
+func TestImageBillingRequestFrom_Multipart(t *testing.T) {
 	var buf bytes.Buffer
 	form := multipart.NewWriter(&buf)
 	require.NoError(t, form.WriteField("prompt", "merge"))
@@ -90,7 +92,7 @@ func TestImageBillingRequestFromBody_Multipart(t *testing.T) {
 	}
 	require.NoError(t, form.Close())
 
-	requested, details := imageRequestFromBody(buf.Bytes(), form.FormDataContentType(), true)
+	requested, details := imageRequestFrom(reqbody.Parse(buf.Bytes()), form.FormDataContentType(), true)
 	assert.Equal(t, 2, requested)
 	assert.Equal(t, 3, details.InputImages, "image, image[] and images[] count; mask does not")
 	assert.Equal(t, map[string]string{
@@ -101,7 +103,7 @@ func TestImageBillingRequestFromBody_Multipart(t *testing.T) {
 }
 
 // The requested count ("n") is read in the same pass as the pricing inputs.
-func TestImageRequestFromBody_RequestedCount(t *testing.T) {
+func TestImageRequestFrom_RequestedCount(t *testing.T) {
 	for body, want := range map[string]int{
 		`{"model":"m","n":3}`:    3,
 		`{"model":"m"}`:          1,
@@ -113,7 +115,7 @@ func TestImageRequestFromBody_RequestedCount(t *testing.T) {
 		`not json`:               1,
 		``:                       1,
 	} {
-		requested, _ := imageRequestFromBody([]byte(body), "application/json", false)
+		requested, _ := imageRequestFrom(reqbody.Parse([]byte(body)), "application/json", false)
 		assert.Equal(t, want, requested, body)
 	}
 
@@ -128,7 +130,7 @@ func TestImageRequestFromBody_RequestedCount(t *testing.T) {
 			require.NoError(t, form.WriteField("n", value))
 		}
 		require.NoError(t, form.Close())
-		requested, _ := imageRequestFromBody(buf.Bytes(), form.FormDataContentType(), true)
+		requested, _ := imageRequestFrom(reqbody.Parse(buf.Bytes()), form.FormDataContentType(), true)
 		return requested
 	}
 	assert.Equal(t, 4, multipartCount(" 4 "))
@@ -137,7 +139,7 @@ func TestImageRequestFromBody_RequestedCount(t *testing.T) {
 	assert.Equal(t, 1, multipartCount("0", "5"), "only the first n field is read")
 	assert.Equal(t, 2, multipartCount("2", "5"))
 
-	requested, _ := imageRequestFromBody([]byte("n=3"), "multipart/form-data", true)
+	requested, _ := imageRequestFrom(reqbody.Parse([]byte("n=3")), "multipart/form-data", true)
 	assert.Equal(t, 1, requested, "multipart without a boundary")
 }
 

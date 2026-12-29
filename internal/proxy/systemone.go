@@ -9,6 +9,7 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // systemOnePath is the native System One API endpoint. A request carries the
@@ -100,7 +101,7 @@ func (p *Proxy) systemOneUsage(
 	logCtx *RequestLogContext,
 	credName string,
 	statusCode int,
-	requestBody []byte,
+	requestBody *reqbody.Body,
 	realModelID string,
 	tokens int,
 	usage *converter.TokenUsage,

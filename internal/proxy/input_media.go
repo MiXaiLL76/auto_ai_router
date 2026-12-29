@@ -34,6 +34,7 @@ import (
 	goccyjson "github.com/goccy/go-json"
 
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // inputImagePart is one inline image of the request.
@@ -202,78 +203,48 @@ func imageBytesForHash(image inputImagePart) ([]byte, bool) {
 // A multipart image edit (`/v1/images/edits`) is not analyzed here: its
 // pictures are the request's own operation inputs rather than conversation
 // media, and its base64 rarely repeats across requests.
-func analyzeInputMedia(body []byte, format visionBodyFormat) *inputMediaInfo {
-	if len(body) == 0 {
-		return nil
-	}
-	top, ok := jsonscan.ScanTop(body)
+func analyzeInputMedia(body *reqbody.Body, format visionBodyFormat) *inputMediaInfo {
+	key := visionItemsKey(format)
+	itemsRaw, ok := body.Top().Raw(key)
 	if !ok {
 		return nil
 	}
-	itemsRaw, ok := top.Raw(visionItemsKey(format))
+	items, ok := body.Items(key)
 	if !ok {
-		return nil
+		// A Responses request may give a single item as an object instead of a
+		// one-element array; the converter accepts that shape, so this pass has
+		// to read it too. Any other value is not a conversation and is skipped.
+		items, _ = jsonscan.ScanItemList(itemsRaw)
 	}
 	media := &inputMediaInfo{}
-	collectInputMediaItems(itemsRaw, format, media)
+	for _, item := range items {
+		collectInputMediaParts(item.Content(), format, media)
+		collectInputMediaParts(item.Output(), format, media)
+	}
 	if len(media.images) == 0 && media.documents == 0 && media.imageURLs == 0 && media.imageFiles == 0 {
 		return nil
 	}
 	return media
 }
 
-// collectInputMediaItems walks the request's conversation items once,
-// gathering the image and document parts of every turn (history included: the
-// whole request carried them).
-func collectInputMediaItems(itemsRaw []byte, format visionBodyFormat, media *inputMediaInfo) {
-	if elements, ok := jsonscan.ScanArray(itemsRaw); ok {
-		for _, raw := range elements {
-			collectInputMediaItem(raw, format, media)
-		}
-		return
-	}
-	// A Responses request may give a single item as an object instead of a
-	// one-element array; the converter accepts that shape, so this pass has
-	// to read it too. ScanTop (inside collectInputMediaItem) rejects anything
-	// that is neither an object nor reaches here from the array branch above,
-	// so a malformed items value (null, a string, a number) is simply skipped.
-	collectInputMediaItem(itemsRaw, format, media)
-}
-
-// collectInputMediaItem reads one conversation item's content/output array.
-func collectInputMediaItem(raw []byte, format visionBodyFormat, media *inputMediaInfo) {
-	item, ok := jsonscan.ScanTop(raw)
-	if !ok {
-		return
-	}
-	for _, field := range [...]string{"content", "output"} {
-		if parts, ok := item.Raw(field); ok {
-			collectInputMediaParts(parts, format, media)
-		}
-	}
-}
-
 // collectInputMediaParts reads one content array, descending into nested
 // tool-result content.
 func collectInputMediaParts(partsRaw []byte, format visionBodyFormat, media *inputMediaInfo) {
-	elements, ok := jsonscan.ScanArray(partsRaw)
-	if !ok {
+	if len(partsRaw) == 0 || partsRaw[0] != '[' {
 		return
 	}
-	for _, raw := range elements {
-		part, ok := jsonscan.ScanTop(raw)
-		if !ok {
-			continue
-		}
-		switch rawTopString(part, "type") {
+	parts, _ := jsonscan.ScanItems(partsRaw)
+	for _, part := range parts {
+		kind, _ := rawStringValue(part.Type())
+		switch kind {
 		case "image_url", "input_image", "image":
-			addInputImage(part, format, media)
+			if image, ok := jsonscan.ScanTop(part.Raw); ok {
+				addInputImage(image, format, media)
+			}
 		case "document", "input_file", "file":
 			media.documents++
 		}
-		if nested, ok := part.Raw("content"); ok {
-			collectInputMediaParts(nested, format, media)
-		}
+		collectInputMediaParts(part.Content(), format, media)
 	}
 }
 

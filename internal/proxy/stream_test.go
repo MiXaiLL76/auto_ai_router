@@ -12,11 +12,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mixaill76/auto_ai_router/internal/config"
-	"github.com/mixaill76/auto_ai_router/internal/converter"
-	"github.com/mixaill76/auto_ai_router/internal/testhelpers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/converter"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+	"github.com/mixaill76/auto_ai_router/internal/testhelpers"
 )
 
 // TestHandleStreamingWithTokens проверяет что handleStreamingWithTokens:
@@ -462,7 +464,7 @@ func TestEstimatePromptTokens(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			estimate := estimatePromptTokens(tt.body)
+			estimate := estimatePromptTokens(reqbody.Parse(tt.body))
 
 			if tt.shouldBeAtLeast1 {
 				assert.GreaterOrEqual(t, estimate, 1, "estimate should be at least 1")

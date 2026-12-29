@@ -1,50 +1,35 @@
 package openai
 
-import "github.com/mixaill76/auto_ai_router/internal/jsonscan"
+import (
+	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+)
 
 // FillMissingReasoningContent gives the assistant messages after the last user
 // message the string reasoning_content DeepSeek's thinking mode requires: the
 // text a client kept under "reasoning", else "" (null is refused).
-func FillMissingReasoningContent(body []byte) []byte {
-	top, ok := jsonscan.ScanTop(body)
-	if !ok {
-		return body
-	}
-	raw, offset, ok := top.RawSpan("messages")
-	if !ok {
-		return body
-	}
-	messages, roles, ok := jsonscan.ScanArrayMembers(raw, "role")
-	if !ok {
-		return body
-	}
+func FillMissingReasoningContent(body *reqbody.Body) *reqbody.Body {
+	items, _ := body.Items("messages")
 	loopStart := 0
-	for i, raw := range roles {
-		if role, _ := jsonscan.String(raw); role == "user" {
+	for i, item := range items {
+		if role, _ := jsonscan.String(item.Role()); role == "user" {
 			loopStart = i + 1
 		}
 	}
-	changed := false
-	for i := loopStart; i < len(messages); i++ {
-		if role, _ := jsonscan.String(roles[i]); role != "assistant" {
-			continue
+	i := -1
+	return body.EditItems("messages", func(item jsonscan.Item) []byte {
+		i++
+		if role, _ := jsonscan.String(item.Role()); i < loopStart || role != "assistant" {
+			return item.Raw
 		}
-		msg, ok := jsonscan.ScanTop(messages[i])
-		if !ok {
-			continue
-		}
+		msg, _ := jsonscan.ScanTop(item.Raw)
 		if value, has := msg.Raw("reasoning_content"); has && value[0] == '"' {
-			continue
+			return item.Raw
 		}
 		reasoning := []byte(`""`)
 		if value, has := msg.Raw("reasoning"); has && value[0] == '"' {
 			reasoning = value
 		}
-		messages[i] = msg.Rewrite(jsonscan.Edit{Name: "reasoning_content", Raw: reasoning})
-		changed = true
-	}
-	if !changed {
-		return body
-	}
-	return jsonscan.SpliceArray(body, offset, len(raw), messages)
+		return msg.Rewrite(jsonscan.Edit{Name: "reasoning_content", Raw: reasoning})
+	})
 }

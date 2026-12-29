@@ -3,17 +3,20 @@ package converter
 import (
 	"testing"
 
-	"github.com/mixaill76/auto_ai_router/internal/config"
-	openaiconv "github.com/mixaill76/auto_ai_router/internal/converter/openai"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	openaiconv "github.com/mixaill76/auto_ai_router/internal/converter/openai"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody/bodytest"
 )
 
 // vertexThinking converts a chat body for a Vertex model and returns its
 // generationConfig.thinkingConfig.
 func vertexThinking(t *testing.T, model string, body []byte) map[string]any {
 	t.Helper()
-	got, err := New(config.ProviderTypeVertexAI, RequestMode{ModelID: model}).RequestFrom(body)
+	got, err := bodytest.Bytes2(New(config.ProviderTypeVertexAI, RequestMode{ModelID: model}).RequestFrom(reqbody.Parse(body)))
 	require.NoError(t, err)
 	m := mustUnmarshal[map[string]any](t, got)
 	gen, _ := m["generationConfig"].(map[string]any)
@@ -29,13 +32,14 @@ func TestReasoningEffortMap_ComposesWithVertexThinking(t *testing.T) {
 	require.NoError(t, err)
 	body := []byte(`{"model":"gemini-3-flash","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"xhigh"}`)
 
-	mapped := openaiconv.MapReasoningEffort(body, effortMap.Resolve)
+	mapEffort := bodytest.OnBytes(openaiconv.ClientParamRules{ModelID: "gemini-3-flash", Chat: true, MapEffort: effortMap.Resolve}.Apply)
+	mapped := mapEffort(body)
 	assert.Equal(t, "HIGH", vertexThinking(t, "gemini-3-flash", mapped)["thinkingLevel"])
 
 	// Values the map accepts pass through, and Vertex keeps its own per-model rules
 	// (pro has no MEDIUM, minimal is floored per model).
 	medium := []byte(`{"model":"gemini-3-pro","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"medium"}`)
-	withMap := vertexThinking(t, "gemini-3-pro", openaiconv.MapReasoningEffort(medium, effortMap.Resolve))
+	withMap := vertexThinking(t, "gemini-3-pro", mapEffort(medium))
 	assert.Equal(t, vertexThinking(t, "gemini-3-pro", medium), withMap)
 	assert.Equal(t, "HIGH", withMap["thinkingLevel"])
 }
@@ -45,9 +49,9 @@ func TestReasoningEffortMap_ComposesWithVertexThinking(t *testing.T) {
 func TestDropEmptyTools_NoChangeForVertex(t *testing.T) {
 	body := []byte(`{"model":"gemini-2.5-flash","messages":[{"role":"user","content":"hi"}],"tools":[],"tool_choice":"auto"}`)
 	c := New(config.ProviderTypeVertexAI, RequestMode{ModelID: "gemini-2.5-flash"})
-	before, err := c.RequestFrom(body)
+	before, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	require.NoError(t, err)
-	after, err := c.RequestFrom(openaiconv.DropEmptyTools(body))
+	after, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(bodytest.OnBytes(openaiconv.ClientParamRules{ModelID: "gemini-2.5-flash", Chat: true}.Apply)(body))))
 	require.NoError(t, err)
 	assert.JSONEq(t, string(before), string(after))
 }

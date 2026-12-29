@@ -38,6 +38,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
 	"github.com/mixaill76/auto_ai_router/internal/httputil"
 	"github.com/mixaill76/auto_ai_router/internal/proxy/modelutils"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
 )
 
@@ -485,7 +486,7 @@ func (p *Proxy) handleSimulatedNonStream(
 	logCtx *RequestLogContext,
 	saveResponseFn func(*responses.Response),
 	targetURL string,
-	requestBody []byte,
+	requestBody *reqbody.Body,
 	streaming, isEmbeddings, isImageEdit bool,
 	start time.Time,
 	triedCreds, attemptedCreds map[string]bool,
@@ -664,7 +665,7 @@ func (p *Proxy) handleSimulatedNonStream(
 			time.Sleep(time.Duration(rand.IntN(50)) * time.Millisecond)
 
 			sendOutcome, done, isClientGone, shouldRetry, _, sendErr := p.sendToCredential(
-				r, w, logCtx, cred, prepared, modelID, realModelID, requestBody, streaming, isEmbeddings, isImageEdit,
+				r, w, logCtx, cred, prepared, modelID, realModelID, prepared.body, streaming, isEmbeddings, isImageEdit,
 				attempt, start, attemptedCreds, &embedFanOutReplies,
 			)
 			if done {
@@ -908,7 +909,7 @@ func (p *Proxy) finishSimulatedNonStream(
 	logCtx *RequestLogContext,
 	saveResponseFn func(*responses.Response),
 	targetURL string,
-	requestBody []byte,
+	requestBody *reqbody.Body,
 	result simulatedNonStreamAttemptResult,
 	rateLimitExhausted bool,
 ) {
@@ -1313,7 +1314,7 @@ func (p *Proxy) finishSimulatedNativeNonStream(
 	logCtx *RequestLogContext,
 	saveResponseFn func(*responses.Response),
 	targetURL string,
-	requestBody []byte,
+	requestBody *reqbody.Body,
 	result simulatedNonStreamAttemptResult,
 ) {
 	completionEstimate := result.completionEstimate
@@ -1529,7 +1530,7 @@ func (p *Proxy) finishSimulatedPassthroughNonStream(
 	modelID, realModelID string,
 	logCtx *RequestLogContext,
 	saveResponseFn func(*responses.Response),
-	requestBody []byte,
+	requestBody *reqbody.Body,
 	result simulatedNonStreamAttemptResult,
 ) {
 	completionEstimate := result.completionEstimate

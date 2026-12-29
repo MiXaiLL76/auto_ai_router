@@ -8,9 +8,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // TestTryFallbackProxy_NoFallback tests the scenario where no fallback credential is available.
@@ -72,7 +74,7 @@ func TestTryFallbackProxy_NoFallback(t *testing.T) {
 		nil,                        // commitCred
 		http.StatusTooManyRequests, // originalStatus
 		RetryReasonRateLimit,       // originalReason
-		bodyBytes,                  // request body to retry
+		reqbody.Parse(bodyBytes),   // request body to retry
 		time.Now().UTC(),           // start time
 		nil,                        // logCtx
 	)
@@ -161,7 +163,7 @@ func TestTryFallbackProxy_SameCredential(t *testing.T) {
 		nil,                        // commitCred
 		http.StatusTooManyRequests, // originalStatus
 		RetryReasonRateLimit,       // originalReason
-		bodyBytes,                  // request body to retry
+		reqbody.Parse(bodyBytes),   // request body to retry
 		time.Now().UTC(),           // start time
 		nil,                        // logCtx
 	)

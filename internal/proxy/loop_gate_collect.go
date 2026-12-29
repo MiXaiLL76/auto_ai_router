@@ -3,7 +3,6 @@ package proxy
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,7 +12,9 @@ import (
 	json "github.com/goccy/go-json"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 	"github.com/mixaill76/auto_ai_router/internal/loopgate"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // loopGateForcedStream is a non-streamed chat completion the loop gate sends
@@ -37,7 +38,7 @@ type loopGateForcedStream struct {
 //   - a non-streamed request with force_stream goes upstream as a stream.
 //
 // Any other request, or a body that is not a JSON object, is sent unchanged.
-func (p *Proxy) loopGateUpstreamBody(ctx context.Context, logCtx *RequestLogContext, cred *config.CredentialConfig, modelID string, streaming bool, body []byte) ([]byte, *loopGateForcedStream) {
+func (p *Proxy) loopGateUpstreamBody(ctx context.Context, logCtx *RequestLogContext, cred *config.CredentialConfig, modelID string, streaming bool, body *reqbody.Body) (*reqbody.Body, *loopGateForcedStream) {
 	logCtx.loopGateStripUsage = false
 	settings := logCtx.loopGateSettings
 	if logCtx.loopGateFormat != loopgate.FormatChat || settings.Mode != config.LoopGateEnforce {
@@ -85,34 +86,30 @@ func (p *Proxy) loopGateUpstreamBody(ctx context.Context, logCtx *RequestLogCont
 // a non-streamed request's stream_options is not the client's to keep.
 // continuousUsage asks vLLM for the running usage on every chunk, so an
 // attempt cut short still reports what the engine generated.
-func loopGateStreamBody(body []byte, continuousUsage bool) ([]byte, error) {
-	out, ok := forcedStreamRequestBody(body, forcedStreamOptions{
+func loopGateStreamBody(body *reqbody.Body, continuousUsage bool) (*reqbody.Body, error) {
+	if body.Top() == nil {
+		return nil, errNotJSONObject
+	}
+	return editStreamRequest(body, streamRequestEdit{
+		forceStream:     true,
 		includeUsage:    true,
 		continuousUsage: continuousUsage,
 		replaceOptions:  true,
-	})
-	if !ok {
-		return nil, errors.New("request body is not a JSON object")
-	}
-	return out, nil
+	}), nil
 }
 
 // loopGateRunningUsageBody adds continuous_usage_stats to a streamed vLLM chat
 // completion request; clientAsked reports that the client had already asked
 // for it (body is then returned unchanged).
-func loopGateRunningUsageBody(body []byte) (out []byte, clientAsked bool, err error) {
-	top, err := loopGateJSONObject(body)
-	if err != nil {
-		return nil, false, err
+func loopGateRunningUsageBody(body *reqbody.Body) (out *reqbody.Body, clientAsked bool, err error) {
+	if body.Top() == nil {
+		return nil, false, errNotJSONObject
 	}
-	if raw, ok := streamOptionsRaw(top)["continuous_usage_stats"]; ok && bytes.Equal(bytes.TrimSpace(raw), rawJSONTrue) {
+	options, _ := jsonscan.ScanTop(body.Raw("stream_options"))
+	if raw, _ := options.Raw("continuous_usage_stats"); bytes.Equal(raw, rawJSONTrue) {
 		return body, true, nil
 	}
-	if err := setStreamOptionsRaw(top, "include_usage", "continuous_usage_stats"); err != nil {
-		return nil, false, err
-	}
-	out, err = json.Marshal(top)
-	return out, false, err
+	return editStreamRequest(body, streamRequestEdit{includeUsage: true, continuousUsage: true}), false, nil
 }
 
 type loopGateAttempt struct {

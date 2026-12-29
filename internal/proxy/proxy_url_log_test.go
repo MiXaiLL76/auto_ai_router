@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/stretchr/testify/require"
 )
 
@@ -27,7 +28,7 @@ func TestProxyURLLogsRedactQueryOnSuccessAndError(t *testing.T) {
 	prx.logger = slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions?api_key=query-secret&model=gpt", strings.NewReader(`{"model":"gpt"}`))
 	logCtx := testLogCtx(t)
-	response, err := prx.executeProxyRequest(request, cred, "gpt", []byte(`{"model":"gpt"}`), time.Now(), logCtx)
+	response, err := prx.executeProxyRequest(request, cred, "gpt", reqbody.New([]byte(`{"model":"gpt"}`)), time.Now(), logCtx)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, response.StatusCode)
 	require.Contains(t, logs.String(), "Proxy request forwarded")
@@ -36,7 +37,7 @@ func TestProxyURLLogsRedactQueryOnSuccessAndError(t *testing.T) {
 
 	upstream.Close()
 	logs.Reset()
-	_, err = prx.executeProxyRequest(request, cred, "gpt", []byte(`{"model":"gpt"}`), time.Now(), logCtx)
+	_, err = prx.executeProxyRequest(request, cred, "gpt", reqbody.New([]byte(`{"model":"gpt"}`)), time.Now(), logCtx)
 	require.Error(t, err)
 	require.Contains(t, logs.String(), "Failed to proxy request")
 	require.NotContains(t, logs.String(), "query-secret")

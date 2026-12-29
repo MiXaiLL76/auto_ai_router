@@ -10,18 +10,21 @@ import (
 	"strings"
 	"testing"
 
+	"google.golang.org/genai"
+
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter/anthropic"
 	converterutil "github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
 	"github.com/mixaill76/auto_ai_router/internal/converter/vertex"
-	"google.golang.org/genai"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody/bodytest"
 )
 
 func TestProviderConverter_RequestFrom_Passthrough(t *testing.T) {
 	c := New(config.ProviderTypeOpenAI, RequestMode{})
 	body := []byte(`{"test":true}`)
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -43,7 +46,7 @@ func TestProviderConverter_RequestFrom_StripsCacheSaltForOpenAICompatible(t *tes
 	c := New(config.ProviderTypeOpenAI, RequestMode{
 		ModelID: "gpt-5-mini",
 	})
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -69,7 +72,7 @@ func TestProviderConverter_RequestFrom_PreservesCacheSaltForVLLM(t *testing.T) {
 		ModelID: "qwen3-32b",
 		IsVLLM:  true,
 	})
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -91,7 +94,7 @@ func TestProviderConverter_RequestFrom_StripsCacheSaltForAnthropicMessagesPassth
 		ModelID:             "claude-test",
 		MessagesPassthrough: true,
 	})
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -109,7 +112,7 @@ func TestProviderConverter_RequestFrom_StripsCacheSaltForBedrockOpenAICompatible
 	body := []byte(`{"model":"zai.glm-4.7-flash","cache_salt":"partition-1","messages":[]}`)
 
 	c := New(config.ProviderTypeBedrock, RequestMode{ModelID: "zai.glm-4.7-flash"})
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -129,7 +132,7 @@ func TestProviderConverter_RequestFrom_StripsCacheSaltForEmbeddings(t *testing.T
 		IsEmbeddings: true,
 		ModelID:      "text-embedding-3-small",
 	})
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -151,7 +154,7 @@ func TestProviderConverter_RequestFrom_StripsStreamOptionsExtrasForOpenAI(t *tes
 		ModelID:     "gpt-5-mini",
 		IsStreaming: true,
 	})
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -177,7 +180,7 @@ func TestProviderConverter_RequestFrom_PreservesStreamOptionsExtrasForVLLM(t *te
 		IsStreaming: true,
 		IsVLLM:      true,
 	})
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -201,7 +204,7 @@ func TestProviderConverter_RequestFrom_StripsStreamOptionsExtrasForBedrockOpenAI
 		ModelID:     "zai.glm-4.7-flash",
 		IsStreaming: true,
 	})
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -227,7 +230,7 @@ func TestProviderConverter_RequestFrom_LeavesStreamOptionsAloneWhenNotStreaming(
 		ModelID: "gpt-5-mini",
 		// IsStreaming intentionally left false.
 	})
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -255,7 +258,7 @@ func TestProviderConverter_RequestFrom_StripsStreamOptionsForAnthropicMessagesPa
 		MessagesPassthrough: true,
 		IsStreaming:         true,
 	})
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -277,7 +280,7 @@ func TestProviderConverter_RequestFrom_StripsOpenRouterOnlyFieldsForOpenAICompat
 		ModelID: "gpt-5-mini",
 		BaseURL: "https://api.cometapi.com/v1",
 	})
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -313,7 +316,7 @@ func TestProviderConverter_RequestFrom_MovesReasoningToReasoningContentForMistra
 			map[string]any{"role": "assistant", "content": "391", "thinking_blocks": []any{block}}},
 	} {
 		c := New(tc.providerType, RequestMode{ModelID: "mistral-large-4-0", BaseURL: tc.baseURL})
-		got, err := c.RequestFrom(body)
+		got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 		if err != nil {
 			t.Fatalf("RequestFrom error: %v", err)
 		}
@@ -346,7 +349,7 @@ func TestProviderConverter_RequestFrom_StripsCacheControlForMistral(t *testing.T
 		{config.ProviderTypeProxy, "https://api.mistral.ai/openai", marked},
 		{config.ProviderTypeAIR, "https://api.mistral.ai/openai", marked},
 	} {
-		got, err := New(tc.providerType, RequestMode{ModelID: "m", BaseURL: tc.baseURL}).RequestFrom(body)
+		got, err := bodytest.Bytes2(New(tc.providerType, RequestMode{ModelID: "m", BaseURL: tc.baseURL}).RequestFrom(reqbody.Parse(body)))
 		if err != nil {
 			t.Fatalf("RequestFrom error: %v", err)
 		}
@@ -379,7 +382,7 @@ func TestProviderConverter_RequestFrom_StripsContextManagementForStrictEndpoints
 		t.Run(tc.name, func(t *testing.T) {
 			for _, value := range []string{`{"edits":[{"type":"clear_thinking_20251015"}]}`, `[{"type":"compaction"}]`, `null`} {
 				tc.mode.ModelID = "m"
-				got, err := New(tc.providerType, tc.mode).RequestFrom([]byte(`{"model":"m","messages":[],"context_management":` + value + `}`))
+				got, err := bodytest.Bytes2(New(tc.providerType, tc.mode).RequestFrom(reqbody.Parse([]byte(`{"model":"m","messages":[],"context_management":` + value + `}`))))
 				if err != nil {
 					t.Fatalf("RequestFrom error: %v", err)
 				}
@@ -414,7 +417,7 @@ func TestProviderConverter_RequestFrom_KeepsReasoningBlocksForZAI(t *testing.T) 
 			map[string]any{"role": "assistant", "content": "391", "thinking_blocks": []any{block}}},
 	} {
 		c := New(tc.providerType, RequestMode{ModelID: "glm-5.4", BaseURL: tc.baseURL})
-		got, err := c.RequestFrom(body)
+		got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 		if err != nil {
 			t.Fatalf("RequestFrom error: %v", err)
 		}
@@ -436,7 +439,7 @@ func TestProviderConverter_RequestFrom_PreservesOpenRouterOnlyFieldsForGenuineOp
 		ModelID: "gpt-5-mini",
 		BaseURL: "https://openrouter.ai/api/v1",
 	})
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -460,7 +463,7 @@ func TestProviderConverter_RequestFrom_StripsOpenRouterOnlyFieldsForAnthropicMes
 		ModelID:             "claude-test",
 		MessagesPassthrough: true,
 	})
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -477,7 +480,7 @@ func TestProviderConverter_RequestFrom_StripsOpenRouterOnlyFieldsForBedrockOpenA
 	body := []byte(`{"model":"zai.glm-4.7-flash","plugins":[{"id":"web"}],"messages":[]}`)
 
 	c := New(config.ProviderTypeBedrock, RequestMode{ModelID: "zai.glm-4.7-flash"})
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -496,7 +499,7 @@ func TestProviderConverter_RequestFrom_StripsOpenRouterOnlyFieldsForEmbeddings(t
 		IsEmbeddings: true,
 		ModelID:      "text-embedding-3-small",
 	})
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -517,7 +520,7 @@ func TestProviderConverter_RequestFrom_StripsVLLMOnlySamplingParamsForOpenAIComp
 	c := New(config.ProviderTypeOpenAI, RequestMode{
 		ModelID: "gpt-5-mini",
 	})
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -539,7 +542,7 @@ func TestProviderConverter_RequestFrom_PreservesVLLMOnlySamplingParamsForVLLM(t 
 		ModelID: "qwen3-32b",
 		IsVLLM:  true,
 	})
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -569,7 +572,7 @@ func TestProviderConverter_RequestFrom_PreservesVLLMOnlySamplingParamsForAnthrop
 		ModelID:             "claude-test",
 		MessagesPassthrough: true,
 	})
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -587,7 +590,7 @@ func TestProviderConverter_RequestFrom_PreservesVLLMOnlySamplingParamsForBedrock
 	body := []byte(`{"model":"zai.glm-4.7-flash","repetition_penalty":1.1,"messages":[]}`)
 
 	c := New(config.ProviderTypeBedrock, RequestMode{ModelID: "zai.glm-4.7-flash"})
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -608,7 +611,7 @@ func TestProviderConverter_RequestFrom_PreservesVLLMOnlySamplingParamsForProxyLi
 
 	for _, providerType := range []config.ProviderType{config.ProviderTypeProxy, config.ProviderTypeAIR} {
 		c := New(providerType, RequestMode{ModelID: "some-model"})
-		got, err := c.RequestFrom(body)
+		got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 		if err != nil {
 			t.Fatalf("%s: RequestFrom error: %v", providerType, err)
 		}
@@ -632,7 +635,7 @@ func TestProviderConverter_RequestFrom_ConvertsDocumentParts(t *testing.T) {
 		{config.ProviderTypeOpenAI, "gpt-5-mini"},
 		{config.ProviderTypeBedrock, "zai.glm-4.7-flash"},
 	} {
-		got, err := New(tc.providerType, RequestMode{ModelID: tc.modelID}).RequestFrom(body)
+		got, err := bodytest.Bytes2(New(tc.providerType, RequestMode{ModelID: tc.modelID}).RequestFrom(reqbody.Parse(body)))
 		if err != nil {
 			t.Fatalf("%s: RequestFrom error: %v", tc.providerType, err)
 		}
@@ -642,7 +645,7 @@ func TestProviderConverter_RequestFrom_ConvertsDocumentParts(t *testing.T) {
 	}
 
 	for _, providerType := range []config.ProviderType{config.ProviderTypeProxy, config.ProviderTypeAIR} {
-		got, err := New(providerType, RequestMode{ModelID: "gpt-5-mini"}).RequestFrom(body)
+		got, err := bodytest.Bytes2(New(providerType, RequestMode{ModelID: "gpt-5-mini"}).RequestFrom(reqbody.Parse(body)))
 		if err != nil {
 			t.Fatalf("%s: RequestFrom error: %v", providerType, err)
 		}
@@ -661,7 +664,7 @@ func TestProviderConverter_RequestFrom_StripsVLLMOnlySamplingParamsForEmbeddings
 		IsEmbeddings: true,
 		ModelID:      "text-embedding-3-small",
 	})
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -678,7 +681,7 @@ func TestProviderConverter_RequestFrom_ForcesZAIWebSearchResults(t *testing.T) {
 	body := []byte(`{"model":"glm-5.3-flashx","messages":[{"role":"user","content":"news?"}],"tools":[{"type":"web_search","web_search":{"enable":true,"search_engine":"search-prime"}}]}`)
 
 	for _, providerType := range []config.ProviderType{config.ProviderTypeOpenAI, config.ProviderTypeProxy} {
-		got, err := New(providerType, RequestMode{ModelID: "glm-5.3-flashx"}).RequestFrom(body)
+		got, err := bodytest.Bytes2(New(providerType, RequestMode{ModelID: "glm-5.3-flashx"}).RequestFrom(reqbody.Parse(body)))
 		if err != nil {
 			t.Fatalf("%s: RequestFrom error: %v", providerType, err)
 		}
@@ -695,7 +698,7 @@ func TestProviderConverter_RequestFrom_ForcesZAIWebSearchResults(t *testing.T) {
 		}
 	}
 
-	got, err := New(config.ProviderTypeOpenAI, RequestMode{ModelID: "glm-5.3-flashx", IsResponsesAPI: true}).RequestFrom(body)
+	got, err := bodytest.Bytes2(New(config.ProviderTypeOpenAI, RequestMode{ModelID: "glm-5.3-flashx", IsResponsesAPI: true}).RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -708,7 +711,7 @@ func TestProviderConverter_RequestFrom_Anthropic(t *testing.T) {
 	body := mustJSON(t, minimalOpenAIChatRequest())
 
 	c := New(config.ProviderTypeAnthropic, RequestMode{ModelID: "claude-test"})
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -726,7 +729,7 @@ func TestProviderConverter_RequestFrom_BedrockAnthropicGlobal(t *testing.T) {
 	body := mustJSON(t, minimalOpenAIChatRequest())
 
 	c := New(config.ProviderTypeBedrock, RequestMode{ModelID: "global.anthropic.claude-opus-4-7"})
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -750,7 +753,7 @@ func TestProviderConverter_RequestFrom_BedrockOpenAICompatiblePassthrough(t *tes
 	body := mustJSON(t, minimalOpenAIChatRequest())
 
 	c := New(config.ProviderTypeBedrock, RequestMode{ModelID: "zai.glm-4.7-flash"})
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -790,7 +793,7 @@ func TestProviderConverter_RequestFrom_CapabilityNotSupported(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := New(tt.providerType, tt.mode)
-			_, err := c.RequestFrom([]byte(tt.body))
+			_, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse([]byte(tt.body))))
 			if err == nil {
 				t.Fatalf("expected error")
 			}
@@ -822,7 +825,7 @@ func TestProviderConverter_RequestFrom_VertexImageGeneration_Imagen(t *testing.T
 	body := mustJSON(t, imgReq)
 
 	c := New(config.ProviderTypeVertexAI, RequestMode{IsImageGeneration: true, ModelID: "imagen-3"})
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -870,7 +873,7 @@ func TestProviderConverter_RequestFrom_GeminiImageGeneration_Size(t *testing.T) 
 				ModelID:           "gemini-3.1-flash-image-preview",
 			})
 
-			got, err := c.RequestFrom(body)
+			got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 			if err != nil {
 				t.Fatalf("RequestFrom error: %v", err)
 			}
@@ -892,7 +895,7 @@ func TestProviderConverter_RequestFrom_GeminiImageGeneration_Size(t *testing.T) 
 func TestProviderConverter_RequestFrom_VertexChat(t *testing.T) {
 	body := mustJSON(t, minimalOpenAIChatRequest())
 	c := New(config.ProviderTypeVertexAI, RequestMode{ModelID: "gemini-1.5-flash"})
-	got, err := c.RequestFrom(body)
+	got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse(body)))
 	if err != nil {
 		t.Fatalf("RequestFrom error: %v", err)
 	}
@@ -1886,7 +1889,7 @@ func TestRequestFromRecursiveVertexSchema(t *testing.T) {
 		} {
 			t.Run(string(provider)+"/"+param, func(t *testing.T) {
 				c := New(provider, RequestMode{ModelID: "gemini-2.5-flash"})
-				got, err := c.RequestFrom([]byte(body))
+				got, err := bodytest.Bytes2(c.RequestFrom(reqbody.Parse([]byte(body))))
 				var validation *converterutil.RequestValidationError
 				if got != nil || !errors.As(err, &validation) || validation.Param != param || validation.Code != "invalid_value" {
 					t.Fatalf("expected schema validation error for %s, got %s, %v", param, got, err)

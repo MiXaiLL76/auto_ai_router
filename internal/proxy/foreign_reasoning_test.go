@@ -14,6 +14,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -369,8 +370,8 @@ func TestCleanForeignHistoryByAccountKind(t *testing.T) {
 			r = withReasoningRoute(r, tc.owner, !tc.chat)
 			reasoningRouteFrom(r.Context()).refused = tc.refused
 			req := credentialPreparedRequest{
-				body:                 []byte(foreignReasoningRequest),
-				proxyBody:            []byte(foreignReasoningRequest),
+				body:                 reqbody.New([]byte(foreignReasoningRequest)),
+				proxyBody:            reqbody.New([]byte(foreignReasoningRequest)),
 				passthroughResponses: tc.passthrough,
 				convertedToResponses: tc.converted,
 			}
@@ -378,7 +379,7 @@ func TestCleanForeignHistoryByAccountKind(t *testing.T) {
 			for _, got := range []struct {
 				body  []byte
 				drops bool
-			}{{req.body, tc.dropsBody}, {req.proxyBody, tc.dropsProxyBody}} {
+			}{{req.body.Bytes(), tc.dropsBody}, {req.proxyBody.Bytes(), tc.dropsProxyBody}} {
 				if got.drops {
 					assertNoReasoningHistory(t, string(got.body))
 					continue
@@ -560,7 +561,7 @@ func TestSlowProxyStreamOutlivesRequestTimeout(t *testing.T) {
 func TestReleasedBodiesAreNotKeptForCleanup(t *testing.T) {
 	r := withReasoningRoute(httptest.NewRequest(http.MethodPost, "/v1/responses", nil), "a", true)
 	route := reasoningRouteFrom(r.Context())
-	route.bodyForAccount(&config.CredentialConfig{Name: "a"}, []byte("body"), func(body []byte) []byte { return body })
+	route.bodyForAccount(&config.CredentialConfig{Name: "a"}, reqbody.New([]byte("body")), func(body *reqbody.Body) *reqbody.Body { return body })
 	require.NotNil(t, route.cleanable)
 	(&orchestratedRequest{request: r}).releaseBodies()
 	assert.Nil(t, route.cleanable)
@@ -570,14 +571,14 @@ func TestConversationAccountBodyIsNotCleanedBeforeRefusal(t *testing.T) {
 	account := &config.CredentialConfig{Name: "a", Type: config.ProviderTypeOpenAI}
 	route := &reasoningRoute{owner: "a"}
 	cleanings := 0
-	clean := func([]byte) []byte { cleanings++; return []byte("cleaned") }
+	clean := func(*reqbody.Body) *reqbody.Body { cleanings++; return reqbody.New([]byte("cleaned")) }
 
-	assert.Equal(t, "body", string(route.bodyForAccount(account, []byte("body"), clean)))
+	assert.Equal(t, "body", string(route.bodyForAccount(account, reqbody.Parse([]byte("body")), clean).Bytes()))
 	assert.Zero(t, cleanings)
 	assert.True(t, route.cleanable())
 
 	route.refused = true
-	assert.Equal(t, "cleaned", string(route.bodyForAccount(account, []byte("body"), clean)))
+	assert.Equal(t, "cleaned", string(route.bodyForAccount(account, reqbody.Parse([]byte("body")), clean).Bytes()))
 }
 
 const (
@@ -715,12 +716,12 @@ func TestForeignRefusalRetryFollowsTheBodySent(t *testing.T) {
 	r := withReasoningRoute(httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil), "a", false)
 	route := reasoningRouteFrom(r.Context())
 	provider := &config.CredentialConfig{Name: "a", Type: config.ProviderTypeOpenAI}
-	converted := credentialPreparedRequest{body: []byte(foreignReasoningRequest), convertedToResponses: true}
+	converted := credentialPreparedRequest{body: reqbody.New([]byte(foreignReasoningRequest)), convertedToResponses: true}
 	converted.cleanForeignHistory(r.Context(), provider, false)
 	require.NotNil(t, route.cleanable)
 	assert.True(t, route.cleanable())
 
-	chat := credentialPreparedRequest{body: []byte(`{"messages":[]}`), proxyBody: []byte(`{"messages":[]}`)}
+	chat := credentialPreparedRequest{body: reqbody.New([]byte(`{"messages":[]}`)), proxyBody: reqbody.New([]byte(`{"messages":[]}`))}
 	chat.cleanForeignHistory(r.Context(), &config.CredentialConfig{Name: "b", Type: config.ProviderTypeProxy}, false)
 	assert.Nil(t, route.cleanable)
 	assert.False(t, retryAfterForeignReasoning(r, provider, http.StatusBadRequest, []byte(foreignReasoningRejection), map[string]bool{}))
@@ -744,7 +745,7 @@ func TestWithoutForeignSignaturesByAccount(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := withReasoningRoute(httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil), tc.owner, false)
 			reasoningRouteFrom(r.Context()).refused = tc.refused
-			got := withoutForeignSignatures(r.Context(), &config.CredentialConfig{Name: "a", Type: tc.kind}, []byte(signedToolCallRequest))
+			got := withoutForeignSignatures(r.Context(), &config.CredentialConfig{Name: "a", Type: tc.kind}, reqbody.Parse([]byte(signedToolCallRequest))).Bytes()
 			if tc.keeps {
 				assert.Equal(t, signedToolCallRequest, string(got))
 				return
@@ -754,7 +755,7 @@ func TestWithoutForeignSignaturesByAccount(t *testing.T) {
 		})
 	}
 	gemini := &config.CredentialConfig{Name: "a", Type: config.ProviderTypeGemini}
-	assert.Equal(t, signedToolCallRequest, string(withoutForeignSignatures(httptest.NewRequest(http.MethodPost, "/", nil).Context(), gemini, []byte(signedToolCallRequest))))
+	assert.Equal(t, signedToolCallRequest, string(withoutForeignSignatures(httptest.NewRequest(http.MethodPost, "/", nil).Context(), gemini, reqbody.Parse([]byte(signedToolCallRequest))).Bytes()))
 }
 
 func TestForeignTextThoughtSignatureRetry(t *testing.T) {

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // fakeRunner owns one tool and records what it was asked.
@@ -31,11 +32,11 @@ func (r *fakeRunner) Billable() map[string]int { return nil }
 // cannot ask for another one.
 func TestFinalBodyTakesTheToolsAway(t *testing.T) {
 	runner := &fakeRunner{owned: map[string]bool{"router_web_search": true}}
-	cycle, err := NewCycle([]byte(`{
+	cycle, err := NewCycle(reqbody.Parse([]byte(`{
 		"model": "m",
 		"messages": [{"role": "user", "content": "q"}],
 		"tools": [{"type": "function", "function": {"name": "router_web_search"}}]
-	}`), runner)
+	}`)), runner)
 	if err != nil {
 		t.Fatalf("NewCycle: %v", err)
 	}
@@ -52,14 +53,14 @@ func TestFinalBodyTakesTheToolsAway(t *testing.T) {
 	}
 
 	var body map[string]any
-	if err := json.Unmarshal(final, &body); err != nil {
+	if err := json.Unmarshal(final.Bytes(), &body); err != nil {
 		t.Fatalf("decoding: %v", err)
 	}
 	if _, ok := body["tools"]; ok {
-		t.Errorf("the last request still carries the tools: %s", final)
+		t.Errorf("the last request still carries the tools: %s", final.Bytes())
 	}
 	if _, ok := body["tool_choice"]; ok {
-		t.Errorf("the last request still carries the tool choice: %s", final)
+		t.Errorf("the last request still carries the tool choice: %s", final.Bytes())
 	}
 	// The tool the model asked for was still run: its result is what the
 	// model needs to answer with.
@@ -80,11 +81,11 @@ func TestFinalBodyTakesTheToolsAway(t *testing.T) {
 // TestFinalBodyFromToolCallsTakesTheToolsAway is the streaming counterpart.
 func TestFinalBodyFromToolCallsTakesTheToolsAway(t *testing.T) {
 	runner := &fakeRunner{owned: map[string]bool{"router_web_search": true}}
-	cycle, err := NewCycle([]byte(`{
+	cycle, err := NewCycle(reqbody.Parse([]byte(`{
 		"model": "m",
 		"messages": [{"role": "user", "content": "q"}],
 		"tools": [{"type": "function", "function": {"name": "router_web_search"}}]
-	}`), runner)
+	}`)), runner)
 	if err != nil {
 		t.Fatalf("NewCycle: %v", err)
 	}
@@ -96,11 +97,11 @@ func TestFinalBodyFromToolCallsTakesTheToolsAway(t *testing.T) {
 		t.Fatalf("FinalBodyFromToolCalls: %v", err)
 	}
 	var body map[string]any
-	if err := json.Unmarshal(final, &body); err != nil {
+	if err := json.Unmarshal(final.Bytes(), &body); err != nil {
 		t.Fatalf("decoding: %v", err)
 	}
 	if _, ok := body["tools"]; ok {
-		t.Errorf("the last request still carries the tools: %s", final)
+		t.Errorf("the last request still carries the tools: %s", final.Bytes())
 	}
 	if len(runner.calls) != 1 {
 		t.Errorf("the tool was not run: %v", runner.calls)
@@ -117,10 +118,10 @@ func TestFinalBodyFromToolCallsTakesTheToolsAway(t *testing.T) {
 // sends.
 func TestNextBodyWithOnlyAClientToolCallIsNothingToRun(t *testing.T) {
 	runner := &fakeRunner{owned: map[string]bool{"router_web_search": true}}
-	cycle, err := NewCycle([]byte(`{
+	cycle, err := NewCycle(reqbody.Parse([]byte(`{
 		"model": "m",
 		"messages": [{"role": "user", "content": "q"}]
-	}`), runner)
+	}`)), runner)
 	if err != nil {
 		t.Fatalf("NewCycle: %v", err)
 	}
@@ -142,10 +143,10 @@ func TestNextBodyWithOnlyAClientToolCallIsNothingToRun(t *testing.T) {
 // streaming counterpart of the guard.
 func TestNextBodyFromToolCallsWithOnlyAClientToolCallIsNothingToRun(t *testing.T) {
 	runner := &fakeRunner{owned: map[string]bool{"router_web_search": true}}
-	cycle, err := NewCycle([]byte(`{
+	cycle, err := NewCycle(reqbody.Parse([]byte(`{
 		"model": "m",
 		"messages": [{"role": "user", "content": "q"}]
-	}`), runner)
+	}`)), runner)
 	if err != nil {
 		t.Fatalf("NewCycle: %v", err)
 	}

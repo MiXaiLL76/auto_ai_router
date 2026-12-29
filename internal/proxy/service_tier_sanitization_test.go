@@ -68,7 +68,7 @@ func TestExtractMetadataFromBodyStripsClientControlledServiceTier(t *testing.T) 
 			assert.Equal(t, tt.wantSessionID, result.SessionID)
 
 			var body map[string]json.RawMessage
-			require.NoError(t, json.Unmarshal(result.Body, &body))
+			require.NoError(t, json.Unmarshal(result.Body.Bytes(), &body))
 			assert.NotContains(t, body, "service_tier")
 			assert.NotContains(t, body, "litellm_session_id")
 			if extraRaw, exists := body["extra_body"]; exists {
@@ -99,7 +99,7 @@ func TestStripClientControlledServiceTierAcceptsEveryJSONType(t *testing.T) {
 			result, err := sanitizeAndExtractRequestBody(body, "application/json", false)
 			require.NoError(t, err)
 			var parsed map[string]json.RawMessage
-			require.NoError(t, json.Unmarshal(result.Body, &parsed))
+			require.NoError(t, json.Unmarshal(result.Body.Bytes(), &parsed))
 			assert.NotContains(t, parsed, "service_tier")
 			var extra map[string]json.RawMessage
 			require.NoError(t, json.Unmarshal(parsed["extra_body"], &extra))
@@ -125,7 +125,7 @@ func TestServiceTierSanitizationPreservesUnrelatedData(t *testing.T) {
 	assert.Equal(t, "session-1", result.SessionID)
 
 	var parsed map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal(result.Body, &parsed))
+	require.NoError(t, json.Unmarshal(result.Body.Bytes(), &parsed))
 	assert.NotContains(t, parsed, "service_tier")
 	assert.Equal(t, "9223372036854775807", string(parsed["seed"]))
 	assert.JSONEq(t, `{"service_tier":"customer-tag"}`, string(parsed["metadata"]))
@@ -143,7 +143,7 @@ func TestExtractMetadataFromBodyDoesNotRebuildUnchangedNonStreamingBody(t *testi
 	result, err := sanitizeAndExtractRequestBody(body, "application/json", false)
 	require.NoError(t, err)
 	assert.False(t, result.Streaming)
-	assert.Equal(t, body, result.Body)
+	assert.Equal(t, body, result.Body.Bytes())
 }
 
 func TestProxyRequestNeverForwardsClientControlledServiceTier(t *testing.T) {
