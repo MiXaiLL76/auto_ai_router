@@ -22,6 +22,8 @@ type Config struct {
 	LogBatchSize     int           // Batch size per ProduceSync call (default: 100)
 	LogFlushInterval time.Duration // Flush interval (default: 5s)
 	LogWorkers       int           // Number of parallel queue-draining workers (default: 4)
+	// LogQueueFullTimeout is how long Log waits for room in a full queue: 0 (does not wait) to 5s; nil is 5s.
+	LogQueueFullTimeout *time.Duration
 
 	// TLS / SASL (optional, for production Kafka clusters)
 	TLSEnabled    bool
@@ -44,6 +46,17 @@ type Config struct {
 	// for later re-send, instead of the batch being silently dropped. Never
 	// blocks producing/retrying; a non-nil error is only logged.
 	FallbackNotifier func(ctx context.Context, requestID, reason string) error
+}
+
+// DefaultLogQueueFullTimeout is how long Log waits for room in a full queue by default, and at most.
+const DefaultLogQueueFullTimeout = 5 * time.Second
+
+// QueueFullTimeout is how long Log waits for room in a full queue before it drops the event.
+func (c *Config) QueueFullTimeout() time.Duration {
+	if c.LogQueueFullTimeout == nil {
+		return DefaultLogQueueFullTimeout
+	}
+	return *c.LogQueueFullTimeout
 }
 
 // DefaultConfig returns configuration with default values.
@@ -104,6 +117,9 @@ func (c *Config) Validate() error {
 	}
 	if c.LogWorkers <= 0 {
 		return errors.New("kafkalog: log_workers must be positive")
+	}
+	if t := c.QueueFullTimeout(); t < 0 || t > DefaultLogQueueFullTimeout {
+		return fmt.Errorf("kafkalog: log_queue_full_timeout must be between 0 and %s", DefaultLogQueueFullTimeout)
 	}
 	switch c.SASLMechanism {
 	case "", "PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512":

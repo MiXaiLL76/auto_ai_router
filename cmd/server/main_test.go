@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/kafkalog"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
 	modeltable "github.com/mixaill76/auto_ai_router/internal/litellmdb/model_table"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/queries"
@@ -893,4 +894,53 @@ func TestAirConfigProxyStores(t *testing.T) {
 		assert.Same(t, modelCatalogStore, gotCatalog)
 		assert.Same(t, rolloutStore, gotRollout)
 	})
+}
+
+func TestKafkaStreamsUseTheQueueFullTimeout(t *testing.T) {
+	cfg := &config.Config{Kafka: config.KafkaConfig{
+		Enabled:             true,
+		Brokers:             []string{"127.0.0.1:1"},
+		Topic:               "spend",
+		LogQueueSize:        1,
+		LogBatchSize:        1,
+		LogFlushInterval:    time.Second,
+		LogWorkers:          1,
+		LogQueueFullTimeout: 200 * time.Millisecond,
+		RawBodies:           config.KafkaRawBodiesConfig{Enabled: true, Topic: "raw-bodies"},
+		RouterResponses:     config.KafkaRouterResponsesConfig{Enabled: true, Topic: "router-responses"},
+	}}
+	log := slog.New(slog.DiscardHandler)
+	spend := initializeKafkaLog(cfg, log, litellmdb.NewNoopManager())
+	rawBodies := initializeRawBodyLog(cfg, log)
+	responses := initializeRouterResponseLog(cfg, log)
+
+	streams := map[string]struct {
+		queue    func() error
+		shutdown func(context.Context) error
+	}{
+		"spend events": {func() error { return spend.LogSpend(&kafkalog.SpendEvent{RequestID: "r"}) }, spend.Shutdown},
+		"raw bodies":   {func() error { return rawBodies.LogRawBody(&kafkalog.RawBodyEvent{RequestID: "r"}) }, rawBodies.Shutdown},
+		"router responses": {func() error {
+			return responses.LogRouterResponse(&kafkalog.RouterResponseEvent{RequestID: "r"})
+		}, responses.Shutdown},
+	}
+	for name, stream := range streams {
+		t.Run(name, func(t *testing.T) {
+			t.Cleanup(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+				defer cancel()
+				_ = stream.shutdown(ctx)
+			})
+			// The only worker is stuck on an unreachable broker, so a queue of one fills at once.
+			var err error
+			start := time.Now()
+			for i := 0; i < 10 && err == nil; i++ {
+				err = stream.queue()
+			}
+			elapsed := time.Since(start)
+			assert.ErrorIs(t, err, kafkalog.ErrQueueFull)
+			assert.GreaterOrEqual(t, elapsed, 200*time.Millisecond)
+			assert.Less(t, elapsed, 2*time.Second)
+		})
+	}
 }

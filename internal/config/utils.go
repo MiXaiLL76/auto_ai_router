@@ -382,6 +382,7 @@ func PrintConfig(logger *slog.Logger, cfg *Config) {
 			"log_queue_size", cfg.Kafka.LogQueueSize,
 			"log_batch_size", cfg.Kafka.LogBatchSize,
 			"log_flush_interval", cfg.Kafka.LogFlushInterval.String(),
+			"log_queue_full_timeout", cfg.Kafka.LogQueueFullTimeout.String(),
 			"log_workers", cfg.Kafka.LogWorkers,
 			"tls_enabled", cfg.Kafka.TLSEnabled,
 			"tls_ca_cert", cfg.Kafka.TLSCACert,
