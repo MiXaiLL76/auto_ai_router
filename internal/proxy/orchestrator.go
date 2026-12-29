@@ -722,7 +722,7 @@ func (p *Proxy) resolveModelRouteImages(modelID, baseRealModelID string) modelRo
 	if base == "" {
 		base = modelID
 	}
-	addLimited := func(credName, real string) {
+	addLimited := func(credName, realModel string) {
 		if credName != "" {
 			if route.limitedCredentials == nil {
 				route.limitedCredentials = make(map[string]bool)
@@ -730,11 +730,11 @@ func (p *Proxy) resolveModelRouteImages(modelID, baseRealModelID string) modelRo
 			route.limitedCredentials[credName] = true
 		}
 		for _, existing := range route.limitedModels {
-			if existing == real {
+			if existing == realModel {
 				return
 			}
 		}
-		route.limitedModels = append(route.limitedModels, real)
+		route.limitedModels = append(route.limitedModels, realModel)
 	}
 	if p.modelManager != nil && p.modelManager.IsEnabled() {
 		creds := p.modelManager.GetCredentialsForModel(modelID)
@@ -744,28 +744,28 @@ func (p *Proxy) resolveModelRouteImages(modelID, baseRealModelID string) modelRo
 			return route
 		}
 		for _, credName := range creds {
-			real := base
+			realModel := base
 			if cred := p.balancer.CredentialByName(credName); cred == nil || !cred.IsProxyLike() {
 				if perCred, ok := p.modelManager.GetRealModelNameForCredential(modelID, credName); ok {
-					real = perCred
+					realModel = perCred
 				}
 			}
-			if real == "" {
-				real = modelID
+			if realModel == "" {
+				realModel = modelID
 			}
-			if vertex.LimitsConcurrentImageGenerations(real) {
-				addLimited(credName, real)
+			if vertex.LimitsConcurrentImageGenerations(realModel) {
+				addLimited(credName, realModel)
 			}
 		}
 		route.allLimited = len(route.limitedCredentials) == len(creds)
 		return route
 	}
 	if vertex.LimitsConcurrentImageGenerations(modelID) || vertex.LimitsConcurrentImageGenerations(base) {
-		real := base
-		if !vertex.LimitsConcurrentImageGenerations(real) {
-			real = modelID
+		realModel := base
+		if !vertex.LimitsConcurrentImageGenerations(realModel) {
+			realModel = modelID
 		}
-		addLimited("", real)
+		addLimited("", realModel)
 		route.allLimited = true
 	}
 	return route
