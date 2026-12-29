@@ -9,16 +9,23 @@ package proxy
 // session.finish, so the provider sends the last usage event) and let their
 // spend reach the sinks before those are drained.
 //
-// The concurrent-session counter lives here too: a provider caps the number
-// of simultaneous sessions per account (Vertex allows 20 per project), and
-// the router refuses the session that would exceed the cap instead of
-// letting the provider reject it with an opaque error.
+// The concurrent-session counters live here too: a provider caps the number
+// of simultaneous sessions per account (Vertex allows 20 per project), a key
+// caps how many sessions one client may hold, and a process caps how many
+// sessions it serves at all. The router refuses the session that would exceed
+// any of the caps instead of letting the provider reject it with an opaque
+// error or the pod run out of memory.
 //
-// The counter is per router instance. A deployment with several replicas
-// therefore admits up to <replicas> x <limit> sessions per credential; the
-// provider's own quota is the hard limit. Sharing the counter between
-// replicas needs the Redis-backed session store the router already has for
-// sticky routing.
+// The registry keeps the in-process counters. When Redis is configured the
+// admission checks run against the cluster-wide lease counters (see
+// realtime_cluster_limits.go) and the registry only tracks the local sessions
+// (and is the conservative fallback when Redis is unavailable). Without
+// Redis the counters are per router instance: a deployment with several
+// replicas then admits up to <replicas> x <limit> sessions per credential or
+// key.
+//
+// Every limit is overridden by -1 (unlimited); a limit <= 0 is not enforced.
+// The callers resolve 0 to the configured default before calling.
 
 import (
 	"sync"
@@ -27,20 +34,31 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
 )
 
+// Outcome values recorded in auto_ai_router_realtime_sessions_total for a
+// session refused at a limit before the WebSocket upgrade.
+const (
+	realtimeOutcomeCredentialLimit = "session_limit"
+	realtimeOutcomeKeyLimit        = "key_session_limit"
+	realtimeOutcomeGlobalLimit     = "global_session_limit"
+)
+
 // realtimeSessionRegistry tracks the live realtime sessions and the number
-// of sessions per credential.
+// of sessions per credential, per API key and in total.
 type realtimeSessionRegistry struct {
-	mu       sync.Mutex
-	sessions map[*realtimeSession]struct{}
-	counts   map[string]int
-	metrics  *monitoring.Metrics
+	mu        sync.Mutex
+	sessions  map[*realtimeSession]struct{}
+	counts    map[string]int
+	keyCounts map[string]int
+	total     int
+	metrics   *monitoring.Metrics
 }
 
 func newRealtimeSessionRegistry(metrics *monitoring.Metrics) *realtimeSessionRegistry {
 	return &realtimeSessionRegistry{
-		sessions: make(map[*realtimeSession]struct{}),
-		counts:   make(map[string]int),
-		metrics:  metrics,
+		sessions:  make(map[*realtimeSession]struct{}),
+		counts:    make(map[string]int),
+		keyCounts: make(map[string]int),
+		metrics:   metrics,
 	}
 }
 
@@ -94,9 +112,70 @@ func (r *realtimeSessionRegistry) count() int {
 	return len(r.sessions)
 }
 
-// acquire reserves a session slot on a credential. It reports whether the
-// session may start: a limit of zero means the credential has no limit.
-func (r *realtimeSessionRegistry) acquire(credential string, limit int) bool {
+// acquireGlobalAndKey reserves a process-wide slot and, when keyID is not
+// empty, a slot for that key. It reports the refusal outcome ("" when the
+// session may proceed). A limit <= 0 is unlimited.
+//
+// The two are checked and taken under one lock so a session never holds one
+// slot without the other. The per-credential slot is taken separately, once
+// a credential is selected: a credential at its cap is skipped in favour of
+// the next one, while a key or process cap refuses the whole session.
+func (r *realtimeSessionRegistry) acquireGlobalAndKey(keyID string, keyLimit, globalLimit int) string {
+	if r == nil {
+		return ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if keyID != "" && keyLimit > 0 && r.keyCounts[keyID] >= keyLimit {
+		return realtimeOutcomeKeyLimit
+	}
+	if globalLimit > 0 && r.total >= globalLimit {
+		return realtimeOutcomeGlobalLimit
+	}
+	r.total++
+	if keyID != "" {
+		r.keyCounts[keyID]++
+	}
+	return ""
+}
+
+// trackGlobalAndKey records a process-wide slot and a key slot that were
+// already admitted by the cluster store. The local counters stay accurate so
+// that a later Redis failure falls back to a count that includes these
+// sessions.
+func (r *realtimeSessionRegistry) trackGlobalAndKey(keyID string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.total++
+	if keyID != "" {
+		r.keyCounts[keyID]++
+	}
+}
+
+// releaseGlobalAndKey gives back the process-wide slot and the key's slot.
+func (r *realtimeSessionRegistry) releaseGlobalAndKey(keyID string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.total > 0 {
+		r.total--
+	}
+	if keyID != "" && r.keyCounts[keyID] > 0 {
+		r.keyCounts[keyID]--
+		if r.keyCounts[keyID] == 0 {
+			delete(r.keyCounts, keyID)
+		}
+	}
+}
+
+// acquireCredential reserves a session slot on a credential. It reports
+// whether the session may use that credential: a limit <= 0 means unlimited.
+func (r *realtimeSessionRegistry) acquireCredential(credential string, limit int) bool {
 	if r == nil {
 		return true
 	}
@@ -109,8 +188,19 @@ func (r *realtimeSessionRegistry) acquire(credential string, limit int) bool {
 	return true
 }
 
-// release gives a session slot back.
-func (r *realtimeSessionRegistry) release(credential string) {
+// trackCredential records a credential slot already admitted by the cluster
+// store, keeping the local counter accurate for the fallback path.
+func (r *realtimeSessionRegistry) trackCredential(credential string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.counts[credential]++
+}
+
+// releaseCredential gives a credential's session slot back.
+func (r *realtimeSessionRegistry) releaseCredential(credential string) {
 	if r == nil {
 		return
 	}

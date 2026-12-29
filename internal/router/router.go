@@ -151,7 +151,13 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	normalizePublicPath(req)
-	if isAPIPath(req.URL.Path) && req.URL.Path != r.monitoringConfig.HealthCheckPath {
+	// A realtime session is a long-lived WebSocket: its handler does not
+	// return until the session ends, so counting it against
+	// max_in_flight_requests would let a few dozen sessions shed every
+	// ordinary request on the pod. Realtime sessions have their own caps
+	// (server.max_concurrent_realtime_sessions, realtime_key_session_limit,
+	// credential realtime_session_limit) and are left out of this counter.
+	if isAPIPath(req.URL.Path) && req.URL.Path != r.monitoringConfig.HealthCheckPath && req.URL.Path != realtimePath {
 		if !r.inFlight.acquire() {
 			writeShed(w)
 			return

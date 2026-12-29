@@ -809,11 +809,24 @@ type HealthChecker interface {
 
 // Config holds all configuration needed to create a Proxy
 type Config struct {
-	Moderation                   *moderation.Moderator
-	Balancer                     *balancer.RoundRobin
-	Logger                       *slog.Logger
-	MaxBodySizeMB                int
-	ResponseBodyMultiplier       int // Multiplier for response body size limit (default: DefaultResponseBodyMultiplier)
+	Moderation                    *moderation.Moderator
+	Balancer                      *balancer.RoundRobin
+	Logger                        *slog.Logger
+	MaxBodySizeMB                 int
+	ResponseBodyMultiplier        int           // Multiplier for response body size limit (default: DefaultResponseBodyMultiplier)
+	MaxConcurrentRealtimeSessions int           // Cap on concurrent realtime sessions: cluster-wide with RealtimeLimitsRedis, per process without (0 = default, -1 = unlimited)
+	RealtimeKeySessionLimit       int           // Per-API-key cap on concurrent realtime sessions: cluster-wide with RealtimeLimitsRedis, per process without (0 = default, -1 = unlimited)
+	RealtimeMaxFrameMB            int           // Largest realtime WebSocket message in MB (0 = default)
+	RealtimeMaxMessagesPerSecond  int           // Client-to-provider realtime messages per second per session (0 = default, -1 = unlimited)
+	RealtimeMaxMBPerSecond        int           // Client-to-provider realtime MB per second per session (0 = default, -1 = unlimited)
+	RealtimeMaxSessionDuration    time.Duration // Default cap on one realtime session (0 = default)
+	// RealtimeLimitsRedis, when set, makes the realtime session caps
+	// cluster-wide: every replica admits against the same Redis lease
+	// counters (global, per key, per credential). A nil client keeps the
+	// counters per process. A Redis error falls back to a conservative
+	// per-process cap.
+	RealtimeLimitsRedis          valkey.Client
+	RealtimeLimitsKeyPrefix      string // Namespaces the realtime lease keys
 	RequestTimeout               time.Duration
 	MaxIdleConns                 int
 	MaxIdleConnsPerHost          int
@@ -1063,6 +1076,28 @@ type Proxy struct {
 	imagePolicyCache     imagePolicyCacheStore
 	sessionStore         sessionBindingStore      // Optional: session-sticky credential routing
 	realtimeSessions     *realtimeSessionRegistry // Live realtime sessions (GET /v1/realtime)
+	// realtimeMaxConcurrentSessions caps concurrent realtime sessions: across
+	// the cluster when realtimeCluster is set, per process otherwise
+	// (config.DefaultMaxConcurrentRealtimeSessions; -1 = unlimited).
+	realtimeMaxConcurrentSessions int
+	// realtimeKeySessionLimit caps concurrent realtime sessions per API key:
+	// across the cluster when realtimeCluster is set, per process otherwise
+	// (config.DefaultRealtimeKeySessionLimit; -1 = unlimited).
+	realtimeKeySessionLimit int
+	// realtimeMaxFrameMB is the largest WebSocket message a realtime session
+	// accepts (config.DefaultRealtimeMaxFrameMB).
+	realtimeMaxFrameMB int
+	// realtimeMaxMessagesPerSecond and realtimeMaxMBPerSecond bound the
+	// client-to-provider message and byte rate of one session; <= 0 means
+	// unlimited (the config resolves 0 to the default before New).
+	realtimeMaxMessagesPerSecond int
+	realtimeMaxMBPerSecond       int
+	// realtimeMaxSessionDuration is the default cap on one realtime session
+	// when the model does not set max_session_duration.
+	realtimeMaxSessionDuration time.Duration
+	// realtimeCluster is the cluster-wide admission counter, nil when Redis
+	// is not configured (the limits are then per process).
+	realtimeCluster realtimeClusterStore
 	// realtimeBudgetInterval is how often a running realtime session
 	// re-reserves budget for the next interval of usage. The default is
 	// realtimeBudgetInterval; a test shortens it to see the budget paths
@@ -1181,6 +1216,41 @@ func New(cfg *Config) *Proxy {
 		imagePolicyCache = cfg.ImagePolicyCache
 	}
 
+	// A Config built in code (tests, embedders) leaves the realtime limits at
+	// zero; start from the same defaults config.Load gives an absent field.
+	maxConcurrentRealtimeSessions := cfg.MaxConcurrentRealtimeSessions
+	if maxConcurrentRealtimeSessions == 0 {
+		maxConcurrentRealtimeSessions = config.DefaultMaxConcurrentRealtimeSessions
+	}
+	realtimeKeySessionLimit := cfg.RealtimeKeySessionLimit
+	if realtimeKeySessionLimit == 0 {
+		realtimeKeySessionLimit = config.DefaultRealtimeKeySessionLimit
+	}
+	realtimeMaxFrameMB := cfg.RealtimeMaxFrameMB
+	if realtimeMaxFrameMB <= 0 {
+		realtimeMaxFrameMB = config.DefaultRealtimeMaxFrameMB
+	}
+	realtimeMaxSessionDuration := cfg.RealtimeMaxSessionDuration
+	if realtimeMaxSessionDuration <= 0 {
+		realtimeMaxSessionDuration = config.DefaultRealtimeMaxSessionDuration
+	}
+	realtimeMaxMessagesPerSecond := cfg.RealtimeMaxMessagesPerSecond
+	if realtimeMaxMessagesPerSecond == 0 {
+		realtimeMaxMessagesPerSecond = config.DefaultRealtimeMaxMessagesPerSecond
+	}
+	realtimeMaxMBPerSecond := cfg.RealtimeMaxMBPerSecond
+	if realtimeMaxMBPerSecond == 0 {
+		realtimeMaxMBPerSecond = config.DefaultRealtimeMaxMBPerSecond
+	}
+	var realtimeCluster realtimeClusterStore
+	if cfg.RealtimeLimitsRedis != nil {
+		prefix := cfg.RealtimeLimitsKeyPrefix
+		if prefix == "" {
+			prefix = "air:realtime:"
+		}
+		realtimeCluster = newValkeyRealtimeClusterStore(cfg.RealtimeLimitsRedis, prefix, realtimeClusterLeaseTTL)
+	}
+
 	p := &Proxy{
 		routerID:                         routerID,
 		balancer:                         cfg.Balancer,
@@ -1226,6 +1296,13 @@ func New(cfg *Config) *Proxy {
 		imagePolicyCache:                 imagePolicyCache,
 		sessionStore:                     sessionStore,
 		realtimeSessions:                 newRealtimeSessionRegistry(cfg.Metrics),
+		realtimeMaxConcurrentSessions:    maxConcurrentRealtimeSessions,
+		realtimeKeySessionLimit:          realtimeKeySessionLimit,
+		realtimeMaxFrameMB:               realtimeMaxFrameMB,
+		realtimeMaxMessagesPerSecond:     realtimeMaxMessagesPerSecond,
+		realtimeMaxMBPerSecond:           realtimeMaxMBPerSecond,
+		realtimeMaxSessionDuration:       realtimeMaxSessionDuration,
+		realtimeCluster:                  realtimeCluster,
 		realtimeBudgetInterval:           realtimeBudgetInterval,
 		realtimeCloseGrace:               realtimeCloseGrace,
 		stickyAutoCacheCtrl:              cfg.SessionStickyAutoCacheCtrl,

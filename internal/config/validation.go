@@ -228,6 +228,48 @@ func (s *ServerConfig) validate() error {
 	if s.MaxInFlightRequests < 0 {
 		return fmt.Errorf("invalid max_in_flight_requests: %d (must be >= 0, 0 = no cap)", s.MaxInFlightRequests)
 	}
+	if s.MaxConcurrentRealtimeSessions == 0 {
+		s.MaxConcurrentRealtimeSessions = DefaultMaxConcurrentRealtimeSessions
+	}
+	if s.MaxConcurrentRealtimeSessions < -1 {
+		return fmt.Errorf("invalid max_concurrent_realtime_sessions: %d (must be -1 for unlimited, 0 for default, or positive)", s.MaxConcurrentRealtimeSessions)
+	}
+	if s.RealtimeKeySessionLimit == 0 {
+		s.RealtimeKeySessionLimit = DefaultRealtimeKeySessionLimit
+	}
+	if s.RealtimeKeySessionLimit < -1 {
+		return fmt.Errorf("invalid realtime_key_session_limit: %d (must be -1 for unlimited, 0 for default, or positive)", s.RealtimeKeySessionLimit)
+	}
+	if s.RealtimeMaxFrameMB == 0 {
+		s.RealtimeMaxFrameMB = DefaultRealtimeMaxFrameMB
+	}
+	if s.RealtimeMaxFrameMB < 1 || s.RealtimeMaxFrameMB > MaxRealtimeMaxFrameMB {
+		return fmt.Errorf("invalid realtime_max_frame_mb: %d (must be positive, 0 for default, at most %d)", s.RealtimeMaxFrameMB, MaxRealtimeMaxFrameMB)
+	}
+	if s.RealtimeMaxMessagesPerSecond == 0 {
+		s.RealtimeMaxMessagesPerSecond = DefaultRealtimeMaxMessagesPerSecond
+	}
+	if s.RealtimeMaxMessagesPerSecond < -1 || s.RealtimeMaxMessagesPerSecond > MaxRealtimeMaxMessagesPerSecond {
+		return fmt.Errorf("invalid realtime_max_messages_per_second: %d (must be -1 for unlimited, 0 for default, or 1..%d)", s.RealtimeMaxMessagesPerSecond, MaxRealtimeMaxMessagesPerSecond)
+	}
+	if s.RealtimeMaxMBPerSecond == 0 {
+		s.RealtimeMaxMBPerSecond = DefaultRealtimeMaxMBPerSecond
+	}
+	if s.RealtimeMaxMBPerSecond < -1 || s.RealtimeMaxMBPerSecond > MaxRealtimeMaxMBPerSecond {
+		return fmt.Errorf("invalid realtime_max_mb_per_second: %d (must be -1 for unlimited, 0 for default, or 1..%d)", s.RealtimeMaxMBPerSecond, MaxRealtimeMaxMBPerSecond)
+	}
+	if s.RealtimeMaxSessionDuration == 0 {
+		s.RealtimeMaxSessionDuration = DefaultRealtimeMaxSessionDuration
+	}
+	if s.RealtimeMaxSessionDuration < 0 {
+		return fmt.Errorf("invalid realtime_max_session_duration: %s (must be positive or 0 for the default)", s.RealtimeMaxSessionDuration)
+	}
+	if s.RealtimeShutdownGrace == 0 {
+		s.RealtimeShutdownGrace = DefaultRealtimeShutdownGrace
+	}
+	if s.RealtimeShutdownGrace < 0 {
+		return fmt.Errorf("invalid realtime_shutdown_grace: %s (must be positive or 0 for the default)", s.RealtimeShutdownGrace)
+	}
 	if s.SessionStickyTTL < 0 {
 		return fmt.Errorf("invalid session_sticky_ttl_minutes: %d (must be >= 0)", s.SessionStickyTTL)
 	}
@@ -364,6 +406,9 @@ func (cred *CredentialConfig) validate(i int) error {
 	}
 	if err := cred.validateProviderSettings(); err != nil {
 		return err
+	}
+	if cred.RealtimeSessionLimit < -1 {
+		return fmt.Errorf("credential %s: invalid realtime_session_limit: %d (must be -1 for unlimited, 0 for default, or positive)", cred.Name, cred.RealtimeSessionLimit)
 	}
 
 	return cred.validateLimits()

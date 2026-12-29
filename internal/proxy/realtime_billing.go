@@ -278,14 +278,13 @@ func (s *realtimeSession) bookRealtimeUsage(usage *converter.TokenUsage, at time
 		s.totalActual += cost
 		s.mu.Unlock()
 	}
-	// The key's TPM counter follows the session's tokens: they are only
-	// known here, as the provider reports them.
-	s.consumeRealtimeTokens(normalized.Total())
+	// The spend row and the key's TPM counters are written by the session's
+	// booking worker: both touch the shared spend pipeline and Redis, and a
+	// full Kafka/LiteLLM queue blocks for seconds, which must not stall the
+	// audio relay. The budget accounting above stays synchronous so interval
+	// settlement sees the cost immediately.
 	delta := s.newDeltaLogContext(normalized, at)
-	if err := s.proxy.logSpendToLiteLLMDB(delta); err != nil {
-		s.proxy.logger.WarnContext(s.request.Context(), "Failed to log realtime usage",
-			"error", err, "session_id", s.sessionID)
-	}
+	s.enqueueBooking(realtimeUsageBooking{delta: delta, tokens: normalized.Total()})
 }
 
 // consumeRealtimeTokens charges the reported tokens to the key's TPM

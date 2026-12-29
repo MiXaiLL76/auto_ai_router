@@ -711,7 +711,9 @@ var (
 
 	// RealtimeSessionsTotal counts the finished realtime sessions by their
 	// outcome: why the session ended (client_closed, upstream_closed,
-	// session_timeout, budget_exceeded, server_shutdown, session_limit).
+	// session_timeout, budget_exceeded, server_shutdown, frame_too_large,
+	// upstream_frame_too_large, session_limit, key_session_limit,
+	// global_session_limit).
 	RealtimeSessionsTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "auto_ai_router_realtime_sessions_total",
@@ -740,6 +742,16 @@ var (
 			Help: "Failed realtime upstream WebSocket handshakes, by credential",
 		},
 		[]string{"credential"},
+	)
+
+	// RealtimeBookingDroppedTotal counts usage reports dropped because the
+	// per-session booking queue stayed full (the spend sink was stalled).
+	RealtimeBookingDroppedTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "auto_ai_router_realtime_booking_dropped_total",
+			Help: "Realtime usage reports dropped because the booking queue was full, by model",
+		},
+		[]string{"model"},
 	)
 )
 
@@ -1085,6 +1097,14 @@ func (m *Metrics) RecordRealtimeHandshakeError(credential string) {
 		return
 	}
 	RealtimeHandshakeErrorsTotal.WithLabelValues(credential).Inc()
+}
+
+// RecordRealtimeBookingDropped records one dropped realtime usage report.
+func (m *Metrics) RecordRealtimeBookingDropped(model string) {
+	if !m.isEnabled() {
+		return
+	}
+	RealtimeBookingDroppedTotal.WithLabelValues(model).Inc()
 }
 
 // RecordRedisConnectionError records a Redis connection error.

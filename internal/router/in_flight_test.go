@@ -141,6 +141,26 @@ func TestInFlightCapRefusesBeforeTheBodyIsRead(t *testing.T) {
 	require.Eventually(t, func() bool { return r.inFlight.current.Load() == 0 }, 5*time.Second, time.Millisecond)
 }
 
+// realtimeHandlerConfig keeps the helper's handlers untouched; the cap only
+// bounds the ordinary API requests.
+func TestInFlightCapDoesNotCountRealtimeSessions(t *testing.T) {
+	g := newGate()
+	defer g.release()
+	r := cappedRouter(t, 1, g.handler)
+	go r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/videos", nil))
+	require.Eventually(t, func() bool { return g.entered.Load() == 1 }, 5*time.Second, time.Millisecond)
+	shedBefore := testutil.ToFloat64(monitoring.RequestsShedTotal)
+
+	for _, path := range []string{"/v1/realtime", "/realtime"} {
+		response := httptest.NewRecorder()
+		r.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		assert.NotContains(t, response.Body.String(), "Too many requests in flight", path)
+		assert.Empty(t, response.Header().Get("Retry-After"), path)
+	}
+	assert.Equal(t, shedBefore, testutil.ToFloat64(monitoring.RequestsShedTotal))
+	assert.Equal(t, int64(1), r.inFlight.current.Load(), "the realtime request took no slot")
+}
+
 func TestInFlightCapNeverRefusesHealthOrInternalEndpoints(t *testing.T) {
 	g := newGate()
 	defer g.release()
