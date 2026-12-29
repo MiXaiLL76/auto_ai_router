@@ -368,6 +368,64 @@ func TestOpenAIToAnthropic_ResponseFormatJSONSchemaDropsTypeUnionAlongsideEnum(t
 	assert.Equal(t, "string", title["type"])
 }
 
+// TestApplyJSONResponseFormat_NonstandardKeywords covers a live-reproduced 400 of
+// Claude 5.6: "property 'nullable' ... is not supported, because it is not a JSON
+// Schema keyword". Claude 5.5 and older take the same schema.
+func TestApplyJSONResponseFormat_NonstandardKeywords(t *testing.T) {
+	const schema = `{
+		"type":"object","nullable":false,"x-order":1,
+		"properties":{
+			"color":{"type":"string","enum":["red","blue"],"nullable":true},
+			"owner":{"$ref":"#/$defs/Owner","nullable":true},
+			"tags":{"type":"array","items":{"type":"string","nullable":true,"example":"x"}},
+			"nullable":{"type":"boolean","nullable":false},
+			"x-order":{"type":"string"}
+		},
+		"$defs":{"Owner":{"type":"object","properties":{"name":{"type":"string","x-order":1}}}}
+	}`
+	const converted = `{
+		"type":"object","additionalProperties":false,
+		"properties":{
+			"color":{"anyOf":[{"type":"string","enum":["red","blue"]},{"type":"null"}]},
+			"owner":{"anyOf":[{"$ref":"#/$defs/Owner"},{"type":"null"}]},
+			"tags":{"type":"array","items":{"anyOf":[{"type":"string"},{"type":"null"}]}},
+			"nullable":{"type":"boolean"},
+			"x-order":{"type":"string"}
+		},
+		"$defs":{"Owner":{
+			"type":"object","additionalProperties":false,
+			"properties":{"name":{"type":"string"}}
+		}}
+	}`
+	for _, tc := range []struct {
+		model string
+		drops bool
+	}{
+		{"claude-opus-5-6", true},
+		{"policy/claude-sonnet-5.6", true},
+		{"claude-opus-5-5", false},
+		{"claude-haiku-4-5", false},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			var in interface{}
+			require.NoError(t, json.Unmarshal([]byte(schema), &in))
+			req := &AnthropicRequest{Model: tc.model}
+			ApplyJSONResponseFormat(req, "json_schema", in)
+			got, err := json.Marshal(req.OutputConfig.Format.Schema)
+			require.NoError(t, err)
+			if tc.drops {
+				assert.JSONEq(t, converted, string(got))
+			} else {
+				assert.Contains(t, string(got), `"nullable":true`)
+				assert.Contains(t, string(got), `"x-order":1`)
+			}
+			after, err := json.Marshal(in)
+			require.NoError(t, err)
+			assert.JSONEq(t, schema, string(after), "the client's schema must not be changed in place")
+		})
+	}
+}
+
 // TestOpenAIToAnthropic_ResponseFormatJSONSchemaDropsNumberMinMax covers the
 // third layer of the same live-reproduced incident: Anthropic's Structured
 // Outputs schema support doesn't include "minimum"/"maximum" on numeric
