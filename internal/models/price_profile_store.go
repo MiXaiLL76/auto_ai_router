@@ -13,10 +13,8 @@ type PriceProfileVersion struct {
 	// Replace call -- the last sync found nothing usable for this profile
 	// (a dangling current_version pointer, a rejected payload), so this is
 	// a carried-over value, not confirmation that it is still correct now.
-	// A caller about to bill a real request from this profile (as opposed
-	// to a shadow-mode comparison, which stays useful either way) should
-	// treat Stale as "not currently available" and fall back instead of
-	// serving an indefinitely-old rate.
+	// Optional organization overlays skip stale versions. DB-only defaults
+	// keep their last verified generation until a valid one replaces it.
 	Stale bool
 }
 

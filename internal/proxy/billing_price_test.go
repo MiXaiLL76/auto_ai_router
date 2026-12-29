@@ -157,7 +157,7 @@ func TestLookupBillingModelPrice_BareKeyWinsOverPrefixed(t *testing.T) {
 	assert.Equal(t, 1.0e-06, gotPrice.InputCostPerToken)
 }
 
-func TestDefaultProfileAuditAndFallback(t *testing.T) {
+func TestDefaultProfileAuditAndMissingPrice(t *testing.T) {
 	registry := models.NewModelPriceRegistry()
 	registry.Update(map[string]*models.ModelPrice{"file-only": {InputCostPerToken: 1}})
 	store := models.NewPriceProfileStore()
@@ -177,13 +177,16 @@ func TestDefaultProfileAuditAndFallback(t *testing.T) {
 	assert.Equal(t, "digest", ctx.BillingProfileSHA256)
 	assert.Equal(t, priceSourceDB, ctx.BillingPriceSource)
 	_, retry, _, source := p.resolveRetryBillingPriceWithSource(ctx, "file-only", "", "")
-	require.NotNil(t, retry)
-	assert.Equal(t, 1.0, retry.InputCostPerToken)
+	require.Nil(t, retry)
 	applyPriceSourceToLogCtx(ctx, source)
-	assert.Equal(t, priceSourceFile, ctx.BillingPriceSource)
+	assert.Empty(t, ctx.BillingPriceSource)
 	assert.Empty(t, ctx.BillingProfileID)
 	assert.Empty(t, ctx.BillingProfileVersion)
 	assert.Empty(t, ctx.BillingProfileSHA256)
+	_, videoPrice, _, videoSource := p.resolveOrganizationPriceAt(t.Context(), &RequestLogContext{}, nil, "", "db-only", "", nil, []string{"db-only"})
+	require.NotNil(t, videoPrice)
+	assert.Equal(t, "default", videoSource.DefaultProfileID)
+	assert.Equal(t, priceSourceDB, videoSource.Source)
 	missing := &RequestLogContext{}
 	_, price = p.resolveBillingPrice(missing, "unknown", "", "")
 	assert.Nil(t, price)

@@ -95,9 +95,6 @@ func (p *Proxy) billingPriceResolver(logCtx *RequestLogContext) models.PriceReso
 			price, window = snapshot.ApplyAt(at, matchedKey, price)
 			priceSource = logCtx.OrganizationPolicy.CacheKey()
 		case p.priceRegistry != nil:
-			if logCtx != nil && logCtx.BillingPriceSource != priceSourceDB {
-				snapshot = snapshot.FileSnapshot()
-			}
 			_, price, window = snapshot.LookupAt(at, modelID)
 		}
 		if logCtx != nil {
@@ -135,21 +132,6 @@ func (p *Proxy) billingModelPrice(logCtx *RequestLogContext) (string, *models.Mo
 // bill the reservation and the final spend log against different prices.
 func (p *Proxy) resolveBillingPrice(logCtx *RequestLogContext, publicModelID, modelID, realModelID string) (string, *models.ModelPrice) {
 	if logCtx != nil && logCtx.billingPriceResolved {
-		return logCtx.billingPriceModelID, logCtx.billingPrice
-	}
-	if logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing() {
-		priceModelID, modelPrice, window, source := p.resolveRetryBillingPriceWithSource(logCtx, publicModelID, modelID, realModelID)
-		if modelPrice == nil {
-			priceModelID = modelID
-		}
-		logCtx.billingPriceResolved = true
-		logCtx.billingPriceModelID = priceModelID
-		logCtx.billingPrice = modelPrice
-		logCtx.PriceWindow = window
-		applyPriceSourceToLogCtx(logCtx, source)
-		return priceModelID, modelPrice
-	}
-	if logCtx.billingPriceResolved {
 		return logCtx.billingPriceModelID, logCtx.billingPrice
 	}
 	priceModelID, modelPrice, window, source := p.resolveRetryBillingPriceWithSource(logCtx, publicModelID, modelID, realModelID)

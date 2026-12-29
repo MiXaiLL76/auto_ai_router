@@ -230,8 +230,8 @@ func NewModelPriceRegistry() *ModelPriceRegistry {
 	}
 }
 
-// BindDefaultProfile selects a versioned default tariff. File refreshes continue
-// to populate the startup fallback until the first usable publication.
+// BindDefaultProfile selects a versioned default tariff. Only requests outside
+// the database rollout use the legacy registry.
 func (r *ModelPriceRegistry) BindDefaultProfile(store *PriceProfileStore, rollout *RolloutStore, id string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -242,10 +242,22 @@ func (r *ModelPriceRegistry) BindDefaultProfile(store *PriceProfileStore, rollou
 // snapshotLocked keeps prices and their audit identity on the same generation.
 // Replace retains the last valid version on malformed or missing pointers.
 func (r *ModelPriceRegistry) snapshotLocked(key string) BillingPrices {
-	if r.defaultProfiles != nil && r.defaultRollout != nil && r.defaultRollout.Prices().UseDB(key) {
-		if v, ok := r.defaultProfiles.Profile(r.defaultProfileID); ok && !v.Stale && len(v.Prices) > 0 {
-			return BillingPrices{prices: v.Prices, fallback: r.prices, ProfileID: r.defaultProfileID, Version: v.Version, SHA256: v.SHA256}
+	if r.defaultProfiles != nil {
+		stage := r.defaultRollout.Prices()
+		switch stage.Mode {
+		case RolloutOff, RolloutShadow, RolloutCanary, RolloutFull:
+			if !stage.UseDB(key) {
+				return BillingPrices{prices: r.prices}
+			}
+		default:
+			// A cold start without a valid rollout must not silently enable file rates.
+			return BillingPrices{}
 		}
+		if v, ok := r.defaultProfiles.Profile(r.defaultProfileID); ok && len(v.Prices) > 0 {
+			return BillingPrices{prices: v.Prices, ProfileID: r.defaultProfileID, Version: v.Version, SHA256: v.SHA256}
+		}
+		// Missing on cold start: the billing guard must reject unpriced requests.
+		return BillingPrices{}
 	}
 	return BillingPrices{prices: r.prices}
 }
@@ -428,14 +440,7 @@ func (r *ModelPriceRegistry) LastUpdate() time.Time {
 func (r *ModelPriceRegistry) Count() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	snapshot := r.snapshotLocked("")
-	count := len(snapshot.prices)
-	for id := range snapshot.fallback {
-		if snapshot.prices[id] == nil {
-			count++
-		}
-	}
-	return count
+	return len(r.snapshotLocked("").prices)
 }
 
 // Model represents a single model from OpenAI API
