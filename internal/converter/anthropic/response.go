@@ -194,10 +194,7 @@ func observeAnthropicStop(stops *stopinfo.Sink, reason string, details *StopDeta
 	if stops == nil || reason == "" {
 		return
 	}
-	category := ""
-	if details != nil {
-		category = details.Category
-	}
+	category := refusalCategory(details)
 	stops.Observe(stopinfo.FinishReasonForAnthropic(reason), reason, category)
 }
 
