@@ -276,8 +276,10 @@ func nonstandardKeywordsRejected(model string) bool {
 // dropNonstandardKeywords returns a copy of schema without OpenAPI and "x-"
 // keywords. "nullable": true becomes an anyOf with {"type": "null"}: a type list
 // with "null" is a 400 next to "enum". The root keeps its place for "$ref" and is
-// never nullable. Names under "properties" and "$defs" are the client's own, not
-// keywords.
+// never nullable. Names under "properties", "$defs", "patternProperties" and
+// similar maps are the client's own, not keywords. Every container that holds
+// sub-schemas (combinators, item lists, conditional and assertion keywords) is
+// walked, so a keyword nested in one of them cannot survive to the 400.
 func dropNonstandardKeywords(schema any, root bool) any {
 	node, ok := schema.(map[string]interface{})
 	if !ok {
@@ -288,7 +290,7 @@ func dropNonstandardKeywords(schema any, root bool) any {
 		switch k {
 		case "nullable", "example", "discriminator", "xml", "externalDocs":
 			continue
-		case "properties", "$defs", "definitions":
+		case "properties", "$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies":
 			if named, isMap := v.(map[string]interface{}); isMap {
 				copied := make(map[string]interface{}, len(named))
 				for name, sub := range named {
@@ -296,16 +298,21 @@ func dropNonstandardKeywords(schema any, root bool) any {
 				}
 				v = copied
 			}
-		case "items":
-			v = dropNonstandardKeywords(v, false)
-		case "anyOf", "allOf":
-			if list, isList := v.([]interface{}); isList {
+		case "anyOf", "allOf", "oneOf", "prefixItems", "items":
+			switch list := v.(type) {
+			case []interface{}:
 				copied := make([]interface{}, len(list))
 				for i, sub := range list {
 					copied[i] = dropNonstandardKeywords(sub, false)
 				}
 				v = copied
+			case map[string]interface{}:
+				v = dropNonstandardKeywords(list, false)
 			}
+		case "not", "if", "then", "else", "contains", "propertyNames",
+			"additionalProperties", "additionalItems",
+			"unevaluatedProperties", "unevaluatedItems", "contentSchema":
+			v = dropNonstandardKeywords(v, false)
 		default:
 			if strings.HasPrefix(k, "x-") {
 				continue
