@@ -95,6 +95,9 @@ func (p *Proxy) billingPriceResolver(logCtx *RequestLogContext) models.PriceReso
 			price, window = snapshot.ApplyAt(at, matchedKey, price)
 			priceSource = logCtx.OrganizationPolicy.CacheKey()
 		case p.priceRegistry != nil:
+			if logCtx != nil && logCtx.BillingPriceSource != priceSourceDB {
+				snapshot = snapshot.FileSnapshot()
+			}
 			_, price, window = snapshot.LookupAt(at, modelID)
 		}
 		if logCtx != nil {
@@ -149,7 +152,8 @@ func (p *Proxy) resolveBillingPrice(logCtx *RequestLogContext, publicModelID, mo
 	if logCtx.billingPriceResolved {
 		return logCtx.billingPriceModelID, logCtx.billingPrice
 	}
-	priceModelID, modelPrice, window := p.requestBillingPrices(logCtx).LookupAt(logCtx.priceInstant(), publicModelID, modelID, realModelID)
+	priceModelID, modelPrice, window, source := p.resolveRetryBillingPriceWithSource(logCtx, publicModelID, modelID, realModelID)
+	applyPriceSourceToLogCtx(logCtx, source)
 	if modelPrice == nil {
 		priceModelID = modelID
 	}
@@ -182,12 +186,6 @@ func (p *Proxy) requestBillingPrices(ctx *RequestLogContext) *models.BillingPric
 		}
 	}
 	ctx.billingPrices = p.priceRegistry.BillingPrices(org, team, key)
-	if b := ctx.billingPrices; b.ProfileID != "" && !ctx.OrganizationPolicy.HasCustomPricing() {
-		ctx.BillingProfileID = b.ProfileID
-		ctx.BillingProfileVersion = b.Version
-		ctx.BillingProfileSHA256 = b.SHA256
-		ctx.BillingPriceSource = priceSourceDB
-	}
 	return ctx.billingPrices
 }
 

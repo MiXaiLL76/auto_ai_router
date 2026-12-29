@@ -260,6 +260,12 @@ func applyPriceSourceToLogCtx(logCtx *RequestLogContext, source priceSourceInfo)
 	if logCtx == nil {
 		return
 	}
+	if !logCtx.OrganizationPolicy.HasCustomPricing() {
+		logCtx.BillingProfileID = ""
+		if source.Source == priceSourceDB && logCtx.billingPrices != nil {
+			logCtx.BillingProfileID = logCtx.billingPrices.ProfileID
+		}
+	}
 	logCtx.BillingPriceSource = source.Source
 	logCtx.BillingPriceLive = source.Live
 	logCtx.BillingProfileSHA256 = source.SHA256
@@ -623,12 +629,13 @@ func (p *Proxy) resolveRetryBillingPriceWithSource(
 		)
 		return matchedKey, price, window, source
 	}
-	id, price, window := p.requestBillingPrices(logCtx).LookupAt(logCtx.priceInstant(), publicModelID, modelID, realModelID)
+	snapshot := p.requestBillingPrices(logCtx)
+	id, price, window, fromDB := snapshot.LookupDefaultAt(logCtx.priceInstant(), publicModelID, modelID, realModelID)
 	if price == nil {
 		return modelID, nil, "", priceSourceInfo{Source: priceSourceFile}
 	}
-	if logCtx != nil && logCtx.billingPrices.ProfileID != "" {
-		return id, price, window, priceSourceFromLogCtx(logCtx)
+	if fromDB {
+		return id, price, window, priceSourceInfo{Source: priceSourceDB, Version: snapshot.Version, SHA256: snapshot.SHA256}
 	}
 	return id, price, window, priceSourceInfo{Source: priceSourceFile}
 }

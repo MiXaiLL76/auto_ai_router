@@ -66,6 +66,7 @@ func (o *priceOverrides) UnmarshalJSON(data []byte) error {
 
 // BillingPrices pins the registry generation and the caller's applicable patches.
 type BillingPrices struct {
+	fallback                   map[string]*ModelPrice
 	ProfileID, Version, SHA256 string
 	prices                     map[string]*ModelPrice
 	layers                     [3]modelPatches
@@ -77,7 +78,7 @@ func (r *ModelPriceRegistry) BillingPrices(org, team, key string) *BillingPrices
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	snapshot := r.snapshotLocked()
+	snapshot := r.snapshotLocked(key)
 	snapshot.layers = [3]modelPatches{
 		r.overrides["organizations"][org],
 		r.overrides["teams"][team],
@@ -122,7 +123,7 @@ func (b *BillingPrices) applyOverrideLayers(id string, base *ModelPrice) *ModelP
 // normalised/prefix-stripped key) and applies the caller's override layers.
 // It does not resolve a pricing_schedule; see LookupAt.
 func (b *BillingPrices) Lookup(ids ...string) (string, *ModelPrice) {
-	id, price, _ := b.lookup(time.Time{}, false, ids...)
+	id, price, _, _ := b.lookup(time.Time{}, false, ids...)
 	return id, price
 }
 
@@ -132,10 +133,33 @@ func (b *BillingPrices) Lookup(ids ...string) (string, *ModelPrice) {
 // apply. The third result is the name of the schedule window that applied
 // ("" without a schedule).
 func (b *BillingPrices) LookupAt(at time.Time, ids ...string) (string, *ModelPrice, string) {
+	id, price, window, _ := b.LookupDefaultAt(at, ids...)
+	return id, price, window
+}
+
+// FileSnapshot keeps override layers pinned when the default DB tariff misses.
+func (b *BillingPrices) FileSnapshot() *BillingPrices {
+	if b.fallback == nil {
+		return b
+	}
+	return &BillingPrices{prices: b.fallback, layers: b.layers}
+}
+
+// LookupDefaultAt reports whether a DB row actually supplied the price.
+func (b *BillingPrices) LookupDefaultAt(at time.Time, ids ...string) (string, *ModelPrice, string, bool) {
 	return b.lookup(at, true, ids...)
 }
 
-func (b *BillingPrices) lookup(at time.Time, resolveSchedule bool, ids ...string) (string, *ModelPrice, string) {
+func (b *BillingPrices) lookup(at time.Time, resolveSchedule bool, ids ...string) (string, *ModelPrice, string, bool) {
+	id, price, window := b.lookupRows(at, resolveSchedule, ids...)
+	if price == nil && b.fallback != nil {
+		id, price, window = b.FileSnapshot().lookupRows(at, resolveSchedule, ids...)
+		return id, price, window, false
+	}
+	return id, price, window, price != nil && b.ProfileID != ""
+}
+
+func (b *BillingPrices) lookupRows(at time.Time, resolveSchedule bool, ids ...string) (string, *ModelPrice, string) {
 	for _, id := range ids {
 		if id == "" {
 			continue

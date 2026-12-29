@@ -210,6 +210,7 @@ type ModelPrice struct {
 // ModelPriceRegistry stores and manages cached model prices
 type ModelPriceRegistry struct {
 	defaultProfiles  *PriceProfileStore
+	defaultRollout   *RolloutStore
 	defaultProfileID string
 	overrides        priceOverrides
 	mu               sync.RWMutex
@@ -231,18 +232,19 @@ func NewModelPriceRegistry() *ModelPriceRegistry {
 
 // BindDefaultProfile selects a versioned default tariff. File refreshes continue
 // to populate the startup fallback until the first usable publication.
-func (r *ModelPriceRegistry) BindDefaultProfile(store *PriceProfileStore, id string) {
+func (r *ModelPriceRegistry) BindDefaultProfile(store *PriceProfileStore, rollout *RolloutStore, id string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.defaultProfiles, r.defaultProfileID = store, id
+	r.defaultRollout = rollout
 }
 
 // snapshotLocked keeps prices and their audit identity on the same generation.
 // Replace retains the last valid version on malformed or missing pointers.
-func (r *ModelPriceRegistry) snapshotLocked() BillingPrices {
-	if r.defaultProfiles != nil {
-		if v, ok := r.defaultProfiles.Profile(r.defaultProfileID); ok && len(v.Prices) > 0 {
-			return BillingPrices{prices: v.Prices, ProfileID: r.defaultProfileID, Version: v.Version, SHA256: v.SHA256}
+func (r *ModelPriceRegistry) snapshotLocked(key string) BillingPrices {
+	if r.defaultProfiles != nil && r.defaultRollout != nil && r.defaultRollout.Prices().UseDB(key) {
+		if v, ok := r.defaultProfiles.Profile(r.defaultProfileID); ok && !v.Stale && len(v.Prices) > 0 {
+			return BillingPrices{prices: v.Prices, fallback: r.prices, ProfileID: r.defaultProfileID, Version: v.Version, SHA256: v.SHA256}
 		}
 	}
 	return BillingPrices{prices: r.prices}
@@ -254,14 +256,8 @@ func (r *ModelPriceRegistry) snapshotLocked() BillingPrices {
 // so the two functions never disagree about which entry a given name
 // resolves to.
 func (r *ModelPriceRegistry) GetPrice(modelName string) *ModelPrice {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	raw := strings.ToLower(strings.TrimSpace(modelName))
-	prices := r.snapshotLocked().prices
-	if price := prices[raw]; price != nil {
-		return price
-	}
-	return prices[NormalizeModelName(modelName)]
+	_, price := r.GetPriceAny(modelName)
+	return price
 }
 
 // GetPriceAny looks up prices for multiple candidate model names under a
@@ -285,7 +281,7 @@ func (r *ModelPriceRegistry) GetPriceAny(modelNames ...string) (string, *ModelPr
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	snapshot := r.snapshotLocked()
+	snapshot := r.snapshotLocked("")
 	return snapshot.Lookup(modelNames...)
 }
 
@@ -432,7 +428,14 @@ func (r *ModelPriceRegistry) LastUpdate() time.Time {
 func (r *ModelPriceRegistry) Count() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return len(r.snapshotLocked().prices)
+	snapshot := r.snapshotLocked("")
+	count := len(snapshot.prices)
+	for id := range snapshot.fallback {
+		if snapshot.prices[id] == nil {
+			count++
+		}
+	}
+	return count
 }
 
 // Model represents a single model from OpenAI API
