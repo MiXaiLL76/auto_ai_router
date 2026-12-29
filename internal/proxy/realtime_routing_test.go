@@ -73,8 +73,8 @@ func TestRealtimeCredentialFallback(t *testing.T) {
 				"route-cheap":     {OutputCostPerToken: 0.0002},
 			})
 			for _, cred := range creds[:tc.busy] {
-				require.True(t, p.realtimeSessions.acquire(cred.Name, 1))
-				defer p.realtimeSessions.release(cred.Name)
+				require.True(t, p.realtimeSessions.acquireCredential(cred.Name, 1))
+				defer p.realtimeSessions.releaseCredential(cred.Name)
 			}
 			res := realtimeBudgetCap{newFakeReservation(-1)}
 			f.db.tokens[realtimeTestClient].MaxBudget = &tc.budget
@@ -87,8 +87,8 @@ func TestRealtimeCredentialFallback(t *testing.T) {
 			}
 			require.Equal(t, tc.wantDials, dials.Load())
 			if tc.busy == 0 {
-				require.True(t, p.realtimeSessions.acquire(first.Name, 1), "first slot leaked")
-				p.realtimeSessions.release(first.Name)
+				require.True(t, p.realtimeSessions.acquireCredential(first.Name, 1), "first slot leaked")
+				p.realtimeSessions.releaseCredential(first.Name)
 			}
 			if tc.wantError != 0 {
 				require.Error(t, err)

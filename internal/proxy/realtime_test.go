@@ -142,7 +142,7 @@ type realtimeFixture struct {
 // given provider URL.
 //
 // sessionLimit is the number of concurrent sessions the credential admits
-// (0 = unlimited).
+// (0 = the default cap, DefaultRealtimeSessionLimit; -1 = unlimited).
 func newRealtimeFixture(t *testing.T, protocol string, upstreamURL string, sessionLimit int, options ...func(*Proxy)) *realtimeFixture {
 	t.Helper()
 	return newRealtimeFixtureWithDuration(t, protocol, upstreamURL, sessionLimit, 0, options...)

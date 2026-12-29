@@ -809,41 +809,45 @@ type HealthChecker interface {
 
 // Config holds all configuration needed to create a Proxy
 type Config struct {
-	Moderation                   *moderation.Moderator
-	Balancer                     *balancer.RoundRobin
-	Logger                       *slog.Logger
-	MaxBodySizeMB                int
-	ResponseBodyMultiplier       int // Multiplier for response body size limit (default: DefaultResponseBodyMultiplier)
-	RequestTimeout               time.Duration
-	MaxIdleConns                 int
-	MaxIdleConnsPerHost          int
-	IdleConnTimeout              time.Duration
-	ResponseHeaderTimeout        time.Duration // Per-attempt budget for connect+response-headers only; only applied when an attempt is sent upstream with "stream": true (default: 4s)
-	FirstTokenTimeout            time.Duration // Per-attempt budget for the first generated token on a streaming response (default: 0, off)
-	CommitDeadline               time.Duration // Wall-clock budget from request arrival to the first generated token, summed across every retry attempt (default: 0, off)
-	AttemptReserve               time.Duration // Minimum commit budget that must remain before another retry attempt starts (default: 0, no reserve)
-	HTTP2IdlePingTimeout         time.Duration // See httputil.HTTPClientConfig.HTTP2IdlePingTimeout (default: 15s)
-	HTTP2PingTimeout             time.Duration // See httputil.HTTPClientConfig.HTTP2PingTimeout (default: 10s)
-	MaxConnectionLifetime        time.Duration // See httputil.HTTPClientConfig.MaxConnectionLifetime (default: 0, connections are kept while reused)
-	Metrics                      *monitoring.Metrics
-	MasterKey                    string
-	RateLimiter                  *ratelimit.RPMLimiter
-	TokenManager                 *auth.VertexTokenManager
-	ModelManager                 *models.Manager
-	Version                      string
-	Commit                       string
-	ServiceName                  string                         // otel.service_name: the deployment's name on every spend event (service_name)
-	LiteLLMDB                    litellmdb.Manager              // LiteLLM database integration (optional)
-	KafkaLog                     kafkalog.Manager               // Kafka spend-log publishing (optional, analytics write-path)
-	RawBodyLog                   kafkalog.RawBodyManager        // Kafka raw-body publishing (optional, separate topic, failure-only)
-	RawBodyAllowScopedCapture    bool                           // Permit bounded full capture via identity metadata
-	RawBodyStoreRawBody          bool                           // Mirrors KafkaRawBodiesConfig.StoreRawBody
-	RawBodyStoreOnlyErrors       bool                           // Mirrors KafkaRawBodiesConfig.StoreOnlyErrors
-	RawBodyRedactSensitiveFields bool                           // Mirrors KafkaRawBodiesConfig.RedactSensitiveFields
-	RouterResponseLog            kafkalog.RouterResponseManager // Kafka router-response publishing (optional, separate topic, every request)
-	RouterResponseRedact         bool                           // Mirrors KafkaRouterResponsesConfig.RedactSensitiveFields
-	HealthChecker                HealthChecker                  // Optional: cached DB health status (updated by health monitor)
-	Events                       *accountevents.Publisher       // Optional: outcome events -> health worker (kafka)
+	Moderation                    *moderation.Moderator
+	Balancer                      *balancer.RoundRobin
+	Logger                        *slog.Logger
+	MaxBodySizeMB                 int
+	ResponseBodyMultiplier        int           // Multiplier for response body size limit (default: DefaultResponseBodyMultiplier)
+	MaxConcurrentRealtimeSessions int           // Per-process cap on concurrent realtime sessions (0 = default, -1 = unlimited)
+	RealtimeKeySessionLimit       int           // Per-API-key cap on concurrent realtime sessions (0 = default, -1 = unlimited)
+	RealtimeMaxFrameMB            int           // Largest realtime WebSocket message in MB (0 = default)
+	RealtimeMaxSessionDuration    time.Duration // Default cap on one realtime session (0 = default)
+	RequestTimeout                time.Duration
+	MaxIdleConns                  int
+	MaxIdleConnsPerHost           int
+	IdleConnTimeout               time.Duration
+	ResponseHeaderTimeout         time.Duration // Per-attempt budget for connect+response-headers only; only applied when an attempt is sent upstream with "stream": true (default: 4s)
+	FirstTokenTimeout             time.Duration // Per-attempt budget for the first generated token on a streaming response (default: 0, off)
+	CommitDeadline                time.Duration // Wall-clock budget from request arrival to the first generated token, summed across every retry attempt (default: 0, off)
+	AttemptReserve                time.Duration // Minimum commit budget that must remain before another retry attempt starts (default: 0, no reserve)
+	HTTP2IdlePingTimeout          time.Duration // See httputil.HTTPClientConfig.HTTP2IdlePingTimeout (default: 15s)
+	HTTP2PingTimeout              time.Duration // See httputil.HTTPClientConfig.HTTP2PingTimeout (default: 10s)
+	MaxConnectionLifetime         time.Duration // See httputil.HTTPClientConfig.MaxConnectionLifetime (default: 0, connections are kept while reused)
+	Metrics                       *monitoring.Metrics
+	MasterKey                     string
+	RateLimiter                   *ratelimit.RPMLimiter
+	TokenManager                  *auth.VertexTokenManager
+	ModelManager                  *models.Manager
+	Version                       string
+	Commit                        string
+	ServiceName                   string                         // otel.service_name: the deployment's name on every spend event (service_name)
+	LiteLLMDB                     litellmdb.Manager              // LiteLLM database integration (optional)
+	KafkaLog                      kafkalog.Manager               // Kafka spend-log publishing (optional, analytics write-path)
+	RawBodyLog                    kafkalog.RawBodyManager        // Kafka raw-body publishing (optional, separate topic, failure-only)
+	RawBodyAllowScopedCapture     bool                           // Permit bounded full capture via identity metadata
+	RawBodyStoreRawBody           bool                           // Mirrors KafkaRawBodiesConfig.StoreRawBody
+	RawBodyStoreOnlyErrors        bool                           // Mirrors KafkaRawBodiesConfig.StoreOnlyErrors
+	RawBodyRedactSensitiveFields  bool                           // Mirrors KafkaRawBodiesConfig.RedactSensitiveFields
+	RouterResponseLog             kafkalog.RouterResponseManager // Kafka router-response publishing (optional, separate topic, every request)
+	RouterResponseRedact          bool                           // Mirrors KafkaRouterResponsesConfig.RedactSensitiveFields
+	HealthChecker                 HealthChecker                  // Optional: cached DB health status (updated by health monitor)
+	Events                        *accountevents.Publisher       // Optional: outcome events -> health worker (kafka)
 	// BanDecisionsExternal gates the local fail2ban counters: true only
 	// when an external ban source (the worker's reader) is actually wired,
 	// so a misconfigured publisher alone never disables local bans.
@@ -1063,6 +1067,18 @@ type Proxy struct {
 	imagePolicyCache     imagePolicyCacheStore
 	sessionStore         sessionBindingStore      // Optional: session-sticky credential routing
 	realtimeSessions     *realtimeSessionRegistry // Live realtime sessions (GET /v1/realtime)
+	// realtimeMaxConcurrentSessions caps concurrent realtime sessions per
+	// process (config.DefaultMaxConcurrentRealtimeSessions; -1 = unlimited).
+	realtimeMaxConcurrentSessions int
+	// realtimeKeySessionLimit caps concurrent realtime sessions per API key
+	// per process (config.DefaultRealtimeKeySessionLimit; -1 = unlimited).
+	realtimeKeySessionLimit int
+	// realtimeMaxFrameMB is the largest WebSocket message a realtime session
+	// accepts (config.DefaultRealtimeMaxFrameMB).
+	realtimeMaxFrameMB int
+	// realtimeMaxSessionDuration is the default cap on one realtime session
+	// when the model does not set max_session_duration.
+	realtimeMaxSessionDuration time.Duration
 	// realtimeBudgetInterval is how often a running realtime session
 	// re-reserves budget for the next interval of usage. The default is
 	// realtimeBudgetInterval; a test shortens it to see the budget paths
@@ -1181,6 +1197,25 @@ func New(cfg *Config) *Proxy {
 		imagePolicyCache = cfg.ImagePolicyCache
 	}
 
+	// A Config built in code (tests, embedders) leaves the realtime limits at
+	// zero; start from the same defaults config.Load gives an absent field.
+	maxConcurrentRealtimeSessions := cfg.MaxConcurrentRealtimeSessions
+	if maxConcurrentRealtimeSessions == 0 {
+		maxConcurrentRealtimeSessions = config.DefaultMaxConcurrentRealtimeSessions
+	}
+	realtimeKeySessionLimit := cfg.RealtimeKeySessionLimit
+	if realtimeKeySessionLimit == 0 {
+		realtimeKeySessionLimit = config.DefaultRealtimeKeySessionLimit
+	}
+	realtimeMaxFrameMB := cfg.RealtimeMaxFrameMB
+	if realtimeMaxFrameMB <= 0 {
+		realtimeMaxFrameMB = config.DefaultRealtimeMaxFrameMB
+	}
+	realtimeMaxSessionDuration := cfg.RealtimeMaxSessionDuration
+	if realtimeMaxSessionDuration <= 0 {
+		realtimeMaxSessionDuration = config.DefaultRealtimeMaxSessionDuration
+	}
+
 	p := &Proxy{
 		routerID:                         routerID,
 		balancer:                         cfg.Balancer,
@@ -1226,6 +1261,10 @@ func New(cfg *Config) *Proxy {
 		imagePolicyCache:                 imagePolicyCache,
 		sessionStore:                     sessionStore,
 		realtimeSessions:                 newRealtimeSessionRegistry(cfg.Metrics),
+		realtimeMaxConcurrentSessions:    maxConcurrentRealtimeSessions,
+		realtimeKeySessionLimit:          realtimeKeySessionLimit,
+		realtimeMaxFrameMB:               realtimeMaxFrameMB,
+		realtimeMaxSessionDuration:       realtimeMaxSessionDuration,
 		realtimeBudgetInterval:           realtimeBudgetInterval,
 		realtimeCloseGrace:               realtimeCloseGrace,
 		stickyAutoCacheCtrl:              cfg.SessionStickyAutoCacheCtrl,

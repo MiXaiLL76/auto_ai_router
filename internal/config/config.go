@@ -52,11 +52,39 @@ const (
 	RealtimeProtocolGemini = "gemini-live"
 )
 
-// DefaultRealtimeMaxSessionDuration caps one realtime session when the model
-// does not set max_session_duration. It stays below the gateway's request
-// timeout (960s) so the session is closed by the router, with a clear reason,
-// rather than being cut off mid-stream by the gateway.
+// DefaultRealtimeMaxSessionDuration caps one realtime session when neither the
+// model nor server.realtime_max_session_duration sets a cap. It stays below
+// the gateway's request timeout (960s) so the session is closed by the router,
+// with a clear reason, rather than being cut off mid-stream by the gateway.
 const DefaultRealtimeMaxSessionDuration = 15 * time.Minute
+
+// Default realtime limits. They are deliberately on by default: a realtime
+// session is a long-lived WebSocket that holds memory, CPU and a provider
+// connection and produces spend rows while it runs, so an unbounded pool is
+// one client mistake or one script away from exhausting a pod. Realtime
+// sessions do not count against max_in_flight_requests; the caps below are
+// what bounds them.
+//
+// Every limit can be overridden:
+//   - MaxConcurrentRealtimeSessions is per router process (pod); 0 = default,
+//     -1 = unlimited.
+//   - RealtimeKeySessionLimit is per API key per process; 0 = default,
+//     -1 = unlimited; a key's LiteLLM metadata can override it per key/team/
+//     organization.
+//   - RealtimeSessionLimit is per credential per process; 0 = default,
+//     -1 = unlimited.
+//   - RealtimeMaxFrameMB bounds one WebSocket message; 0 = default.
+//   - RealtimeMaxSessionDuration is the server default; a model's
+//     max_session_duration overrides it.
+//   - RealtimeShutdownGrace bounds how long CloseRealtimeSessions waits on
+//     shutdown; 0 = default.
+const (
+	DefaultMaxConcurrentRealtimeSessions = 50
+	DefaultRealtimeKeySessionLimit       = 5
+	DefaultRealtimeSessionLimit          = 10
+	DefaultRealtimeMaxFrameMB            = 4
+	DefaultRealtimeShutdownGrace         = 30 * time.Second
+)
 
 var DefaultErrorCodes = []int{429}
 
@@ -1149,54 +1177,59 @@ func (r *RedisConfig) UnmarshalYAML(value *yaml.Node) error {
 const AnthropicDefaultMaxTokens = 32000
 
 type ServerConfig struct {
-	Port                       int                   `yaml:"port"`
-	MaxBodySizeMB              int                   `yaml:"max_body_size_mb"`
-	ResponseBodyMultiplier     int                   `yaml:"response_body_multiplier"` // Multiplier for response body size limit relative to max_body_size_mb (default: 10)
-	ResponseCompatibility      string                `yaml:"response_compatibility"`
-	RequestTimeout             time.Duration         `yaml:"request_timeout"`
-	LoggingLevel               string                `yaml:"logging_level"`
-	StdoutLogsEnabled          bool                  `yaml:"stdout_logs_enabled"` // Write logs to stdout (default: true); disable to ship logs only via OTEL
-	MasterKey                  string                `yaml:"master_key"`
-	DefaultModelsRPM           int                   `yaml:"default_models_rpm"`
-	MaxIdleConns               int                   `yaml:"max_idle_conns"`
-	MaxIdleConnsPerHost        int                   `yaml:"max_idle_conns_per_host"`
-	IdleConnTimeout            time.Duration         `yaml:"idle_conn_timeout"`
-	ResponseHeaderTimeout      time.Duration         `yaml:"response_header_timeout"`           // Max time to wait for a provider's response headers on one upstream attempt, not counting body/stream read. Only enforced for attempts actually sent upstream with "stream": true (see Proxy.streamingClient) — a credential that misses this is retried with the next one and, when external ban decisions aren't wired, banned for this model for 30s. Opt-in: unset (default 0) falls back to request_timeout, i.e. no behavior change — a short value (e.g. 4s) is only safe to pick with enough fallback credentials per model that one false-positive retry doesn't surface as an error. DurationOptOut (-1s) is the same as unset but explicit; any other negative value is rejected at startup, as is a positive value above request_timeout (it could never fire). Accepts a Go duration ("2.5s") or a bare number of seconds ("2.5").
-	FirstTokenTimeout          time.Duration         `yaml:"first_token_timeout"`               // Max time for a streaming attempt to produce its first generated token (time-to-first-token), not counting response headers or the rest of the stream. Unlike response_header_timeout this catches a provider that answers quickly and then stalls before the first token. Opt-in: unset (default 0) disables it; DurationOptOut (-1s) is the same as unset but explicit; any other negative value is rejected at startup, as is a positive value above request_timeout (it could never fire) or one whose sum with response_header_timeout exceeds request_timeout (both run sequentially in one attempt). A credential that misses it is retried with the next one and, when external ban decisions aren't wired, banned for this model for 30s. Per-credential and per-model overrides share the model -> credential -> server chain. Not enforced on Bedrock credentials, the loop-gate restart path, or the native Responses WebSocket transport. Accepts a Go duration ("5s") or a bare number of seconds ("5").
-	CommitDeadline             time.Duration         `yaml:"commit_deadline"`                   // Fleet-wide default for a model's commit_deadline: the wall-clock budget from request arrival to the first generated token, summed across every retry attempt. Bounds client-visible TTFT end to end no matter how many attempts a request cascaded over, which first_token_timeout (a per-attempt budget) cannot. Opt-in: unset (default 0) disables it; DurationOptOut (-1s) is the same as unset but explicit; any other negative value is rejected at startup, as is a positive value above request_timeout (it could never fire). Per-model and per-credential overrides share the model -> credential -> server chain. On a miss the request is reported as a timeout (408), never as a fabricated empty success. Accepts a Go duration ("1.2s") or bare seconds ("1.2").
-	AttemptReserve             time.Duration         `yaml:"attempt_reserve"`                   // Fleet-wide default for a model's attempt_reserve: the minimum commit budget that must remain before another retry attempt is started, so a miss cannot burn the last of the budget on an attempt already destined to answer past the deadline. Unset (0) reserves nothing. Only meaningful with commit_deadline. Accepts a duration ("2s") or seconds.
-	HTTP2IdlePingTimeout       time.Duration         `yaml:"http2_idle_ping_timeout"`           // How long a provider HTTP/2 connection may go without any frame before a liveness PING is sent (default: 15s; a negative duration, e.g. -1s, disables the check — either this or http2_ping_timeout alone turns it off)
-	HTTP2PingTimeout           time.Duration         `yaml:"http2_ping_timeout"`                // How long to wait for a liveness PING to be acked before closing the connection (default: 10s; a negative duration, e.g. -1s, disables the check — same as http2_idle_ping_timeout, either field alone turns it off)
-	MaxConnectionLifetime      time.Duration         `yaml:"max_connection_lifetime"`           // How long a provider connection takes new requests; it closes once its last request ends (default: 0, reused for as long as requests come)
-	MaxInFlightRequests        int                   `yaml:"max_in_flight_requests"`            // API requests served at once; more are answered 503 with Retry-After before their body is read (default: 0, no cap)
-	ReadTimeout                time.Duration         `yaml:"-"`                                 // HTTP server read timeout (equals request_timeout, not configurable via YAML)
-	WriteTimeout               time.Duration         `yaml:"write_timeout"`                     // HTTP server write timeout (default: 60s)
-	IdleTimeout                time.Duration         `yaml:"idle_timeout"`                      // HTTP server idle timeout (default: 2*write_timeout)
-	MaxProviderRetries         int                   `yaml:"max_provider_retries"`              // Max same-type credential retries on provider errors (default: 2, meaning 3 total attempts)
-	MaxFallbackAttempts        int                   `yaml:"max_fallback_attempts"`             // Max fallback proxy hops per request chain (default: 5)
-	ImagePolicyCacheEnabled    bool                  `yaml:"image_policy_cache_enabled"`        // Cache image content-policy refusals in Redis (default: false)
-	ImagePolicyCacheTTL        time.Duration         `yaml:"image_policy_cache_ttl"`            // How long a cached refusal lives from its first write (default: 5m when unset)
-	AnthropicDefaultMaxTokens  int                   `yaml:"anthropic_default_max_tokens"`      // max_tokens sent to a Claude model when the client sends none (default: 32000, 0 = default)
-	DeepSeekTools              DeepSeekToolsConfig   `yaml:"deepseek_tools,omitempty"`          // The router-run DeepSeek Search/Fetch adapter (see DeepSeekToolsConfig)
-	MoonshotTools              MoonshotToolsConfig   `yaml:"moonshot_tools,omitempty"`          // The router-run Moonshot Search/Search Pro/Fetch adapter (see MoonshotToolsConfig)
-	SessionStickyEnabled       bool                  `yaml:"session_sticky_enabled"`            // Enable session-sticky credential routing (default: true)
-	SessionStickyTTL           int                   `yaml:"session_sticky_ttl_minutes"`        // Session binding TTL in minutes (0 = default 6)
-	SessionStickyAutoCacheCtrl bool                  `yaml:"session_sticky_auto_cache_control"` // Auto-inject Anthropic cache_control when session is active (default: true)
-	SessionStickyPromptHash    bool                  `yaml:"session_sticky_prompt_hash"`        // Bind requests with explicit cache_control and no session marker by a hash of the prompt prefix (default: true)
-	ModelPricesLink            string                `yaml:"model_prices_link,omitempty"`       // URL or file path to model prices JSON - supports os.environ/VAR_NAME
-	ModelPricesSyncInterval    time.Duration         `yaml:"model_prices_sync_interval"`        // How often model prices are re-fetched from model_prices_link (default: 5m)
-	ToolPricesPath             string                `yaml:"tool_prices_path,omitempty"`        // Path to the tool price document: the price of the tools the ROUTER runs on the model's behalf (the provider's own Search/Fetch APIs), as opposed to the model's token prices. Supports os.environ/VAR_NAME
-	ShutdownDelay              time.Duration         `yaml:"shutdown_delay"`                    // Delay between readiness=false and server.Shutdown (default: 5s)
-	ShutdownTimeout            time.Duration         `yaml:"shutdown_timeout"`                  // How long server.Shutdown waits for in-flight requests before the rest are cancelled (default: 30s)
-	DrainUpstreamOnAbort       bool                  `yaml:"drain_upstream_on_abort"`           // When true, keep reading upstream after client disconnect to capture real usage chunk (default: false — estimate from delta text)
-	ForceStreamForTTFT         bool                  `yaml:"force_stream_for_ttft"`             // Force `"stream": true` upstream for non-streaming chat-shaped requests and reassemble the response back into non-stream JSON so every request gets a measurable TTFT (default: false)
-	ResponseCostInBody         bool                  `yaml:"response_cost_in_body"`             // Add the request's billed cost as usage.cost to every client response of the text endpoints, for every key (default: false)
-	TiktokenEnabled            bool                  `yaml:"tiktoken_enabled"`                  // Enable local tiktoken-based prompt/completion token estimation as a fallback when a provider omits usage (default: true; disable if all configured providers always report usage)
-	StrictAllTeamModelsACL     bool                  `yaml:"strict_all_team_models_acl"`        // Enforce key/team/user model ACLs (default: false)
-	StrictBudgetRetryDecline   bool                  `yaml:"strict_budget_retry_decline"`       // When true, decline the whole request (402) the instant a retry candidate's extra budget reservation fails, instead of skipping that candidate and trying the next one in the pool (legacy pre-#515-fix behavior; default: false — try the rest of the pool first, decline only once it is exhausted)
-	CredentialNameAsTeamID     bool                  `yaml:"credential_name_as_team_id"`        // Use provider credential name as team_id when auth has no team_id (default: false)
-	ProxyHealthTimeout         time.Duration         `yaml:"proxy_health_timeout"`              // Timeout for fetching /health from remote proxy credentials (default: 15s)
-	ResponseHeaders            ResponseHeadersConfig `yaml:"response_headers"`
+	Port                          int                   `yaml:"port"`
+	MaxBodySizeMB                 int                   `yaml:"max_body_size_mb"`
+	ResponseBodyMultiplier        int                   `yaml:"response_body_multiplier"` // Multiplier for response body size limit relative to max_body_size_mb (default: 10)
+	ResponseCompatibility         string                `yaml:"response_compatibility"`
+	RequestTimeout                time.Duration         `yaml:"request_timeout"`
+	LoggingLevel                  string                `yaml:"logging_level"`
+	StdoutLogsEnabled             bool                  `yaml:"stdout_logs_enabled"` // Write logs to stdout (default: true); disable to ship logs only via OTEL
+	MasterKey                     string                `yaml:"master_key"`
+	DefaultModelsRPM              int                   `yaml:"default_models_rpm"`
+	MaxIdleConns                  int                   `yaml:"max_idle_conns"`
+	MaxIdleConnsPerHost           int                   `yaml:"max_idle_conns_per_host"`
+	IdleConnTimeout               time.Duration         `yaml:"idle_conn_timeout"`
+	ResponseHeaderTimeout         time.Duration         `yaml:"response_header_timeout"`           // Max time to wait for a provider's response headers on one upstream attempt, not counting body/stream read. Only enforced for attempts actually sent upstream with "stream": true (see Proxy.streamingClient) — a credential that misses this is retried with the next one and, when external ban decisions aren't wired, banned for this model for 30s. Opt-in: unset (default 0) falls back to request_timeout, i.e. no behavior change — a short value (e.g. 4s) is only safe to pick with enough fallback credentials per model that one false-positive retry doesn't surface as an error. DurationOptOut (-1s) is the same as unset but explicit; any other negative value is rejected at startup, as is a positive value above request_timeout (it could never fire). Accepts a Go duration ("2.5s") or a bare number of seconds ("2.5").
+	FirstTokenTimeout             time.Duration         `yaml:"first_token_timeout"`               // Max time for a streaming attempt to produce its first generated token (time-to-first-token), not counting response headers or the rest of the stream. Unlike response_header_timeout this catches a provider that answers quickly and then stalls before the first token. Opt-in: unset (default 0) disables it; DurationOptOut (-1s) is the same as unset but explicit; any other negative value is rejected at startup, as is a positive value above request_timeout (it could never fire) or one whose sum with response_header_timeout exceeds request_timeout (both run sequentially in one attempt). A credential that misses it is retried with the next one and, when external ban decisions aren't wired, banned for this model for 30s. Per-credential and per-model overrides share the model -> credential -> server chain. Not enforced on Bedrock credentials, the loop-gate restart path, or the native Responses WebSocket transport. Accepts a Go duration ("5s") or a bare number of seconds ("5").
+	CommitDeadline                time.Duration         `yaml:"commit_deadline"`                   // Fleet-wide default for a model's commit_deadline: the wall-clock budget from request arrival to the first generated token, summed across every retry attempt. Bounds client-visible TTFT end to end no matter how many attempts a request cascaded over, which first_token_timeout (a per-attempt budget) cannot. Opt-in: unset (default 0) disables it; DurationOptOut (-1s) is the same as unset but explicit; any other negative value is rejected at startup, as is a positive value above request_timeout (it could never fire). Per-model and per-credential overrides share the model -> credential -> server chain. On a miss the request is reported as a timeout (408), never as a fabricated empty success. Accepts a Go duration ("1.2s") or bare seconds ("1.2").
+	AttemptReserve                time.Duration         `yaml:"attempt_reserve"`                   // Fleet-wide default for a model's attempt_reserve: the minimum commit budget that must remain before another retry attempt is started, so a miss cannot burn the last of the budget on an attempt already destined to answer past the deadline. Unset (0) reserves nothing. Only meaningful with commit_deadline. Accepts a duration ("2s") or seconds.
+	HTTP2IdlePingTimeout          time.Duration         `yaml:"http2_idle_ping_timeout"`           // How long a provider HTTP/2 connection may go without any frame before a liveness PING is sent (default: 15s; a negative duration, e.g. -1s, disables the check — either this or http2_ping_timeout alone turns it off)
+	HTTP2PingTimeout              time.Duration         `yaml:"http2_ping_timeout"`                // How long to wait for a liveness PING to be acked before closing the connection (default: 10s; a negative duration, e.g. -1s, disables the check — same as http2_idle_ping_timeout, either field alone turns it off)
+	MaxConnectionLifetime         time.Duration         `yaml:"max_connection_lifetime"`           // How long a provider connection takes new requests; it closes once its last request ends (default: 0, reused for as long as requests come)
+	MaxInFlightRequests           int                   `yaml:"max_in_flight_requests"`            // API requests served at once; more are answered 503 with Retry-After before their body is read (default: 0, no cap)
+	MaxConcurrentRealtimeSessions int                   `yaml:"max_concurrent_realtime_sessions"`  // Concurrent realtime sessions (GET /v1/realtime) served by one router process; more are answered 429 before the WebSocket upgrade (default: 50; 0 = default, -1 = unlimited)
+	RealtimeKeySessionLimit       int                   `yaml:"realtime_key_session_limit"`        // Concurrent realtime sessions per API key per router process; a key/team/organization metadata "realtime_session_limit" overrides it (default: 5; 0 = default, -1 = unlimited; master key is exempt)
+	RealtimeMaxFrameMB            int                   `yaml:"realtime_max_frame_mb"`             // Largest WebSocket message a realtime session accepts, in MB, independent of max_body_size_mb (default: 4; 0 = default)
+	RealtimeMaxSessionDuration    time.Duration         `yaml:"realtime_max_session_duration"`     // Default cap on one realtime session when the model sets no max_session_duration (default: 15m; 0 = default)
+	RealtimeShutdownGrace         time.Duration         `yaml:"realtime_shutdown_grace"`           // How long live realtime sessions get to close and book their last usage on shutdown (default: 30s; 0 = default)
+	ReadTimeout                   time.Duration         `yaml:"-"`                                 // HTTP server read timeout (equals request_timeout, not configurable via YAML)
+	WriteTimeout                  time.Duration         `yaml:"write_timeout"`                     // HTTP server write timeout (default: 60s)
+	IdleTimeout                   time.Duration         `yaml:"idle_timeout"`                      // HTTP server idle timeout (default: 2*write_timeout)
+	MaxProviderRetries            int                   `yaml:"max_provider_retries"`              // Max same-type credential retries on provider errors (default: 2, meaning 3 total attempts)
+	MaxFallbackAttempts           int                   `yaml:"max_fallback_attempts"`             // Max fallback proxy hops per request chain (default: 5)
+	ImagePolicyCacheEnabled       bool                  `yaml:"image_policy_cache_enabled"`        // Cache image content-policy refusals in Redis (default: false)
+	ImagePolicyCacheTTL           time.Duration         `yaml:"image_policy_cache_ttl"`            // How long a cached refusal lives from its first write (default: 5m when unset)
+	AnthropicDefaultMaxTokens     int                   `yaml:"anthropic_default_max_tokens"`      // max_tokens sent to a Claude model when the client sends none (default: 32000, 0 = default)
+	DeepSeekTools                 DeepSeekToolsConfig   `yaml:"deepseek_tools,omitempty"`          // The router-run DeepSeek Search/Fetch adapter (see DeepSeekToolsConfig)
+	MoonshotTools                 MoonshotToolsConfig   `yaml:"moonshot_tools,omitempty"`          // The router-run Moonshot Search/Search Pro/Fetch adapter (see MoonshotToolsConfig)
+	SessionStickyEnabled          bool                  `yaml:"session_sticky_enabled"`            // Enable session-sticky credential routing (default: true)
+	SessionStickyTTL              int                   `yaml:"session_sticky_ttl_minutes"`        // Session binding TTL in minutes (0 = default 6)
+	SessionStickyAutoCacheCtrl    bool                  `yaml:"session_sticky_auto_cache_control"` // Auto-inject Anthropic cache_control when session is active (default: true)
+	SessionStickyPromptHash       bool                  `yaml:"session_sticky_prompt_hash"`        // Bind requests with explicit cache_control and no session marker by a hash of the prompt prefix (default: true)
+	ModelPricesLink               string                `yaml:"model_prices_link,omitempty"`       // URL or file path to model prices JSON - supports os.environ/VAR_NAME
+	ModelPricesSyncInterval       time.Duration         `yaml:"model_prices_sync_interval"`        // How often model prices are re-fetched from model_prices_link (default: 5m)
+	ToolPricesPath                string                `yaml:"tool_prices_path,omitempty"`        // Path to the tool price document: the price of the tools the ROUTER runs on the model's behalf (the provider's own Search/Fetch APIs), as opposed to the model's token prices. Supports os.environ/VAR_NAME
+	ShutdownDelay                 time.Duration         `yaml:"shutdown_delay"`                    // Delay between readiness=false and server.Shutdown (default: 5s)
+	ShutdownTimeout               time.Duration         `yaml:"shutdown_timeout"`                  // How long server.Shutdown waits for in-flight requests before the rest are cancelled (default: 30s)
+	DrainUpstreamOnAbort          bool                  `yaml:"drain_upstream_on_abort"`           // When true, keep reading upstream after client disconnect to capture real usage chunk (default: false — estimate from delta text)
+	ForceStreamForTTFT            bool                  `yaml:"force_stream_for_ttft"`             // Force `"stream": true` upstream for non-streaming chat-shaped requests and reassemble the response back into non-stream JSON so every request gets a measurable TTFT (default: false)
+	ResponseCostInBody            bool                  `yaml:"response_cost_in_body"`             // Add the request's billed cost as usage.cost to every client response of the text endpoints, for every key (default: false)
+	TiktokenEnabled               bool                  `yaml:"tiktoken_enabled"`                  // Enable local tiktoken-based prompt/completion token estimation as a fallback when a provider omits usage (default: true; disable if all configured providers always report usage)
+	StrictAllTeamModelsACL        bool                  `yaml:"strict_all_team_models_acl"`        // Enforce key/team/user model ACLs (default: false)
+	StrictBudgetRetryDecline      bool                  `yaml:"strict_budget_retry_decline"`       // When true, decline the whole request (402) the instant a retry candidate's extra budget reservation fails, instead of skipping that candidate and trying the next one in the pool (legacy pre-#515-fix behavior; default: false — try the rest of the pool first, decline only once it is exhausted)
+	CredentialNameAsTeamID        bool                  `yaml:"credential_name_as_team_id"`        // Use provider credential name as team_id when auth has no team_id (default: false)
+	ProxyHealthTimeout            time.Duration         `yaml:"proxy_health_timeout"`              // Timeout for fetching /health from remote proxy credentials (default: 15s)
+	ResponseHeaders               ResponseHeadersConfig `yaml:"response_headers"`
 	// MirrorCacheWriteTokens mirrors a cache write reported only under a
 	// provider's own naming (Anthropic-type credentials' cache_creation_tokens,
 	// Requesty's caching_tokens) into cache_write_tokens and the Alibaba-spelled
@@ -1280,54 +1313,59 @@ type ErrorCodeOverrideConfig struct {
 func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 	// Create a temporary struct with all string fields
 	type tempConfig struct {
-		Port                       string                `yaml:"port"`
-		MaxBodySizeMB              string                `yaml:"max_body_size_mb"`
-		ResponseBodyMultiplier     string                `yaml:"response_body_multiplier"`
-		ResponseCompatibility      string                `yaml:"response_compatibility"`
-		RequestTimeout             string                `yaml:"request_timeout"`
-		LoggingLevel               string                `yaml:"logging_level"`
-		StdoutLogsEnabled          string                `yaml:"stdout_logs_enabled"`
-		MasterKey                  string                `yaml:"master_key"`
-		DefaultModelsRPM           string                `yaml:"default_models_rpm"`
-		MaxIdleConns               string                `yaml:"max_idle_conns"`
-		MaxIdleConnsPerHost        string                `yaml:"max_idle_conns_per_host"`
-		IdleConnTimeout            string                `yaml:"idle_conn_timeout"`
-		ResponseHeaderTimeout      string                `yaml:"response_header_timeout"`
-		FirstTokenTimeout          string                `yaml:"first_token_timeout"`
-		CommitDeadline             string                `yaml:"commit_deadline"`
-		AttemptReserve             string                `yaml:"attempt_reserve"`
-		HTTP2IdlePingTimeout       string                `yaml:"http2_idle_ping_timeout"`
-		HTTP2PingTimeout           string                `yaml:"http2_ping_timeout"`
-		MaxConnectionLifetime      string                `yaml:"max_connection_lifetime"`
-		MaxInFlightRequests        string                `yaml:"max_in_flight_requests"`
-		WriteTimeout               string                `yaml:"write_timeout"`
-		IdleTimeout                string                `yaml:"idle_timeout"`
-		MaxProviderRetries         string                `yaml:"max_provider_retries"`
-		MaxFallbackAttempts        string                `yaml:"max_fallback_attempts"`
-		ImagePolicyCacheEnabled    string                `yaml:"image_policy_cache_enabled"`
-		ImagePolicyCacheTTL        string                `yaml:"image_policy_cache_ttl"`
-		AnthropicDefaultMaxTokens  string                `yaml:"anthropic_default_max_tokens"`
-		SessionStickyEnabled       string                `yaml:"session_sticky_enabled"`
-		SessionStickyTTL           string                `yaml:"session_sticky_ttl_minutes"`
-		SessionStickyAutoCacheCtrl string                `yaml:"session_sticky_auto_cache_control"`
-		SessionStickyPromptHash    string                `yaml:"session_sticky_prompt_hash"`
-		ModelPricesLink            string                `yaml:"model_prices_link,omitempty"`
-		ToolPricesPath             string                `yaml:"tool_prices_path,omitempty"`
-		ModelPricesSyncInterval    string                `yaml:"model_prices_sync_interval"`
-		ShutdownDelay              string                `yaml:"shutdown_delay"`
-		ShutdownTimeout            string                `yaml:"shutdown_timeout"`
-		DrainUpstreamOnAbort       string                `yaml:"drain_upstream_on_abort"`
-		ForceStreamForTTFT         string                `yaml:"force_stream_for_ttft"`
-		ResponseCostInBody         string                `yaml:"response_cost_in_body"`
-		TiktokenEnabled            string                `yaml:"tiktoken_enabled"`
-		StrictAllTeamModelsACL     string                `yaml:"strict_all_team_models_acl"`
-		StrictBudgetRetryDecline   string                `yaml:"strict_budget_retry_decline"`
-		CredentialNameAsTeamID     string                `yaml:"credential_name_as_team_id"`
-		ProxyHealthTimeout         string                `yaml:"proxy_health_timeout"`
-		ResponseHeaders            ResponseHeadersConfig `yaml:"response_headers"`
-		MirrorCacheWriteTokens     string                `yaml:"mirror_cache_write_tokens"`
-		DeepSeekTools              DeepSeekToolsConfig   `yaml:"deepseek_tools,omitempty"`
-		MoonshotTools              MoonshotToolsConfig   `yaml:"moonshot_tools,omitempty"`
+		Port                          string                `yaml:"port"`
+		MaxBodySizeMB                 string                `yaml:"max_body_size_mb"`
+		ResponseBodyMultiplier        string                `yaml:"response_body_multiplier"`
+		ResponseCompatibility         string                `yaml:"response_compatibility"`
+		RequestTimeout                string                `yaml:"request_timeout"`
+		LoggingLevel                  string                `yaml:"logging_level"`
+		StdoutLogsEnabled             string                `yaml:"stdout_logs_enabled"`
+		MasterKey                     string                `yaml:"master_key"`
+		DefaultModelsRPM              string                `yaml:"default_models_rpm"`
+		MaxIdleConns                  string                `yaml:"max_idle_conns"`
+		MaxIdleConnsPerHost           string                `yaml:"max_idle_conns_per_host"`
+		IdleConnTimeout               string                `yaml:"idle_conn_timeout"`
+		ResponseHeaderTimeout         string                `yaml:"response_header_timeout"`
+		FirstTokenTimeout             string                `yaml:"first_token_timeout"`
+		CommitDeadline                string                `yaml:"commit_deadline"`
+		AttemptReserve                string                `yaml:"attempt_reserve"`
+		HTTP2IdlePingTimeout          string                `yaml:"http2_idle_ping_timeout"`
+		HTTP2PingTimeout              string                `yaml:"http2_ping_timeout"`
+		MaxConnectionLifetime         string                `yaml:"max_connection_lifetime"`
+		MaxInFlightRequests           string                `yaml:"max_in_flight_requests"`
+		MaxConcurrentRealtimeSessions string                `yaml:"max_concurrent_realtime_sessions"`
+		RealtimeKeySessionLimit       string                `yaml:"realtime_key_session_limit"`
+		RealtimeMaxFrameMB            string                `yaml:"realtime_max_frame_mb"`
+		RealtimeMaxSessionDuration    string                `yaml:"realtime_max_session_duration"`
+		RealtimeShutdownGrace         string                `yaml:"realtime_shutdown_grace"`
+		WriteTimeout                  string                `yaml:"write_timeout"`
+		IdleTimeout                   string                `yaml:"idle_timeout"`
+		MaxProviderRetries            string                `yaml:"max_provider_retries"`
+		MaxFallbackAttempts           string                `yaml:"max_fallback_attempts"`
+		ImagePolicyCacheEnabled       string                `yaml:"image_policy_cache_enabled"`
+		ImagePolicyCacheTTL           string                `yaml:"image_policy_cache_ttl"`
+		AnthropicDefaultMaxTokens     string                `yaml:"anthropic_default_max_tokens"`
+		SessionStickyEnabled          string                `yaml:"session_sticky_enabled"`
+		SessionStickyTTL              string                `yaml:"session_sticky_ttl_minutes"`
+		SessionStickyAutoCacheCtrl    string                `yaml:"session_sticky_auto_cache_control"`
+		SessionStickyPromptHash       string                `yaml:"session_sticky_prompt_hash"`
+		ModelPricesLink               string                `yaml:"model_prices_link,omitempty"`
+		ToolPricesPath                string                `yaml:"tool_prices_path,omitempty"`
+		ModelPricesSyncInterval       string                `yaml:"model_prices_sync_interval"`
+		ShutdownDelay                 string                `yaml:"shutdown_delay"`
+		ShutdownTimeout               string                `yaml:"shutdown_timeout"`
+		DrainUpstreamOnAbort          string                `yaml:"drain_upstream_on_abort"`
+		ForceStreamForTTFT            string                `yaml:"force_stream_for_ttft"`
+		ResponseCostInBody            string                `yaml:"response_cost_in_body"`
+		TiktokenEnabled               string                `yaml:"tiktoken_enabled"`
+		StrictAllTeamModelsACL        string                `yaml:"strict_all_team_models_acl"`
+		StrictBudgetRetryDecline      string                `yaml:"strict_budget_retry_decline"`
+		CredentialNameAsTeamID        string                `yaml:"credential_name_as_team_id"`
+		ProxyHealthTimeout            string                `yaml:"proxy_health_timeout"`
+		ResponseHeaders               ResponseHeadersConfig `yaml:"response_headers"`
+		MirrorCacheWriteTokens        string                `yaml:"mirror_cache_write_tokens"`
+		DeepSeekTools                 DeepSeekToolsConfig   `yaml:"deepseek_tools,omitempty"`
+		MoonshotTools                 MoonshotToolsConfig   `yaml:"moonshot_tools,omitempty"`
 	}
 
 	var temp tempConfig
@@ -1378,9 +1416,24 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 	if s.MaxInFlightRequests, err = parseField(temp.MaxInFlightRequests, 0, strconv.Atoi, "max_in_flight_requests"); err != nil {
 		return err
 	}
+	if s.MaxConcurrentRealtimeSessions, err = parseField(temp.MaxConcurrentRealtimeSessions, DefaultMaxConcurrentRealtimeSessions, strconv.Atoi, "max_concurrent_realtime_sessions"); err != nil {
+		return err
+	}
+	if s.RealtimeKeySessionLimit, err = parseField(temp.RealtimeKeySessionLimit, DefaultRealtimeKeySessionLimit, strconv.Atoi, "realtime_key_session_limit"); err != nil {
+		return err
+	}
+	if s.RealtimeMaxFrameMB, err = parseField(temp.RealtimeMaxFrameMB, DefaultRealtimeMaxFrameMB, strconv.Atoi, "realtime_max_frame_mb"); err != nil {
+		return err
+	}
 
 	// Duration fields
 	if s.RequestTimeout, err = parseField(temp.RequestTimeout, 60*time.Second, time.ParseDuration, "request_timeout"); err != nil {
+		return err
+	}
+	if s.RealtimeMaxSessionDuration, err = parseField(temp.RealtimeMaxSessionDuration, DefaultRealtimeMaxSessionDuration, parseDurationOrSeconds, "realtime_max_session_duration"); err != nil {
+		return err
+	}
+	if s.RealtimeShutdownGrace, err = parseField(temp.RealtimeShutdownGrace, DefaultRealtimeShutdownGrace, parseDurationOrSeconds, "realtime_shutdown_grace"); err != nil {
 		return err
 	}
 	if s.IdleConnTimeout, err = parseField(temp.IdleConnTimeout, 120*time.Second, time.ParseDuration, "idle_conn_timeout"); err != nil {
@@ -1650,10 +1703,12 @@ type CredentialConfig struct {
 	RealtimeBaseURL string `yaml:"realtime_base_url,omitempty"`
 
 	// RealtimeSessionLimit caps the number of concurrent realtime sessions
-	// on this credential (0 = unlimited). It mirrors the provider's own
-	// limit (Vertex allows 20 concurrent Bidi sessions per project), so the
-	// router refuses the 21st session instead of letting the provider reject
-	// it with an opaque error.
+	// on this credential per router process (default DefaultRealtimeSessionLimit,
+	// 0 = default, -1 = unlimited). It mirrors the provider's own limit
+	// (Vertex allows 20 concurrent Bidi sessions per project), so the router
+	// refuses the session instead of letting the provider reject it with an
+	// opaque error. The counter is per process: with N replicas sharing one
+	// account the effective cap is N x limit; set it to at most quota / N.
 	RealtimeSessionLimit int `yaml:"realtime_session_limit,omitempty"`
 
 	// SystemOne marks a credential that speaks only the native System One API
@@ -1779,6 +1834,18 @@ func (c CredentialConfig) SameProviderIdentity(other CredentialConfig) bool {
 	// not make a direct provider a different one.
 }
 
+// EffectiveRealtimeSessionLimit returns the concurrent realtime session cap
+// for this credential on one router process: DefaultRealtimeSessionLimit when
+// the field is unset (or explicitly 0), -1 for unlimited, or the configured
+// positive limit. The counter is per process, so with N replicas sharing one
+// account the effective cap is N x limit; size it to at most quota / N.
+func (c *CredentialConfig) EffectiveRealtimeSessionLimit() int {
+	if c == nil || c.RealtimeSessionLimit == 0 {
+		return DefaultRealtimeSessionLimit
+	}
+	return c.RealtimeSessionLimit
+}
+
 // UnmarshalYAML implements custom unmarshaling for CredentialConfig with env variable support
 func (c *CredentialConfig) UnmarshalYAML(value *yaml.Node) error {
 	// Create a temporary struct with all string fields
@@ -1868,11 +1935,11 @@ func (c *CredentialConfig) UnmarshalYAML(value *yaml.Node) error {
 	if c.Weight, err = parseField(temp.Weight, 0, strconv.Atoi, "weight for credential '"+c.Name+"'"); err != nil {
 		return err
 	}
-	if c.RealtimeSessionLimit, err = parseField(temp.RealtimeSessionLimit, 0, strconv.Atoi, "realtime_session_limit for credential '"+c.Name+"'"); err != nil {
+	if c.RealtimeSessionLimit, err = parseField(temp.RealtimeSessionLimit, DefaultRealtimeSessionLimit, strconv.Atoi, "realtime_session_limit for credential '"+c.Name+"'"); err != nil {
 		return err
 	}
-	if c.RealtimeSessionLimit < 0 {
-		return fmt.Errorf("realtime_session_limit for credential '%s' must not be negative", c.Name)
+	if c.RealtimeSessionLimit < -1 {
+		return fmt.Errorf("realtime_session_limit for credential '%s' must be -1 (unlimited) or >= 0 (0 = default)", c.Name)
 	}
 	if c.FallbackPriority, err = parseField(temp.FallbackPriority, 0, strconv.Atoi, "fallback_priority for credential '"+c.Name+"'"); err != nil {
 		return err

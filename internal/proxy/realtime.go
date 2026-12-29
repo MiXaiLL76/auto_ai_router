@@ -81,12 +81,6 @@ const (
 	// response carries the usage of the final segment, and losing it
 	// loses that money.
 	realtimeCloseGrace = 15 * time.Second
-
-	// realtimeMinReadLimit is the smallest frame the router accepts. A Qwen
-	// frame with a JPEG in base64 reaches ~700 KB, so the limit has to be
-	// comfortably above that; the configured max_body_size_mb only raises
-	// it.
-	realtimeMinReadLimit = 4 * 1024 * 1024
 )
 
 // realtimeSession is one live realtime session.
@@ -152,6 +146,9 @@ type realtimeSession struct {
 	// loop runs (the shutdown path can reach a session that has not
 	// started yet).
 	shutdownRequested bool
+	// keyID is the identity whose per-key session slot the session holds
+	// (empty for the master key, which is exempt from the per-key cap).
+	keyID string
 	// slotAcquired records that the session holds one of the credential's
 	// concurrent-session slots. The slot is given back when the session is
 	// closed, including on the paths that refuse the session before the
@@ -220,6 +217,10 @@ func (p *Proxy) HandleRealtimeWebSocket(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// The process-wide and per-key slots are released after the session
+	// itself is closed, so the registry never shows a closed session
+	// occupying a slot.
+	defer p.realtimeSessions.releaseGlobalAndKey(session.keyID)
 	defer func() {
 		session.close()
 		p.metrics.RecordRealtimeSession(session.credential.Name, logCtx.ModelID, session.outcome)
@@ -368,8 +369,29 @@ func (p *Proxy) prepareRealtimeSession(
 
 	maxDuration := p.modelManager.RealtimeMaxSessionDuration(modelID)
 	if maxDuration <= 0 {
+		maxDuration = p.realtimeMaxSessionDuration
+	}
+	if maxDuration <= 0 {
 		maxDuration = config.DefaultRealtimeMaxSessionDuration
 	}
+
+	// The process-wide and per-key caps are checked before the caller's
+	// RPM is consumed and before any provider is contacted: a refused
+	// session must not cost the key an RPM slot or leave the pod holding a
+	// provider connection. The key's own metadata may override the
+	// per-key cap; the master key is exempt (only the process cap bounds it).
+	keyID, keyLimit := p.realtimeKeyAdmission(r.Context(), logCtx)
+	if reason := p.realtimeSessions.acquireGlobalAndKey(keyID, keyLimit, p.realtimeMaxConcurrentSessions); reason != "" {
+		p.metrics.RecordRealtimeSession("", logCtx.ModelID, reason)
+		p.rejectRealtime(w, r, logCtx, http.StatusTooManyRequests, "too many concurrent realtime sessions")
+		return nil, false
+	}
+	keepSlot := false
+	defer func() {
+		if !keepSlot {
+			p.realtimeSessions.releaseGlobalAndKey(keyID)
+		}
+	}()
 
 	// The caller's own limits are checked before a provider is contacted:
 	// a key that is over its RPM has to wait, not to open a session.
@@ -389,8 +411,8 @@ func (p *Proxy) prepareRealtimeSession(
 	retries := p.maxProviderRetries
 	for ; cred != nil; cred = p.nextRealtimeCredential(modelID, exclusions, logCtx) {
 		exclusions[cred.Name] = true
-		if !p.realtimeSessions.acquire(cred.Name, cred.RealtimeSessionLimit) {
-			p.metrics.RecordRealtimeSession(cred.Name, logCtx.ModelID, "session_limit")
+		if !p.realtimeSessions.acquireCredential(cred.Name, cred.EffectiveRealtimeSessionLimit()) {
+			p.metrics.RecordRealtimeSession(cred.Name, logCtx.ModelID, realtimeOutcomeCredentialLimit)
 			atCapacity = true
 			continue
 		}
@@ -410,7 +432,7 @@ func (p *Proxy) prepareRealtimeSession(
 		logCtx.setBillingPrice(priceID, price, window)
 		applyPriceSourceToLogCtx(logCtx, priceSource)
 		if price == nil && p.spendTrackingEnabled() {
-			p.realtimeSessions.release(cred.Name)
+			p.realtimeSessions.releaseCredential(cred.Name)
 			unpriced = true
 			continue
 		}
@@ -424,7 +446,7 @@ func (p *Proxy) prepareRealtimeSession(
 				"error", err,
 				"request_id", logCtx.RequestID,
 			)
-			p.realtimeSessions.release(cred.Name)
+			p.realtimeSessions.releaseCredential(cred.Name)
 			if retries <= 0 {
 				break
 			}
@@ -443,6 +465,7 @@ func (p *Proxy) prepareRealtimeSession(
 			targetURL:    provider.url,
 			sessionID:    logCtx.RequestID,
 			maxDuration:  maxDuration,
+			keyID:        keyID,
 			slotAcquired: true,
 		}
 		if !p.reserveRealtimeInterval(r.Context(), session) {
@@ -471,6 +494,9 @@ func (p *Proxy) prepareRealtimeSession(
 		// gauge counts it, and the shutdown path can reach it.
 		p.realtimeSessions.add(session)
 		session.registered = true
+		// The handler owns the process-wide and per-key slots from here on
+		// and releases them after session.close().
+		keepSlot = true
 
 		return session, true
 	}
@@ -775,12 +801,21 @@ func (s *realtimeSession) run(parent context.Context) {
 			s.handleClientGone(err)
 			s.finishProvider(upstreamDone)
 			s.stopRelays(&relays, stopRelays)
-			s.setOutcome("client_closed")
+			if errors.Is(err, websocket.ErrReadLimit) {
+				// gorilla/websocket already answered with close 1009
+				// (message too big); the limit is the router's frame cap.
+				s.setOutcome("frame_too_large")
+			} else {
+				s.setOutcome("client_closed")
+			}
 			return
 		case err := <-upstreamDone:
 			s.logUpstreamGone(err)
 			if s.clientGoneFlag() {
 				s.setOutcome("client_closed")
+			} else if errors.Is(err, websocket.ErrReadLimit) {
+				s.notifyClient("upstream_closed", "The provider closed the realtime session")
+				s.setOutcome("upstream_frame_too_large")
 			} else {
 				s.notifyClient("upstream_closed", "The provider closed the realtime session")
 				s.setOutcome("upstream_closed")
@@ -1225,7 +1260,7 @@ func (s *realtimeSession) close() {
 		s.proxy.realtimeSessions.remove(s)
 	}
 	if slotAcquired && s.proxy != nil && s.proxy.realtimeSessions != nil {
-		s.proxy.realtimeSessions.release(s.credential.Name)
+		s.proxy.realtimeSessions.releaseCredential(s.credential.Name)
 	}
 }
 
@@ -1324,14 +1359,18 @@ func (p *Proxy) writeRealtimeFailure(logCtx *RequestLogContext) {
 	}
 }
 
-// realtimeReadLimit is the frame size the session accepts: the configured
-// body size, but never below the room a Qwen frame with a JPEG needs.
+// realtimeReadLimit is the largest WebSocket message the session accepts on
+// either side. It comes from server.realtime_max_frame_mb (default 4 MB),
+// deliberately independent of max_body_size_mb: an HTTP body limit sized for
+// large JSON/image requests must not turn into a per-session message allocation
+// of the same size. A Qwen frame with a JPEG in base64 reaches ~700 KB, so
+// the 4 MB default leaves room above it.
 func (p *Proxy) realtimeReadLimit() int64 {
-	limit := int64(p.maxBodySizeMB) * 1024 * 1024
-	if limit < realtimeMinReadLimit {
-		return realtimeMinReadLimit
+	mb := p.realtimeMaxFrameMB
+	if mb <= 0 {
+		mb = config.DefaultRealtimeMaxFrameMB
 	}
-	return limit
+	return int64(mb) * 1024 * 1024
 }
 
 // realtimeResumptionHandle reads the Live API's resumption handle from the
