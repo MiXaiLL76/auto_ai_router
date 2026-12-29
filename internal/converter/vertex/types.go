@@ -22,10 +22,15 @@ type VertexStreamingChunk struct {
 type VertexGenerationConfig struct {
 	*genai.GenerationConfig
 	ImageConfig *genai.ImageConfig `json:"imageConfig,omitempty"`
-	// Google expects a single responseFormat object here. The embedded SDK field is a list.
-	ResponseFormat *VertexResponseFormat `json:"responseFormat,omitempty"`
+	// ResponseFormat is pre-marshaled because the two Google surfaces expect
+	// different shapes for the same field: the Gemini API takes a single
+	// object ({"image":{...}}), while Vertex AI takes an array of such
+	// objects ([{"image":{...}}]). The embedded SDK field is a list, so it
+	// cannot serve both and stays empty.
+	ResponseFormat json.RawMessage `json:"responseFormat,omitempty"`
 }
 
+// VertexResponseFormat is one entry of the response format configuration.
 type VertexResponseFormat struct {
 	Image *VertexImageResponseFormat `json:"image,omitempty"`
 }

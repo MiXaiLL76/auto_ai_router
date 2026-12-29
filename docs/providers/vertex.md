@@ -578,8 +578,10 @@ Chat and Images requests accept these options at the top level or in `image_conf
 - `background` accepts `auto`, `opaque` and `transparent`. A transparent background requires
   PNG. Omit `output_format` or set it to `png`.
 - `output_format` accepts `png` and `jpeg`. With JPEG, `output_compression` accepts integers
-  from 0 to 100. Vertex receives the quality in `imageConfig.imageOutputOptions` with MIME type
-  `image/jpeg`. The Gemini API receives the format only.
+  from 0 to 100. Vertex receives the format in `generationConfig.responseFormat` as a list with one
+  entry (`[{"image":{"mimeType":"IMAGE_PNG"}}]`), the Gemini API as a single object
+  (`{"image":{"mimeType":"IMAGE_PNG"}}`). With `output_compression`, Vertex receives the quality in
+  `imageConfig.imageOutputOptions` with MIME type `image/jpeg` instead.
 - `task` accepts `svg_layering` or `upscale`. For [upscaling](https://docs.cloud.google.com/gemini/platform/models/capabilities/upscale-images)
   use `/v1/images/edits` with a source image and `image_size` set to `2K`, `4K` or `8K`.
   Omit the prompt and aspect ratio. The model preserves the input proportions.
