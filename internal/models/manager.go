@@ -244,14 +244,13 @@ func (r *ModelPriceRegistry) BindDefaultProfile(store *PriceProfileStore, rollou
 func (r *ModelPriceRegistry) snapshotLocked(key string) BillingPrices {
 	if r.defaultProfiles != nil {
 		stage := r.defaultRollout.Prices()
-		switch stage.Mode {
-		case RolloutOff, RolloutShadow, RolloutCanary, RolloutFull:
-			if !stage.UseDB(key) {
-				return BillingPrices{prices: r.prices}
-			}
-		default:
-			// A cold start without a valid rollout must not silently enable file rates.
+		// Before the first rollout arrives, do not assume file pricing.
+		if stage.Mode == "" {
 			return BillingPrices{}
+		}
+		// UseDB treats unknown non-empty modes as off.
+		if !stage.UseDB(key) {
+			return BillingPrices{prices: r.prices}
 		}
 		if v, ok := r.defaultProfiles.Profile(r.defaultProfileID); ok && len(v.Prices) > 0 {
 			return BillingPrices{prices: v.Prices, ProfileID: r.defaultProfileID, Version: v.Version, SHA256: v.SHA256}

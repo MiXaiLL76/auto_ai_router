@@ -23,7 +23,7 @@ func TestDefaultProfilePublication(t *testing.T) {
 		t.Fatal("cold start used a file price")
 	}
 	publish("v1", 2)
-	for _, mode := range []RolloutMode{RolloutOff, RolloutShadow, RolloutCanary} {
+	for _, mode := range []RolloutMode{RolloutOff, RolloutShadow, RolloutCanary, "Full", "unknown"} {
 		rollout.Replace(Rollout{Mode: mode}, Rollout{})
 		if registry.GetPrice("model") != fallback {
 			t.Fatal(mode)
