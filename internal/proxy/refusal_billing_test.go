@@ -13,6 +13,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter"
 	"github.com/mixaill76/auto_ai_router/internal/converter/publicrefusal"
 	litellmmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
+	compatlitellm "github.com/mixaill76/auto_ai_router/internal/responsecompat/litellm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -184,6 +185,66 @@ func TestPreOutputRefusalIsNotBilledOnBufferedFallback(t *testing.T) {
 	require.NotNil(t, logCtx.TokenUsage)
 	assert.Equal(t, 17, logCtx.TokenUsage.PromptTokens)
 	assert.True(t, isUnbilledRefusal(logCtx, logCtx.TokenUsage))
+}
+
+// A finish_reason "refusal" of an OpenAI-compatible upstream is not a Claude
+// refusal, whether it is reached directly or through another AIR.
+func TestForeignFinishReasonRefusalIsBilled(t *testing.T) {
+	const usage = `"usage":{"prompt_tokens":17,"completion_tokens":0,"total_tokens":17}`
+	for _, credType := range []config.ProviderType{config.ProviderTypeProxy, config.ProviderTypeAIR} {
+		for _, tc := range []struct{ name, contentType, request, response string }{
+			{"buffered", "application/json", `{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`,
+				`{"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":null},"finish_reason":"refusal"}],` + usage + `}`},
+			{"stream", "text/event-stream", `{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+				`data: {"object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"refusal"}],` + usage + "}\n\ndata: [DONE]\n\n"},
+		} {
+			t.Run(string(credType)+" "+tc.name, func(t *testing.T) {
+				upstream := costInBodyUpstream(t, tc.contentType, tc.response)
+				prx, db := costInBodyProxy(credType, upstream.URL, false)
+				w := httptest.NewRecorder()
+				prx.ProxyRequest(w, costInBodyRequest("/v1/chat/completions", tc.request))
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				require.Len(t, db.loggedEntries, 1)
+				assert.Positive(t, db.loggedEntries[0].Spend)
+				assert.NotContains(t, db.loggedEntries[0].Metadata, "unbilled_reason")
+			})
+		}
+	}
+}
+
+// Two routers and a buffered Chat answer, the second router in LiteLLM mode:
+// it moves the refusal text to provider_specific_fields, and the first one
+// must still see which refusal it was.
+func TestBufferedRefusalThroughLiteLLMModeAIR(t *testing.T) {
+	for _, tc := range []struct {
+		category string
+		billed   bool
+	}{{"cyber", false}, {"bio", true}} {
+		t.Run(tc.category, func(t *testing.T) {
+			anthropic := costInBodyUpstream(t, "application/json",
+				`{"id":"msg_refused","type":"message","role":"assistant","model":"test-model","content":[],"stop_reason":"refusal",`+
+					`"stop_details":{"type":"refusal","category":"`+tc.category+`","explanation":"declined"},`+
+					`"usage":{"input_tokens":416,"cache_creation_input_tokens":466258,"cache_read_input_tokens":0,"output_tokens":0}}`)
+			second, secondDB := costInBodyProxy(config.ProviderTypeAnthropic, anthropic.URL, false)
+			second.responseCompat = compatlitellm.New()
+			secondAnswer := httptest.NewRecorder()
+			const request = `{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`
+			second.ProxyRequest(secondAnswer, costInBodyRequest("/v1/chat/completions", request))
+			require.Equal(t, http.StatusOK, secondAnswer.Code, secondAnswer.Body.String())
+			require.Contains(t, secondAnswer.Body.String(), "provider_specific_fields")
+
+			relay := costInBodyUpstream(t, "application/json", secondAnswer.Body.String())
+			first, firstDB := costInBodyProxy(config.ProviderTypeAIR, relay.URL, false)
+			w := httptest.NewRecorder()
+			first.ProxyRequest(w, costInBodyRequest("/v1/chat/completions", request))
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+			require.Len(t, secondDB.loggedEntries, 1)
+			require.Len(t, firstDB.loggedEntries, 1)
+			assert.Equal(t, tc.billed, secondDB.loggedEntries[0].Spend > 0, "the AIR that calls Anthropic")
+			assert.Equal(t, tc.billed, firstDB.loggedEntries[0].Spend > 0, "the AIR in front of it")
+		})
+	}
 }
 
 // The spend row says why a request has no output and no cost.

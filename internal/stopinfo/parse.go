@@ -264,7 +264,14 @@ func (s *Sink) observeChat(doc map[string]json.RawMessage) {
 		categories := filteredContentFilterCategories(choice["content_filter_results"])
 		if reason != "" {
 			s.Observe(reason, "", "")
-			s.observeProviderStopReasonIfEmpty(reason)
+			if reason == "refusal" {
+				// AIR relays a Claude refusal as "content_filter", so this one is
+				// another provider's own; without a category it would pass for
+				// Anthropic's null category, which is not billed.
+				s.observeProviderStopIfEmpty(reason, publicrefusal.UnrecognizedCategory)
+			} else {
+				s.observeProviderStopReasonIfEmpty(reason)
+			}
 		}
 		if categories != "" {
 			s.Observe("", "", categories)
