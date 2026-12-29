@@ -78,9 +78,7 @@ func (r *ModelPriceRegistry) BillingPrices(org, team, key string) *BillingPrices
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	snapshot := r.snapshotLocked(key)
-	if snapshot.ProfileID != "" {
-		return &snapshot
-	}
+	// Overrides patch the selected tariff only. They cannot supply a missing row.
 	snapshot.layers = [3]modelPatches{
 		r.overrides["organizations"][org],
 		r.overrides["teams"][team],
