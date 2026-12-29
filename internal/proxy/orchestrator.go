@@ -363,11 +363,13 @@ func (p *Proxy) orchestrateRequest(
 	setBaseBody := func(newBody []byte) {
 		baseBody = newBody
 		baseProxyBody = newBody
+		logCtx.peerPromptTokens = 0 // counted for the body as it came
 		if modelID != baseRealModelID {
 			baseProxyBody = openai.ReplaceModelInBody(newBody, baseRealModelID, modelID)
 		}
 	}
 	setBaseBody(body)
+	logCtx.adoptPeerPromptTokens(r.Header)
 	basePath := r.URL.Path
 
 	// Detect Responses API requests and select credential before conversion.

@@ -504,7 +504,7 @@ func (s *nativeWSSession) prepare(event map[string]json.RawMessage, historyToken
 	}
 	logCtx.TargetURL = s.targetURL
 	logCtx.WebSearchRequested, logCtx.WebSearchContextSize = extractWebSearchRequestUsage(prepared.body, "application/json")
-	s.proxy.setPromptTokensEstimate(logCtx, prepared.body, prepared.realModelID)
+	s.proxy.setPromptTokensEstimateOfBody(logCtx, prepared.body, prepared.realModelID)
 	logCtx.ActualCredentialName = s.actualCredential
 	return &nativeWSTurn{log: logCtx, body: prepared.body, moderationNode: moderationNode, accumulator: s.proxy.newCompletionTokenAccumulator(prepared.realModelID, logCtx), finishKey: finishKey}, wire, true
 }

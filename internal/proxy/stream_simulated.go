@@ -766,7 +766,7 @@ func (p *Proxy) finishSimulatedNonStream(
 		p.logger.ErrorContext(respCtx(resp), "Simulated non-stream retry ended on an upstream error",
 			"credential", cred.Name, "provider", providerLabel, "model", modelID,
 			"error_code", result.httpStatus, "request_id", logCtx.RequestID)
-		p.setPromptTokensEstimate(logCtx, requestBody, realModelID)
+		p.setPromptTokensEstimateOfBody(logCtx, requestBody, realModelID)
 		// Same classification the main loop applies to a final non-2xx upstream
 		// response (see proxy.go's "Process final response" error branch), so the
 		// spend-log/analytics row matches what the client actually receives.
@@ -813,7 +813,7 @@ func (p *Proxy) finishSimulatedNonStream(
 		p.logger.DebugContext(respCtx(resp), "Simulated non-stream response aborted: client disconnected",
 			"credential", cred.Name, "provider", providerLabel, "model", modelID,
 			"error", result.streamErr, "request_id", logCtx.RequestID)
-		p.setPromptTokensEstimate(logCtx, requestBody, realModelID)
+		p.setPromptTokensEstimateOfBody(logCtx, requestBody, realModelID)
 		logCtx.ErrorMsg = "Client disconnected before a response was received"
 		logCtx.ErrorOrigin = ErrorOriginClientCanceled
 		logCtx.TargetURL = targetURL
@@ -832,7 +832,7 @@ func (p *Proxy) finishSimulatedNonStream(
 		p.logger.ErrorContext(respCtx(resp), "Simulated non-stream response failed",
 			"credential", cred.Name, "provider", providerLabel, "model", modelID,
 			"error", result.streamErr, "request_id", logCtx.RequestID)
-		p.setPromptTokensEstimate(logCtx, requestBody, realModelID)
+		p.setPromptTokensEstimateOfBody(logCtx, requestBody, realModelID)
 		failureStatus := simulatedFailureStatus(result.streamErr)
 		p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, failureStatus, !tokenUsageOptions.AudioInputIncludesCachedAudio, tokenUsageOptions.TrustDeepSeekNativeUsage)
 		p.writeSimulatedError(w, cred, logCtx, failureStatus, targetURL)
@@ -954,7 +954,7 @@ func (p *Proxy) finishSimulatedNonStream(
 
 	// Stream-domain logging: usage extraction from the stream, spend log, TTFT
 	// metric and kafka event — all keyed off CompletionStartTime / lastChunk.
-	p.setPromptTokensEstimate(logCtx, requestBody, realModelID)
+	p.setPromptTokensEstimateOfBody(logCtx, requestBody, realModelID)
 	// The router-run tool loop's own usage is applied inside
 	// finalizeStreamingLog (it writes the spend row synchronously from the
 	// request's usage, and it read the last chunk's figures -- which carry
@@ -1175,7 +1175,7 @@ func (p *Proxy) finishSimulatedNativeNonStream(
 			"credential", cred.Name, "provider", providerLabel, "model", modelID,
 			"error", streamErr, "request_id", logCtx.RequestID)
 		markStreamFailure(logCtx, streamErr)
-		p.setPromptTokensEstimate(logCtx, requestBody, realModelID)
+		p.setPromptTokensEstimateOfBody(logCtx, requestBody, realModelID)
 		failureStatus := simulatedFailureStatus(streamErr)
 		p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, failureStatus, true, deepSeekNativeCapableFor(modelID, realModelID, cred))
 		p.writeSimulatedError(w, cred, logCtx, failureStatus, targetURL)
@@ -1207,7 +1207,7 @@ func (p *Proxy) finishSimulatedNativeNonStream(
 		logCtx.outputChars = outputCharsFromBody(finalBody, endpointFromLogContext(logCtx))
 	}
 
-	p.setPromptTokensEstimate(logCtx, requestBody, realModelID)
+	p.setPromptTokensEstimateOfBody(logCtx, requestBody, realModelID)
 	p.finalizeStreamingLog(logCtx, completionEstimate, lastChunk, providerLabel, resp.StatusCode, true, deepSeekNativeCapableFor(modelID, realModelID, cred))
 
 	logCtx.RequestCompleted = true
@@ -1408,7 +1408,7 @@ func (p *Proxy) finishSimulatedPassthroughNonStream(
 		logCtx.stops().ObserveBody(finalBody)
 		logCtx.outputChars = outputCharsFromBody(finalBody, endpointFromLogContext(logCtx))
 	}
-	p.setPromptTokensEstimate(logCtx, requestBody, realModelID)
+	p.setPromptTokensEstimateOfBody(logCtx, requestBody, realModelID)
 	p.finalizeStreamingLogParsed(logCtx, completionEstimate, finalChunk, finalParse, "openai", resp.StatusCode, true, deepSeekNativeCapableFor(modelID, realModelID, cred))
 
 	logCtx.RequestCompleted = true

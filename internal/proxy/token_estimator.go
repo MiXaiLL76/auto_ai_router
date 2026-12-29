@@ -589,12 +589,29 @@ func (p *Proxy) newCompletionTokenAccumulator(model string, logCtx *RequestLogCo
 // this point (verified true at every current call site: the retry loops that could
 // reassign body/proxyBody have already broken out by the time streaming starts).
 // No-op (leaves the estimator unarmed, so promptTokensEstimate() returns 0) when
-// tiktoken_enabled=false.
+// tiktoken_enabled=false. With release_request_body a large body is counted by sample
+// here at the latest and not kept (see promptCountWithoutBody).
 func (p *Proxy) setPromptTokensEstimate(logCtx *RequestLogContext, body []byte, model string) {
 	if logCtx == nil || !p.tiktokenEnabled {
 		return
 	}
 	// Re-armed for another attempt's body: the memoized value is stale.
+	logCtx.promptTokensEstimateReady = false
+	logCtx.promptTokensEstimateVal = 0
+	if tokens, ok := p.promptCountWithoutBody(logCtx, model, body); ok {
+		logCtx.promptTokensEstimateFn = func() int {
+			return addNativeWSHistoryTokens(logCtx.Context(), tokens)
+		}
+		return
+	}
+	p.setPromptTokensEstimateOfBody(logCtx, body, model)
+}
+
+// setPromptTokensEstimateOfBody is setPromptTokensEstimate for a caller that keeps body anyway.
+func (p *Proxy) setPromptTokensEstimateOfBody(logCtx *RequestLogContext, body []byte, model string) {
+	if logCtx == nil || !p.tiktokenEnabled {
+		return
+	}
 	logCtx.promptTokensEstimateReady = false
 	logCtx.promptTokensEstimateVal = 0
 	cred := logCtx.Credential

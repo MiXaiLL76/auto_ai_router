@@ -245,7 +245,8 @@ func (p *Proxy) newLoopGateObserver(ctx context.Context, logCtx *RequestLogConte
 	}
 	settings := logCtx.loopGateSettings
 	o := p.newLoopGateObserverWith(ctx, logCtx, modelID, settings, format)
-	o.respawn = logCtx.loopGateRespawn
+	// The observer alone decides how long the restart's request body is held.
+	o.respawn, logCtx.loopGateRespawn = logCtx.loopGateRespawn, nil
 	o.visionInject = logCtx.visionInject != nil
 	o.stripUsage = logCtx.loopGateStripUsage
 	p.metrics.RecordLoopGateStream(o.credential, o.model, string(settings.Mode))
@@ -331,6 +332,9 @@ func (o *loopGateObserver) Read(p []byte) (int, error) {
 		if end, ch := o.scan(p[:n]); end >= 0 {
 			o.onLoop(ch)
 			return end, nil
+		}
+		if o.respawn != nil && !o.canRestart(loopgate.ChannelReasoning) {
+			o.respawn = nil // never possible again: let its request body go
 		}
 	}
 	if err == io.EOF && len(o.carry) > 0 {

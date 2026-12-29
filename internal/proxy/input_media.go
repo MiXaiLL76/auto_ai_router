@@ -28,6 +28,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"slices"
 	"strings"
 	"sync"
 
@@ -141,9 +142,16 @@ func (m *inputMediaInfo) hashInBackground() {
 		m.mu.Lock()
 		m.done = done
 		m.mu.Unlock()
+		// Only the hashing needs the payloads: the request must not hold them.
+		images := m.images
+		m.images = slices.Clone(images)
+		for i := range m.images {
+			m.images[i].data = nil
+			m.images[i].mediaType = strings.Clone(images[i].mediaType) // a part of the same string
+		}
 		go func() {
-			hashes := make([]string, 0, len(m.images))
-			for _, image := range m.images {
+			hashes := make([]string, 0, len(images))
+			for _, image := range images {
 				if decoded, ok := imageBytesForHash(image); ok {
 					sum := sha256.Sum256(decoded)
 					hashes = append(hashes, hex.EncodeToString(sum[:]))

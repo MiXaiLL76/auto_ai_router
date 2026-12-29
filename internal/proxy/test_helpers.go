@@ -118,6 +118,7 @@ type TestProxyConfig struct {
 	StrictBudgetRetryDecline bool
 	ResponseCostInBody       bool
 	TiktokenEnabled          bool
+	ReleaseRequestBody       bool
 	ResponseHeaderMode       config.ResponseHeaderMode
 	CredentialNameAsTeamID   bool
 	OrganizationPolicies     *models.OrganizationPolicyRegistry
@@ -421,6 +422,7 @@ func (b *TestProxyBuilder) Build() *Proxy {
 		StrictBudgetRetryDecline: b.config.StrictBudgetRetryDecline,
 		ResponseCostInBody:       b.config.ResponseCostInBody,
 		TiktokenEnabled:          b.config.TiktokenEnabled,
+		ReleaseRequestBody:       b.config.ReleaseRequestBody,
 		ResponseHeaderMode:       b.config.ResponseHeaderMode,
 		CredentialNameAsTeamID:   b.config.CredentialNameAsTeamID,
 		OrganizationPolicies:     b.config.OrganizationPolicies,

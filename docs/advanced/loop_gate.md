@@ -154,6 +154,8 @@ one, a random seed is used.
 \- Each restart adds the time the loop took to show up (often more than a minute).
 \- No restart when the request's images were described by [vision fallback](vision_fallback.md):
 the descriptions were injected into the first attempt only. Such streams are cut.
+\- While a stream can still be restarted (reasoning only, `max_attempts` and `retry_deadline` not
+used up), its request body stays in memory, even with `server.release_request_body` on.
 
 ### Billing and rate limits
 

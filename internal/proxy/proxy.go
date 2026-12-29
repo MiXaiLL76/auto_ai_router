@@ -188,7 +188,7 @@ func (p *Proxy) applyCredentialCompatibilityRouting(
 		cred,
 		http.StatusBadRequest,
 		RetryReasonServerErr,
-		prepared.proxyBody,
+		p.takeFallbackBody(prepared, &prepared.body, &prepared.proxyBody, http.StatusBadRequest),
 		start,
 		logCtx,
 	)
@@ -760,6 +760,8 @@ type RequestLogContext struct {
 	promptTokensEstimateFn    func() int
 	promptTokensEstimateVal   int
 	promptTokensEstimateReady bool
+	promptCount               promptCount
+	peerPromptTokens          int // from a trusted AIR peer, see adoptPeerPromptTokens
 
 	// responseCostUSD/responseCostKnown carry the request's final billed cost out
 	// of the spend-log path so the response path can surface it as X-Total-Cost —
@@ -897,6 +899,7 @@ type Config struct {
 	ResponseCostInBody         bool          // When true, add usage.cost to every client response of the text endpoints (default: false)
 	ResponseCompatibility      string
 	TiktokenEnabled            bool // Local tiktoken-based prompt/completion token fallback estimation (default: true)
+	ReleaseRequestBody         bool // Drop a large request body once the provider starts answering (default: false)
 	StrictAllTeamModelsACL     bool
 	StrictBudgetRetryDecline   bool // When true, decline the whole request (402) on the first retry candidate whose extra budget reservation fails, instead of trying the rest of the pool first (legacy pre-#515-fix behavior; default: false)
 	ResponseHeaderMode         config.ResponseHeaderMode
@@ -1081,6 +1084,7 @@ type Proxy struct {
 	responseCostInBody               bool          // Add usage.cost to every client response of the text endpoints
 	tiktokenEnabled                  bool          // Local tiktoken-based prompt/completion token fallback estimation
 	strictAllTeamModelsACL           bool
+	releaseRequestBody               bool
 	strictBudgetRetryDecline         bool // legacy pre-#515-fix behavior: decline on the first retry candidate's budget failure instead of trying the rest of the pool
 	responseHeaderMode               config.ResponseHeaderMode
 	credentialNameAsTeamID           bool
@@ -1234,6 +1238,7 @@ func New(cfg *Config) *Proxy {
 		forceStreamForTTFT:               cfg.ForceStreamForTTFT,
 		responseCostInBody:               cfg.ResponseCostInBody,
 		tiktokenEnabled:                  cfg.TiktokenEnabled,
+		releaseRequestBody:               cfg.ReleaseRequestBody,
 		strictAllTeamModelsACL:           cfg.StrictAllTeamModelsACL,
 		strictBudgetRetryDecline:         cfg.StrictBudgetRetryDecline,
 		responseHeaderMode:               cfg.ResponseHeaderMode,
@@ -1879,6 +1884,7 @@ func (p *Proxy) executeProxyRequest(
 	if logCtx != nil {
 		logCtx.stops().Reset()
 		logCtx.errorCodeHint = ""
+		logCtx.loopGateRespawn = nil
 	}
 	// Create proxy request. The incoming request context carries the OTEL span,
 	// so the client span parents correctly and traceparent is propagated. By
@@ -1908,6 +1914,7 @@ func (p *Proxy) executeProxyRequest(
 		p.logger.ErrorContext(r.Context(), "Failed to create proxy request", "error", upstreamErrorForLog(err, targetURL), "url", security.RedactURLForLog(targetURL))
 		return nil, err
 	}
+	bodySent := p.releaseBodyAfterSend(proxyReq, body)
 
 	// Copy headers (skip hop-by-hop headers)
 	copyRequestHeaders(proxyReq, r, cred.APIKey)
@@ -1917,6 +1924,7 @@ func (p *Proxy) executeProxyRequest(
 	proxyReq.Header.Set(HeaderAIRProxyClient, "1")
 	proxyReq.Header.Set(HeaderLegacyAIRProxyClient, "1")
 	setForwardedSessionHeader(proxyReq.Header, cred, logCtx)
+	setPromptTokensHeader(proxyReq.Header, cred, logCtx)
 	if carriesCredentialDenylist(cred) {
 		if err := setCredentialDenylistHeader(proxyReq.Header, effectiveCredentialDenylist(r.Context())); err != nil {
 			return nil, err
@@ -1927,6 +1935,7 @@ func (p *Proxy) executeProxyRequest(
 	p.stampFirstUpstreamSend(logCtx)
 	httputil.AttemptsFrom(proxyReq.Context()).Begin(cred.Name)
 	resp, err := p.client.Do(proxyReq) //nolint:gosec // G704: same targetURL as above, host isn't attacker-controlled
+	bodySent()
 	if err != nil {
 		if isClientCanceledTransportError(r, err) {
 			// The client is already gone -- don't count this against the
@@ -2588,6 +2597,7 @@ func (p *Proxy) sendToCredential(
 		WriteErrorInternal(w, "Internal Server Error")
 		return credentialSendOutcome{}, true, false, false, "", nil
 	}
+	bodySent := p.releaseBodyAfterSend(proxyReq, requestBody)
 
 	// Copy headers and set auth
 	copyHeadersSkipAuth(proxyReq, r)
@@ -2641,7 +2651,7 @@ func (p *Proxy) sendToCredential(
 	}
 	if loopGateForced != nil {
 		loopGateForced.respawn = p.loopGateRespawner(r, proxyReq, requestBody, cred, modelID)
-		p.setPromptTokensEstimate(logCtx, body, realModelID)
+		p.setPromptTokensEstimateOfBody(logCtx, body, realModelID)
 	}
 
 	if p.logger.Enabled(context.Background(), slog.LevelDebug) {
@@ -2731,6 +2741,7 @@ func (p *Proxy) sendToCredential(
 	} else {
 		resp, doErr = sendClient.Do(proxyReq) //nolint:gosec,bodyclose // G704: same targetURL as the request built above, host isn't attacker-controlled; resp.Body is closed by sendToCredential's caller (closeBody), once returned here via credentialSendOutcome
 	}
+	bodySent()
 	if doErr != nil {
 		if commitCancel != nil {
 			commitCancel()
@@ -3310,7 +3321,8 @@ dispatch:
 			p.logger.InfoContext(r.Context(), "All retry credentials exhausted, attempting fallback proxy",
 				"credential", cred.Name, "model", modelID,
 				"last_status", fallbackStatus, "reason", retryReason)
-			success, fallbackReason := p.TryFallbackProxy(w, r, modelID, cred.Name, cred, fallbackStatus, retryReason, proxyBody, start, logCtx)
+			success, fallbackReason := p.TryFallbackProxy(w, r, modelID, cred.Name, cred, fallbackStatus, retryReason,
+				p.takeFallbackBody(prepared, &body, &proxyBody, fallbackStatus), start, logCtx)
 			if success {
 				return
 			}
@@ -3546,7 +3558,7 @@ dispatch:
 				if tokenizerModelID == "" {
 					tokenizerModelID = modelID
 				}
-				p.setPromptTokensEstimate(logCtx, proxyBody, tokenizerModelID)
+				p.setPromptTokensEstimate(logCtx, body, tokenizerModelID)
 				streamUsage, err := p.writeProxyStreamingResponseWithTokens(
 					w, proxyResp, r, cred, modelID, tokenizerModelID, logCtx, tokenUsageOptions,
 				)
@@ -4357,7 +4369,8 @@ dispatch:
 			"credential", cred.Name, "model", modelID,
 			"last_status", fallbackStatus, "reason", retryReason)
 		fallbackReq := requestWithPath(r, prepared.proxyPath)
-		success, fallbackReason := p.TryFallbackProxy(w, fallbackReq, modelID, cred.Name, cred, fallbackStatus, retryReason, proxyBody, start, logCtx)
+		success, fallbackReason := p.TryFallbackProxy(w, fallbackReq, modelID, cred.Name, cred, fallbackStatus, retryReason,
+			p.takeFallbackBody(prepared, &body, &proxyBody, fallbackStatus), start, logCtx)
 		if success {
 			if closeBody != nil {
 				closeBody()
