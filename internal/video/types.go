@@ -128,7 +128,11 @@ const (
 
 var digestPattern = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
 
-func (r CreateRequest) normalized() (CreateRequest, error) {
+// defaultModels maps public model names to Runway models when no mapping is configured.
+var defaultModels = map[string]string{"runway/gen4.5": "gen4.5", "runway/gen4_turbo": "gen4_turbo"}
+
+// normalized validates the request; models maps public model names to provider models.
+func (r CreateRequest) normalized(models map[string]string) (CreateRequest, error) {
 	r.Model = strings.TrimSpace(r.Model)
 	r.Prompt = strings.TrimSpace(r.Prompt)
 	r.InputImageID = strings.TrimSpace(r.InputImageID)
@@ -164,10 +168,11 @@ func (r CreateRequest) normalized() (CreateRequest, error) {
 		r.DurationSeconds = 5
 	}
 	r.Seconds = ""
-	if r.Model != "runway/gen4.5" && r.Model != "runway/gen4_turbo" {
+	providerModel := models[r.Model]
+	if providerModel == "" {
 		return r, ErrUnsupportedModel
 	}
-	if r.Model == "runway/gen4_turbo" && r.InputImageID == "" && r.InputImageURL == "" {
+	if providerModel == "gen4_turbo" && r.InputImageID == "" && r.InputImageURL == "" {
 		return r, ErrInvalid
 	}
 	if r.Prompt == "" {
@@ -208,18 +213,7 @@ func (r CreateRequest) normalized() (CreateRequest, error) {
 	if !validVideoRatio(hasImage, ratio) {
 		return r, ErrInvalid
 	}
-	provider, _, _ := strings.Cut(r.Model, "/")
-	supports := providerSupports[provider]
-	if supports == nil {
-		return r, ErrInvalid
-	}
-	return r, supports(r)
-}
-
-// providerSupports returns an ErrInvalid-wrapped reason when a provider cannot honour a value of an
-// accepted request, so values it would silently drop are rejected before billing. Keyed by the model prefix.
-var providerSupports = map[string]func(CreateRequest) error{
-	"runway": runwaySupports,
+	return r, runwaySupports(r)
 }
 
 func validVideoRatio(hasImage bool, ratio string) bool {

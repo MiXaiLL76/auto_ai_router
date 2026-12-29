@@ -13,6 +13,7 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter"
+	anthropicconv "github.com/mixaill76/auto_ai_router/internal/converter/anthropic"
 	promanutils "github.com/mixaill76/auto_ai_router/internal/converter/proman/utils"
 	"github.com/mixaill76/auto_ai_router/internal/kafkalog"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
@@ -311,6 +312,41 @@ func isUnstartedClientAbort(logCtx *RequestLogContext) bool {
 	return usage.PromptTokens > 0
 }
 
+// refusalBillingCredentialTypes are the credential types whose refusals follow
+// Anthropic's refusal billing: the ones that reach Claude itself -- Anthropic's
+// pricing page says its rules "apply on every platform", Claude on Bedrock,
+// Google Cloud and Microsoft Foundry (an anthropic credential) included -- and
+// another AIR relaying one (air, proxy). Aggregators and OpenAI-compatible
+// providers bill on their own terms, and a finish_reason "refusal" from one of
+// them says nothing about Anthropic's billing.
+var refusalBillingCredentialTypes = map[config.ProviderType]bool{
+	config.ProviderTypeAnthropic: true,
+	config.ProviderTypeBedrock:   true,
+	config.ProviderTypeVertexAI:  true,
+	config.ProviderTypeAIR:       true,
+	config.ProviderTypeProxy:     true,
+}
+
+// isUnbilledRefusal reports whether the request ended in a refusal Anthropic
+// does not bill (anthropicconv.UnbilledRefusal). The stop reason and category
+// come from the provider's own stream, or, behind another AIR, from the public
+// refusal text or details it relays (see stopinfo; a category it cannot name
+// is never taken for a null one). Output is checked as in
+// isUnstartedClientAbort: any output-side counter means the refusal is billed.
+func isUnbilledRefusal(logCtx *RequestLogContext, usage *converter.TokenUsage) bool {
+	if logCtx == nil || usage == nil || logCtx.Credential == nil || !refusalBillingCredentialTypes[logCtx.Credential.Type] {
+		return false
+	}
+	stops := logCtx.stops().Snapshot()
+	producedOutput := usage.CompletionTokens > 0 ||
+		usage.AudioOutputTokens > 0 ||
+		usage.OutputImageTokens > 0 ||
+		usage.ReasoningTokens > 0 ||
+		usage.WebSearchRequests > 0 ||
+		usage.ImageCount > 0
+	return anthropicconv.UnbilledRefusal(stops.ProviderStopReason, stops.StopCategory, producedOutput)
+}
+
 // prepareBillableUsage applies to usage the corrections the spend log makes
 // before pricing a request: the image count and per-image pricing inputs, the
 // request's web search context size, and normalization.
@@ -327,6 +363,11 @@ func (logCtx *RequestLogContext) prepareBillableUsage(usage *converter.TokenUsag
 // error otherwise.
 func (p *Proxy) priceUsage(logCtx *RequestLogContext, usage *converter.TokenUsage, status string) (string, *converter.TokenCosts, error) {
 	priceModelID, modelPrice := p.billingModelPrice(logCtx)
+	if isUnbilledRefusal(logCtx, usage) {
+		// Anthropic reports a refusal's full usage but does not bill it; neither
+		// does the router (no cost, no margin). The tokens stay in the row.
+		return priceModelID, &converter.TokenCosts{}, nil
+	}
 	var tokenCosts *converter.TokenCosts
 	if modelPrice == nil {
 		// No price and nothing was ever billable (e.g. rejected before any
@@ -611,7 +652,12 @@ func (p *Proxy) logSpendToLiteLLMDB(logCtx *RequestLogContext) error {
 	if !logCtx.UpstreamSendTime.IsZero() {
 		upstreamSendDelayMs = float64(logCtx.UpstreamSendTime.Sub(logCtx.StartTime).Microseconds()) / 1000.0
 	}
-	metadata := buildMetadata(hashedToken, logCtx.TokenInfo, errorMessageForLog(logCtx), outcome.httpStatus, logCtx.TokenUsage, requesterIP, tokenCosts, logCtx.ModelID, overheadMs, upstreamSendDelayMs, kafkaFallbackReason, outcome.errorClass)
+	stops := logCtx.stops().Snapshot()
+	metadata := buildMetadata(hashedToken, logCtx.TokenInfo, errorMessageForLog(logCtx), outcome.httpStatus, logCtx.TokenUsage, requesterIP, tokenCosts, logCtx.ModelID, overheadMs, upstreamSendDelayMs, kafkaFallbackReason, outcome.errorClass, spendStopInfo{
+		reason:          stops.ProviderStopReason,
+		category:        stops.StopCategory,
+		unbilledRefusal: isUnbilledRefusal(logCtx, logCtx.TokenUsage),
+	})
 	metadata = addAIRSpendMetadata(metadata, logCtx.EventID, logCtx.ClientResponseID, logCtx.IsProxyRequest, logCtx.ModelID, logCtx.PublicModelID, logCtx.billingPriceModelID)
 	metadata = addRequestSpendMetadata(metadata, logCtx)
 	metadata = addOrganizationPolicySpendMetadata(metadata, logCtx)
