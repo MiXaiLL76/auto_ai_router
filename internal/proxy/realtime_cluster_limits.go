@@ -13,13 +13,16 @@ package proxy
 // tick.
 //
 // Redis is an optimisation and a cluster-wide limit, not a hard dependency:
-// a Redis error degrades admission to the in-process counters (bounded by
-// DefaultRealtimeLocalFallbackLimit, so a Redis outage cannot multiply the
-// cluster cap by the replica count).
+// a Redis error degrades admission to the in-process counters. The process
+// cap falls back to DefaultRealtimeLocalFallbackLimit (or the configured cap
+// if lower), so a Redis outage cannot multiply the total session count by the
+// replica count; the per-key and per-credential caps become per-process for
+// the duration of the outage (they are bounded by that process cap).
 
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/valkey-io/valkey-go"
@@ -159,11 +162,32 @@ type valkeyRealtimeClusterStore struct {
 	ttl    time.Duration
 }
 
+// realtimeClusterKeyNamespace wraps the whole namespace in a Redis hash tag so
+// that the global, per-key and per-credential zsets of one router land in the
+// same hash slot: the admission, release and refresh scripts touch several of
+// them in one EVAL, and valkey-go rejects a multi-key EVAL whose keys hash to
+// different slots (enforced even on a single-node deployment). The rate-limit
+// backend uses the same trick (ratelimit.RedisBackend.hashTag). Admission is
+// once per session, so concentrating the realtime keys in one slot is cheap.
+func realtimeClusterKeyNamespace(prefix string) string {
+	if prefix == "" {
+		prefix = "air:realtime:"
+	}
+	if strings.HasPrefix(prefix, "{") {
+		return prefix
+	}
+	return "{" + prefix + "}"
+}
+
 func newValkeyRealtimeClusterStore(client valkey.Client, prefix string, ttl time.Duration) *valkeyRealtimeClusterStore {
 	if ttl <= 0 {
 		ttl = realtimeClusterLeaseTTL
 	}
-	return &valkeyRealtimeClusterStore{client: client, prefix: prefix, ttl: ttl}
+	return &valkeyRealtimeClusterStore{
+		client: client,
+		prefix: realtimeClusterKeyNamespace(prefix),
+		ttl:    ttl,
+	}
 }
 
 func (s *valkeyRealtimeClusterStore) globalKey() string { return s.prefix + "global" }

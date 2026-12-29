@@ -3,8 +3,10 @@ package proxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
+	"github.com/mixaill76/auto_ai_router/internal/testhelpers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valkey-io/valkey-go"
@@ -297,6 +300,85 @@ func TestRealtimeClusterLimitFallsBackToLocalWhenStoreFails(t *testing.T) {
 		_ = upstream.Close()
 	}
 	waitRealtimeRegistryEmpty(t, fixture.proxy.realtimeSessions)
+}
+
+func TestRealtimeClusterKeysShareOneHashSlot(t *testing.T) {
+	hashTag := func(key string) string {
+		open := strings.IndexByte(key, '{')
+		require.NotEqual(t, -1, open, "key %q has no hash tag", key)
+		closeIdx := strings.IndexByte(key[open+1:], '}')
+		require.NotEqual(t, -1, closeIdx, "key %q has an unclosed hash tag", key)
+		return key[open+1 : open+1+closeIdx]
+	}
+
+	store := newValkeyRealtimeClusterStore(nil, "air:realtime:", time.Second)
+	tag := hashTag(store.globalKey())
+	require.NotEmpty(t, tag)
+	assert.Equal(t, tag, hashTag(store.keyKey("k1")))
+	assert.Equal(t, tag, hashTag(store.credentialKey("alibaba")))
+
+	// An empty namespace gets the default tag instead of an empty "{}" that
+	// Redis would ignore and hash the keys into different slots.
+	empty := newValkeyRealtimeClusterStore(nil, "", time.Second)
+	assert.Equal(t, "{air:realtime:}global", empty.globalKey())
+	assert.Equal(t, hashTag(empty.globalKey()), hashTag(empty.credentialKey("alibaba")))
+
+	// A namespace that is already a hash tag is kept as is.
+	tagged := newValkeyRealtimeClusterStore(nil, "{rt:}", time.Second)
+	assert.Equal(t, "{rt:}global", tagged.globalKey())
+	assert.Equal(t, hashTag(tagged.globalKey()), hashTag(tagged.keyKey("k1")))
+}
+
+func TestRealtimeLocalFallbackLimit(t *testing.T) {
+	cases := []struct {
+		configured int
+		want       int
+	}{
+		{-1, -1},
+		{0, config.DefaultRealtimeLocalFallbackLimit},
+		{2, 2},
+		{5, 5},
+		{config.DefaultRealtimeLocalFallbackLimit, config.DefaultRealtimeLocalFallbackLimit},
+		{50, config.DefaultRealtimeLocalFallbackLimit},
+	}
+	for _, tc := range cases {
+		assert.Equal(t, tc.want, realtimeLocalFallbackLimit(tc.configured), "configured=%d", tc.configured)
+	}
+}
+
+func TestRealtimeClusterFallbackClampsKeyAndCredentialCapsButKeepsUnlimitedGlobal(t *testing.T) {
+	store := newFakeRealtimeClusterStore()
+	store.setFail(true)
+	prx := &Proxy{
+		logger:           testhelpers.NewTestLogger(),
+		realtimeCluster:  store,
+		realtimeSessions: newRealtimeSessionRegistry(nil),
+	}
+	ctx := context.Background()
+
+	// Global -1 stays unlimited; the key cap 50 is clamped to the fallback 10.
+	for i := 0; i < config.DefaultRealtimeLocalFallbackLimit; i++ {
+		cluster, reason := prx.acquireRealtimeGlobalAndKey(ctx, fmt.Sprintf("m%d", i), "k1", 50, -1)
+		require.False(t, cluster)
+		require.Empty(t, reason)
+	}
+	_, reason := prx.acquireRealtimeGlobalAndKey(ctx, "m10", "k1", 50, -1)
+	assert.Equal(t, realtimeOutcomeKeyLimit, reason, "the key cap is clamped to the per-process fallback")
+
+	// With no per-key cap, an unlimited global cap admits past the fallback.
+	for i := 0; i < config.DefaultRealtimeLocalFallbackLimit+5; i++ {
+		_, reason := prx.acquireRealtimeGlobalAndKey(ctx, fmt.Sprintf("master%d", i), "", -1, -1)
+		require.Empty(t, reason, "global -1 stays unlimited during a Redis outage")
+	}
+
+	// The per-credential cap is clamped to the same fallback.
+	for i := 0; i < config.DefaultRealtimeLocalFallbackLimit; i++ {
+		cluster, admitted := prx.acquireRealtimeCredential(ctx, fmt.Sprintf("c%d", i), "cred-high", 50)
+		require.False(t, cluster)
+		require.True(t, admitted)
+	}
+	_, admitted := prx.acquireRealtimeCredential(ctx, "c10", "cred-high", 50)
+	assert.False(t, admitted, "the credential cap is clamped to the per-process fallback")
 }
 
 func TestRealtimeClusterLeaseIsRefreshed(t *testing.T) {

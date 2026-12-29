@@ -55,12 +55,16 @@ func (p *Proxy) warnMalformedRealtimeSessionLimit(ctx context.Context, logCtx *R
 	)
 }
 
-// realtimeLocalFallbackGlobalLimit is the per-process cap used when Redis is
+// realtimeLocalFallbackLimit is the per-process cap used when Redis is
 // configured but a cluster admission call fails. Without it a Redis outage
 // would let every replica admit the full cluster cap on its own, multiplying
 // the session count by the replica count. A configured cap below the fallback
-// is kept as is.
-func realtimeLocalFallbackGlobalLimit(configured int) int {
+// is kept as is, and an explicit unlimited (-1) stays unlimited: the operator
+// turned the cap off, so there is no cap to multiply.
+func realtimeLocalFallbackLimit(configured int) int {
+	if configured < 0 {
+		return configured
+	}
 	if configured > 0 && configured < config.DefaultRealtimeLocalFallbackLimit {
 		return configured
 	}
@@ -93,7 +97,10 @@ func (p *Proxy) acquireRealtimeGlobalAndKey(
 		}
 		p.logger.WarnContext(ctx, "Realtime cluster admission unavailable; falling back to the per-process cap",
 			"error", err)
-		globalLimit = realtimeLocalFallbackGlobalLimit(globalLimit)
+		// The per-key cap becomes per-process too: clamp it like the global
+		// cap so a high configured key limit cannot multiply by replicas.
+		globalLimit = realtimeLocalFallbackLimit(globalLimit)
+		keyLimit = realtimeLocalFallbackLimit(keyLimit)
 	}
 	reason = p.realtimeSessions.acquireGlobalAndKey(keyID, keyLimit, globalLimit)
 	return false, reason
@@ -130,6 +137,7 @@ func (p *Proxy) acquireRealtimeCredential(
 		}
 		p.logger.WarnContext(ctx, "Realtime cluster credential admission unavailable; falling back to the per-process cap",
 			"credential", credential, "error", err)
+		limit = realtimeLocalFallbackLimit(limit)
 	}
 	if !p.realtimeSessions.acquireCredential(credential, limit) {
 		return false, false
