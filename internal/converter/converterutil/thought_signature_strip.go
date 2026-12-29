@@ -4,12 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"strings"
+
+	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 )
 
 // StripThoughtSignaturesFromToolIDs removes Gemini-only call ID suffixes before
 // sending a conversation to a different provider. It also removes the matching
-// Gemini metadata from Chat tool calls. RawMessage keeps numbers and unrelated
-// JSON values intact while the changed objects are rebuilt.
+// Gemini metadata from Chat tool calls. Everything else keeps its bytes.
 func StripThoughtSignaturesFromToolIDs(body []byte) []byte {
 	return stripThoughtSignatures(body, false)
 }
@@ -24,110 +25,80 @@ func stripThoughtSignatures(body []byte, stripText bool) []byte {
 		!bytes.Contains(body, []byte("thought_signature")) {
 		return body
 	}
-	cleaned, changed, err := stripThoughtSignaturesJSON(body, "", stripText)
-	if err != nil || !changed {
+	cleaned, ok := jsonscan.EditObjects(body, func(parent []byte, members []jsonscan.Member) {
+		stripObjectThoughtSignatures(string(parent), members, stripText)
+	})
+	if !ok {
 		return body
 	}
 	return cleaned
 }
 
-func stripThoughtSignaturesJSON(raw []byte, parent string, stripText bool) ([]byte, bool, error) {
-	if !bytes.Contains(raw, []byte(ThoughtSignatureSeparator)) &&
-		!bytes.Contains(raw, []byte("thought_signature")) {
-		return raw, false, nil
+func stripObjectThoughtSignatures(parent string, members []jsonscan.Member, stripText bool) {
+	itemType := ""
+	if m := jsonscan.LastMember(members, "type"); m != nil {
+		itemType, _ = jsonscan.String(m.Value)
 	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return raw, false, nil
+	isToolCall := parent == "tool_calls" || itemType == "function_call" || itemType == "tool_use"
+	isMessage := stripText && parent == "messages"
+	for i := range members {
+		m := &members[i]
+		switch string(m.Name) {
+		case "id":
+			if isToolCall {
+				stripCallIDSignature(m)
+			}
+		case "tool_call_id", "call_id", "tool_use_id":
+			stripCallIDSignature(m)
+		case "thought_signature":
+			if stripText && parent == "content" && itemType == "output_text" {
+				m.Remove()
+			}
+		case "provider_specific_fields":
+			if isToolCall || isMessage {
+				stripMetadataSignatures(m, isToolCall, isMessage)
+			}
+		}
 	}
-	switch trimmed[0] {
-	case '{':
-		var fields map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &fields); err != nil {
-			return nil, false, err
+}
+
+func stripCallIDSignature(m *jsonscan.Member) {
+	m.Keep()
+	if !bytes.Contains(m.Value, []byte(ThoughtSignatureSeparator)) && bytes.IndexByte(m.Value, '\\') < 0 {
+		return
+	}
+	id, ok := jsonscan.String(m.Value)
+	if !ok {
+		return
+	}
+	if base, _, found := strings.Cut(id, ThoughtSignatureSeparator); found {
+		if raw, err := json.Marshal(base); err == nil {
+			m.Replace(raw)
 		}
-		var itemType string
-		_ = json.Unmarshal(fields["type"], &itemType)
-		isToolCall := parent == "tool_calls" || itemType == "function_call" || itemType == "tool_use"
-		changed := false
-		for key, value := range fields {
-			if stripText && parent == "content" && itemType == "output_text" && key == "thought_signature" {
-				delete(fields, key)
-				changed = true
-				continue
-			}
-			isCallID := key == "tool_call_id" || key == "call_id" || key == "tool_use_id" || (key == "id" && isToolCall)
-			if isCallID {
-				var id string
-				if json.Unmarshal(value, &id) == nil {
-					if base, _, found := strings.Cut(id, ThoughtSignatureSeparator); found {
-						fields[key], _ = json.Marshal(base)
-						changed = true
-					}
-				}
-				continue
-			}
-			if key == "provider_specific_fields" && (isToolCall || (stripText && parent == "messages")) {
-				var metadata map[string]json.RawMessage
-				if json.Unmarshal(value, &metadata) == nil {
-					originalSize := len(metadata)
-					_, signature := metadata["thought_signature"]
-					_, skip := metadata["skip_thought_signature_validator"]
-					_, textSignatures := metadata["thought_signatures"]
-					if isToolCall && (signature || skip) {
-						delete(metadata, "thought_signature")
-						delete(metadata, "skip_thought_signature_validator")
-					}
-					if stripText && parent == "messages" && textSignatures {
-						delete(metadata, "thought_signatures")
-					}
-					if len(metadata) != originalSize {
-						if len(metadata) == 0 {
-							delete(fields, key)
-						} else {
-							fields[key], _ = json.Marshal(metadata)
-						}
-						changed = true
-					}
-				}
-				continue
-			}
-			cleaned, childChanged, err := stripThoughtSignaturesJSON(value, key, stripText)
-			if err != nil {
-				return nil, false, err
-			}
-			if childChanged {
-				fields[key] = cleaned
-				changed = true
-			}
+	}
+}
+
+func stripMetadataSignatures(m *jsonscan.Member, toolCall, message bool) {
+	m.Keep()
+	metadata, ok := jsonscan.ScanTop(m.Value)
+	if !ok {
+		return
+	}
+	var removed []jsonscan.Edit
+	kept := false
+	metadata.Range(func(name string, _ []byte) {
+		if toolCall && (name == "thought_signature" || name == "skip_thought_signature_validator") ||
+			message && name == "thought_signatures" {
+			removed = append(removed, jsonscan.Edit{Name: name})
+			return
 		}
-		if !changed {
-			return raw, false, nil
-		}
-		cleaned, err := json.Marshal(fields)
-		return cleaned, true, err
-	case '[':
-		var items []json.RawMessage
-		if err := json.Unmarshal(raw, &items); err != nil {
-			return nil, false, err
-		}
-		changed := false
-		for i, item := range items {
-			cleaned, childChanged, err := stripThoughtSignaturesJSON(item, parent, stripText)
-			if err != nil {
-				return nil, false, err
-			}
-			if childChanged {
-				items[i] = cleaned
-				changed = true
-			}
-		}
-		if !changed {
-			return raw, false, nil
-		}
-		cleaned, err := json.Marshal(items)
-		return cleaned, true, err
+		kept = true
+	})
+	switch {
+	case len(removed) == 0:
+	case kept:
+		m.Replace(metadata.Rewrite(removed...))
 	default:
-		return raw, false, nil
+		m.Remove()
 	}
 }
