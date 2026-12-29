@@ -123,18 +123,19 @@ If the task has already finished, the worker uses its final reported charge.
 Runway determines the refund at cancellation time and its DELETE response contains no charge.
 When the final charge cannot be confirmed, the job is cancelled with a status message and the client is not charged.
 An unfinished job with a confirmed charge is billed at its quote and any other failed or cancelled job has zero spend. Both are recorded in one SpendLog row with status `failure`.
+A finished video that cannot be downloaded or stored after all retries is not charged, although Runway keeps its credits; the job fails with `result_download_failed`, and its row says so in `error_message`.
 The row of a charged job records the final Runway charge in USD in `metadata.provider_reported_cost`.
 
 A failure row describes the error in `metadata.error_information`, as for text requests: `error_message`, `error_code` (an HTTP status) and `error_class`.
 A job fails in the background and has no HTTP status of its own, so the status is derived from the failure:
 
-| Failure | `error_code` | `error_class` |
-| --- | --- | --- |
-| Content refused by the provider, or an invalid input image | 400 | `BadRequestError` |
-| Budget exceeded | 402 | `InsufficientQuotaError` |
-| Cancelled by the client | 499 | `ClientDisconnected` |
-| Internal error | 500 | `InternalServerError` |
-| Any other provider failure, or an unknown submission outcome | 502 | `APIConnectionError` |
+| Failure                                                                    | `error_code` | `error_class`            |
+| -------------------------------------------------------------------------- | ------------ | ------------------------ |
+| Content refused by the provider, or an invalid input image                 | 400          | `BadRequestError`        |
+| Budget exceeded                                                            | 402          | `InsufficientQuotaError` |
+| Cancelled by the client                                                    | 499          | `ClientDisconnected`     |
+| Internal error, or a finished video that could not be downloaded or stored | 500          | `InternalServerError`    |
+| Any other provider failure, or an unknown submission outcome               | 502          | `APIConnectionError`     |
 
 `error_message` is AIR's own wording, the same as for text requests: the provider's text and failure code are not copied into it.
 For Runway, a `failureCode` with `SAFETY.` is refused content and `ASSET.INVALID` is an invalid input image.

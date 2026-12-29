@@ -220,27 +220,18 @@ func (r CreateRequest) normalized(models map[string]string) (CreateRequest, erro
 	return r, runwaySupports(r)
 }
 
-// Provider-neutral codes of a job the provider refused because of its content.
+// Provider-neutral failure codes.
 const (
+	// The provider refused the job because of its content.
 	CodeContentPolicy = "content_policy_violation"
 	CodeInvalidImage  = "invalid_image"
+	// The provider made the video, but it could not be copied to owned storage.
+	CodeResultDownload = "result_download_failed"
 )
-
-// providerFailureCodes translates a provider's own failure code into a neutral one, or "" when it has none.
-// A provider needs an entry only when it has such codes. Keyed by the model prefix.
-var providerFailureCodes = map[string]func(string) string{
-	"runway": runwayFailureCode,
-}
 
 // FailureCode is the provider-neutral reason the job failed.
 func (j *Job) FailureCode() string {
-	provider, _, _ := strings.Cut(j.Request.Model, "/")
-	if translate := providerFailureCodes[provider]; translate != nil {
-		if code := translate(j.ProviderCostReason); code != "" {
-			return code
-		}
-	}
-	return j.ErrorCode
+	return first(runwayFailureCode(j.ProviderCostReason), j.ErrorCode)
 }
 
 func validVideoRatio(hasImage bool, ratio string) bool {

@@ -788,8 +788,48 @@ func TestRunwayChargeOfUnfinishedJobIsSettled(t *testing.T) {
 	}
 }
 
-// Runway's codes are translated for Runway models only; without a translation
-// the job's own code stays.
+type finishedProvider struct{ neverProvider }
+
+func (*finishedProvider) Submit(context.Context, *Job, string) (string, error) { return "task-1", nil }
+func (*finishedProvider) Poll(context.Context, string) (ProviderResult, error) {
+	return ProviderResult{Status: StatusCompleted, ResultURL: "https://example.com/v.mp4", ProviderCost: "0.60"}, nil
+}
+
+type failingResultStore struct{ *MemoryObjectStore }
+
+func (failingResultStore) FetchResult(context.Context, *Job, string) (Object, error) {
+	return Object{}, errors.New("artifact status 403")
+}
+
+// A finished video that cannot be copied is logged as such and is free: the
+// client did not get it.
+func TestUndeliveredVideoIsLoggedAndNotCharged(t *testing.T) {
+	repo, objects, billing := NewMemoryStore(), failingResultStore{NewMemoryObjectStore()}, new(testBilling)
+	service, err := NewService(ServiceConfig{Store: repo, Objects: objects, Billing: billing})
+	require.NoError(t, err)
+	principal := Principal{APIKeyHash: "key", RatePerSecond: "0.12", Currency: "USD"}
+	job, _, err := service.Create(t.Context(), principal, "idem", CreateRequest{Model: "runway/gen4.5", Prompt: "test"})
+	require.NoError(t, err)
+	clock := time.Now().UTC()
+	worker, err := NewWorker(WorkerConfig{
+		Store: repo, Provider: &finishedProvider{}, Objects: objects, Billing: billing,
+		MaxAttempts: 2, Now: func() time.Time { clock = clock.Add(time.Hour); return clock },
+	})
+	require.NoError(t, err)
+	for err == nil {
+		err = worker.RunOnce(t.Context())
+	}
+	require.ErrorIs(t, err, ErrNotFound)
+	job, err = service.Get(t.Context(), principal.Scope(), job.ID)
+	require.NoError(t, err)
+	require.Equal(t, StateFailed, job.State)
+	require.Equal(t, CodeResultDownload, job.ErrorCode)
+	require.Equal(t, []string{CodeResultDownload}, billing.failures)
+	require.Empty(t, billing.charged)
+}
+
+// Runway's codes are translated whatever the public model name is; without a
+// translation the job's own code stays.
 func TestFailureCodeTranslatesProviderCodes(t *testing.T) {
 	for reason, want := range map[string]string{
 		"SAFETY.INPUT.PUBLIC_FIGURE":      CodeContentPolicy,
@@ -800,9 +840,7 @@ func TestFailureCodeTranslatesProviderCodes(t *testing.T) {
 		"INTERNAL.BAD_OUTPUT.01":          "provider_failed",
 		"":                                "provider_failed",
 	} {
-		job := &Job{Request: CreateRequest{Model: "runway/gen4.5"}, ErrorCode: "provider_failed", ProviderCostReason: reason}
+		job := &Job{Request: CreateRequest{Model: "my-video"}, ErrorCode: "provider_failed", ProviderCostReason: reason}
 		require.Equal(t, want, job.FailureCode(), reason)
 	}
-	other := &Job{Request: CreateRequest{Model: "other/model"}, ErrorCode: "provider_failed", ProviderCostReason: "ASSET.INVALID"}
-	require.Equal(t, "provider_failed", other.FailureCode())
 }

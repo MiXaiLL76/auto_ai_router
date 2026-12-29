@@ -319,13 +319,14 @@ func TestVideoBillingLogsFailedJobAsFailure(t *testing.T) {
 		class   string
 		message string
 	}{
-		"cancelled":             {StatusClientClosedRequest, "ClientDisconnected", "Cancelled by the client"},
-		"insufficient_quota":    {http.StatusPaymentRequired, "InsufficientQuotaError", "Budget exceeded"},
-		"internal_error":        {http.StatusInternalServerError, "InternalServerError", "Request failed"},
-		"provider_failed":       {http.StatusBadGateway, "APIConnectionError", "Request failed"},
-		"submission_unknown":    {http.StatusBadGateway, "APIConnectionError", "Request failed"},
-		video.CodeContentPolicy: {http.StatusBadRequest, "BadRequestError", "The prompt was blocked by the provider's content policy"},
-		video.CodeInvalidImage:  {http.StatusBadRequest, "BadRequestError", "Invalid image data"},
+		"cancelled":              {StatusClientClosedRequest, "ClientDisconnected", "Cancelled by the client"},
+		"insufficient_quota":     {http.StatusPaymentRequired, "InsufficientQuotaError", "Budget exceeded"},
+		"internal_error":         {http.StatusInternalServerError, "InternalServerError", "Request failed"},
+		"provider_failed":        {http.StatusBadGateway, "APIConnectionError", "Request failed"},
+		"submission_unknown":     {http.StatusBadGateway, "APIConnectionError", "Request failed"},
+		video.CodeResultDownload: {http.StatusInternalServerError, "InternalServerError", "The generated video could not be downloaded or stored"},
+		video.CodeContentPolicy:  {http.StatusBadRequest, "BadRequestError", "The prompt was blocked by the provider's content policy"},
+		video.CodeInvalidImage:   {http.StatusBadRequest, "BadRequestError", "Invalid image data"},
 	} {
 		t.Run(code, func(t *testing.T) {
 			committer := new(videoSpendCommitter)

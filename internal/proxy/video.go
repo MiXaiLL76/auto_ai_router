@@ -412,6 +412,8 @@ func videoError(job *video.Job) (int, string) {
 		return http.StatusPaymentRequired, "Budget exceeded"
 	case "internal_error":
 		return http.StatusInternalServerError, "Request failed"
+	case video.CodeResultDownload:
+		return http.StatusInternalServerError, "The generated video could not be downloaded or stored"
 	case video.CodeContentPolicy:
 		return http.StatusBadRequest, "The prompt was blocked by the provider's content policy"
 	case video.CodeInvalidImage:

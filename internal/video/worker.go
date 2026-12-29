@@ -278,6 +278,10 @@ func (w *Worker) retryOrFail(ctx context.Context, j *Job, cause error) error {
 	}
 	code := "internal_error"
 	message := "video processing failed"
+	if j.State == StateStoring {
+		// The client gets no video, so it is not charged even if the provider was paid.
+		code, message = CodeResultDownload, "the generated video could not be downloaded or stored"
+	}
 	var err error
 	if j.State == StateReserving {
 		_, err = w.cfg.Store.RejectJob(ctx, j, code, message)
