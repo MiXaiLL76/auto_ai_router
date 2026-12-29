@@ -201,8 +201,14 @@ func main() {
 	// independently of the above (see litellm_db.sync_config): populated and
 	// consulted by syncAirConfig every sync cycle, gated by air_rollout.
 	priceProfileStore := models.NewPriceProfileStore()
-	modelCatalogStore := models.NewModelCatalogStore()
 	rolloutStore := models.NewRolloutStore()
+	if cfg.Server.DefaultPriceProfileID != "" && !cfg.LiteLLMDB.SyncConfig {
+		log.Warn("default_price_profile_id requires litellm_db.sync_config; using file pricing")
+	}
+	if cfg.Server.DefaultPriceProfileID != "" && cfg.LiteLLMDB.SyncConfig {
+		priceRegistry.BindDefaultProfile(priceProfileStore, rolloutStore, cfg.Server.DefaultPriceProfileID)
+	}
+	modelCatalogStore := models.NewModelCatalogStore()
 	orgPolicyStore := models.NewOrganizationPolicyStore()
 
 	// The tool price document: the price of the tools the ROUTER runs on

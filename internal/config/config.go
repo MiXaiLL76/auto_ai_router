@@ -1183,19 +1183,20 @@ type ServerConfig struct {
 	SessionStickyTTL           int                   `yaml:"session_sticky_ttl_minutes"`        // Session binding TTL in minutes (0 = default 6)
 	SessionStickyAutoCacheCtrl bool                  `yaml:"session_sticky_auto_cache_control"` // Auto-inject Anthropic cache_control when session is active (default: true)
 	SessionStickyPromptHash    bool                  `yaml:"session_sticky_prompt_hash"`        // Bind requests with explicit cache_control and no session marker by a hash of the prompt prefix (default: true)
-	ModelPricesLink            string                `yaml:"model_prices_link,omitempty"`       // URL or file path to model prices JSON - supports os.environ/VAR_NAME
-	ModelPricesSyncInterval    time.Duration         `yaml:"model_prices_sync_interval"`        // How often model prices are re-fetched from model_prices_link (default: 5m)
-	ToolPricesPath             string                `yaml:"tool_prices_path,omitempty"`        // Path to the tool price document: the price of the tools the ROUTER runs on the model's behalf (the provider's own Search/Fetch APIs), as opposed to the model's token prices. Supports os.environ/VAR_NAME
-	ShutdownDelay              time.Duration         `yaml:"shutdown_delay"`                    // Delay between readiness=false and server.Shutdown (default: 5s)
-	ShutdownTimeout            time.Duration         `yaml:"shutdown_timeout"`                  // How long server.Shutdown waits for in-flight requests before the rest are cancelled (default: 30s)
-	DrainUpstreamOnAbort       bool                  `yaml:"drain_upstream_on_abort"`           // When true, keep reading upstream after client disconnect to capture real usage chunk (default: false — estimate from delta text)
-	ForceStreamForTTFT         bool                  `yaml:"force_stream_for_ttft"`             // Force `"stream": true` upstream for non-streaming chat-shaped requests and reassemble the response back into non-stream JSON so every request gets a measurable TTFT (default: false)
-	ResponseCostInBody         bool                  `yaml:"response_cost_in_body"`             // Add the request's billed cost as usage.cost to every client response of the text endpoints, for every key (default: false)
-	TiktokenEnabled            bool                  `yaml:"tiktoken_enabled"`                  // Enable local tiktoken-based prompt/completion token estimation as a fallback when a provider omits usage (default: true; disable if all configured providers always report usage)
-	StrictAllTeamModelsACL     bool                  `yaml:"strict_all_team_models_acl"`        // Enforce key/team/user model ACLs (default: false)
-	StrictBudgetRetryDecline   bool                  `yaml:"strict_budget_retry_decline"`       // When true, decline the whole request (402) the instant a retry candidate's extra budget reservation fails, instead of skipping that candidate and trying the next one in the pool (legacy pre-#515-fix behavior; default: false — try the rest of the pool first, decline only once it is exhausted)
-	CredentialNameAsTeamID     bool                  `yaml:"credential_name_as_team_id"`        // Use provider credential name as team_id when auth has no team_id (default: false)
-	ProxyHealthTimeout         time.Duration         `yaml:"proxy_health_timeout"`              // Timeout for fetching /health from remote proxy credentials (default: 15s)
+	DefaultPriceProfileID      string                `yaml:"default_price_profile_id,omitempty"`
+	ModelPricesLink            string                `yaml:"model_prices_link,omitempty"` // URL or file path to model prices JSON - supports os.environ/VAR_NAME
+	ModelPricesSyncInterval    time.Duration         `yaml:"model_prices_sync_interval"`  // How often model prices are re-fetched from model_prices_link (default: 5m)
+	ToolPricesPath             string                `yaml:"tool_prices_path,omitempty"`  // Path to the tool price document: the price of the tools the ROUTER runs on the model's behalf (the provider's own Search/Fetch APIs), as opposed to the model's token prices. Supports os.environ/VAR_NAME
+	ShutdownDelay              time.Duration         `yaml:"shutdown_delay"`              // Delay between readiness=false and server.Shutdown (default: 5s)
+	ShutdownTimeout            time.Duration         `yaml:"shutdown_timeout"`            // How long server.Shutdown waits for in-flight requests before the rest are cancelled (default: 30s)
+	DrainUpstreamOnAbort       bool                  `yaml:"drain_upstream_on_abort"`     // When true, keep reading upstream after client disconnect to capture real usage chunk (default: false — estimate from delta text)
+	ForceStreamForTTFT         bool                  `yaml:"force_stream_for_ttft"`       // Force `"stream": true` upstream for non-streaming chat-shaped requests and reassemble the response back into non-stream JSON so every request gets a measurable TTFT (default: false)
+	ResponseCostInBody         bool                  `yaml:"response_cost_in_body"`       // Add the request's billed cost as usage.cost to every client response of the text endpoints, for every key (default: false)
+	TiktokenEnabled            bool                  `yaml:"tiktoken_enabled"`            // Enable local tiktoken-based prompt/completion token estimation as a fallback when a provider omits usage (default: true; disable if all configured providers always report usage)
+	StrictAllTeamModelsACL     bool                  `yaml:"strict_all_team_models_acl"`  // Enforce key/team/user model ACLs (default: false)
+	StrictBudgetRetryDecline   bool                  `yaml:"strict_budget_retry_decline"` // When true, decline the whole request (402) the instant a retry candidate's extra budget reservation fails, instead of skipping that candidate and trying the next one in the pool (legacy pre-#515-fix behavior; default: false — try the rest of the pool first, decline only once it is exhausted)
+	CredentialNameAsTeamID     bool                  `yaml:"credential_name_as_team_id"`  // Use provider credential name as team_id when auth has no team_id (default: false)
+	ProxyHealthTimeout         time.Duration         `yaml:"proxy_health_timeout"`        // Timeout for fetching /health from remote proxy credentials (default: 15s)
 	ResponseHeaders            ResponseHeadersConfig `yaml:"response_headers"`
 	// MirrorCacheWriteTokens mirrors a cache write reported only under a
 	// provider's own naming (Anthropic-type credentials' cache_creation_tokens,
@@ -1311,6 +1312,7 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 		SessionStickyTTL           string                `yaml:"session_sticky_ttl_minutes"`
 		SessionStickyAutoCacheCtrl string                `yaml:"session_sticky_auto_cache_control"`
 		SessionStickyPromptHash    string                `yaml:"session_sticky_prompt_hash"`
+		DefaultPriceProfileID      string                `yaml:"default_price_profile_id,omitempty"`
 		ModelPricesLink            string                `yaml:"model_prices_link,omitempty"`
 		ToolPricesPath             string                `yaml:"tool_prices_path,omitempty"`
 		ModelPricesSyncInterval    string                `yaml:"model_prices_sync_interval"`
@@ -1489,6 +1491,7 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 	// String fields
 	s.LoggingLevel = resolveEnvString(temp.LoggingLevel)
 	s.MasterKey = resolveEnvString(temp.MasterKey)
+	s.DefaultPriceProfileID = strings.TrimSpace(resolveEnvString(temp.DefaultPriceProfileID))
 	s.ModelPricesLink = resolveEnvString(temp.ModelPricesLink)
 	s.ToolPricesPath = resolveEnvString(temp.ToolPricesPath)
 	s.ResponseCompatibility = strings.ToLower(strings.TrimSpace(resolveEnvString(temp.ResponseCompatibility)))

@@ -134,22 +134,8 @@ func (p *Proxy) resolveBillingPrice(logCtx *RequestLogContext, publicModelID, mo
 	if logCtx != nil && logCtx.billingPriceResolved {
 		return logCtx.billingPriceModelID, logCtx.billingPrice
 	}
-	if logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing() {
-		priceModelID, modelPrice, window, source := p.resolveRetryBillingPriceWithSource(logCtx, publicModelID, modelID, realModelID)
-		if modelPrice == nil {
-			priceModelID = modelID
-		}
-		logCtx.billingPriceResolved = true
-		logCtx.billingPriceModelID = priceModelID
-		logCtx.billingPrice = modelPrice
-		logCtx.PriceWindow = window
-		applyPriceSourceToLogCtx(logCtx, source)
-		return priceModelID, modelPrice
-	}
-	if logCtx.billingPriceResolved {
-		return logCtx.billingPriceModelID, logCtx.billingPrice
-	}
-	priceModelID, modelPrice, window := p.requestBillingPrices(logCtx).LookupAt(logCtx.priceInstant(), publicModelID, modelID, realModelID)
+	priceModelID, modelPrice, window, source := p.resolveRetryBillingPriceWithSource(logCtx, publicModelID, modelID, realModelID)
+	applyPriceSourceToLogCtx(logCtx, source)
 	if modelPrice == nil {
 		priceModelID = modelID
 	}

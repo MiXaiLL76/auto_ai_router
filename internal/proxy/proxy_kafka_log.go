@@ -268,7 +268,7 @@ func (p *Proxy) buildKafkaSpendEvent(
 	// the same as that function leaves spend_logs_metadata's billing_profile_*
 	// keys unset for it.
 	var billingPriceSource, billingProfileID, billingProfileSHA256, billingProfileVersion string
-	if logCtx.OrganizationPolicy.HasCustomPricing() {
+	if logCtx.OrganizationPolicy.HasCustomPricing() || logCtx.BillingProfileID != "" {
 		billingPriceSource = logCtx.BillingPriceSource
 		billingProfileID = logCtx.BillingProfileID
 		billingProfileSHA256 = logCtx.BillingProfileSHA256

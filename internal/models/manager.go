@@ -209,10 +209,13 @@ type ModelPrice struct {
 
 // ModelPriceRegistry stores and manages cached model prices
 type ModelPriceRegistry struct {
-	overrides  priceOverrides
-	mu         sync.RWMutex
-	prices     map[string]*ModelPrice // key: normalized model name
-	lastUpdate time.Time
+	defaultProfiles  *PriceProfileStore
+	defaultRollout   *RolloutStore
+	defaultProfileID string
+	overrides        priceOverrides
+	mu               sync.RWMutex
+	prices           map[string]*ModelPrice // key: normalized model name
+	lastUpdate       time.Time
 	// moonshotToolPrices are the router's own Moonshot tool prices, from the
 	// tool price document. They are the price of the provider's search API
 	// calls, apart from the model's tokens, and they do not belong to any
@@ -227,19 +230,45 @@ func NewModelPriceRegistry() *ModelPriceRegistry {
 	}
 }
 
+// BindDefaultProfile selects a versioned default tariff. Only requests outside
+// the database rollout use the legacy registry.
+func (r *ModelPriceRegistry) BindDefaultProfile(store *PriceProfileStore, rollout *RolloutStore, id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.defaultProfiles, r.defaultProfileID = store, id
+	r.defaultRollout = rollout
+}
+
+// snapshotLocked keeps prices and their audit identity on the same generation.
+// Replace retains the last valid version on malformed or missing pointers.
+func (r *ModelPriceRegistry) snapshotLocked(key string) BillingPrices {
+	if r.defaultProfiles != nil {
+		stage := r.defaultRollout.Prices()
+		// Before the first rollout arrives, do not assume file pricing.
+		if stage.Mode == "" {
+			return BillingPrices{}
+		}
+		// UseDB treats unknown non-empty modes as off.
+		if !stage.UseDB(key) {
+			return BillingPrices{prices: r.prices}
+		}
+		if v, ok := r.defaultProfiles.Profile(r.defaultProfileID); ok && len(v.Prices) > 0 {
+			return BillingPrices{prices: v.Prices, ProfileID: r.defaultProfileID, Version: v.Version, SHA256: v.SHA256}
+		}
+		// Missing on cold start: the billing guard must reject unpriced requests.
+		return BillingPrices{}
+	}
+	return BillingPrices{prices: r.prices}
+}
+
 // GetPrice returns the price for a model, or nil if not found. Tries the
 // raw (case/whitespace-folded, unsplit) key before the normalized
 // (provider-prefix-stripped) one, matching GetPriceAny's two-pass priority
 // so the two functions never disagree about which entry a given name
 // resolves to.
 func (r *ModelPriceRegistry) GetPrice(modelName string) *ModelPrice {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	raw := strings.ToLower(strings.TrimSpace(modelName))
-	if price := r.prices[raw]; price != nil {
-		return price
-	}
-	return r.prices[NormalizeModelName(modelName)]
+	_, price := r.GetPriceAny(modelName)
+	return price
 }
 
 // GetPriceAny looks up prices for multiple candidate model names under a
@@ -263,7 +292,8 @@ func (r *ModelPriceRegistry) GetPriceAny(modelNames ...string) (string, *ModelPr
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	return (&BillingPrices{prices: r.prices}).Lookup(modelNames...)
+	snapshot := r.snapshotLocked("")
+	return snapshot.Lookup(modelNames...)
 }
 
 // Update safely updates the registry with new prices
@@ -409,7 +439,7 @@ func (r *ModelPriceRegistry) LastUpdate() time.Time {
 func (r *ModelPriceRegistry) Count() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return len(r.prices)
+	return len(r.snapshotLocked("").prices)
 }
 
 // Model represents a single model from OpenAI API

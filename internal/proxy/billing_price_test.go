@@ -156,3 +156,40 @@ func TestLookupBillingModelPrice_BareKeyWinsOverPrefixed(t *testing.T) {
 	assert.NotNil(t, gotPrice)
 	assert.Equal(t, 1.0e-06, gotPrice.InputCostPerToken)
 }
+
+func TestDefaultProfileAuditAndMissingPrice(t *testing.T) {
+	registry := models.NewModelPriceRegistry()
+	registry.Update(map[string]*models.ModelPrice{"file-only": {InputCostPerToken: 1}})
+	store := models.NewPriceProfileStore()
+	rollout := models.NewRolloutStore()
+	registry.BindDefaultProfile(store, rollout, "default")
+	store.Replace(map[string]models.PriceProfileVersion{"default": {
+		Version: "v1", SHA256: "digest", Prices: map[string]*models.ModelPrice{"db-only": {InputCostPerToken: 2}},
+	}})
+	rollout.Replace(models.Rollout{Mode: models.RolloutFull}, models.Rollout{})
+	p := &Proxy{priceRegistry: registry}
+	ctx := &RequestLogContext{}
+	_, price := p.resolveBillingPrice(ctx, "db-only", "", "")
+	require.NotNil(t, price)
+	assert.Equal(t, 2.0, price.InputCostPerToken)
+	assert.Equal(t, "default", ctx.BillingProfileID)
+	assert.Equal(t, "v1", ctx.BillingProfileVersion)
+	assert.Equal(t, "digest", ctx.BillingProfileSHA256)
+	assert.Equal(t, priceSourceDB, ctx.BillingPriceSource)
+	_, retry, _, source := p.resolveRetryBillingPriceWithSource(ctx, "file-only", "", "")
+	require.Nil(t, retry)
+	applyPriceSourceToLogCtx(ctx, source)
+	assert.Empty(t, ctx.BillingPriceSource)
+	assert.Empty(t, ctx.BillingProfileID)
+	assert.Empty(t, ctx.BillingProfileVersion)
+	assert.Empty(t, ctx.BillingProfileSHA256)
+	_, videoPrice, _, videoSource := p.resolveOrganizationPriceAt(t.Context(), &RequestLogContext{}, nil, "", "db-only", "", nil, []string{"db-only"})
+	require.NotNil(t, videoPrice)
+	assert.Equal(t, "default", videoSource.DefaultProfileID)
+	assert.Equal(t, priceSourceDB, videoSource.Source)
+	missing := &RequestLogContext{}
+	_, price = p.resolveBillingPrice(missing, "unknown", "", "")
+	assert.Nil(t, price)
+	assert.Empty(t, missing.BillingProfileID)
+	assert.NotEqual(t, priceSourceDB, missing.BillingPriceSource)
+}

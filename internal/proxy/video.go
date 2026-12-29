@@ -107,6 +107,9 @@ func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *ht
 	// payload entirely (see organization_policy.go's applyPriceSourceToLogCtx,
 	// the same fix for text/vision requests).
 	principal.PriceSource = source.Source
+	if source.DefaultProfileID != "" {
+		principal.PriceProfileID = source.DefaultProfileID
+	}
 	if source.Source == priceSourceDB {
 		principal.PriceProfileSHA256 = source.SHA256
 		principal.PriceProfileVersion = source.Version
