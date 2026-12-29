@@ -292,6 +292,20 @@ func TestNanoBanana3OutputFormat(t *testing.T) {
 		err := nano3ChatErr(t, `"output_format":"webp"`, false)
 		testhelpers.RequireValidationError(t, err, "output_format", "invalid_value")
 	})
+	t.Run("Vertex: responseFormat is a list of entries", func(t *testing.T) {
+		// Vertex AI takes generationConfig.responseFormat as an array, the
+		// Gemini API as a single object.
+		req := nano3ChatForCredential(t, `"output_format":"png"`, true)
+		generationConfig := generationConfigOf(t, req)
+		entries, ok := generationConfig["responseFormat"].([]interface{})
+		require.True(t, ok, "Vertex expects a list, got %T", generationConfig["responseFormat"])
+		require.Len(t, entries, 1)
+		entry, ok := entries[0].(map[string]interface{})
+		require.True(t, ok)
+		image, ok := entry["image"].(map[string]interface{})
+		require.True(t, ok)
+		assert.Equal(t, "IMAGE_PNG", image["mimeType"])
+	})
 	t.Run("transparent background with jpeg is 400", func(t *testing.T) {
 		err := nano3ChatErr(t, `"background":"transparent","output_format":"jpeg"`, false)
 		testhelpers.RequireValidationError(t, err, "output_format", "unsupported_value")

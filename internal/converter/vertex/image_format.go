@@ -1,6 +1,7 @@
 package vertex
 
 import (
+	"encoding/json"
 	"math"
 	"strings"
 
@@ -120,7 +121,17 @@ func ResolveImageOutputFormat(cfg *VertexGenerationConfig, model string, format,
 	}
 
 	if mimeType != "" {
-		cfg.ResponseFormat = &VertexResponseFormat{Image: &VertexImageResponseFormat{MimeType: mimeType}}
+		format := &VertexResponseFormat{Image: &VertexImageResponseFormat{MimeType: mimeType}}
+		var payload any = format
+		if isVertex {
+			// Vertex AI expects a list of response format entries.
+			payload = []*VertexResponseFormat{format}
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		cfg.ResponseFormat = raw
 	}
 	return nil
 }

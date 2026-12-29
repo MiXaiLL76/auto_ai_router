@@ -3124,6 +3124,12 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	useRetryCredential := func(next *config.CredentialConfig, nextReq credentialPreparedRequest) bool {
 		if !acquireImageSlot(nextReq.realModelID) {
+			// The candidate's RPM/TPM slot was already consumed by the balancer
+			// when it was selected (see nextCrossTypeRetryCredential). This
+			// request is never dispatched to it, so the slot must be released -
+			// otherwise a refused candidate burns real rate-limit capacity for
+			// a provider that never received a call.
+			p.rateLimiter.ReleaseLease(nextReq.rpmLease)
 			return false
 		}
 		cred = next
