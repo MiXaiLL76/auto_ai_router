@@ -97,6 +97,21 @@ func TestDropReasoningHistoryRemovesIDsWithoutReasoning(t *testing.T) {
 	}
 }
 
+func TestDropReasoningHistoryRemovesHostedToolCallIDs(t *testing.T) {
+	body := `{"model":"m","input":[{"role":"user","content":"hi"},` +
+		`{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"q"}},` +
+		`{"type":"mcp_call","id":"mcp_1","server_label":"s","name":"f","arguments":"{}","output":"ok"},` +
+		`{"type":"file_search_call","id":"fs_1","status":"completed","queries":["q"]}]}`
+	want := `{"model":"m","input":[{"role":"user","content":"hi"},` +
+		`{"type":"web_search_call","status":"completed","action":{"type":"search","query":"q"}},` +
+		`{"type":"mcp_call","server_label":"s","name":"f","arguments":"{}","output":"ok"},` +
+		`{"type":"file_search_call","id":"fs_1","status":"completed","queries":["q"]}]}`
+
+	if out := string(DropReasoningHistory([]byte(body))); out != want {
+		t.Fatalf("got  %s\nwant %s", out, want)
+	}
+}
+
 func TestDropReasoningHistoryReadsEscapedReferenceID(t *testing.T) {
 	body := `{"model":"m","input":[{"role":"user","content":"hi"},{"type":"item_reference","id":"\u0072s_1"},{"type":"item_reference","id":"msg_1"}]}`
 

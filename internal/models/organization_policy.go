@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -68,8 +69,18 @@ type OrganizationModelResolution struct {
 	CanonicalModelID string
 	ModelID          string
 	RealModelID      string
-	PriceModelID     string
-	ModelPrice       *ModelPrice
+	// MatchedPriceKey is the key of the organization profile row that priced
+	// this model -- the folded source row (trimmed, lowercased) for a decoded
+	// profile, or the map key for a hand-built one. It is what $overrides are
+	// keyed on and what billing records as the price model name.
+	MatchedPriceKey string
+	// PriceModelID is kept for compatibility; it remains PublicModelID.
+	PriceModelID string
+	// PriceCandidates is the ordered chain of model names the profile was
+	// searched under: public, canonical, routed, real, and every
+	// credential-specific real model name for the routed model.
+	PriceCandidates []string
+	ModelPrice      *ModelPrice
 	// IsPublicAlias is true when PublicModelID was resolved through a LiteLLM
 	// public model alias (router_settings.model_group_alias), as opposed to being
 	// used directly or through an organization ModelMappings entry. The caller
@@ -81,6 +92,70 @@ type OrganizationPolicyLoadOptions struct {
 	LiteLLMDBEnabled      bool
 	LiteLLMDBRequired     bool
 	DisableSpendLogsWrite bool
+	// MoonshotToolPrices is the router's own Moonshot Search/Fetch tool
+	// price table (from the tool price document, see ToolPricesConfig). It
+	// is copied onto every Moonshot model row of an organization's own
+	// tariff/profile (see applyProfileMoonshotToolPrices), the same way
+	// ModelPriceRegistry.Update/MergeDB copy it onto the default registry's
+	// rows -- an organization whose prices come from its own profile (the
+	// file tariff, or a DB-sourced air_price_profile) never passes through
+	// Update/MergeDB, so without this its Moonshot Search/Fetch calls would
+	// be billed at zero. Nil leaves the tools free, matching the default
+	// registry with no tool price document.
+	MoonshotToolPrices *ToolPricesProvider
+}
+
+// ApplyProfileMoonshotToolPrices copies prices.MoonshotToolPrices onto any
+// Moonshot model rows in a profile's price map. Rows already carrying their
+// own explicit Moonshot tool price for a tool (tool_cost_per_call) keep it:
+// an explicit price on the organization's profile wins over the router-wide
+// default. The map is mutated in place and returned.
+func ApplyProfileMoonshotToolPrices(prices map[string]*ModelPrice, pricesCfg *ToolPricesProvider) map[string]*ModelPrice {
+	return applyProfileMoonshotToolPrices(prices, OrganizationPolicyLoadOptions{MoonshotToolPrices: pricesCfg})
+}
+
+// applyProfileMoonshotToolPrices copies opts.MoonshotToolPrices onto any
+// Moonshot model rows in prices. A row that already carries an explicit
+// price for one of the Moonshot tools (tool_cost_per_call) keeps it -- an
+// organization's own profile beats the router-wide default.
+func applyProfileMoonshotToolPrices(prices map[string]*ModelPrice, opts OrganizationPolicyLoadOptions) map[string]*ModelPrice {
+	if opts.MoonshotToolPrices == nil {
+		return prices
+	}
+	for modelName, price := range prices {
+		if price == nil || !isMoonshotModelName(modelName) {
+			continue
+		}
+		row := *price
+		row.ToolCostPerCall = maps.Clone(price.ToolCostPerCall)
+		if row.ToolCostPerCall == nil {
+			row.ToolCostPerCall = make(map[string]float64, 3)
+		}
+		setIfAbsent := func(key string, value float64) {
+			if _, exists := row.ToolCostPerCall[key]; !exists {
+				row.ToolCostPerCall[key] = value
+			}
+		}
+		setIfAbsent(ToolMoonshotSearch, opts.MoonshotToolPrices.SearchCostPerCall)
+		setIfAbsent(ToolMoonshotSearchPro, opts.MoonshotToolPrices.SearchProCostPerCall)
+		setIfAbsent(ToolMoonshotFetch, opts.MoonshotToolPrices.FetchCostPerCall)
+		// A row's pricing_schedule windows were precomputed from the row as
+		// it was decoded, before these tool prices existed; a window row is a
+		// full copy of the base row, so it would otherwise bill the Moonshot
+		// tools at zero. Drop the stale precomputation and rebuild it from
+		// this row, exactly as the strict decoder does. A schedule that fails
+		// to rebuild should be impossible here (it decoded strictly a moment
+		// ago), so leave the base row untouched rather than dropping prices.
+		if len(row.PricingSchedule) > 0 {
+			row.scheduleWindows = nil
+			row.scheduleSlots = nil
+			if err := preparePricingSchedule(&row); err != nil {
+				continue
+			}
+		}
+		prices[modelName] = &row
+	}
+	return prices
 }
 
 // Several organizations routinely share one model_prices_link / price
@@ -137,6 +212,7 @@ func LoadOrganizationPolicies(
 			if err != nil {
 				return nil, fmt.Errorf("organization policy %q: %w", cfg.OrganizationID, err)
 			}
+			priceRows = applyProfileMoonshotToolPrices(priceRows, opts)
 			loaded = loadedProfile{prices: priceRows, identity: identity}
 			profileByLink[cfg.ModelPricesLink] = loaded
 		}
@@ -178,8 +254,8 @@ func LoadOrganizationPolicies(
 				if !policy.inSurface(manager, modelID) {
 					return nil, fmt.Errorf("organization policy %q: allowlisted model %q is not routable", cfg.OrganizationID, modelID)
 				}
-				if _, ok := policy.prices[modelID]; !ok {
-					return nil, fmt.Errorf("organization policy %q: allowlisted model %q has no exact profile price", cfg.OrganizationID, modelID)
+				if resolution, err := manager.ResolveOrganizationModel(policy, modelID); err != nil || resolution.ModelPrice == nil {
+					return nil, fmt.Errorf("organization policy %q: allowlisted model %q has no profile price", cfg.OrganizationID, modelID)
 				}
 			}
 		}
@@ -281,12 +357,87 @@ func (p *OrganizationPolicy) MappingTarget(modelID string) (string, bool) {
 	return target, ok
 }
 
+// LookupProfilePriceKey looks a model price up in an organization tariff or
+// price-profile map and reports the key of the row that matched. It mirrors
+// the global price registry's two-pass lookup: the raw key (trimmed,
+// lowercased) first, then the normalized model name (provider prefix
+// stripped, e.g. "glm-5.3-flash" for "z-ai/glm-5.3-flash"). It only ever
+// reads the organization's own map, never the global registry.
+//
+// matchedKey is the row's folded source row (price.sourceRow) when it carries
+// one -- the key $overrides and billing metadata are keyed on -- and the map
+// key that matched otherwise (hand-built maps and tests).
+func LookupProfilePriceKey(prices map[string]*ModelPrice, modelID string) (string, *ModelPrice, bool) {
+	if len(prices) == 0 {
+		return "", nil, false
+	}
+	modelID = strings.TrimSpace(modelID)
+	if modelID == "" {
+		return "", nil, false
+	}
+	try := func(key string) (string, *ModelPrice, bool) {
+		price, ok := prices[key]
+		if !ok || price == nil {
+			return "", nil, false
+		}
+		if price.sourceRow != "" {
+			return price.sourceRow, price, true
+		}
+		return key, price, true
+	}
+	if matchedKey, price, ok := try(modelID); ok {
+		return matchedKey, price, true
+	}
+	raw := strings.ToLower(modelID)
+	if raw != modelID {
+		if matchedKey, price, ok := try(raw); ok {
+			return matchedKey, price, true
+		}
+	}
+	normalized := NormalizeModelName(modelID)
+	if normalized == "" || normalized == modelID || normalized == raw {
+		return "", nil, false
+	}
+	return try(normalized)
+}
+
+// LookupProfilePrice is LookupProfilePriceKey without the matched key.
+func LookupProfilePrice(prices map[string]*ModelPrice, modelID string) (*ModelPrice, bool) {
+	_, price, ok := LookupProfilePriceKey(prices, modelID)
+	return price, ok
+}
+
+// resolveProfilePrice tries candidates in priority order, returning the first
+// candidate that has a price row in the map together with the key of the row
+// that matched (see LookupProfilePriceKey).
+func resolveProfilePrice(prices map[string]*ModelPrice, candidates ...string) (string, *ModelPrice) {
+	for _, candidate := range candidates {
+		if matchedKey, price, ok := LookupProfilePriceKey(prices, candidate); ok {
+			return matchedKey, price
+		}
+	}
+	return "", nil
+}
+
+// Price returns the organization's own price row for modelID: an exact key
+// match first, then the normalized name (provider prefix stripped), so a
+// profile keyed by bare model names prices the provider-prefixed public names
+// clients send (e.g. "glm-5.3-flash" for "z-ai/glm-5.3-flash").
 func (p *OrganizationPolicy) Price(modelID string) (*ModelPrice, bool) {
 	if p == nil {
 		return nil, false
 	}
-	price, ok := p.prices[modelID]
-	return price, ok
+	return LookupProfilePrice(p.prices, modelID)
+}
+
+// ResolvePrice tries candidates in priority order (normally the request's
+// public, canonical, routed and real model IDs) and returns the first
+// candidate that has a price row in this organization's profile.
+func (p *OrganizationPolicy) ResolvePrice(candidates ...string) (string, *ModelPrice) {
+	if p == nil {
+		return "", nil
+	}
+	return resolveProfilePrice(p.prices, candidates...)
 }
 
 func (p *OrganizationPolicy) CacheKey() string {
@@ -332,13 +483,22 @@ func (m *Manager) ResolveOrganizationModel(policy *OrganizationPolicy, publicID 
 		if realName, ok := m.GetRealModelName(publicRouteID); ok {
 			realID = realName
 		}
-		price, _ := policy.Price(publicID)
+		candidates := appendOrganizationPriceCandidate(nil, publicID)
+		candidates = appendOrganizationPriceCandidate(candidates, canonicalID)
+		candidates = appendOrganizationPriceCandidate(candidates, publicRouteID)
+		candidates = appendOrganizationPriceCandidate(candidates, realID)
+		for _, realName := range m.GetRealModelNamesForModel(publicRouteID) {
+			candidates = appendOrganizationPriceCandidate(candidates, realName)
+		}
+		matchedKey, price := policy.ResolvePrice(candidates...)
 		return OrganizationModelResolution{
 			PublicModelID:    publicID,
 			CanonicalModelID: canonicalID,
 			ModelID:          publicRouteID,
 			RealModelID:      realID,
+			MatchedPriceKey:  matchedKey,
 			PriceModelID:     publicID,
+			PriceCandidates:  candidates,
 			ModelPrice:       price,
 		}, nil
 	}
@@ -358,16 +518,42 @@ func (m *Manager) ResolveOrganizationModel(policy *OrganizationPolicy, publicID 
 	if realName, ok := m.GetRealModelName(modelID); ok {
 		realID = realName
 	}
-	price, _ := policy.Price(publicID)
+	candidates := appendOrganizationPriceCandidate(nil, publicID)
+	candidates = appendOrganizationPriceCandidate(candidates, canonicalID)
+	candidates = appendOrganizationPriceCandidate(candidates, modelID)
+	candidates = appendOrganizationPriceCandidate(candidates, realID)
+	for _, realName := range m.GetRealModelNamesForModel(modelID) {
+		candidates = appendOrganizationPriceCandidate(candidates, realName)
+	}
+	matchedKey, price := policy.ResolvePrice(candidates...)
 	return OrganizationModelResolution{
 		PublicModelID:    publicID,
 		CanonicalModelID: canonicalID,
 		ModelID:          modelID,
 		RealModelID:      realID,
+		MatchedPriceKey:  matchedKey,
 		PriceModelID:     publicID,
+		PriceCandidates:  candidates,
 		ModelPrice:       price,
 		IsPublicAlias:    isAlias,
 	}, nil
+}
+
+// appendOrganizationPriceCandidate appends name to an ordered organization
+// price candidate chain, skipping empty and already-present entries so the
+// priority order (public, canonical, routed, real, credential-specific real)
+// stays deterministic without duplicates.
+func appendOrganizationPriceCandidate(candidates []string, name string) []string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return candidates
+	}
+	for _, existing := range candidates {
+		if existing == name {
+			return candidates
+		}
+	}
+	return append(candidates, name)
 }
 
 func (m *Manager) ResolveOrganizationModelScoped(
@@ -455,6 +641,47 @@ func (m *Manager) scopedAllModelsCacheKeyForOrganizationLocked(visibility scope.
 	return m.scopedAllModelsCacheKeyLocked(visibility) + "|op:" + policy.CacheKey()
 }
 
+// organizationModelPricedLocked reports whether the organization's profile
+// has a price for publicID via the same candidate chain
+// ResolveOrganizationModel uses: public, canonical, routed, real and
+// credential-specific real model IDs. The caller holds m.mu.
+func (m *Manager) organizationModelPricedLocked(policy *OrganizationPolicy, publicID string) bool {
+	_, price := policy.ResolvePrice(m.organizationPriceCandidatesLocked(policy, publicID)...)
+	return price != nil
+}
+
+// organizationPriceCandidatesLocked builds the ordered organization price
+// candidate chain for publicID without taking m.mu (the caller already holds
+// it, read or write). It mirrors ResolveOrganizationModel's chain so catalog
+// projection, pricing and admission always agree.
+func (m *Manager) organizationPriceCandidatesLocked(policy *OrganizationPolicy, publicID string) []string {
+	candidates := appendOrganizationPriceCandidate(nil, publicID)
+	if target, mapped := policy.MappingTarget(publicID); mapped {
+		candidates = appendOrganizationPriceCandidate(candidates, target)
+		if routeID, active := m.resolveOrganizationMappingTargetLocked(target); active {
+			candidates = appendOrganizationPriceCandidate(candidates, routeID)
+			for _, realName := range m.realModelNamesForModelLocked(routeID) {
+				candidates = appendOrganizationPriceCandidate(candidates, realName)
+			}
+		}
+		return candidates
+	}
+	canonicalID := publicID
+	if resolved, isAlias, unambiguous := m.clientAliasTargetLocked(publicID); isAlias && unambiguous {
+		canonicalID = resolved
+		candidates = appendOrganizationPriceCandidate(candidates, resolved)
+	}
+	modelID := canonicalID
+	if resolved, ok := m.modelAliases[modelID]; ok {
+		modelID = resolved
+		candidates = appendOrganizationPriceCandidate(candidates, resolved)
+	}
+	for _, realName := range m.realModelNamesForModelLocked(modelID) {
+		candidates = appendOrganizationPriceCandidate(candidates, realName)
+	}
+	return candidates
+}
+
 func (m *Manager) projectOrganizationCatalog(response ModelsResponse, visibility scope.Context, policy *OrganizationPolicy) ModelsResponse {
 	if policy == nil {
 		return response
@@ -483,7 +710,7 @@ func (m *Manager) projectOrganizationCatalog(response ModelsResponse, visibility
 		if !policy.allowlistAdmitsLocked(model.ID) {
 			continue
 		}
-		if _, priced := policy.prices[model.ID]; !priced {
+		if !m.organizationModelPricedLocked(policy, model.ID) {
 			continue
 		}
 		publicByID[model.ID] = model
@@ -492,7 +719,7 @@ func (m *Manager) projectOrganizationCatalog(response ModelsResponse, visibility
 		if !policy.allowlistAdmitsLocked(modelID) {
 			continue
 		}
-		if _, priced := policy.prices[modelID]; !priced {
+		if !m.organizationModelPricedLocked(policy, modelID) {
 			continue
 		}
 		publicByID[modelID] = Model{
@@ -508,11 +735,11 @@ func (m *Manager) projectOrganizationCatalog(response ModelsResponse, visibility
 				continue
 			}
 		}
-		if _, priced := policy.prices[source]; !priced {
-			continue
-		}
 		routeID, active := m.resolveOrganizationMappingTargetLocked(target)
 		if !active || !m.modelVisibleInScopeLocked(routeID, visibility) {
+			continue
+		}
+		if _, price := policy.ResolvePrice(m.organizationPriceCandidatesLocked(policy, source)...); price == nil {
 			continue
 		}
 		model := Model{ID: source, Object: "model", OwnedBy: "system"}
@@ -629,6 +856,20 @@ func decodeStrictPriceRow(label, modelID string, row json.RawMessage) (*ModelPri
 	if err := validateStrictToolAndModePricing(&price); err != nil {
 		return nil, fmt.Errorf("%s %q: %w", label, modelID, err)
 	}
+	// A profile row need not repeat the provider: most rows (in a DB profile
+	// or an org tariff file) omit litellm_provider and rely on the price
+	// file loader's key-based inference. Without the same inference here,
+	// billing rules that key off the provider -- Gemini's full-session 200k
+	// tier in price_calculator.go, for one -- never fire for those rows and
+	// the request is billed as if it were another provider's model. Fill it
+	// only when the row left it empty; an explicit value always wins.
+	if price.LiteLLMProvider == "" {
+		if slash := strings.IndexByte(modelID, '/'); slash > 0 {
+			price.LiteLLMProvider = modelID[:slash]
+		} else {
+			price.LiteLLMProvider = inferProviderFromModelName(modelID)
+		}
+	}
 	// Unlike the lenient price-file loader (prepareLoadedPrice, which drops an
 	// invalid schedule with a warning rather than failing the whole row), a
 	// strict tariff/profile row rejects outright: a human publishing through
@@ -688,7 +929,9 @@ func validateStrictToolAndModePricing(price *ModelPrice) error {
 			canonical = tool
 		}
 		if canonical != ToolCodeExecution && canonical != ToolAttachmentSearch &&
-			canonical != ToolCollectionsSearch && canonical != ToolWebFetch {
+			canonical != ToolCollectionsSearch && canonical != ToolWebFetch &&
+			canonical != ToolMoonshotSearch && canonical != ToolMoonshotSearchPro &&
+			canonical != ToolMoonshotFetch {
 			return fmt.Errorf("tool_cost_per_call: unknown tool %q", tool)
 		}
 		if cost < 0 {
@@ -707,34 +950,40 @@ func validateStrictToolAndModePricing(price *ModelPrice) error {
 }
 
 // validateStrictPriceReferences rejects a row naming a price row the profile
-// does not have: a price profile is looked up by exact model ID, so a
-// misspelled or differently cased image_generation_tool_model would leave
-// every image of that tool unbilled.
-func validateStrictPriceReferences(label string, prices map[string]*ModelPrice) error {
-	checkReference := func(modelID, context, reference string) error {
+// does not have: a misspelled image_generation_tool_model would leave every
+// image of that tool unbilled. References resolve through the same
+// exact-then-normalized lookup the profile itself uses, so a reference matches
+// the same row any other lookup would.
+func validateStrictPriceReferences(label string, prices map[string]*ModelPrice, rows []decodedProfileRow) error {
+	checkReference := func(modelID, selfKey, context, reference string) error {
 		reference = strings.TrimSpace(reference)
 		if reference == "" {
 			return nil
 		}
-		if reference == modelID {
+		matchedKey, _, ok := LookupProfilePriceKey(prices, reference)
+		if ok && matchedKey == selfKey {
 			return fmt.Errorf("%s %q%s: image_generation_tool_model must name another price row", label, modelID, context)
 		}
-		if _, ok := prices[reference]; !ok {
-			return fmt.Errorf("%s %q%s: image_generation_tool_model %q has no price row in this profile (model IDs match exactly)",
+		if !ok {
+			return fmt.Errorf("%s %q%s: image_generation_tool_model %q has no price row in this profile",
 				label, modelID, context, reference)
 		}
 		return nil
 	}
-	for modelID, price := range prices {
-		if err := checkReference(modelID, "", price.ImageGenerationToolModel); err != nil {
+	for _, row := range rows {
+		selfKey := row.price.sourceRow
+		if selfKey == "" {
+			selfKey = strings.ToLower(strings.TrimSpace(row.modelID))
+		}
+		if err := checkReference(row.modelID, selfKey, "", row.price.ImageGenerationToolModel); err != nil {
 			return err
 		}
 		// A schedule window's own override can change image_generation_tool_model
 		// too (resolveScheduleWindow lets it override any ModelPrice field); the
 		// base row's reference being valid says nothing about the window's.
-		for window, resolved := range price.scheduleWindows {
+		for window, resolved := range row.price.scheduleWindows {
 			context := fmt.Sprintf(" pricing_schedule window %q", window)
-			if err := checkReference(modelID, context, resolved.ImageGenerationToolModel); err != nil {
+			if err := checkReference(row.modelID, selfKey, context, resolved.ImageGenerationToolModel); err != nil {
 				return err
 			}
 		}

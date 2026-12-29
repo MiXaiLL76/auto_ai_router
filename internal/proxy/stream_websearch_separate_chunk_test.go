@@ -58,7 +58,7 @@ func TestHandleStreamingWithTokens_WebSearchSignalInSeparateChunkFromUsage(t *te
 		Credential: &config.CredentialConfig{Name: "test-cred", Type: config.ProviderTypeOpenAI},
 	}
 
-	err = prx.handleStreamingWithTokens(w, resp, "test-cred", "gpt-4o-mini", logCtx)
+	err = prx.handleStreamingWithTokens(w, resp, "test-cred", "gpt-4o-mini", logCtx, false)
 	require.NoError(t, err)
 
 	require.NotNil(t, logCtx.TokenUsage)

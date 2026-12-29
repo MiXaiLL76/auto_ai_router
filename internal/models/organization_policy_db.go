@@ -157,8 +157,8 @@ func buildDBOrganizationPolicy(
 			if !policy.inSurface(manager, modelID) {
 				return nil, fmt.Errorf("allowlisted model %q is not routable", modelID)
 			}
-			if _, ok := policy.prices[modelID]; !ok {
-				return nil, fmt.Errorf("allowlisted model %q has no exact profile price", modelID)
+			if resolution, err := manager.ResolveOrganizationModel(policy, modelID); err != nil || resolution.ModelPrice == nil {
+				return nil, fmt.Errorf("allowlisted model %q has no profile price", modelID)
 			}
 		}
 	}

@@ -31,6 +31,10 @@ func DropReasoningHistory(body []byte) []byte {
 		if !typeOK {
 			return body
 		}
+		if !accountBoundID[itemType] && itemType != "item_reference" && itemType != "" {
+			kept = append(kept, item)
+			continue
+		}
 		itemTop, scanned := jsonscan.ScanTop(item)
 		switch {
 		case !scanned:
@@ -55,7 +59,10 @@ func DropReasoningHistory(body []byte) []byte {
 }
 
 // accountBoundID lists the item types whose id only the account that issued it accepts.
-var accountBoundID = map[string]bool{"reasoning": true, "message": true, "function_call": true, "custom_tool_call": true}
+var accountBoundID = map[string]bool{
+	"reasoning": true, "message": true, "function_call": true, "custom_tool_call": true,
+	"web_search_call": true, "mcp_call": true,
+}
 
 // portableReasoning reports reasoning with its own text and no encrypted_content.
 func portableReasoning(item *jsonscan.Top) bool {

@@ -200,7 +200,7 @@ Bedrock deployment serves Claude.
 `fallback` is an ordered list of additional classifiers, each accepting the
 same fields as the moderation section itself (`provider`, `model`, `endpoint`,
 `credentials_file` or `api_key`, `questions_file`, `confidence_threshold`,
-`timeout`). The Router tries the next one only once the one before it (the
+`timeout`, `proxy_url`). The Router tries the next one only once the one before it (the
 fields above, then each prior fallback entry) returns a classifier failure --
 timeout, auth, transport, HTTP or response error -- never after a real allow,
 block or no_input verdict, so a healthy classifier's own answer is always
@@ -233,6 +233,30 @@ short and the earlier timeouts tight.
 
 `auto_ai_router_moderation_fallback_total{from,to}` counts fallback hops by
 the model that failed and the one tried next.
+
+### Proxy for the classifier call
+
+`moderation.proxy_url` routes the classifier's HTTP call (and, for
+`google_decisions`, its OAuth token fetch) through the given HTTP, HTTPS,
+SOCKS5 or SOCKS5H proxy. Without it the client follows `HTTPS_PROXY` and
+`NO_PROXY` like the rest of the Router's outbound calls. Set it when the
+classifier endpoint refuses connections from the Router's own network (for
+example a geo-restricted API while the rest of the process must keep talking
+to internal services directly). A fallback entry takes its own `proxy_url`,
+so each classifier can use a different exit.
+
+```yaml
+moderation:
+  enabled: true
+  mode: enforce
+  provider: openai_compatible
+  endpoint: https://generativelanguage.googleapis.com/v1beta/openai/chat/completions
+  model: gemini-3.1-flash-lite
+  # api_key: os.environ/MODERATION_API_KEY
+  proxy_url: http://egress:3128
+  questions_file: /app/moderation-questions.json
+  confidence_threshold: 90
+```
 
 ### Qwen3Guard-Gen and OpenAI-compatible chat models
 
@@ -977,6 +1001,77 @@ vision_fallback:
   mode: describe            # reject | strip | describe
   describe_model: qwen-vl
 ```
+
+### Media capabilities: audio input and video
+
+Three optional flags on a model entry restrict media routing per (model, credential) pair, the same
+way `weight` and `priority` are per pair: the flags are not folded onto the model name, so one
+credential of an alias can accept audio or video while another does not.
+
+| Field                   | Effect when `false`                                                                                                                                                                                                                                      |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `supports_audio_input`  | The credential never receives requests with an `input_audio` content part (Chat or Responses shape).                                                                                                                                                     |
+| `supports_video_client` | The credential never receives client-mode video: a `video_read` / `input_video_reference` with `execution: client` (or no `execution`), a `video_url` / `input_video` part, a Messages `video` content block, or `video_*` history items in client mode. |
+| `supports_video_server` | The credential never receives server-mode video (`execution: server`).                                                                                                                                                                                   |
+
+An omitted flag means "not declared": the credential is routed as before. The router detects the
+media on the body after `previous_response_id` history is prepended, so audio and video replayed
+from history count too. Credentials declaring `false` for a needed capability are excluded before
+selection and stay excluded on retries; the session binding is held (not rebound) for that turn.
+When no permitted credential of the model accepts the media, the request is refused with `400` and
+a message such as `Model gpt-6.3-astra: no credential accepts audio input` without calling any
+provider. Server-mode video (Files API `file_id`) is always refused with `400`, because the router
+does not provide `/v1/files`.
+
+For `/v1/responses`, the router also checks whether the selected converter can carry the media,
+even if the flags are unset. Client video and media in function results require Responses
+passthrough. Vertex and Gemini converters can handle ordinary audio input. The Anthropic
+converter cannot. Requests without audio or video keep their usual routing.
+
+```yaml
+models:
+  - name: "gpt-6.3-astra"
+    credential: openai_main
+    supports_audio_input: true
+    supports_video_client: true
+    supports_video_server: true
+  - name: "gpt-6.3-astra"
+    credential: azure_eu
+    supports_audio_input: false
+    supports_video_client: false
+    supports_video_server: false
+```
+
+From the database catalog the same flags arrive as `air_supports_audio_input`,
+`air_supports_video_client` and `air_supports_video_server` in `litellm_params`; see
+[LiteLLM DB integration](../litellm-integration/litellm_db.md).
+
+## Realtime sessions
+
+A realtime model (live speech translation) is served over a long-lived WebSocket session, not over the HTTP endpoints. The client opens `GET /v1/realtime?model=<name>` (alias `/realtime`) with its router key in the `Authorization` header; the router relays the frames verbatim in the provider's own protocol and only fixes the handshake, the model name and the usage.
+
+```yaml
+models:
+  - name: "live-translate"
+    credential: alibaba
+    realtime: qwen-livetranslate   # qwen-livetranslate | gemini-live
+    max_session_duration: 15m      # Optional: cap on one session (default 15m)
+
+credentials:
+  - name: "alibaba"
+    type: "openai"
+    api_key: "..."
+    realtime_base_url: "wss://dashscope-ws.cn-beijing.aliyuncs.com/api-ws/v1/realtime"
+    realtime_session_limit: 10
+```
+
+`realtime` names the provider's native protocol: `qwen-livetranslate` for Alibaba Model Studio and `gemini-live` for Google's Live API (Gemini API and Vertex AI). `realtime_base_url` overrides the provider's WebSocket endpoint, and `realtime_session_limit` caps how many realtime sessions one credential admits at the same time (unlimited by default).
+
+HTTP endpoints reject realtime models with 400. A client over its own RPM or TPM limit receives 429 before provider selection.
+
+Before opening a provider connection, the router checks the credential's session limit and reserves the first minute at the applicable rate when budget reservations are enabled. A busy or unaffordable credential is skipped without using a provider retry. If no eligible route remains, a rejected reservation takes precedence (402) over a full session pool (429).
+
+A failed provider handshake releases the slot and reservation. The router can try another credential up to the configured `max_provider_retries`. Each attempt resolves the deployment price using the original request time and preserves any organization tariff. Once connected, the session stays on the selected credential and records spend per usage report.
 
 ## YAML Anchors for Models
 

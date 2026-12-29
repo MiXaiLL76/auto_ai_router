@@ -85,7 +85,11 @@ func convertOpenAIToolsToVertex(openAITools []interface{}) (vertexToolsResult, e
 		switch toolType {
 		case "function":
 			if funcObj, ok := toolMap["function"].(map[string]interface{}); ok {
-				if decl := convertToFunctionDecl(funcObj); decl != nil {
+				decl, err := convertToFunctionDecl(funcObj)
+				if err != nil {
+					return vertexToolsResult{}, schemaValidationError(fmt.Sprintf("tools[%d].function.parameters", i), err)
+				}
+				if decl != nil {
 					functionDecls = append(functionDecls, decl)
 				}
 			}
@@ -229,19 +233,23 @@ func unsupportedSearchTypeError(param, value string) error {
 }
 
 // convertToFunctionDecl converts OpenAI function definition to genai.FunctionDeclaration
-func convertToFunctionDecl(funcObj map[string]interface{}) *genai.FunctionDeclaration {
+func convertToFunctionDecl(funcObj map[string]interface{}) (*genai.FunctionDeclaration, error) {
 	name := converterutil.GetString(funcObj, "name")
 	if name == "" {
-		return nil
+		return nil, nil
 	}
 	decl := &genai.FunctionDeclaration{
 		Name:        name,
 		Description: converterutil.GetString(funcObj, "description"),
 	}
 	if params, ok := funcObj["parameters"].(map[string]interface{}); ok {
-		decl.Parameters = convertOpenAIParamsToGenaiSchema(params)
+		schema, err := convertMapToGenaiSchema(params)
+		if err != nil {
+			return nil, err
+		}
+		decl.Parameters = schema
 	}
-	return decl
+	return decl, nil
 }
 
 // convertGoogleSearchRetrieval converts OpenAI google_search_retrieval tool to genai.GoogleSearchRetrieval

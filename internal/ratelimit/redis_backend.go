@@ -183,6 +183,27 @@ end
 return 1
 `
 
+// Lua script: release (undo) exactly the RPM entry tryAllowAll recorded for a
+// caller that then decided not to use the candidate (a retry candidate the
+// balancer already selected and recorded, but a budget check rejected before
+// any request was sent). The member is the uuid tryAllowAll generated and
+// returned as the lease, so ZREM removes exactly this caller's record —
+// never the newest entry in the ZSET, which under concurrent requests on the
+// same key could belong to another request.
+//
+// KEYS[1] = cred rpm key
+// KEYS[2] = model rpm key (optional — only included when the candidate has a
+// model-level limit; absent otherwise)
+// ARGV[1] = cred member (uuid)
+// ARGV[2] = model member (uuid, empty when KEYS has no second key)
+const luaReleaseRPM = `
+redis.call('ZREM', KEYS[1], ARGV[1])
+if #KEYS >= 2 and ARGV[2] ~= '' then
+  redis.call('ZREM', KEYS[2], ARGV[2])
+end
+return 1
+`
+
 // Hot-path scripts go through EVALSHA and fall back to EVAL on NOSCRIPT.
 var (
 	scriptTryAllowRPM   = valkey.NewLuaScript(luaTryAllowRPM)
@@ -192,6 +213,7 @@ var (
 	scriptCurrentRPM    = valkey.NewLuaScript(luaCurrentRPM)
 	scriptCurrentTPM    = valkey.NewLuaScript(luaCurrentTPM)
 	scriptTryAllowAll   = valkey.NewLuaScript(luaTryAllowAll)
+	scriptReleaseRPM    = valkey.NewLuaScript(luaReleaseRPM)
 )
 
 // RedisBackend implements counterBackend using Valkey/Redis.
@@ -498,7 +520,7 @@ func (b *RedisBackend) tryAllowAll(
 	ctx context.Context,
 	credKey string, credRPM, credTPM int,
 	modelKey string, modelRPM, modelTPM int,
-) bool {
+) (bool, RPMLease) {
 	now := nowMS()
 	credMember := uuid.New().String()
 	modelMember := uuid.New().String()
@@ -525,10 +547,35 @@ func (b *RedisBackend) tryAllowAll(
 	res, err := b.doWithRetry(ctx, func(ctx context.Context) (int64, error) {
 		return scriptTryAllowAll.Exec(ctx, b.client, keys, args).AsInt64()
 	})
-	if err != nil {
-		return false
+	if err != nil || res != 1 {
+		return false, RPMLease{}
 	}
-	return res == 1
+	lease := RPMLease{valid: true, credKey: credKey, modelKey: modelKey, credMember: credMember}
+	if modelKey != "" {
+		lease.modelMember = modelMember
+	}
+	return true, lease
+}
+
+// releaseRPM undoes exactly the RPM records lease identifies — see
+// luaReleaseRPM's doc comment. Best effort: swallows errors the same way
+// other release-style paths in this codebase do (budget_enforcement.go's
+// releaseBudgetReservations), since a transient Redis error here must not
+// fail the request that is already past the decision it is trying to undo
+// bookkeeping for.
+func (b *RedisBackend) releaseRPM(ctx context.Context, lease RPMLease) {
+	if lease.IsZero() {
+		return
+	}
+	keys := []string{b.rpmKey(lease.credKey)}
+	args := []string{lease.credMember}
+	if lease.modelKey != "" {
+		keys = append(keys, b.rpmKey(lease.modelKey))
+		args = append(args, lease.modelMember)
+	}
+	_, _ = b.doWithRetry(ctx, func(ctx context.Context) (int64, error) {
+		return scriptReleaseRPM.Exec(ctx, b.client, keys, args).AsInt64()
+	})
 }
 
 // batchCurrentStats returns [rpm, tpm] for each key in a single pipeline round-trip.

@@ -90,6 +90,9 @@ func OpenAIToVertexForCredential(openAIBody []byte, isImageGeneration, isImageEd
 		return nil, err
 	}
 	if vertexReq.GenerationConfig != nil {
+		if err := applyChatResponseFormat(vertexReq.GenerationConfig.GenerationConfig, req.ResponseFormat); err != nil {
+			return nil, err
+		}
 		if err := validateGeminiImageConfig(model, vertexReq.GenerationConfig.ImageConfig); err != nil {
 			return nil, err
 		}
