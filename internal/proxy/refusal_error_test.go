@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -328,6 +329,36 @@ func TestRefusalDoesNotWaitForStreamEnd(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// A retry of a forced stream may get plain JSON instead of the SSE asked for.
+func TestPreOutputRefusalInBufferedRetryIsAnError(t *testing.T) {
+	for _, endpoint := range []string{"/v1/chat/completions", "/v1/responses"} {
+		t.Run(endpoint, func(t *testing.T) {
+			var calls atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if calls.Add(1) == 1 {
+					w.Header().Set("Content-Type", "text/event-stream") // an empty stream is retried
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"msg_1","type":"message","role":"assistant","content":[],"stop_reason":"refusal","stop_details":{"type":"refusal","category":"bio"},"usage":{"input_tokens":17,"output_tokens":0}}`)
+			}))
+			defer upstream.Close()
+			prx, db := refusalTestProxy(NewTestProxyBuilder().
+				WithCredentials(
+					config.CredentialConfig{Name: "claude-1", Type: config.ProviderTypeAnthropic, BaseURL: upstream.URL, APIKey: "key", RPM: 100, TPM: 100000},
+					config.CredentialConfig{Name: "claude-2", Type: config.ProviderTypeAnthropic, BaseURL: upstream.URL, APIKey: "key", RPM: 100, TPM: 100000},
+				).
+				WithForceStreamForTTFT(true).
+				WithMaxProviderRetries(1))
+			w := sendRefusedRequest(prx, endpoint, false)
+			require.EqualValues(t, 2, calls.Load())
+			assertRefusalError(t, w)
+			assertRefusalRow(t, db.loggedEntries)
+		})
 	}
 }
 

@@ -135,6 +135,7 @@ func (p *Proxy) attemptSimulatedBufferedNonStream(
 		resp.Header.Del("Content-Encoding")
 		resp.Header.Del("Content-Length")
 	}
+	logCtx.refusedBeforeOutput = isAnthropicResponse(cred, realModelID, "") && messageRefusedBeforeOutput(body)
 
 	failConversion := func(err error) simulatedNonStreamAttemptResult {
 		markStreamFailure(logCtx, err)
