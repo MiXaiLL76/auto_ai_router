@@ -557,6 +557,15 @@ func TestSlowProxyStreamOutlivesRequestTimeout(t *testing.T) {
 	assert.Contains(t, w.Body.String(), "response.completed")
 }
 
+func TestReleasedBodiesAreNotKeptForCleanup(t *testing.T) {
+	r := withReasoningRoute(httptest.NewRequest(http.MethodPost, "/v1/responses", nil), "a", true)
+	route := reasoningRouteFrom(r.Context())
+	route.bodyForAccount(&config.CredentialConfig{Name: "a"}, []byte("body"), func(body []byte) []byte { return body })
+	require.NotNil(t, route.cleanable)
+	(&orchestratedRequest{request: r}).releaseBodies()
+	assert.Nil(t, route.cleanable)
+}
+
 func TestConversationAccountBodyIsNotCleanedBeforeRefusal(t *testing.T) {
 	account := &config.CredentialConfig{Name: "a", Type: config.ProviderTypeOpenAI}
 	route := &reasoningRoute{owner: "a"}

@@ -107,6 +107,11 @@ func (req *orchestratedRequest) releaseBodies() {
 	req.proxyBody = nil
 	req.baseBody = nil
 	req.baseProxyBody = nil
+	if req.request != nil {
+		if route := reasoningRouteFrom(req.request.Context()); route != nil {
+			route.cleanable = nil
+		}
+	}
 }
 
 // fillDeepSeekReasoningContent fills every chat body of the request, whichever account ends up receiving it.
