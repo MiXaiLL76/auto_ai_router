@@ -528,6 +528,7 @@ func TestAnthropicStopReasonToStatus(t *testing.T) {
 		{"stop_sequence", "completed", false},
 		{"", "completed", false},
 		{"max_tokens", "incomplete", true},
+		{"schema_enforcement_failed", "incomplete", true},
 		{"unknown_reason", "completed", false},
 	}
 

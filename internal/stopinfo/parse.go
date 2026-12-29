@@ -343,7 +343,10 @@ func FinishReasonForAnthropic(reason string) string {
 	switch reason {
 	case "end_turn":
 		return "stop"
-	case "max_tokens":
+	case "max_tokens", "schema_enforcement_failed":
+		// schema_enforcement_failed (Claude models later than 5.5): the output does
+		// not match the schema and must be discarded. Anthropic's own OpenAI
+		// compatibility layer reports it as "length" too.
 		return "length"
 	case "tool_use":
 		return "tool_calls"

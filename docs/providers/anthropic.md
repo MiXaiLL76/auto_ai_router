@@ -303,12 +303,13 @@ Anthropic SSE events (`message_start`, `content_block_start`, `content_block_del
 
 ### Finish Reasons
 
-| Anthropic stop_reason | OpenAI finish_reason |
-| --------------------- | -------------------- |
-| `end_turn`            | `stop`               |
-| `max_tokens`          | `length`             |
-| `tool_use`            | `tool_calls`         |
-| `stop_sequence`       | `stop`               |
+| Anthropic stop_reason       | OpenAI finish_reason |
+| --------------------------- | -------------------- |
+| `end_turn`                  | `stop`               |
+| `max_tokens`                | `length`             |
+| `schema_enforcement_failed` | `length`             |
+| `tool_use`                  | `tool_calls`         |
+| `stop_sequence`             | `stop`               |
 
 ### Token Counting
 
@@ -318,6 +319,14 @@ Anthropic SSE events (`message_start`, `content_block_start`, `content_block_del
 | `output_tokens`               | `completion_tokens`                   |
 | `cache_read_input_tokens`     | `prompt_tokens_details.cached_tokens` |
 | `cache_creation_input_tokens` | Tracked internally for billing        |
+
+### Structured Output Schemas
+
+Claude models later than 5.5 answer a `response_format` / `text.format` schema with
+keywords outside JSON Schema with a 400. For these models the router removes
+`example`, `discriminator`, `xml`, `externalDocs` and `x-*`, and turns
+`"nullable": true` into `anyOf` with `{"type": "null"}`. Schemas in a native
+`/v1/messages` request are sent as they are.
 
 ### Schema Conversion
 
