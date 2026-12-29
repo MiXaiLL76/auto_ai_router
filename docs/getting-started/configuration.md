@@ -200,7 +200,7 @@ Bedrock deployment serves Claude.
 `fallback` is an ordered list of additional classifiers, each accepting the
 same fields as the moderation section itself (`provider`, `model`, `endpoint`,
 `credentials_file` or `api_key`, `questions_file`, `confidence_threshold`,
-`timeout`). The Router tries the next one only once the one before it (the
+`timeout`, `proxy_url`). The Router tries the next one only once the one before it (the
 fields above, then each prior fallback entry) returns a classifier failure --
 timeout, auth, transport, HTTP or response error -- never after a real allow,
 block or no_input verdict, so a healthy classifier's own answer is always
@@ -233,6 +233,30 @@ short and the earlier timeouts tight.
 
 `auto_ai_router_moderation_fallback_total{from,to}` counts fallback hops by
 the model that failed and the one tried next.
+
+### Proxy for the classifier call
+
+`moderation.proxy_url` routes the classifier's HTTP call (and, for
+`google_decisions`, its OAuth token fetch) through the given HTTP, HTTPS,
+SOCKS5 or SOCKS5H proxy. Without it the client follows `HTTPS_PROXY` and
+`NO_PROXY` like the rest of the Router's outbound calls. Set it when the
+classifier endpoint refuses connections from the Router's own network (for
+example a geo-restricted API while the rest of the process must keep talking
+to internal services directly). A fallback entry takes its own `proxy_url`,
+so each classifier can use a different exit.
+
+```yaml
+moderation:
+  enabled: true
+  mode: enforce
+  provider: openai_compatible
+  endpoint: https://generativelanguage.googleapis.com/v1beta/openai/chat/completions
+  model: gemini-3.1-flash-lite
+  # api_key: os.environ/MODERATION_API_KEY
+  proxy_url: http://egress:3128
+  questions_file: /app/moderation-questions.json
+  confidence_threshold: 90
+```
 
 ### Qwen3Guard-Gen and OpenAI-compatible chat models
 

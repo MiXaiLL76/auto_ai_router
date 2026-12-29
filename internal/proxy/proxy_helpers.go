@@ -907,8 +907,14 @@ func costBreakdownMap(costs *converter.TokenCosts) map[string]interface{} {
 	}
 }
 
+// spendStopInfo is the stop reason the spend row records next to its usage.
+type spendStopInfo struct {
+	reason, category string
+	unbilledRefusal  bool
+}
+
 // buildMetadata builds metadata JSON with user/team alias, usage, cost, and optional error info
-func buildMetadata(hashedToken string, tokenInfo *litellmdb.TokenInfo, errorMsg string, httpStatus int, usage *converter.TokenUsage, requesterIP string, costs *converter.TokenCosts, modelID string, overheadMs float64, upstreamSendDelayMs float64, kafkaFallbackReason string, errorClass string) string {
+func buildMetadata(hashedToken string, tokenInfo *litellmdb.TokenInfo, errorMsg string, httpStatus int, usage *converter.TokenUsage, requesterIP string, costs *converter.TokenCosts, modelID string, overheadMs float64, upstreamSendDelayMs float64, kafkaFallbackReason string, errorClass string, stop ...spendStopInfo) string {
 	var userID, teamID, organizationID string
 	if tokenInfo != nil {
 		userID = tokenInfo.UserID
@@ -1087,6 +1093,20 @@ func buildMetadata(hashedToken string, tokenInfo *litellmdb.TokenInfo, errorMsg 
 		}
 	}
 
+	// What ended the answer, so a row with zero output (and possibly zero
+	// spend) says why without a trip to the Kafka events.
+	if len(stop) > 0 {
+		if stop[0].reason != "" {
+			metadata["stop_reason"] = stop[0].reason
+		}
+		if stop[0].category != "" {
+			metadata["stop_category"] = stop[0].category
+		}
+		if stop[0].unbilledRefusal {
+			metadata["unbilled_reason"] = "refusal_before_output"
+		}
+	}
+
 	if tokenInfo != nil {
 		if tokenInfo.KeyAlias != "" {
 			metadata["user_api_key_alias"] = tokenInfo.KeyAlias
@@ -1262,21 +1282,21 @@ func addOrganizationPolicySpendMetadata(metadata string, logCtx *RequestLogConte
 	if logCtx.ToolPriceWindow != "" {
 		spendMetadata["billing_tool_price_window"] = logCtx.ToolPriceWindow
 	}
+	if logCtx.OrganizationPolicy.HasCustomPricing() || logCtx.BillingProfileID != "" {
+		spendMetadata["billing_profile_id"] = logCtx.BillingProfileID
+		// billing_profile_sha256 is overwritten in organization_policy.go's
+		// applyPriceSourceToLogCtx when billing_price_source is "db": it must
+		// always be the checksum of whatever payload was actually charged,
+		// not always the organization's file-loaded profile.
+		spendMetadata["billing_profile_sha256"] = logCtx.BillingProfileSHA256
+		spendMetadata["billing_price_source"] = logCtx.BillingPriceSource
+		if logCtx.BillingProfileVersion != "" {
+			spendMetadata["billing_profile_version"] = logCtx.BillingProfileVersion
+		}
+	}
 	if logCtx.OrganizationPolicy != nil {
 		spendMetadata["public_model_name"] = logCtx.PublicModelID
 		spendMetadata["canonical_model_name"] = logCtx.CanonicalModelID
-		if logCtx.OrganizationPolicy.HasCustomPricing() {
-			spendMetadata["billing_profile_id"] = logCtx.BillingProfileID
-			// billing_profile_sha256 is overwritten in organization_policy.go's
-			// applyPriceSourceToLogCtx when billing_price_source is "db": it must
-			// always be the checksum of whatever payload was actually charged,
-			// not always the organization's file-loaded profile.
-			spendMetadata["billing_profile_sha256"] = logCtx.BillingProfileSHA256
-			spendMetadata["billing_price_source"] = logCtx.BillingPriceSource
-			if logCtx.BillingProfileVersion != "" {
-				spendMetadata["billing_profile_version"] = logCtx.BillingProfileVersion
-			}
-		}
 		spendMetadata["billing_price_model_name"] = logCtx.PriceModelID
 		spendMetadata["billing_organization_id"] = logCtx.BillingOrganizationID
 	}

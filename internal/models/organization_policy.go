@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -91,6 +92,70 @@ type OrganizationPolicyLoadOptions struct {
 	LiteLLMDBEnabled      bool
 	LiteLLMDBRequired     bool
 	DisableSpendLogsWrite bool
+	// MoonshotToolPrices is the router's own Moonshot Search/Fetch tool
+	// price table (from the tool price document, see ToolPricesConfig). It
+	// is copied onto every Moonshot model row of an organization's own
+	// tariff/profile (see applyProfileMoonshotToolPrices), the same way
+	// ModelPriceRegistry.Update/MergeDB copy it onto the default registry's
+	// rows -- an organization whose prices come from its own profile (the
+	// file tariff, or a DB-sourced air_price_profile) never passes through
+	// Update/MergeDB, so without this its Moonshot Search/Fetch calls would
+	// be billed at zero. Nil leaves the tools free, matching the default
+	// registry with no tool price document.
+	MoonshotToolPrices *ToolPricesProvider
+}
+
+// ApplyProfileMoonshotToolPrices copies prices.MoonshotToolPrices onto any
+// Moonshot model rows in a profile's price map. Rows already carrying their
+// own explicit Moonshot tool price for a tool (tool_cost_per_call) keep it:
+// an explicit price on the organization's profile wins over the router-wide
+// default. The map is mutated in place and returned.
+func ApplyProfileMoonshotToolPrices(prices map[string]*ModelPrice, pricesCfg *ToolPricesProvider) map[string]*ModelPrice {
+	return applyProfileMoonshotToolPrices(prices, OrganizationPolicyLoadOptions{MoonshotToolPrices: pricesCfg})
+}
+
+// applyProfileMoonshotToolPrices copies opts.MoonshotToolPrices onto any
+// Moonshot model rows in prices. A row that already carries an explicit
+// price for one of the Moonshot tools (tool_cost_per_call) keeps it -- an
+// organization's own profile beats the router-wide default.
+func applyProfileMoonshotToolPrices(prices map[string]*ModelPrice, opts OrganizationPolicyLoadOptions) map[string]*ModelPrice {
+	if opts.MoonshotToolPrices == nil {
+		return prices
+	}
+	for modelName, price := range prices {
+		if price == nil || !isMoonshotModelName(modelName) {
+			continue
+		}
+		row := *price
+		row.ToolCostPerCall = maps.Clone(price.ToolCostPerCall)
+		if row.ToolCostPerCall == nil {
+			row.ToolCostPerCall = make(map[string]float64, 3)
+		}
+		setIfAbsent := func(key string, value float64) {
+			if _, exists := row.ToolCostPerCall[key]; !exists {
+				row.ToolCostPerCall[key] = value
+			}
+		}
+		setIfAbsent(ToolMoonshotSearch, opts.MoonshotToolPrices.SearchCostPerCall)
+		setIfAbsent(ToolMoonshotSearchPro, opts.MoonshotToolPrices.SearchProCostPerCall)
+		setIfAbsent(ToolMoonshotFetch, opts.MoonshotToolPrices.FetchCostPerCall)
+		// A row's pricing_schedule windows were precomputed from the row as
+		// it was decoded, before these tool prices existed; a window row is a
+		// full copy of the base row, so it would otherwise bill the Moonshot
+		// tools at zero. Drop the stale precomputation and rebuild it from
+		// this row, exactly as the strict decoder does. A schedule that fails
+		// to rebuild should be impossible here (it decoded strictly a moment
+		// ago), so leave the base row untouched rather than dropping prices.
+		if len(row.PricingSchedule) > 0 {
+			row.scheduleWindows = nil
+			row.scheduleSlots = nil
+			if err := preparePricingSchedule(&row); err != nil {
+				continue
+			}
+		}
+		prices[modelName] = &row
+	}
+	return prices
 }
 
 // Several organizations routinely share one model_prices_link / price
@@ -147,6 +212,7 @@ func LoadOrganizationPolicies(
 			if err != nil {
 				return nil, fmt.Errorf("organization policy %q: %w", cfg.OrganizationID, err)
 			}
+			priceRows = applyProfileMoonshotToolPrices(priceRows, opts)
 			loaded = loadedProfile{prices: priceRows, identity: identity}
 			profileByLink[cfg.ModelPricesLink] = loaded
 		}
@@ -790,6 +856,20 @@ func decodeStrictPriceRow(label, modelID string, row json.RawMessage) (*ModelPri
 	if err := validateStrictToolAndModePricing(&price); err != nil {
 		return nil, fmt.Errorf("%s %q: %w", label, modelID, err)
 	}
+	// A profile row need not repeat the provider: most rows (in a DB profile
+	// or an org tariff file) omit litellm_provider and rely on the price
+	// file loader's key-based inference. Without the same inference here,
+	// billing rules that key off the provider -- Gemini's full-session 200k
+	// tier in price_calculator.go, for one -- never fire for those rows and
+	// the request is billed as if it were another provider's model. Fill it
+	// only when the row left it empty; an explicit value always wins.
+	if price.LiteLLMProvider == "" {
+		if slash := strings.IndexByte(modelID, '/'); slash > 0 {
+			price.LiteLLMProvider = modelID[:slash]
+		} else {
+			price.LiteLLMProvider = inferProviderFromModelName(modelID)
+		}
+	}
 	// Unlike the lenient price-file loader (prepareLoadedPrice, which drops an
 	// invalid schedule with a warning rather than failing the whole row), a
 	// strict tariff/profile row rejects outright: a human publishing through
@@ -849,7 +929,9 @@ func validateStrictToolAndModePricing(price *ModelPrice) error {
 			canonical = tool
 		}
 		if canonical != ToolCodeExecution && canonical != ToolAttachmentSearch &&
-			canonical != ToolCollectionsSearch && canonical != ToolWebFetch {
+			canonical != ToolCollectionsSearch && canonical != ToolWebFetch &&
+			canonical != ToolMoonshotSearch && canonical != ToolMoonshotSearchPro &&
+			canonical != ToolMoonshotFetch {
 			return fmt.Errorf("tool_cost_per_call: unknown tool %q", tool)
 		}
 		if cost < 0 {

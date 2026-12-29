@@ -201,8 +201,14 @@ func main() {
 	// independently of the above (see litellm_db.sync_config): populated and
 	// consulted by syncAirConfig every sync cycle, gated by air_rollout.
 	priceProfileStore := models.NewPriceProfileStore()
-	modelCatalogStore := models.NewModelCatalogStore()
 	rolloutStore := models.NewRolloutStore()
+	if cfg.Server.DefaultPriceProfileID != "" && !cfg.LiteLLMDB.SyncConfig {
+		log.Warn("default_price_profile_id requires litellm_db.sync_config; using file pricing")
+	}
+	if cfg.Server.DefaultPriceProfileID != "" && cfg.LiteLLMDB.SyncConfig {
+		priceRegistry.BindDefaultProfile(priceProfileStore, rolloutStore, cfg.Server.DefaultPriceProfileID)
+	}
+	modelCatalogStore := models.NewModelCatalogStore()
 	orgPolicyStore := models.NewOrganizationPolicyStore()
 
 	// The tool price document: the price of the tools the ROUTER runs on
@@ -266,7 +272,7 @@ func main() {
 		applyInitialDBModelTable(context.Background(), litellmDBManager, staticCreds, bal, modelManager, rateLimiter, priceRegistry, cfg, log)
 	}
 	modelManager.SetExternalModelIDs(cfg.Video.ModelIDs())
-	organizationPolicies := loadOrganizationPoliciesOrExit(log, cfg, modelManager)
+	organizationPolicies := loadOrganizationPoliciesOrExit(log, cfg, modelManager, priceRegistry)
 	if !organizationPolicies.Empty() {
 		log.Info("Organization policies loaded", "count", len(cfg.OrganizationPolicies))
 	}
@@ -492,7 +498,7 @@ func main() {
 			// default): the readiness probe passes below only after this sync.
 			// The load_db_models half already has applyInitialDBModelTable; the
 			// air_* half had no startup equivalent.
-			applyInitialAirConfig(bgCtx, log, litellmDBManager, modelManager, priceProfileStore,
+			applyInitialAirConfig(bgCtx, log, litellmDBManager, modelManager, priceRegistry, priceProfileStore,
 				modelCatalogStore, rolloutStore, orgPolicyStore, organizationPolicies,
 				prx.SetOrganizationPolicies, cfg)
 		}
@@ -785,8 +791,8 @@ func airConfigProxyStores(
 // and gocritic's exitAfterDefer flags any os.Exit that would skip it. A failed
 // policy load is a fatal startup misconfiguration, before any background work
 // worth draining exists.
-func loadOrganizationPoliciesOrExit(log *slog.Logger, cfg *config.Config, modelManager *models.Manager) *models.OrganizationPolicyRegistry {
-	policies, err := models.LoadOrganizationPolicies(cfg.OrganizationPolicies, modelManager, orgPolicyLoadOptions(cfg))
+func loadOrganizationPoliciesOrExit(log *slog.Logger, cfg *config.Config, modelManager *models.Manager, priceRegistry *models.ModelPriceRegistry) *models.OrganizationPolicyRegistry {
+	policies, err := models.LoadOrganizationPolicies(cfg.OrganizationPolicies, modelManager, orgPolicyLoadOptions(cfg, priceRegistry))
 	if err != nil {
 		log.Error("Failed to load organization policies", "error", err)
 		os.Exit(1)
@@ -1162,7 +1168,7 @@ func syncDBModelTable(
 		// The error is already logged inside syncAirConfig; the loop's next
 		// tick retries it, same as a failed startup sync.
 		_ = syncAirConfig(ctx, log, dbManager, modelManager, priceProfileStore, modelCatalogStore, rolloutStore,
-			orgPolicyStore, staticOrgPolicies, setOrganizationPolicies, orgPolicyLoadOptions(cfg))
+			orgPolicyStore, staticOrgPolicies, setOrganizationPolicies, orgPolicyLoadOptions(cfg, priceRegistry))
 	}
 }
 
@@ -1296,6 +1302,7 @@ func applyInitialAirConfig(
 	log *slog.Logger,
 	dbManager litellmdb.Manager,
 	modelManager *models.Manager,
+	priceRegistry *models.ModelPriceRegistry,
 	priceProfileStore *models.PriceProfileStore,
 	modelCatalogStore *models.ModelCatalogStore,
 	rolloutStore *models.RolloutStore,
@@ -1307,7 +1314,7 @@ func applyInitialAirConfig(
 	if !cfg.LiteLLMDB.SyncConfig {
 		return
 	}
-	opts := orgPolicyLoadOptions(cfg)
+	opts := orgPolicyLoadOptions(cfg, priceRegistry)
 	// The overall bound is a context deadline, not a between-attempts check:
 	// syncAirConfig derives each fetch's timeout from the context it is given,
 	// so a stalled fetch cannot run for its own 30s past the bound -- the first
@@ -1346,12 +1353,21 @@ func applyInitialAirConfig(
 
 // orgPolicyLoadOptions is the litellm_db prerequisite set BuildDBOrganizationPolicies
 // reads: the same flags LoadOrganizationPolicies was given for config.yaml.
-func orgPolicyLoadOptions(cfg *config.Config) models.OrganizationPolicyLoadOptions {
-	return models.OrganizationPolicyLoadOptions{
+// It also carries the router's own Moonshot tool prices, so an organization
+// priced from its own profile (file tariff or DB profile) bills the router's
+// Moonshot Search/Fetch calls the same way the default registry does.
+func orgPolicyLoadOptions(cfg *config.Config, priceRegistry *models.ModelPriceRegistry) models.OrganizationPolicyLoadOptions {
+	opts := models.OrganizationPolicyLoadOptions{
 		LiteLLMDBEnabled:      cfg.LiteLLMDB.Enabled,
 		LiteLLMDBRequired:     cfg.LiteLLMDB.IsRequired,
 		DisableSpendLogsWrite: cfg.LiteLLMDB.DisableSpendLogsWrite,
 	}
+	if priceRegistry != nil {
+		if prices, ok := priceRegistry.MoonshotToolPrices(); ok {
+			opts.MoonshotToolPrices = prices
+		}
+	}
+	return opts
 }
 
 // syncAirConfig reads this router's air_* rows from LiteLLM_Config and
@@ -1430,10 +1446,11 @@ func syncAirConfig(
 			// decoded successfully; this is defensive, not expected.
 			continue
 		}
+		prices := models.ApplyProfileMoonshotToolPrices(version.Prices, orgPolicyOpts.MoonshotToolPrices)
 		priceProfiles[profileID] = models.PriceProfileVersion{
 			Version: profile.CurrentVersion,
 			SHA256:  version.SHA256,
-			Prices:  version.Prices,
+			Prices:  prices,
 		}
 	}
 	priceProfileStore.Replace(priceProfiles)

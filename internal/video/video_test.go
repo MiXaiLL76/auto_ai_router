@@ -308,6 +308,36 @@ func TestRunwayRequestValidationPrecedesBilling(t *testing.T) {
 	require.Equal(t, len(valid), billing.reserved)
 }
 
+func TestCustomModelNames(t *testing.T) {
+	models := map[string]string{"my-video": "gen4.5", "fast": "gen4_turbo"}
+	service, err := NewService(ServiceConfig{
+		Store: NewMemoryStore(), Objects: NewMemoryObjectStore(), Billing: NoopBilling{}, Models: models,
+	})
+	require.NoError(t, err)
+	principal := Principal{APIKeyHash: "key", RatePerSecond: "0.07", Currency: "USD"}
+
+	job, _, err := service.Create(t.Context(), principal, "custom", CreateRequest{Model: "my-video", Prompt: "test"})
+	require.NoError(t, err)
+	require.Equal(t, "my-video", job.Request.Model)
+	// The image requirement follows the provider model, not the public name.
+	_, _, err = service.Create(t.Context(), principal, "no-image", CreateRequest{Model: "fast", Prompt: "test"})
+	require.ErrorIs(t, err, ErrInvalid)
+	_, _, err = service.Create(t.Context(), principal, "unknown", CreateRequest{Model: "runway/gen4.5", Prompt: "test"})
+	require.ErrorIs(t, err, ErrUnsupportedModel)
+
+	var sent map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&sent)
+		_, _ = io.WriteString(w, `{"id":"task"}`)
+	}))
+	defer server.Close()
+	client, err := NewRunwayClient(RunwayConfig{BaseURL: server.URL, APIKey: "secret", Models: models})
+	require.NoError(t, err)
+	_, err = client.Submit(t.Context(), job, "")
+	require.NoError(t, err)
+	require.Equal(t, "gen4.5", sent["model"])
+}
+
 func TestRunwaySupportsExplainsRejection(t *testing.T) {
 	err := runwaySupports(CreateRequest{Prompt: "p", Size: "1920x1080"})
 	require.ErrorIs(t, err, ErrInvalid)

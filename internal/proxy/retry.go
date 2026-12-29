@@ -521,7 +521,7 @@ func (p *Proxy) TryFallbackProxy(
 		jitter := time.Duration(rand.IntN(50)) * time.Millisecond
 		time.Sleep(jitter)
 		httputil.AttemptsFrom(r.Context()).Next(httputil.AttemptFallback, string(attemptReason))
-		proxyResp, fwdErr := p.forwardToProxy(w, r, modelID, fallbackCred, withoutForeignReasoning(r.Context(), fallbackCred, body, isDeepSeekModel(modelID) || (logCtx != nil && isDeepSeekModel(logCtx.RealModelID))), start, logCtx)
+		proxyResp, fwdErr := p.forwardToProxy(w, r, modelID, fallbackCred, clientBodyWithoutForeignReasoning(r.Context(), fallbackCred, body, isDeepSeekModel(modelID) || (logCtx != nil && isDeepSeekModel(logCtx.RealModelID))), start, logCtx)
 		if fwdErr != nil {
 			attemptReason = RetryReasonNetErr
 			// Mid-chain failure — the next fallback is tried; the final outcome
@@ -708,6 +708,10 @@ func (p *Proxy) writeFallbackResponse(
 			logCtx.TokenUsage = usage
 			if logCtx.IsImageGeneration && proxyResp.StatusCode < http.StatusBadRequest {
 				logCtx.observeImageResponseBody(proxyResp.Body)
+			}
+			// What ended the answer, which also decides whether a refusal is billed.
+			if proxyResp.StatusCode >= http.StatusOK && proxyResp.StatusCode < http.StatusMultipleChoices {
+				logCtx.stops().ObserveBody(proxyResp.Body)
 			}
 		}
 		if tokens > 0 {

@@ -215,8 +215,7 @@ func (p *Proxy) resolveOrganizationPriceAt(
 	at := logCtx.priceInstant()
 	snapshot := p.requestBillingPrices(logCtx)
 	if policy == nil {
-		matchedKey, resolved, window := snapshot.LookupAt(at, candidates...)
-		return matchedKey, resolved, window, priceSourceInfo{Source: priceSourceFile}
+		return resolveDefaultPrice(snapshot, at, candidates...)
 	}
 	if basePrice == nil {
 		baseMatchedKey, basePrice = policy.ResolvePrice(candidates...)
@@ -259,6 +258,12 @@ func priceSourceFromLogCtx(logCtx *RequestLogContext) priceSourceInfo {
 func applyPriceSourceToLogCtx(logCtx *RequestLogContext, source priceSourceInfo) {
 	if logCtx == nil {
 		return
+	}
+	if !logCtx.OrganizationPolicy.HasCustomPricing() {
+		logCtx.BillingProfileID = ""
+		if source.Source == priceSourceDB && logCtx.billingPrices != nil {
+			logCtx.BillingProfileID = logCtx.billingPrices.ProfileID
+		}
 	}
 	logCtx.BillingPriceSource = source.Source
 	logCtx.BillingPriceLive = source.Live
@@ -318,10 +323,11 @@ const (
 // base price came from (see RequestLogContext.BillingPriceLive's doc
 // comment on why mixing the two is a bug, not a simplification).
 type priceSourceInfo struct {
-	Source  string // priceSourceFile or priceSourceDB
-	Version string // the DB price-profile version; empty for the file source
-	SHA256  string // digest of whichever side was actually billed
-	Live    bool   // true only when Source is priceSourceDB because of a live priceProfileStore lookup this call
+	DefaultProfileID string
+	Source           string // priceSourceFile or priceSourceDB
+	Version          string // the DB price-profile version; empty for the file source
+	SHA256           string // digest of whichever side was actually billed
+	Live             bool   // true only when Source is priceSourceDB because of a live priceProfileStore lookup this call
 }
 
 // effectiveOrganizationPrice decides which price actually bills this
@@ -623,9 +629,16 @@ func (p *Proxy) resolveRetryBillingPriceWithSource(
 		)
 		return matchedKey, price, window, source
 	}
-	id, price, window := p.requestBillingPrices(logCtx).LookupAt(logCtx.priceInstant(), publicModelID, modelID, realModelID)
+	return resolveDefaultPrice(p.requestBillingPrices(logCtx), logCtx.priceInstant(), publicModelID, modelID, realModelID)
+}
+
+func resolveDefaultPrice(snapshot *routermodels.BillingPrices, at time.Time, candidates ...string) (string, *routermodels.ModelPrice, string, priceSourceInfo) {
+	id, price, window := snapshot.LookupAt(at, candidates...)
 	if price == nil {
-		return modelID, nil, "", priceSourceInfo{Source: priceSourceFile}
+		return "", nil, "", priceSourceInfo{}
+	}
+	if snapshot.ProfileID != "" {
+		return id, price, window, priceSourceInfo{DefaultProfileID: snapshot.ProfileID, Source: priceSourceDB, Version: snapshot.Version, SHA256: snapshot.SHA256}
 	}
 	return id, price, window, priceSourceInfo{Source: priceSourceFile}
 }

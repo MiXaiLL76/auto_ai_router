@@ -2161,8 +2161,7 @@ func (p *Proxy) executeProxyRequest(
 // Protection against infinite fallback recursion:
 // - The caller (main proxy handler or TryFallbackProxy) decides if fallback retry should be attempted
 // - This function does NOT perform fallback retry
-// - This ensures each credential (fallback or not) is tried only once per request chain
-// - Streaming responses are not retried (architectural limitation)
+// - The caller can retry an account-bound history refusal before committing the response
 func (p *Proxy) forwardToProxy(
 	_ http.ResponseWriter,
 	r *http.Request,
@@ -3397,16 +3396,13 @@ dispatch:
 				logCtx.ActualCredentialName = proxyResp.ActualCredentialName
 			}
 
-			if proxyResp.IsStreaming {
-				break // can't retry streaming
-			}
-
-			if !cred.IsFallback {
-				shouldRetry, retryReason = p.shouldRetry(cred, proxyResp.StatusCode, proxyResp.Body)
-			}
-			if cred.Type == config.ProviderTypeProxy && retryAfterForeignReasoning(r, cred, proxyResp.StatusCode, proxyResp.Body, triedCreds) {
+			if p.retryProxyAfterForeignReasoning(r, cred, proxyResp, triedCreds) {
 				shouldRetry, retryReason = true, RetryReasonForeignReasoning
 				delete(attemptedCreds, cred.Name)
+			} else if proxyResp.IsStreaming {
+				break
+			} else if !cred.IsFallback {
+				shouldRetry, retryReason = p.shouldRetry(cred, proxyResp.StatusCode, proxyResp.Body)
 			}
 
 			if !shouldRetry {
