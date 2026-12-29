@@ -22,6 +22,10 @@ func TestScopedRawBodyWindow(t *testing.T) {
 		end, _, _ := rawBodyWindow(info, at)
 		return end
 	}
+	filter := func(info *litellmdb.TokenInfo, at time.Time) scopedRawFilter {
+		_, mode, _ := rawBodyWindow(info, at)
+		return mode
+	}
 	org := captureWindow(now, now.Add(time.Hour))
 	team := captureWindow(now, now.Add(time.Minute))
 	user := captureWindow(now, now.Add(30*time.Second))
@@ -34,14 +38,31 @@ func TestScopedRawBodyWindow(t *testing.T) {
 	require.Zero(t, window(info, now.Add(time.Hour)))
 	require.Zero(t, window(info, now.Add(-time.Second)))
 	require.Zero(t, window(nil, now))
+	info.Metadata = captureWindow(now, now.Add(7*24*time.Hour))
+	require.Equal(t, now.Add(7*24*time.Hour), window(info, now))
 	for _, invalid := range []map[string]any{
-		captureWindow(now, now.Add(25*time.Hour)), captureWindow(now, now),
+		captureWindow(now, now.Add(7*24*time.Hour+time.Second)), captureWindow(now, now),
 		{"air_raw_bodies": true}, {"air_raw_bodies": map[string]any{"enabled": false}},
 		{"air_raw_bodies": map[string]any{"enabled": true, "expires_at": "never", "starts_at": "bad"}},
 	} {
 		info.Metadata = invalid
 		require.Zero(t, window(info, now))
 	}
+	// A window can narrow itself to failures or to content-policy refusals; the
+	// two switches are exclusive.
+	errorsWindow := captureWindow(now, now.Add(time.Hour))
+	errorsSettings := errorsWindow["air_raw_bodies"].(map[string]any)
+	errorsSettings["store_only_errors"] = true
+	require.Equal(t, scopedRawErrors, filter(&litellmdb.TokenInfo{OrganizationMetadata: errorsWindow}, now))
+	policyWindow := captureWindow(now, now.Add(time.Hour))
+	policySettings := policyWindow["air_raw_bodies"].(map[string]any)
+	policySettings["store_only_content_policy"] = true
+	require.Equal(t, scopedRawContentPolicy, filter(&litellmdb.TokenInfo{OrganizationMetadata: policyWindow}, now))
+	policySettings["store_only_errors"] = true
+	require.Zero(t, window(&litellmdb.TokenInfo{OrganizationMetadata: policyWindow}, now))
+	policySettings["store_only_errors"] = false
+	policySettings["store_only_content_policy"] = "true"
+	require.Zero(t, window(&litellmdb.TokenInfo{OrganizationMetadata: policyWindow}, now))
 	// A user-level setting is the owner's own: it outranks team and org, and
 	// its explicit opt-out blocks their inheritance.
 	info.Metadata = nil
@@ -130,6 +151,57 @@ func TestScopedRawBodyPublication(t *testing.T) {
 		event := p.buildRawBodyEvent(ctx, testOutcome(ctx, "failure"), time.Now())
 		require.Equal(t, ctx.scopedBodyActive(time.Now(), testOutcome(ctx, "failure")), strings.Contains(event.RequestBody, prompt))
 	}
+}
+
+func TestScopedContentPolicyCapture(t *testing.T) {
+	p := NewTestProxyBuilder().WithSingleCredential("openai_primary", "openai", "http://test.local", "upstream-key").Build()
+	sink := &stubKafkaRawBodyManager{enabled: true}
+	p.rawBodyLog = sink
+	p.kafkaLog = &stubKafkaManager{enabled: true}
+	p.rawBodyStoreRawBody = true
+	p.rawBodyStoreOnlyErrors = true
+	p.rawBodyRedactSensitiveFields = true
+	p.rawBodyAllowScopedCapture = true
+	p.modelManager.SetExternalModelIDs([]string{"deepseek-v4-flash-0731"})
+	setTestModelPrice(p, "deepseek-v4-flash-0731", &pricingmodels.ModelPrice{})
+	now := time.Now()
+	window := captureWindow(now.Add(-time.Minute), now.Add(time.Hour))
+	window["air_raw_bodies"].(map[string]any)["store_only_content_policy"] = true
+	policy := &litellmdb.TokenInfo{OrganizationMetadata: window}
+	prompt := strings.Repeat("x", maxErrorBodyRawBytes+1) + "sensitive-tail"
+	body := `{"model":"deepseek-v4-flash-0731","messages":[{"role":"user","content":"` + prompt + `"}],"metadata":{"air_raw_bodies":{"enabled":true}}}`
+	request := func() *RequestLogContext {
+		ctx := testLogCtx(t)
+		ctx.ModelID = "deepseek-v4-flash-0731"
+		ctx.StartTime = time.Now()
+		ctx.TokenInfo = policy
+		ctx.HTTPStatus = 200
+		ctx.Status = "success"
+		ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body))
+		ctx.Request.Header.Set("Content-Type", "application/json")
+		_, _, _, _, ok := p.readRequestBodyAndSelectModel(httptest.NewRecorder(), ctx.Request, ctx)
+		require.True(t, ok, ctx.ErrorMsg)
+		return ctx
+	}
+	success := request()
+	require.NoError(t, p.logSpendToLiteLLMDB(success))
+	require.Empty(t, sink.events)
+	ordinary := request()
+	ordinary.Status = "failure"
+	ordinary.HTTPStatus = 400
+	ordinary.ErrorMsg = "bad request"
+	require.NoError(t, p.logSpendToLiteLLMDB(ordinary))
+	require.Len(t, sink.events, 1)
+	require.NotContains(t, sink.events[0].RequestBody, prompt)
+	sink.events = nil
+	refusal := request()
+	refusal.Status = "failure"
+	refusal.HTTPStatus = 400
+	refusal.ErrorMsg = "The prompt was blocked by the provider's content policy"
+	refusal.ErrorBodyRaw = `{"error":{"message":"The prompt was blocked by the provider's content policy","type":"invalid_request_error","code":"content_policy_violation"}}`
+	require.NoError(t, p.logSpendToLiteLLMDB(refusal))
+	require.Len(t, sink.events, 1)
+	require.Contains(t, sink.events[0].RequestBody, prompt)
 }
 
 func TestScopedCompactUsesSubmittedBody(t *testing.T) {

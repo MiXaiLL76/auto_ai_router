@@ -13,6 +13,19 @@ import (
 // producer batch limit. Never enqueue a partial prompt as a complete one.
 const maxScopedEventBytes = 990_000
 
+// A window is diagnostics, not an archive: keep it bounded, but long enough
+// for a weekly incident to reproduce.
+const maxScopedWindow = 7 * 24 * time.Hour
+
+// Which requests of a scoped window publish their full body.
+type scopedRawFilter uint8
+
+const (
+	scopedRawAll scopedRawFilter = iota
+	scopedRawErrors
+	scopedRawContentPolicy
+)
+
 type scopedInputKey struct{}
 type scopedInput struct {
 	body     []byte
@@ -37,9 +50,9 @@ func (p *Proxy) withScopedInput(ctx context.Context, body []byte) context.Contex
 
 // Only authenticated metadata may opt in. Report the level and reason only,
 // never metadata values. An explicit opt-out blocks inheritance silently.
-func rawBodyWindow(info *litellmdb.TokenInfo, now time.Time) (time.Time, bool, string) {
+func rawBodyWindow(info *litellmdb.TokenInfo, now time.Time) (time.Time, scopedRawFilter, string) {
 	if info == nil {
-		return time.Time{}, false, ""
+		return time.Time{}, scopedRawAll, ""
 	}
 	for i, level := range []map[string]any{info.Metadata, info.UserMetadata, info.TeamMetadata, info.OrganizationMetadata} {
 		value, found := level["air_raw_bodies"]
@@ -49,38 +62,56 @@ func rawBodyWindow(info *litellmdb.TokenInfo, now time.Time) (time.Time, bool, s
 		label := [...]string{"key", "user", "team", "organization"}[i]
 		settings, ok := value.(map[string]any)
 		if !ok {
-			return time.Time{}, false, label + ": expected object"
+			return time.Time{}, scopedRawAll, label + ": expected object"
 		}
 		if settings["enabled"] == false {
-			return time.Time{}, false, ""
+			return time.Time{}, scopedRawAll, ""
 		}
-		onlyErrors := false
+		filter := scopedRawAll
 		expected := 3
+		onlyErrors := false
 		if raw, exists := settings["store_only_errors"]; exists {
 			expected++
 			onlyErrors, ok = raw.(bool)
 			if !ok {
-				return time.Time{}, false, label + ": store_only_errors must be boolean"
+				return time.Time{}, scopedRawAll, label + ": store_only_errors must be boolean"
+			}
+			if onlyErrors {
+				filter = scopedRawErrors
 			}
 		}
+		onlyContentPolicy := false
+		if raw, exists := settings["store_only_content_policy"]; exists {
+			expected++
+			onlyContentPolicy, ok = raw.(bool)
+			if !ok {
+				return time.Time{}, scopedRawAll, label + ": store_only_content_policy must be boolean"
+			}
+			if onlyContentPolicy {
+				filter = scopedRawContentPolicy
+			}
+		}
+		if onlyErrors && onlyContentPolicy {
+			return time.Time{}, scopedRawAll, label + ": store_only_errors and store_only_content_policy are mutually exclusive"
+		}
 		if settings["enabled"] != true || len(settings) != expected {
-			return time.Time{}, false, label + ": expected enabled, starts_at and expires_at"
+			return time.Time{}, scopedRawAll, label + ": expected enabled, starts_at and expires_at"
 		}
 		startText, _ := settings["starts_at"].(string)
 		endText, _ := settings["expires_at"].(string)
 		start, err := time.Parse(time.RFC3339, startText)
 		end, endErr := time.Parse(time.RFC3339, endText)
 		if err != nil || endErr != nil {
-			return time.Time{}, false, label + ": invalid RFC3339 timestamps"
+			return time.Time{}, scopedRawAll, label + ": invalid RFC3339 timestamps"
 		}
-		if !end.After(start) || end.Sub(start) > 24*time.Hour {
-			return time.Time{}, false, label + ": interval must be positive and at most 24 hours"
+		if !end.After(start) || end.Sub(start) > maxScopedWindow {
+			return time.Time{}, scopedRawAll, label + ": interval must be positive and at most 7 days"
 		}
 		if !now.Before(start) && now.Before(end) {
-			return end, onlyErrors, ""
+			return end, filter, ""
 		}
 	}
-	return time.Time{}, false, ""
+	return time.Time{}, scopedRawAll, ""
 }
 
 // Keep the ordinary, redacted snapshot independent so a stream that outlives
@@ -96,7 +127,7 @@ func (p *Proxy) captureScopedBody(ctx *RequestLogContext, body []byte) {
 	if original {
 		received = input.received
 	}
-	until, onlyErrors, reason := rawBodyWindow(ctx.TokenInfo, received)
+	until, filter, reason := rawBodyWindow(ctx.TokenInfo, received)
 	if reason != "" {
 		p.logger.WarnContext(ctx.Context(), "Invalid air_raw_bodies setting", "reason", reason, "request_id", ctx.RequestID)
 		return
@@ -117,10 +148,20 @@ func (p *Proxy) captureScopedBody(ctx *RequestLogContext, body []byte) {
 		return
 	}
 	ctx.scopedRawUntil = until
-	ctx.scopedRawOnlyErrors = onlyErrors
+	ctx.scopedRawMode = filter
 	ctx.scopedRawRequest = string(body)
 }
 
 func (ctx *RequestLogContext) scopedBodyActive(now time.Time, outcome spendOutcome) bool {
-	return !ctx.IsProxyRequest && now.Before(ctx.scopedRawUntil) && (!ctx.scopedRawOnlyErrors || outcome.isFailure())
+	if ctx.IsProxyRequest || !now.Before(ctx.scopedRawUntil) {
+		return false
+	}
+	switch ctx.scopedRawMode {
+	case scopedRawErrors:
+		return outcome.isFailure()
+	case scopedRawContentPolicy:
+		return outcome.isFailure() && outcome.errorCode == "content_policy_violation"
+	default:
+		return true
+	}
 }

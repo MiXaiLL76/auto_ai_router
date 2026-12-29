@@ -350,7 +350,7 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 		}
 	}
 	for {
-		candidate, err := p.balancer.NextRetryForModelExcludingScoped(modelID, cred, exclude, attemptedCreds, logCtx.Scope)
+		candidate, lease, err := p.balancer.NextRetryForModelExcludingScopedLease(modelID, cred, exclude, attemptedCreds, logCtx.Scope)
 		if err != nil {
 			p.logger.DebugContext(r.Context(), "No more retry credentials available",
 				"model", modelID, "attempt", attempt, "error", err)
@@ -359,6 +359,7 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 		triedCreds[candidate.Name] = true
 		exclude[candidate.Name] = true
 		if reason, _ := unsupportedCredentialRequest(candidate, prepared.baseBody, modelID); reason != "" {
+			p.rateLimiter.ReleaseLease(lease)
 			continue
 		}
 		preparedRetry, prepErr := p.prepareRequestForCredential(
@@ -386,6 +387,7 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 					"model", modelID,
 					"attempt", attempt,
 					"error", prepErr)
+				p.rateLimiter.ReleaseLease(lease)
 				continue
 			}
 			if isClientRequestFault(prepErr) {
@@ -406,13 +408,14 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 				"model", modelID,
 				"attempt", attempt,
 				"error", prepErr)
+			p.rateLimiter.ReleaseLease(lease)
 			continue
 		}
 		publicModelID := logCtx.PublicModelID
 		if publicModelID == "" {
 			publicModelID = modelID
 		}
-		retryPriceModelID, retryPrice, retryWindow := p.resolveRetryBillingPrice(
+		retryPriceModelID, retryPrice, retryWindow, retryPriceSource := p.resolveRetryBillingPriceWithSource(
 			logCtx, publicModelID, modelID, preparedRetry.realModelID,
 		)
 		if retryPrice == nil && p.spendTrackingEnabled() {
@@ -421,9 +424,19 @@ func (p *Proxy) nextCrossTypeRetryCredential(
 				"model", modelID,
 				"real_model", preparedRetry.realModelID,
 				"request_id", logCtx.RequestID)
+			p.rateLimiter.ReleaseLease(lease)
 			continue
 		}
-		logCtx.setBillingPrice(retryPriceModelID, retryPrice, retryWindow)
+		// Carried on preparedRetry, not written into logCtx here: this
+		// candidate can still be rejected by budgetCoversRetry before any
+		// request is sent, and the caller applies the price only once it
+		// decides to actually use this candidate (useRetryCredential) - see
+		// credentialPreparedRequest's doc comment on these fields.
+		preparedRetry.billingPriceModelID = retryPriceModelID
+		preparedRetry.billingPrice = retryPrice
+		preparedRetry.billingPriceWindow = retryWindow
+		preparedRetry.billingPriceSource = retryPriceSource
+		preparedRetry.rpmLease = lease
 		return candidate, preparedRetry, true, false, nil
 	}
 }
@@ -500,13 +513,13 @@ type RequestLogContext struct {
 	//
 	// Never published: it lives only between the capture and the classification
 	// in the same attempt.
-	StreamErrorPayload  string      // The untruncated terminal stream-error event; see above
-	ClientResponseBody  string      // What the client actually received for this failure, AFTER masking (identical to ErrorBodyRaw when nothing was masked, e.g. mid-stream errors detected after the response already committed -- see markProxyProviderStreamError's clientSaw param). Feeds kafkalog.RawBodyEvent.ClientResponseBody.
-	ErrorOrigin         ErrorOrigin // Which code path produced this failure (see ErrorOrigin's doc comment) -- a fixed, filterable tag distinct from ErrorMsg's free text. Empty when the cause is already self-evident from HTTPStatus/ErrorBodyRaw alone. Feeds kafkalog SpendEvent.ErrorOrigin/RawBodyEvent.ErrorOrigin and LiteLLM_SpendLogs.metadata.error_information.error_origin.
-	scopedRawOnlyErrors bool
-	scopedRawUntil      time.Time
-	scopedRawRequest    string
-	RequestBodyRaw      string // Ordinary capped client request body, captured only when kafka.raw_bodies.store_raw_body is enabled (see readRequestBodyAndSelectModel). Feeds kafkalog.RawBodyEvent.RequestBody. Empty whenever the toggle is off, so it never holds prompt content by default.
+	StreamErrorPayload string      // The untruncated terminal stream-error event; see above
+	ClientResponseBody string      // What the client actually received for this failure, AFTER masking (identical to ErrorBodyRaw when nothing was masked, e.g. mid-stream errors detected after the response already committed -- see markProxyProviderStreamError's clientSaw param). Feeds kafkalog.RawBodyEvent.ClientResponseBody.
+	ErrorOrigin        ErrorOrigin // Which code path produced this failure (see ErrorOrigin's doc comment) -- a fixed, filterable tag distinct from ErrorMsg's free text. Empty when the cause is already self-evident from HTTPStatus/ErrorBodyRaw alone. Feeds kafkalog SpendEvent.ErrorOrigin/RawBodyEvent.ErrorOrigin and LiteLLM_SpendLogs.metadata.error_information.error_origin.
+	scopedRawMode      scopedRawFilter
+	scopedRawUntil     time.Time
+	scopedRawRequest   string
+	RequestBodyRaw     string // Ordinary capped client request body, captured only when kafka.raw_bodies.store_raw_body is enabled (see readRequestBodyAndSelectModel). Feeds kafkalog.RawBodyEvent.RequestBody. Empty whenever the toggle is off, so it never holds prompt content by default.
 	// RouterResponseBody is the body the router sent back to the client,
 	// captured only when kafka.router_responses is enabled (see
 	// captureRouterResponseBody). It is the response AFTER the router's own
@@ -885,6 +898,7 @@ type Config struct {
 	ResponseCompatibility      string
 	TiktokenEnabled            bool // Local tiktoken-based prompt/completion token fallback estimation (default: true)
 	StrictAllTeamModelsACL     bool
+	StrictBudgetRetryDecline   bool // When true, decline the whole request (402) on the first retry candidate whose extra budget reservation fails, instead of trying the rest of the pool first (legacy pre-#515-fix behavior; default: false)
 	ResponseHeaderMode         config.ResponseHeaderMode
 	CredentialNameAsTeamID     bool
 
@@ -906,6 +920,21 @@ type Config struct {
 // publisher. *accountevents.Publisher satisfies it.
 type accountEventReporter interface {
 	Report(credential, provider, model string, statusCode int, retryAfterSeconds int, reason string, providerStatusCode int, throttleKind string)
+}
+
+// budgetReservation is the part of the budget reservation the proxy uses.
+//
+// It is an interface so a test can observe what the router reserves and
+// releases without a Redis: the real implementation is
+// *budget.Reserver, and the proxy only ever reserves an estimate and
+// reconciles it against the real cost.
+type budgetReservation interface {
+	// TryReserve reserves estimatedCost on the entity and reports whether
+	// the reservation stays within maxBudget.
+	TryReserve(ctx context.Context, entity string, dbSpend, estimatedCost, maxBudget float64) (bool, error)
+	// Reconcile adjusts a reserved amount by delta (negative when the
+	// reservation is given back).
+	Reconcile(ctx context.Context, entity string, delta float64) error
 }
 
 // accountEventReporterFrom returns a nil interface when the publisher is
@@ -1029,22 +1058,34 @@ type Proxy struct {
 	// moonshotToolsClients holds one client per distinct destination, so the
 	// router's calls to Moonshot reuse the connections between the requests
 	// instead of paying a fresh handshake each time.
-	moonshotToolsClients             *toolhttp.Cache
-	responseStore                    responsestore.Store // Optional: Responses API store (bbolt or Redis)
-	imagePolicyCache                 *imagepolicycache.RedisCache
-	sessionStore                     sessionBindingStore // Optional: session-sticky credential routing
-	stickyAutoCacheCtrl              bool                // Auto-inject Anthropic cache_control when session is active
-	stickyPromptHash                 bool                // Bind cache_control requests without a session marker by prompt prefix hash
-	drainUpstreamOnAbort             bool                // Keep reading upstream after client disconnect to get real usage chunk
-	drainTimeout                     time.Duration       // How long a drain may keep reading upstream after a client disconnect; resolved per model/credential, StreamDrainTimeout when unset
-	forceStreamForTTFT               bool                // Force stream:true upstream for non-streaming chat requests and reassemble the response back to non-stream JSON (TTFT on every request)
-	responseCostInBody               bool                // Add usage.cost to every client response of the text endpoints
-	tiktokenEnabled                  bool                // Local tiktoken-based prompt/completion token fallback estimation
+	moonshotToolsClients *toolhttp.Cache
+	responseStore        responsestore.Store // Optional: Responses API store (bbolt or Redis)
+	imagePolicyCache     imagePolicyCacheStore
+	sessionStore         sessionBindingStore      // Optional: session-sticky credential routing
+	realtimeSessions     *realtimeSessionRegistry // Live realtime sessions (GET /v1/realtime)
+	// realtimeBudgetInterval is how often a running realtime session
+	// re-reserves budget for the next interval of usage. The default is
+	// realtimeBudgetInterval; a test shortens it to see the budget paths
+	// without waiting for a minute.
+	realtimeBudgetInterval time.Duration
+	// realtimeCloseGrace is how long the router waits for the provider's
+	// last events after the client went away. The default is
+	// realtimeCloseGrace; a test shortens it to see the shutdown paths
+	// without waiting for the whole grace.
+	realtimeCloseGrace               time.Duration
+	stickyAutoCacheCtrl              bool          // Auto-inject Anthropic cache_control when session is active
+	stickyPromptHash                 bool          // Bind cache_control requests without a session marker by prompt prefix hash
+	drainUpstreamOnAbort             bool          // Keep reading upstream after client disconnect to get real usage chunk
+	drainTimeout                     time.Duration // How long a drain may keep reading upstream after client disconnect; resolved per model/credential, StreamDrainTimeout when unset
+	forceStreamForTTFT               bool          // Force stream:true upstream for non-streaming chat requests and reassemble the response back to non-stream JSON (TTFT on every request)
+	responseCostInBody               bool          // Add usage.cost to every client response of the text endpoints
+	tiktokenEnabled                  bool          // Local tiktoken-based prompt/completion token fallback estimation
 	strictAllTeamModelsACL           bool
+	strictBudgetRetryDecline         bool // legacy pre-#515-fix behavior: decline on the first retry candidate's budget failure instead of trying the rest of the pool
 	responseHeaderMode               config.ResponseHeaderMode
 	credentialNameAsTeamID           bool
 	bedrockDailyQuota                *bedrockDailyQuotaTracker
-	budgetReserver                   *budget.Reserver
+	budgetReserver                   budgetReservation
 	keyRateLimiter                   *ratelimit.RPMLimiter
 	budgetReservationEnabled         bool
 	keyRateLimitsEnabled             bool
@@ -1135,6 +1176,11 @@ func New(cfg *Config) *Proxy {
 		responseCompat = compatlitellm.New()
 	}
 
+	var imagePolicyCache imagePolicyCacheStore
+	if cfg.ImagePolicyCache != nil {
+		imagePolicyCache = cfg.ImagePolicyCache
+	}
+
 	p := &Proxy{
 		routerID:                         routerID,
 		balancer:                         cfg.Balancer,
@@ -1177,8 +1223,11 @@ func New(cfg *Config) *Proxy {
 		deepSeekToolsMaxRetries:          cfg.DeepSeekTools.MaxRetries,
 		retryPolicy:                      newRetryPolicy(cfg.Retry),
 		responseStore:                    cfg.ResponseStore,
-		imagePolicyCache:                 cfg.ImagePolicyCache,
+		imagePolicyCache:                 imagePolicyCache,
 		sessionStore:                     sessionStore,
+		realtimeSessions:                 newRealtimeSessionRegistry(cfg.Metrics),
+		realtimeBudgetInterval:           realtimeBudgetInterval,
+		realtimeCloseGrace:               realtimeCloseGrace,
 		stickyAutoCacheCtrl:              cfg.SessionStickyAutoCacheCtrl,
 		stickyPromptHash:                 cfg.SessionStickyPromptHash,
 		drainUpstreamOnAbort:             cfg.DrainUpstreamOnAbort,
@@ -1186,10 +1235,10 @@ func New(cfg *Config) *Proxy {
 		responseCostInBody:               cfg.ResponseCostInBody,
 		tiktokenEnabled:                  cfg.TiktokenEnabled,
 		strictAllTeamModelsACL:           cfg.StrictAllTeamModelsACL,
+		strictBudgetRetryDecline:         cfg.StrictBudgetRetryDecline,
 		responseHeaderMode:               cfg.ResponseHeaderMode,
 		credentialNameAsTeamID:           cfg.CredentialNameAsTeamID,
 		bedrockDailyQuota:                newBedrockDailyQuotaTracker(),
-		budgetReserver:                   cfg.BudgetReserver,
 		keyRateLimiter:                   cfg.KeyRateLimiter,
 		budgetReservationEnabled:         cfg.BudgetReservationEnabled,
 		keyRateLimitsEnabled:             cfg.KeyRateLimitsEnabled,
@@ -1218,6 +1267,11 @@ func New(cfg *Config) *Proxy {
 	// on by default costs nothing on every other request. An explicit false
 	// is the kill-switch, for a provider outage or a runaway cost.
 	p.deepSeekToolsEnabled = cfg.DeepSeekTools.Enabled == nil || *cfg.DeepSeekTools.Enabled
+	// The budget reservation is only set when there is one: an interface
+	// holding a nil pointer would look like a working reservation.
+	if cfg.BudgetReserver != nil {
+		p.budgetReserver = cfg.BudgetReserver
+	}
 	if p.deepSeekToolsTimeout <= 0 {
 		p.deepSeekToolsTimeout = config.DefaultDeepSeekToolsRequestTimeout
 	}
@@ -2005,8 +2059,7 @@ func (p *Proxy) executeProxyRequest(
 // Protection against infinite fallback recursion:
 // - The caller (main proxy handler or TryFallbackProxy) decides if fallback retry should be attempted
 // - This function does NOT perform fallback retry
-// - This ensures each credential (fallback or not) is tried only once per request chain
-// - Streaming responses are not retried (architectural limitation)
+// - The caller can retry an account-bound history refusal before committing the response
 func (p *Proxy) forwardToProxy(
 	_ http.ResponseWriter,
 	r *http.Request,
@@ -2082,7 +2135,7 @@ func (p *Proxy) nextRetryCredential(
 		exclude[proxyCred.Name] = true
 	}
 	for {
-		candidate, err := p.balancer.NextRetryForModelExcludingScoped(modelID, cred, exclude, attemptedCreds, logCtx.Scope)
+		candidate, lease, err := p.balancer.NextRetryForModelExcludingScopedLease(modelID, cred, exclude, attemptedCreds, logCtx.Scope)
 		if err != nil {
 			p.logger.DebugContext(r.Context(), "No more retry credentials available",
 				"model", modelID, "attempt", attempt, "error", err)
@@ -2112,6 +2165,7 @@ func (p *Proxy) nextRetryCredential(
 				"model", modelID,
 				"attempt", attempt,
 				"error", prepErr)
+			p.rateLimiter.ReleaseLease(lease)
 			continue
 		}
 		if prepErr != nil && isClientRequestFault(prepErr) {
@@ -2131,7 +2185,7 @@ func (p *Proxy) nextRetryCredential(
 			if publicModelID == "" {
 				publicModelID = modelID
 			}
-			retryPriceModelID, retryPrice, retryWindow := p.resolveRetryBillingPrice(
+			retryPriceModelID, retryPrice, retryWindow, retryPriceSource := p.resolveRetryBillingPriceWithSource(
 				logCtx, publicModelID, modelID, preparedRetry.realModelID,
 			)
 			if retryPrice == nil && p.spendTrackingEnabled() {
@@ -2142,9 +2196,17 @@ func (p *Proxy) nextRetryCredential(
 					"model", modelID,
 					"real_model", preparedRetry.realModelID,
 					"request_id", logCtx.RequestID)
+				p.rateLimiter.ReleaseLease(lease)
 				continue
 			}
-			logCtx.setBillingPrice(retryPriceModelID, retryPrice, retryWindow)
+			// Carried on preparedRetry, applied only once this candidate is
+			// actually used - see credentialPreparedRequest's doc comment and
+			// its sibling in nextCrossTypeRetryCredential.
+			preparedRetry.billingPriceModelID = retryPriceModelID
+			preparedRetry.billingPrice = retryPrice
+			preparedRetry.billingPriceWindow = retryWindow
+			preparedRetry.billingPriceSource = retryPriceSource
+			preparedRetry.rpmLease = lease
 			return candidate, preparedRetry, true, false, nil
 		}
 		triedCreds[candidate.Name] = true
@@ -2155,6 +2217,7 @@ func (p *Proxy) nextRetryCredential(
 			"model", modelID,
 			"attempt", attempt,
 			"error", prepErr)
+		p.rateLimiter.ReleaseLease(lease)
 	}
 }
 
@@ -3002,6 +3065,7 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 	var priorRetryPriceModelID string
 	var priorRetryPrice *models.ModelPrice
 	var priorRetryPriceWindow string
+	var priorRetryPriceSource priceSourceInfo
 	rememberRetryResponse := func(resp *ProxyResponse) {
 		// 401/402/403 describe the upstream credential, not the client's key.
 		// Request-scoped 400/404 already have dedicated classification below.
@@ -3014,6 +3078,7 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		priorRetryPriceModelID = logCtx.PriceModelID
 		priorRetryPrice = logCtx.ModelPrice
 		priorRetryPriceWindow = logCtx.PriceWindow
+		priorRetryPriceSource = priceSourceFromLogCtx(logCtx)
 	}
 	restoreRetryResponse := func() {
 		cred = priorRetryCred
@@ -3026,6 +3091,7 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		// this response was chosen as the better one to keep must not leave
 		// that newer window attached to the older, now-restored price.
 		logCtx.setBillingPrice(priorRetryPriceModelID, priorRetryPrice, priorRetryPriceWindow)
+		applyPriceSourceToLogCtx(logCtx, priorRetryPriceSource)
 	}
 	useRetryCredential := func(next *config.CredentialConfig, nextReq credentialPreparedRequest) {
 		cred = next
@@ -3039,6 +3105,12 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		r.URL.Path = nextReq.path
 		prepared.useCredential(next, nextReq)
 		logCtx.RealModelID = realModelID
+		// Applied only now that this candidate is actually being used - see
+		// credentialPreparedRequest's doc comment on why nextCrossTypeRetryCredential/
+		// nextRetryCredential carry the price here instead of writing it as
+		// soon as the candidate is selected.
+		logCtx.setBillingPrice(nextReq.billingPriceModelID, nextReq.billingPrice, nextReq.billingPriceWindow)
+		applyPriceSourceToLogCtx(logCtx, nextReq.billingPriceSource)
 	}
 
 dispatch:
@@ -3057,6 +3129,14 @@ dispatch:
 		var lastProxyErr error
 		var shouldRetry bool
 		var retryReason RetryReason
+		// lastBudgetDecline is non-nil only right after budgetCoversRetry refused
+		// a candidate and the pool was not yet known to be exhausted. If the very
+		// next nextCrossTypeRetryCredential call then reports no candidate left
+		// at all, the cascade ran out *because of* that decline, not some other
+		// reason - the audit's second acceptance scenario (every remaining route
+		// budget-insufficient) answers 402, not the generic cascade-exhausted
+		// fallback below.
+		var lastBudgetDecline *budgetRetryDecline
 
 		for attempt := retryStart; attempt <= p.maxProviderRetries; attempt++ {
 			if attempt > retryStart {
@@ -3079,7 +3159,7 @@ dispatch:
 						"attempt", attempt+1, "request_id", logCtx.RequestID)
 					break
 				}
-				nextCred, nextReq, ok, _, prepFault := p.nextCrossTypeRetryCredential(r, prepared, logCtx, cred, triedCreds, attemptedCreds, attempt, true)
+				nextCred, nextReq, ok, rateLimited, prepFault := p.nextCrossTypeRetryCredential(r, prepared, logCtx, cred, triedCreds, attemptedCreds, attempt, true)
 				if prepFault != nil {
 					// The request itself is at fault: no other credential can
 					// accept it either, so the client gets the classified error
@@ -3087,12 +3167,69 @@ dispatch:
 					writeClientRequestFault(w, logCtx, prepFault)
 					return
 				}
+				if !p.strictBudgetRetryDecline {
+					// A Qodo-flagged Confirmed finding: skipping a budget-rejected
+					// candidate by `continue`-ing the outer attempt loop consumed
+					// one of the limited attempt slots per skip, so a string of
+					// budget-rejected candidates could exhaust maxProviderRetries
+					// before ever reaching an affordable one deeper in the pool,
+					// even though the pool itself was not exhausted. Candidate
+					// selection now loops here, within this same retry
+					// opportunity, until it finds an affordable candidate or the
+					// pool itself runs out - neither consumes an attempt slot.
+					for ok {
+						budgetOK, decline := p.budgetCoversRetry(r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body, nextReq.billingPrice)
+						if budgetOK {
+							lastBudgetDecline = nil
+							break
+						}
+						// The balancer's own selection (inside
+						// nextCrossTypeRetryCredential, just above) already
+						// consumed nextCred's RPM/TPM slot atomically as part of
+						// returning it as a candidate - before this budget check
+						// ever ran. Rejecting it here without releasing that slot
+						// would waste real capacity on a candidate that never
+						// actually received a request: a third-party review
+						// reproduced this against live Valkey (a route with
+						// RPM=1 was reported exhausted after zero provider calls).
+						p.rateLimiter.ReleaseLease(nextReq.rpmLease)
+						// triedCreds only, not attemptedCreds: this candidate was
+						// never actually dispatched to (rejected before the
+						// request left), and attemptedCreds is the balancer's
+						// history of real attempts - hasTriedPriorityCredential
+						// reads it to decide whether this chain has already
+						// cascaded through a real priority tier. Marking a
+						// budget-skipped priority-tier candidate as attempted
+						// made the balancer narrow straight to the unprioritized
+						// pool on the next lookup, skipping other untried
+						// priority-tier candidates entirely - a confirmed bug a
+						// colleague's review caught with a live repro.
+						triedCreds[nextCred.Name] = true
+						lastBudgetDecline = &decline
+						nextCred, nextReq, ok, rateLimited, prepFault = p.nextCrossTypeRetryCredential(r, prepared, logCtx, cred, triedCreds, attemptedCreds, attempt, true)
+						if prepFault != nil {
+							writeClientRequestFault(w, logCtx, prepFault)
+							return
+						}
+					}
+				}
 				if !ok {
+					// A Qodo-flagged Medium finding: a prior budget decline must
+					// not mask a genuine rate-limit exhaustion (the pool's
+					// remaining candidates are RPM/TPM-saturated, not
+					// unaffordable) with the wrong status - only decline for
+					// budget when that is actually why nothing is left.
+					if !p.strictBudgetRetryDecline && !rateLimited && lastBudgetDecline != nil {
+						p.declineRetryForBudget(w, r, logCtx, *lastBudgetDecline)
+						return
+					}
 					break
 				}
 				useRetryCredential(nextCred, nextReq)
-				if !p.adjustReservationForRetry(w, r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body) {
-					return
+				if p.strictBudgetRetryDecline {
+					if !p.adjustReservationForRetry(w, r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body) {
+						return
+					}
 				}
 				httputil.AttemptsFrom(r.Context()).Next(httputil.AttemptRetry, string(retryReason))
 				p.logger.WarnContext(r.Context(), "Retrying with next credential",
@@ -3129,16 +3266,13 @@ dispatch:
 				logCtx.ActualCredentialName = proxyResp.ActualCredentialName
 			}
 
-			if proxyResp.IsStreaming {
-				break // can't retry streaming
-			}
-
-			if !cred.IsFallback {
-				shouldRetry, retryReason = p.shouldRetry(cred, proxyResp.StatusCode, proxyResp.Body)
-			}
-			if cred.Type == config.ProviderTypeProxy && retryAfterForeignReasoning(r, cred, proxyResp.StatusCode, proxyResp.Body, triedCreds) {
+			if p.retryProxyAfterForeignReasoning(r, cred, proxyResp, triedCreds) {
 				shouldRetry, retryReason = true, RetryReasonForeignReasoning
 				delete(attemptedCreds, cred.Name)
+			} else if proxyResp.IsStreaming {
+				break
+			} else if !cred.IsFallback {
+				shouldRetry, retryReason = p.shouldRetry(cred, proxyResp.StatusCode, proxyResp.Body)
 			}
 
 			if !shouldRetry {
@@ -3279,7 +3413,7 @@ dispatch:
 		// what the client actually received.
 
 		// Write response (streaming or non-streaming)
-		tokenUsageOptions := tokenUsageExtractionOptionsForResponse(cred, proxyResp.Headers)
+		tokenUsageOptions := tokenUsageExtractionOptionsForResponse(modelID, realModelID, cred, proxyResp.Headers)
 		// Populated in the non-streaming branch below via extractOpenAITokensAndUsage
 		// (plan item G — one shared decode of proxyResp.Body instead of the
 		// rate-limiter's extractTokensFromResponse and the spend-logging
@@ -3657,6 +3791,10 @@ dispatch:
 		// attempt the response came on. Every report of that attempt is made
 		// for it, and the 429's kind is put on it by this number.
 		attemptNumber int
+		// lastBudgetDecline is non-nil only right after budgetCoversRetry
+		// refused a candidate and the pool was not yet known to be exhausted;
+		// see its sibling declaration in the proxy-like dispatch branch above.
+		lastBudgetDecline *budgetRetryDecline
 	)
 	// A failure that ends the request anywhere below still bills the replies
 	// a fan-out kept (the final error response bills them itself before it
@@ -3716,6 +3854,37 @@ dispatch:
 				writeClientRequestFault(w, logCtx, prepFault)
 				return
 			}
+			if !p.strictBudgetRetryDecline {
+				// A Qodo-flagged Confirmed finding: skipping a budget-rejected
+				// candidate by `continue`-ing the outer attempt loop consumed
+				// one of the limited attempt slots per skip, so a string of
+				// budget-rejected candidates could exhaust maxProviderRetries
+				// before ever reaching an affordable one deeper in the pool,
+				// even though the pool itself was not exhausted. Candidate
+				// selection now loops here, within this same retry
+				// opportunity, until it finds an affordable candidate or the
+				// pool itself runs out - neither consumes an attempt slot.
+				for ok {
+					budgetOK, decline := p.budgetCoversRetry(r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body, nextReq.billingPrice)
+					if budgetOK {
+						lastBudgetDecline = nil
+						break
+					}
+					// The balancer's own selection already consumed nextCred's
+					// RPM/TPM slot atomically - see the sibling proxy-like
+					// dispatch branch's identical comment above.
+					p.rateLimiter.ReleaseLease(nextReq.rpmLease)
+					// triedCreds only, not attemptedCreds - see the sibling
+					// proxy-like dispatch branch's identical comment above.
+					triedCreds[nextCred.Name] = true
+					lastBudgetDecline = &decline
+					nextCred, nextReq, ok, retryRateLimited, prepFault = p.nextCrossTypeRetryCredential(r, prepared, logCtx, cred, triedCreds, attemptedCreds, attempt, len(embedFanOutReplies.byInput) == 0)
+					if prepFault != nil {
+						writeClientRequestFault(w, logCtx, prepFault)
+						return
+					}
+				}
+			}
 			if !ok {
 				// The cascade ran out because every candidate was rate-limited
 				// (RPM/TPM saturated), not because there is no candidate at all.
@@ -3726,6 +3895,15 @@ dispatch:
 				// instead of hammering the pool.
 				if retryRateLimited {
 					rateLimitExhausted = true
+				}
+				// A Qodo-flagged Medium finding: a prior budget decline must
+				// not mask a genuine rate-limit exhaustion (the pool's
+				// remaining candidates are RPM/TPM-saturated, not
+				// unaffordable) with the wrong status - only decline for
+				// budget when that is actually why nothing is left.
+				if !p.strictBudgetRetryDecline && !retryRateLimited && lastBudgetDecline != nil {
+					p.declineRetryForBudget(w, r, logCtx, *lastBudgetDecline)
+					return
 				}
 				break
 			}
@@ -3739,8 +3917,10 @@ dispatch:
 			responseBody = nil
 
 			useRetryCredential(nextCred, nextReq)
-			if !p.adjustReservationForRetry(w, r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body) {
-				return
+			if p.strictBudgetRetryDecline {
+				if !p.adjustReservationForRetry(w, r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body) {
+					return
+				}
 			}
 			httputil.AttemptsFrom(r.Context()).Next(httputil.AttemptRetry, string(retryReason))
 
@@ -4573,7 +4753,7 @@ func (p *Proxy) writeDirectStreamingResponse(
 			}
 		} else {
 			// Error response: stream as-is
-			err := p.handleStreamingWithTokens(w, resp, cred.Name, modelID, logCtx)
+			err := p.handleStreamingWithTokens(w, resp, cred.Name, modelID, logCtx, deepSeekNativeCapableFor(modelID, realModelID, cred))
 			if err != nil {
 				p.logStreamHandlerError(r.Context(), "Failed to handle streaming response", err,
 					"credential", cred.Name, "model", modelID, "request_id", logCtx.RequestID)
@@ -4675,7 +4855,7 @@ func (p *Proxy) writeDirectStreamingResponse(
 	} else if prepared.passthroughResponses {
 		// Codex passthrough: provider returns native Responses API SSE — forward as-is.
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			if err := p.handlePassthroughResponsesStreaming(w, resp, cred.Name, realModelID, logCtx, saveResponseFn); err != nil {
+			if err := p.handlePassthroughResponsesStreaming(w, resp, cred.Name, realModelID, logCtx, saveResponseFn, tokenUsageExtractionOptionsForResponse(modelID, realModelID, cred, resp.Header)); err != nil {
 				p.logStreamHandlerError(r.Context(), "Failed to handle passthrough Responses API streaming", err,
 					"credential", cred.Name, "model", modelID, "request_id", logCtx.RequestID)
 			} else {
@@ -4683,7 +4863,7 @@ func (p *Proxy) writeDirectStreamingResponse(
 			}
 		} else {
 			// Error response: stream as-is
-			err := p.handleStreamingWithTokens(w, resp, cred.Name, modelID, logCtx)
+			err := p.handleStreamingWithTokens(w, resp, cred.Name, modelID, logCtx, deepSeekNativeCapableFor(modelID, realModelID, cred))
 			if err != nil {
 				p.logStreamHandlerError(r.Context(), "Failed to handle streaming response", err,
 					"credential", cred.Name, "model", modelID, "request_id", logCtx.RequestID)
@@ -4764,7 +4944,7 @@ func (p *Proxy) writeDirectStreamingResponse(
 				// away is an outcome of its own, and the spend row
 				// says so.
 				markStreamFailure(logCtx, context.Canceled)
-				p.finalizeStreamingLog(logCtx, 0, nil, "openai", resp.StatusCode, false)
+				p.finalizeStreamingLog(logCtx, 0, nil, "openai", resp.StatusCode, false, deepSeekNativeCapableFor(modelID, realModelID, cred))
 				return
 			case streamErr != nil:
 				p.logger.WarnContext(r.Context(), "The router-run search/fetch loop failed",
@@ -4807,7 +4987,7 @@ func (p *Proxy) writeDirectStreamingResponse(
 					logCtx.ErrorMsg = "the upstream stream broke before it ended"
 					p.finalizeStreamingLog(logCtx, p.countStreamedTextTokens(modelID, loop.body),
 						withDeepSeekToolUsage(loop.lastChunk, loop.usage),
-						"openai", resp.StatusCode, false)
+						"openai", resp.StatusCode, false, deepSeekNativeCapableFor(modelID, realModelID, cred))
 					streamCompleted = true
 					break
 				}
@@ -4850,7 +5030,7 @@ func (p *Proxy) writeDirectStreamingResponse(
 					}
 					p.finalizeStreamingLog(logCtx, p.countStreamedTextTokens(tokenizerModelID, loop.body),
 						withDeepSeekToolUsage(loop.lastChunk, loop.usage),
-						"openai", resp.StatusCode, false)
+						"openai", resp.StatusCode, false, deepSeekNativeCapableFor(modelID, realModelID, cred))
 				}
 				streamCompleted = true
 			}
@@ -4988,7 +5168,7 @@ func (p *Proxy) prepareDirectBufferedResponse(
 	// For error responses (4xx/5xx) pass the provider body through unchanged.
 	// nativeResponses path skips this step — provider→Responses API conversion
 	// happens further down via provResponses.ResponseTo().
-	tokenUsageOptions := tokenUsageExtractionOptionsForResponse(cred, resp.Header)
+	tokenUsageOptions := tokenUsageExtractionOptionsForResponse(modelID, realModelID, cred, resp.Header)
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 && !prepared.nativeResponses && conv != nil && !conv.IsPassthrough() {
 		convertedBody, convErr := conv.ResponseTo([]byte(decodedBody))
 		if convErr != nil {

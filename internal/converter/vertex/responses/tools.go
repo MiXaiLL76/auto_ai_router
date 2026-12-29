@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
 	"github.com/mixaill76/auto_ai_router/internal/converter/vertex"
 	"google.golang.org/genai"
@@ -30,7 +31,12 @@ func responsesToolsToVertex(tools []responses.Tool) ([]*genai.Tool, error) {
 				Description: t.Description,
 			}
 			if t.Parameters != nil {
-				if schema := interfaceToSchema(t.Parameters); schema != nil {
+				schema, err := interfaceToSchemaChecked(t.Parameters)
+				if err != nil {
+					return nil, converterutil.NewRequestValidationError(
+						fmt.Sprintf("tools[%d].function.parameters", i), err.Error())
+				}
+				if schema != nil {
 					decl.Parameters = schema
 				}
 			}
@@ -44,6 +50,9 @@ func responsesToolsToVertex(tools []responses.Tool) ([]*genai.Tool, error) {
 			if tool != nil {
 				builtinTools = append(builtinTools, tool)
 			}
+
+		case "video_read":
+			return nil, errVideoNotSupportedOnVertex("tools[].video_read")
 
 		case "code_interpreter":
 			builtinTools = append(builtinTools, &genai.Tool{
@@ -122,11 +131,41 @@ func responsesToolChoiceToVertex(toolChoice interface{}) *genai.ToolConfig {
 	return &genai.ToolConfig{FunctionCallingConfig: fcc}
 }
 
-// interfaceToSchema converts an interface{} (JSON-compatible) to *genai.Schema.
-func interfaceToSchema(params interface{}) *genai.Schema {
+// interfaceToSchemaChecked converts an interface{} (JSON-compatible) to
+// *genai.Schema.
+//
+// The walk is bounded by the vertex converter's depth and node budgets: a
+// literal schema nested tens of thousands of levels deep must not overflow the
+// goroutine stack (the failure class the vertex converter bounds), and this
+// path runs before any vertex-side check on the same input. An over-budget
+// schema is reported as an error, so the caller can reject the request
+// instead of forwarding a partially converted schema.
+func interfaceToSchemaChecked(params interface{}) (*genai.Schema, error) {
+	s := schemaNodeBuilder{}
+	schema, err := s.build(params, 1)
+	if err != nil {
+		return nil, err
+	}
+	return schema, nil
+}
+
+// schemaNodeBuilder converts one schema tree while enforcing vertex's depth
+// and node budgets, so the recursion is capped at vertex.MaxSchemaDepth.
+type schemaNodeBuilder struct {
+	nodes int
+}
+
+func (s *schemaNodeBuilder) build(params interface{}, depth int) (*genai.Schema, error) {
+	if depth > vertex.MaxSchemaDepth {
+		return nil, fmt.Errorf("JSON schema exceeds maximum expansion depth of %d", vertex.MaxSchemaDepth)
+	}
+	s.nodes++
+	if s.nodes > vertex.MaxSchemaNodes {
+		return nil, fmt.Errorf("JSON schema exceeds maximum expansion size of %d nodes", vertex.MaxSchemaNodes)
+	}
 	paramsMap, ok := params.(map[string]interface{})
 	if !ok {
-		return nil
+		return nil, nil
 	}
 
 	schema := &genai.Schema{}
@@ -145,40 +184,52 @@ func interfaceToSchema(params interface{}) *genai.Schema {
 	if enumValues, ok := paramsMap["enum"].([]interface{}); ok {
 		schema.Enum = make([]string, 0, len(enumValues))
 		for _, value := range enumValues {
-			if s, ok := value.(string); ok {
-				schema.Enum = append(schema.Enum, s)
+			if str, ok := value.(string); ok {
+				schema.Enum = append(schema.Enum, str)
 			}
 		}
 	}
 	if requiredValues, ok := paramsMap["required"].([]interface{}); ok {
 		schema.Required = make([]string, 0, len(requiredValues))
 		for _, value := range requiredValues {
-			if s, ok := value.(string); ok {
-				schema.Required = append(schema.Required, s)
+			if str, ok := value.(string); ok {
+				schema.Required = append(schema.Required, str)
 			}
 		}
 	}
 	if items, ok := paramsMap["items"]; ok {
-		schema.Items = interfaceToSchema(items)
+		child, err := s.build(items, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		schema.Items = child
 	}
 	if properties, ok := paramsMap["properties"].(map[string]interface{}); ok {
 		schema.Properties = make(map[string]*genai.Schema, len(properties))
 		for name, value := range properties {
-			if propertySchema := interfaceToSchema(value); propertySchema != nil {
-				schema.Properties[name] = propertySchema
+			child, err := s.build(value, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			if child != nil {
+				schema.Properties[name] = child
 			}
 		}
 	}
 	if anyOf, ok := paramsMap["anyOf"].([]interface{}); ok {
 		schema.AnyOf = make([]*genai.Schema, 0, len(anyOf))
 		for _, value := range anyOf {
-			if anyOfSchema := interfaceToSchema(value); anyOfSchema != nil {
-				schema.AnyOf = append(schema.AnyOf, anyOfSchema)
+			child, err := s.build(value, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			if child != nil {
+				schema.AnyOf = append(schema.AnyOf, child)
 			}
 		}
 	}
 
-	return schema
+	return schema, nil
 }
 
 func schemaTypeFromString(typeName string) genai.Type {

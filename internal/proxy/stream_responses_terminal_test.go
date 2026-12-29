@@ -146,7 +146,7 @@ func TestResponsesTerminalEvent_MatchesPayloadExtractors(t *testing.T) {
 			require.True(t, ok)
 			for _, alreadyExcludesCachedAudio := range []bool{false, true} {
 				extractor := &openAIStreamUsageExtractor{audioInputAlreadyExcludesCachedAudio: alreadyExcludesCachedAudio}
-				parsed := event.finalChunkParse([]byte(payload), alreadyExcludesCachedAudio)
+				parsed := event.finalChunkParse([]byte(payload), alreadyExcludesCachedAudio, false)
 				assert.Equal(t, extractor.ExtractUsage([]byte(payload)), parsed.usage, "usage, cached audio excluded=%v", alreadyExcludesCachedAudio)
 				assert.Equal(t, extractStreamErrorEvent([]byte(payload)), parsed.errorEvent)
 			}

@@ -840,16 +840,25 @@ func (logCtx *RequestLogContext) applyWebSearchUsageDefaults(usage *converter.To
 // requested name, then by the models it resolves to, so a model's margin also
 // applies to a request through its alias.
 func (logCtx *RequestLogContext) applyCostMargin(costs *converter.TokenCosts) {
+	logCtx.applyCostMarginFor(logCtx.Credential, logCtx.RealModelID, costs)
+}
+
+// applyCostMarginFor is applyCostMargin for an explicit route: the retry-time
+// budget check prices a CANDIDATE that has not been installed on logCtx yet
+// (its credential and real model are applied only once the candidate is
+// actually used), so looking at logCtx.Credential/logCtx.RealModelID there
+// would take the previous route's provider and real model for the margin.
+func (logCtx *RequestLogContext) applyCostMarginFor(cred *config.CredentialConfig, realModelID string, costs *converter.TokenCosts) {
 	var provider config.ProviderType
-	if logCtx.Credential != nil {
-		provider = logCtx.Credential.Type
+	if cred != nil {
+		provider = cred.Type
 	}
 	canonical := logCtx.CanonicalModelID
 	if logCtx.publicAliasTarget != "" {
 		canonical = logCtx.publicAliasTarget
 	}
 	candidates := modelNameCandidates(logCtx.PublicModelID, canonical, logCtx.ModelID)
-	margin, ok := logCtx.TokenInfo.CostMargin(string(provider), append(candidates, logCtx.RealModelID)...)
+	margin, ok := logCtx.TokenInfo.CostMargin(string(provider), append(candidates, realModelID)...)
 	if !ok {
 		return
 	}

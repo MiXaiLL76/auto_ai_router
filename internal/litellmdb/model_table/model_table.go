@@ -927,6 +927,15 @@ func applyAirModelParams(cfg *config.ModelRPMConfig, params *queries.GenericLite
 	if params.AirSupportsVision != nil {
 		cfg.SupportsVision = params.AirSupportsVision
 	}
+	if params.AirSupportsAudioInput != nil {
+		cfg.SupportsAudioInput = params.AirSupportsAudioInput
+	}
+	if params.AirSupportsVideoClient != nil {
+		cfg.SupportsVideoClient = params.AirSupportsVideoClient
+	}
+	if params.AirSupportsVideoServer != nil {
+		cfg.SupportsVideoServer = params.AirSupportsVideoServer
+	}
 	if params.AirDrainOnAbort != nil {
 		cfg.DrainUpstreamOnAbort = *params.AirDrainOnAbort
 		cfg.DrainUpstreamOnAbortSet = true
