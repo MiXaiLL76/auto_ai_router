@@ -56,8 +56,9 @@ func (logCtx *RequestLogContext) noteRelayedRefusal(cred *config.CredentialConfi
 
 // noteStreamRefusal reads a Claude stream up to its first event that is not
 // message_start or ping, which tells a refusal before any output from an
-// answer. resp.Body then replays what was read. A stream that stalls before
-// that event for longer than timeout is closed, and timedOut is true.
+// answer. resp.Body then replays what was read, and ends there after a refusal.
+// A stream that stalls before that event for longer than timeout is closed, and
+// timedOut is true.
 func (logCtx *RequestLogContext) noteStreamRefusal(resp *http.Response, cred *config.CredentialConfig, realModelID string, timeout time.Duration) (timedOut bool) {
 	logCtx.refusedBeforeOutput = false
 	if !logCtx.refusalIsError || resp.StatusCode != http.StatusOK || !isAnthropicResponse(cred, realModelID, "") {
@@ -81,6 +82,10 @@ func (logCtx *RequestLogContext) noteStreamRefusal(resp *http.Response, cred *co
 		logCtx.refusedBeforeOutput, decided = streamRefusedBeforeOutput(events)
 	}
 	readErr = deadline.stop(readErr)
+	if logCtx.refusedBeforeOutput && readErr == nil {
+		// The refusal's event has the usage: do not wait for the upstream to close.
+		readErr = io.EOF
+	}
 	resp.Body = &replayReadCloser{prefix: seen, err: readErr, rest: resp.Body}
 	return deadline.fired.Load()
 }

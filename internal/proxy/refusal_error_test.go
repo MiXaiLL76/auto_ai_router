@@ -219,7 +219,11 @@ func TestNoteStreamRefusal(t *testing.T) {
 			assert.Equal(t, tc.refused, logCtx.refusedBeforeOutput)
 			replayed, err := io.ReadAll(resp.Body)
 			require.NoError(t, err)
-			assert.Equal(t, tc.stream, string(replayed), "the stream is forwarded as received")
+			want := tc.stream
+			if tc.refused {
+				want = strings.TrimSuffix(want, "\n") // ends at the refusal's own line
+			}
+			assert.Equal(t, want, string(replayed), "the stream is forwarded as received")
 		})
 	}
 }
@@ -247,6 +251,81 @@ func TestStalledStreamBeforeOutputTimesOut(t *testing.T) {
 				require.Len(t, db.loggedEntries, 1)
 				assert.Equal(t, "failure", db.loggedEntries[0].Status)
 			})
+		}
+	}
+}
+
+// The refusal is known and billed from its own event, so an upstream that never
+// closes the stream after it must not delay the 400, wherever a read cut it.
+func TestRefusalDoesNotWaitForStreamEnd(t *testing.T) {
+	const start = `{"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[],"usage":{"input_tokens":17,"output_tokens":0}}}`
+	const refusal = `{"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":0}}`
+	const stop = `{"type":"message_stop"}`
+	bedrockStop := string(refusalBedrockFrame(stop))
+	sse := "data: " + start + "\n\ndata: " + refusal + "\n"
+	bedrock := string(refusalBedrockFrame(start)) + string(refusalBedrockFrame(refusal))
+	for name, tc := range map[string]struct {
+		provider config.ProviderType
+		stream   string
+	}{
+		"anthropic/refusal line":  {config.ProviderTypeAnthropic, sse},
+		"anthropic/cut next line": {config.ProviderTypeAnthropic, sse + "\ndata: {\"type\":\"mess"},
+		"anthropic/message_stop":  {config.ProviderTypeAnthropic, sse + "\ndata: " + stop + "\n\n"},
+		"bedrock/refusal frame":   {config.ProviderTypeBedrock, bedrock},
+		"bedrock/cut next frame":  {config.ProviderTypeBedrock, bedrock + bedrockStop[:len(bedrockStop)/2]},
+	} {
+		for _, endpoint := range []string{"/v1/chat/completions", "/v1/responses"} {
+			for _, stream := range []bool{true, false} {
+				for _, relayed := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s%s/stream=%t/relayed=%t", name, endpoint, stream, relayed), func(t *testing.T) {
+						release := make(chan struct{})
+						upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+							_, _ = io.Copy(io.Discard, r.Body)
+							w.Header().Set("Content-Type", "text/event-stream")
+							if tc.provider == config.ProviderTypeBedrock {
+								w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
+							}
+							_, _ = io.WriteString(w, tc.stream)
+							w.(http.Flusher).Flush()
+							select {
+							case <-release:
+							case <-r.Context().Done():
+							}
+						}))
+						t.Cleanup(upstream.Close)
+						defer close(release) // before the servers close, which wait for their requests
+						builder := NewTestProxyBuilder().
+							WithSingleCredential("claude", tc.provider, upstream.URL, "key").
+							WithForceStreamForTTFT(!stream).
+							WithRequestTimeout(5 * time.Second).
+							WithMaxProviderRetries(0)
+						if tc.provider == config.ProviderTypeBedrock {
+							builder.config.ModelManager = pricing.New(builder.config.Logger, 50, []config.ModelRPMConfig{
+								{Name: refusalTestModel, Model: "anthropic.claude-sonnet-4-5-test", Credential: "claude"},
+							})
+							builder.config.ModelManager.LoadModelsFromConfig(builder.config.Credentials)
+						}
+						prx, db := refusalTestProxy(builder)
+						if relayed {
+							next := httptest.NewServer(http.HandlerFunc(prx.ProxyRequest))
+							t.Cleanup(next.Close)
+							prx, db = refusalTestProxy(NewTestProxyBuilder().
+								WithSingleCredential("next-air", config.ProviderTypeAIR, next.URL, "master-key").
+								WithRequestTimeout(5 * time.Second).
+								WithMaxProviderRetries(0))
+						}
+						done := make(chan *httptest.ResponseRecorder, 1)
+						go func() { done <- sendRefusedRequest(prx, endpoint, stream) }()
+						select {
+						case w := <-done:
+							assertRefusalError(t, w)
+							assertRefusalRow(t, db.loggedEntries)
+						case <-time.After(3 * time.Second):
+							t.Fatal("the 400 waits for the upstream to close the stream")
+						}
+					})
+				}
+			}
 		}
 	}
 }

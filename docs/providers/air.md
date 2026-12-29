@@ -49,6 +49,8 @@ Air-Refusal-Before-Output: 1
 
 The calling AIR bills by that usage, and answers its own client 400 `content_policy_violation` on `/v1/chat/completions` and `/v1/responses` (see [Classifier refusals](../getting-started/api.md#classifier-refusals)). Without the header (an older upstream) the client keeps getting HTTP 200. An upstream called with an ordinary key answers the 400 itself, and the calling router then sees no usage to bill.
 
+The header is read on `type: proxy` credentials too, so that an AIR still configured as `proxy` keeps working. The router trusts it without checking the body: a generic upstream must not send it, or its HTTP 200 answers become 400 on those two endpoints.
+
 ## When to use `proxy`
 
 Use `type: proxy` for generic OpenAI-compatible APIs that are not Auto AI Router instances.
