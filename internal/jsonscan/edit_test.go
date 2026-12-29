@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -751,4 +752,198 @@ func TestTopReplacementChecksEnclosingDepth(t *testing.T) {
 	if _, ok := top.ReplaceArray("x", [][]byte{nested(9999)}); ok {
 		t.Fatal("array replacement overflowed the enclosing array's depth limit")
 	}
+}
+
+func TestRustStructDecodeMatchesStdlib(t *testing.T) {
+	type envelope struct {
+		Name  string          `json:"name"`
+		Flag  bool            `json:"flag"`
+		Count int8            `json:"count"`
+		ID    uint64          `json:"id"`
+		Rate  float32         `json:"rate"`
+		Wide  float64         `json:"wide"`
+		Raw   json.RawMessage `json:"raw"`
+	}
+	cases := []struct {
+		raw    string
+		native bool
+	}{
+		{`{"NAME":"héllo\n","flag":true,"count":-128,"id":18446744073709551615,"rate":0.1,"wide":-0,"raw":[ 1, 2 ],"unknown":1e999}`, true},
+		{`{"name":null,"flag":null,"count":null,"raw":null}`, true},
+		{`{"name":"old","Name":"new"}`, false},
+		{`{"\u006eame":"escaped"}`, false},
+		{`{"name":"set","count":128,"id":3}`, false},
+		{`{"id":18446744073709551616,"rate":1e99}`, false},
+		{`{"raw":[1,]}`, false},
+		{`null`, false},
+	}
+	for _, tc := range cases {
+		original := envelope{Name: "original", Flag: true, Count: 9, ID: 5}
+		got, want := original, original
+		raw := []byte(tc.raw)
+		if native := unmarshalRustStruct(raw, &got); native != tc.native {
+			t.Fatalf("native path for %s = %v, want %v", raw, native, tc.native)
+		}
+		if !tc.native && !reflect.DeepEqual(got, original) {
+			t.Fatalf("fallback changed destination for %s", raw)
+		}
+		got = original
+		gotErr := Unmarshal(raw, &got)
+		wantErr := json.Unmarshal(raw, &want)
+		if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(gotErr, wantErr) ||
+			math.Float64bits(got.Wide) != math.Float64bits(want.Wide) {
+			t.Fatalf("decode %s: got %+v (%v), want %+v (%v)", raw, got, gotErr, want, wantErr)
+		}
+		clear(raw)
+		if len(want.Raw) != 0 && !bytes.Equal(got.Raw, want.Raw) {
+			t.Fatal("decoded RawMessage aliases the source")
+		}
+	}
+}
+
+func TestRustStructEncodeMatchesStdlib(t *testing.T) {
+	type envelope struct {
+		Text    string `json:"text"`
+		Count   int64  `json:"count"`
+		ID      uint64 `json:"id"`
+		Active  bool   `json:"active"`
+		Omitted string `json:"omitted,omitempty"`
+		Ignored string `json:"-"`
+	}
+	value := envelope{Text: "quote \"\\ <>&\t\n\x7f\u2028\u2029 � \xff", Count: math.MinInt64, ID: math.MaxUint64, Ignored: "hidden"}
+	for _, input := range []any{value, &value, envelope{Omitted: "included", Active: true}} {
+		want, err := json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, native := marshalRustStruct(input)
+		if !native || !bytes.Equal(got, want) {
+			t.Fatalf("encode got %q (native %v), want %q", got, native, want)
+		}
+	}
+}
+
+type structCodecHook struct{ Value int }
+
+func (h *structCodecHook) UnmarshalJSON([]byte) error {
+	h.Value = 42
+	return nil
+}
+
+func (h *structCodecHook) MarshalJSON() ([]byte, error) {
+	return []byte(`"custom"`), nil
+}
+
+func TestRustStructPreservesCodecHooks(t *testing.T) {
+	var hook structCodecHook
+	if unmarshalRustStruct([]byte(`{"Value":1}`), &hook) {
+		t.Fatal("native decoder bypassed a custom method")
+	}
+	if err := Unmarshal([]byte(`{"Value":1}`), &hook); err != nil || hook.Value != 42 {
+		t.Fatalf("custom decoder = %+v, %v", hook, err)
+	}
+	if _, native := marshalRustStruct(&hook); native {
+		t.Fatal("native encoder bypassed a custom method")
+	}
+	if out, err := Marshal(&hook); err != nil || string(out) != `"custom"` {
+		t.Fatalf("custom encoder = %s, %v", out, err)
+	}
+}
+
+func FuzzTypedStructAgainstEncodingJSON(f *testing.F) {
+	type event struct {
+		Type  string          `json:"type"`
+		Error json.RawMessage `json:"error"`
+		Index int32           `json:"index"`
+		Full  uint64          `json:"full"`
+		Rate  float32         `json:"rate"`
+		Done  bool            `json:"done"`
+	}
+	for _, seed := range []string{
+		`{}`, `null`, `{"type":"response.failed","error":{"code":"oops"}}`,
+		`{"TYPE":"first","type":"second","full":18446744073709551615,"rate":-0}`,
+		`{"done":true,"type":"\ud83d\ude03","index":2147483648}`,
+	} {
+		f.Add([]byte(seed))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		initial := event{Type: "preset", Index: 42, Done: true}
+		got, want := initial, initial
+		gotErr := Unmarshal(data, &got)
+		wantErr := json.Unmarshal(data, &want)
+		if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(gotErr, wantErr) ||
+			math.Float32bits(got.Rate) != math.Float32bits(want.Rate) {
+			t.Fatalf("got %+v (%v), want %+v (%v)", got, gotErr, want, wantErr)
+		}
+	})
+}
+
+func BenchmarkTypedEventDecode(b *testing.B) {
+	type event struct {
+		Type  string          `json:"type"`
+		Error json.RawMessage `json:"error"`
+		Index int             `json:"index"`
+	}
+	for _, size := range []int{160, 4096} {
+		data := []byte(`{"type":"response.output_text.delta","error":null,"index":1,"delta":"` +
+			strings.Repeat("x", size) + `"}`)
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			b.Run("stdlib", func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					var dst event
+					if err := json.Unmarshal(data, &dst); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+			b.Run("rust", func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					var dst event
+					if !unmarshalRustStruct(data, &dst) {
+						b.Fatal("Rust path declined the fixture")
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestRustStructPreservesJSONNumber(t *testing.T) {
+	type event struct {
+		Number json.Number `json:"number"`
+	}
+	value := event{Number: "18446744073709551615"}
+	if got, err := Marshal(value); err != nil || string(got) != `{"number":18446744073709551615}` {
+		t.Fatalf("json.Number encoded as %q, %v", got, err)
+	}
+	if err := Unmarshal([]byte(`{"number":"not a number"}`), &value); err == nil {
+		t.Fatal("invalid json.Number was accepted")
+	}
+}
+
+func BenchmarkTypedEventEncode(b *testing.B) {
+	value := struct {
+		Type  string `json:"type"`
+		Text  string `json:"text,omitempty"`
+		Index int    `json:"index"`
+		Done  bool   `json:"done"`
+	}{Type: "response.output_text.delta", Text: strings.Repeat("x", 160), Index: 42, Done: true}
+	b.Run("stdlib", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := json.Marshal(value); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("rust", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, native := marshalRustStruct(value); !native {
+				b.Fatal("Rust path declined the fixture")
+			}
+		}
+	})
 }
