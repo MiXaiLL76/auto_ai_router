@@ -259,7 +259,8 @@ func TestStalledStreamBeforeOutputTimesOut(t *testing.T) {
 // closes the stream after it must not delay the 400, wherever a read cut it.
 func TestRefusalDoesNotWaitForStreamEnd(t *testing.T) {
 	const start = `{"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[],"usage":{"input_tokens":17,"output_tokens":0}}}`
-	const refusal = `{"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":0}}`
+	// Anthropic bills this category even before output.
+	const refusal = `{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"bio"}},"usage":{"output_tokens":0}}`
 	const stop = `{"type":"message_stop"}`
 	bedrockStop := string(refusalBedrockFrame(stop))
 	sse := "data: " + start + "\n\ndata: " + refusal + "\n"

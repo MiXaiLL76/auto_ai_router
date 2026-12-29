@@ -89,7 +89,8 @@ or not: the same error as a prompt blocked by Azure OpenAI or Gemini.
 | After some output | 200, `content_filter` | 200, `stop_reason: "refusal"` |
 
 The spend log records such a 400 as a `failure` with the tokens the provider
-reported, priced like any other answer.
+reported. It has a cost only in the categories Anthropic bills before any output
+(`bio`, `frontier_llm`, `reasoning_extraction`) and in unrecognized ones.
 
 A refusal after some output remains a refusal, including on Bedrock
 and native Messages routes. Chat Completions exposes it as `finish_reason: "content_filter"` plus `message.refusal` (`delta.refusal` when streaming).
