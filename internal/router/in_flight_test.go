@@ -105,14 +105,14 @@ func TestInFlightCapHoldsUnderConcurrency(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return g.entered.Load() == maxInFlight && shed.Load() == clients-maxInFlight
 	}, 10*time.Second, 5*time.Millisecond)
-	assert.Equal(t, int64(maxInFlight), r.inFlight.current.Load())
+	assert.Equal(t, int64(maxInFlight), r.inFlight.Current())
 	g.release()
 	wg.Wait()
 
 	assert.Equal(t, int64(maxInFlight), ok.Load())
 	assert.Equal(t, int64(clients-maxInFlight), shed.Load())
 	assert.LessOrEqual(t, g.maxSeen.Load(), int64(maxInFlight))
-	assert.Zero(t, r.inFlight.current.Load(), "every slot is back")
+	assert.Zero(t, r.inFlight.Current(), "every slot is back")
 	assert.Equal(t, shedBefore+clients-maxInFlight, testutil.ToFloat64(monitoring.RequestsShedTotal))
 }
 
@@ -138,7 +138,7 @@ func TestInFlightCapRefusesBeforeTheBodyIsRead(t *testing.T) {
 	assert.Equal(t, http.StatusServiceUnavailable, response.Code)
 	assert.False(t, body.read.Load())
 	g.release()
-	require.Eventually(t, func() bool { return r.inFlight.current.Load() == 0 }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return r.inFlight.Current() == 0 }, 5*time.Second, time.Millisecond)
 }
 
 func TestInFlightCapNeverRefusesHealthOrInternalEndpoints(t *testing.T) {
@@ -193,14 +193,14 @@ func TestInFlightStreamsReleaseTheirSlotWhenTheyEnd(t *testing.T) {
 	resp, err := http.Post(server.URL+"/v1/videos", "application/json", nil)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
-	assert.Equal(t, int64(1), r.inFlight.current.Load(), "the stream holds its slot")
+	assert.Equal(t, int64(1), r.inFlight.Current(), "the stream holds its slot")
 	data, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	_ = resp.Body.Close()
 	assert.Contains(t, string(data), "data: 4")
 	<-done
 
-	require.Eventually(t, func() bool { return r.inFlight.current.Load() == 0 }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return r.inFlight.Current() == 0 }, 5*time.Second, time.Millisecond)
 	next, err := http.Post(server.URL+"/v1/videos", "application/json", nil)
 	require.NoError(t, err)
 	_, _ = io.Copy(io.Discard, next.Body)
@@ -236,7 +236,7 @@ func TestInFlightStreamsReleaseTheirSlotWhenTheClientLeaves(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the handler did not see the client leave")
 	}
-	require.Eventually(t, func() bool { return r.inFlight.current.Load() == 0 }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return r.inFlight.Current() == 0 }, 5*time.Second, time.Millisecond)
 }
 
 func TestInFlightCapIsOffByDefault(t *testing.T) {
@@ -263,5 +263,5 @@ func TestInFlightCapIsOffByDefault(t *testing.T) {
 	for status := range statuses {
 		assert.Equal(t, http.StatusOK, status)
 	}
-	assert.Zero(t, r.inFlight.current.Load())
+	assert.Zero(t, r.inFlight.Current())
 }

@@ -28,7 +28,7 @@ type VertexResponses struct {
 
 // RequestFrom converts a Responses API request body to Vertex AI JSON format.
 func (v *VertexResponses) RequestFrom(body []byte) ([]byte, string, error) {
-	converted, err := ResponsesRequestToVertex(body, v.mode.ModelID)
+	converted, err := ResponsesRequestToVertexForCredential(body, v.mode.ModelID, !v.gemini)
 	if err != nil {
 		return nil, "", err
 	}

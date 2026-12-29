@@ -473,6 +473,13 @@ func (s *nativeWSSession) prepare(event map[string]json.RawMessage, historyToken
 	logCtx := &RequestLogContext{RequestID: requestid.New(), EventID: requestid.New(), StartTime: time.Now(), Request: req, Status: "unknown", IsResponsesAPI: true, stopSink: stopinfo.New()}
 	recorder := newCaptureResponseWriter()
 	prepared, ok := s.proxy.orchestrateRequest(recorder, req, logCtx)
+	if prepared != nil && prepared.imageSlot != nil {
+		// The native WebSocket path does not go through proxyRequest, which is
+		// what normally owns (and defers the release of) the request's image
+		// slot. Release it here rather than leaking a slot for the lifetime of
+		// the connection.
+		prepared.imageSlot.release()
+	}
 	if ok {
 		logCtx.Request = prepared.request
 		logCtx.RealModelID = prepared.realModelID

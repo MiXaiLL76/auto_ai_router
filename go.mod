@@ -34,7 +34,7 @@ require (
 	golang.org/x/crypto v0.60.0
 	golang.org/x/net v0.64.0
 	golang.org/x/oauth2 v0.38.0
-	google.golang.org/genai v1.79.1
+	google.golang.org/genai v1.81.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 

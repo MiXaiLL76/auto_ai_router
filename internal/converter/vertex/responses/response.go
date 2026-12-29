@@ -4,7 +4,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
@@ -173,7 +172,7 @@ func candidatesToOutputItems(vertexResp *genai.GenerateContentResponse, model st
 						ID:           responses.GenerateItemID("ig_"),
 						Status:       "completed",
 						Result:       base64.StdEncoding.EncodeToString(part.InlineData.Data),
-						OutputFormat: imageOutputFormat(part.InlineData.MIMEType),
+						OutputFormat: vertex.ImageOutputFormat(part.InlineData.MIMEType),
 					})
 				}
 
@@ -224,14 +223,6 @@ func candidatesToOutputItems(vertexResp *genai.GenerateContentResponse, model st
 	}
 
 	return output
-}
-
-func imageOutputFormat(mimeType string) string {
-	format := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(mimeType)), "image/")
-	if format == "jpg" {
-		return "jpeg"
-	}
-	return format
 }
 
 type textPartRef struct {
