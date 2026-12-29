@@ -630,28 +630,54 @@ func (p *ModelPrice) toolCostPerCall(tool string) float64 {
 	return 0
 }
 
-// imageGenerationToolCost prices the images a built-in image_generation tool
-// produced, at ImageGenerationToolModel's tariff with its default request
-// parameters (the tool takes no size or quality). Each edit is priced as its
-// own images-endpoint edit request: the tier for edits plus one source image,
-// with the row's free source-image allowance applying to every edit.
+// imageGenerationToolCost prices a built-in image_generation tool at an image
+// model's tariff: the row of the model the answer names, when that row can
+// price the usage, the ImageGenerationToolModel row otherwise. Without that
+// reference the tool is not charged. A report of zero tokens costs nothing.
 func (p *ModelPrice) imageGenerationToolCost(usage *converter.TokenUsage, resolve PriceResolver) float64 {
-	generations := converterutil.NonNegativeTokenCount(usage.ImageToolGenerations)
-	edits := converterutil.NonNegativeTokenCount(usage.ImageToolEdits)
-	model := strings.TrimSpace(p.ImageGenerationToolModel)
-	if generations+edits == 0 || model == "" || resolve == nil {
+	reference := strings.TrimSpace(p.ImageGenerationToolModel)
+	if !usage.UsedImageTool() || reference == "" || resolve == nil {
 		return 0
 	}
-	imagePrice := resolve(model)
-	if imagePrice == nil || imagePrice == p {
-		return 0
+	for _, model := range []string{usage.ImageToolTokens.Model, reference} {
+		if model == "" {
+			continue
+		}
+		row := resolve(model)
+		if row == nil || row == p {
+			continue
+		}
+		if cost := row.imageToolUsageCost(usage); cost > 0 {
+			return cost
+		}
 	}
-	cost := imagePrice.outputImageCost(generations, &converter.ImageBillingDetails{
+	return 0
+}
+
+// imageToolUsageCost prices a built-in image_generation tool's usage at this
+// row, and is zero when the row cannot price it. Reported tokens are priced at
+// the row's token rates if it has one for the images produced. Otherwise the
+// produced images are priced per image at the row's default request parameters
+// (such a tool reports no size or quality): each edit as its own images-endpoint
+// edit request, the tier for edits plus one source image, with the row's free
+// source-image allowance applying to every edit.
+func (p *ModelPrice) imageToolUsageCost(usage *converter.TokenUsage) float64 {
+	tokens := usage.ImageToolTokens
+	hasImageRate := p.OutputCostPerImageToken > 0 || tokens.OutputImage == 0 && p.InputCostPerImageToken > 0
+	if tokens.Reported && hasImageRate {
+		// The tool's tariff is the row's base rates: the report is not a
+		// request of its own, so long-context tiers do not apply to it.
+		return float64(tokens.InputText)*p.InputCostPerToken +
+			float64(tokens.InputImage)*rateOr(p.InputCostPerImageToken, p.InputCostPerToken) +
+			float64(tokens.OutputImage)*p.OutputCostPerImageToken +
+			float64(tokens.OutputText)*p.OutputCostPerToken
+	}
+	cost := p.outputImageCost(converterutil.NonNegativeTokenCount(usage.ImageToolGenerations), &converter.ImageBillingDetails{
 		Operation: converter.ImageOperationGeneration,
 	})
-	if edits > 0 {
+	if edits := converterutil.NonNegativeTokenCount(usage.ImageToolEdits); edits > 0 {
 		edit := &converter.ImageBillingDetails{Operation: converter.ImageOperationEdit, InputImages: 1}
-		cost += imagePrice.outputImageCost(edits, edit) + float64(edits)*imagePrice.inputImageCost(edit)
+		cost += p.outputImageCost(edits, edit) + float64(edits)*p.inputImageCost(edit)
 	}
 	return cost
 }

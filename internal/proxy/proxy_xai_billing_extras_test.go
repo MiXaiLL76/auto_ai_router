@@ -251,3 +251,83 @@ func TestBillingPriceResolver_WarnsOncePerMissingReference(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(logs.String(), "Referenced price row not found"))
 	assert.Contains(t, logs.String(), missing)
 }
+
+// Image models are named by the provider's answer, so the names remembered as
+// reported are bounded: past the limit they are forgotten, and reported anew.
+func TestBillingPriceResolver_BoundsReportedNames(t *testing.T) {
+	limit := missingPriceReferenceMaxWarnings
+	reset := func() {
+		missingPriceReferenceWarnings.Clear()
+		missingPriceReferenceCount.Store(0)
+	}
+	reset()
+	t.Cleanup(func() {
+		missingPriceReferenceMaxWarnings = limit
+		reset()
+	})
+	missingPriceReferenceMaxWarnings = 2
+	prx := NewTestProxyBuilder().Build()
+	var logs bytes.Buffer
+	prx.logger = slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	prx.priceRegistry = routermodels.NewModelPriceRegistry()
+	resolve := prx.billingPriceResolver(testLogCtx(t))
+
+	for _, name := range []string{"first", "second", "first", "third", "first"} {
+		assert.Nil(t, resolve(name))
+	}
+
+	assert.Equal(t, 2, strings.Count(logs.String(), `"referenced_model":"first"`))
+	assert.Equal(t, 1, strings.Count(logs.String(), `"referenced_model":"third"`))
+}
+
+// Images the provider reported and no row prices are given away, which is
+// logged once per billed model; a tool priced by either row is not.
+func TestPriceUsage_WarnsAboutUnpricedImageTool(t *testing.T) {
+	const warning = "image_generation tool usage is not charged"
+	t.Cleanup(func() {
+		unpricedImageToolWarnings.Clear()
+		missingPriceReferenceWarnings.Clear()
+	})
+	for _, tt := range []struct {
+		name, reference string
+		rows            map[string]*routermodels.ModelPrice
+		want            int
+	}{
+		{"no reference", "", nil, 1},
+		{"images counted without a report", "unpriced-image", map[string]*routermodels.ModelPrice{
+			"unpriced-image": {OutputCostPerImageToken: 1},
+		}, 1},
+		{"no row", "unpriced-image", nil, 1},
+		{"rows without image rates", "unpriced-image", map[string]*routermodels.ModelPrice{
+			"unpriced-image": {InputCostPerToken: 1}, "drawn-image": {InputCostPerToken: 1},
+		}, 1},
+		{"priced by the reference", "unpriced-image", map[string]*routermodels.ModelPrice{
+			"unpriced-image": {OutputCostPerImageToken: 1},
+		}, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			prx := NewTestProxyBuilder().Build()
+			var logs bytes.Buffer
+			prx.logger = slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+			prx.priceRegistry = routermodels.NewModelPriceRegistry()
+			prx.priceRegistry.Update(tt.rows)
+			for range 2 {
+				logCtx := testLogCtx(t)
+				logCtx.PriceModelID = "unpriced-tool-test " + tt.name
+				logCtx.ModelPrice = &routermodels.ModelPrice{InputCostPerToken: 1, ImageGenerationToolModel: tt.reference}
+				usage := &converter.TokenUsage{
+					PromptTokens: 1, ImageToolTokens: converter.ImageToolTokens{OutputImage: 10, Model: "drawn-image", Reported: true},
+				}
+				if tt.name == "images counted without a report" {
+					usage.ImageToolTokens, usage.ImageToolGenerations = converter.ImageToolTokens{}, 1
+				}
+				_, costs, err := prx.priceUsage(logCtx, usage, "success")
+				require.NoError(t, err)
+				assert.Equal(t, tt.want == 0, costs.ImageGenerationToolCost > 0)
+				assert.Equal(t, tt.want == 0, logCtx.ToolPriceModelID != "")
+				assert.Empty(t, logCtx.ToolPriceWindow)
+			}
+			assert.Equal(t, tt.want, strings.Count(logs.String(), warning))
+		})
+	}
+}

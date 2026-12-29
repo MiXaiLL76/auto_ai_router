@@ -451,3 +451,77 @@ func TestStreamDropsProviderCostFromUsage(t *testing.T) {
 		})
 	}
 }
+
+// A Responses upstream's hosted tool usage (tool_usage) stays with the usage
+// chunk, also when it arrives without usage, so the hop that bills it sees it;
+// a client that asked for no usage gets neither.
+func TestChatStreamKeepsToolUsageWithUsageChunk(t *testing.T) {
+	const toolUsage = `{"image_gen":{"input_tokens":33,"output_tokens":824}}`
+	for _, tt := range []struct {
+		name, usage  string
+		includeUsage bool
+		want         bool
+	}{
+		{"with usage", `,"usage":{"prompt_tokens":12,"completion_tokens":6,"total_tokens":18}`, true, true},
+		{"without usage", ``, true, true},
+		{"usage not requested", `,"usage":{"prompt_tokens":12,"completion_tokens":6,"total_tokens":18}`, false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			source := strings.NewReader(
+				`data: {"id":"gpt-id","created":10,"choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}` + "\n\n" +
+					`data: {"id":"gpt-id","created":10,"choices":[]` + tt.usage + `,"tool_usage":` + toolUsage + `}` + "\n\n" +
+					"data: [DONE]\n\n",
+			)
+			output, err := io.ReadAll(New().Stream(Context{
+				Endpoint:       "/v1/chat/completions",
+				RequestedModel: "openai/gpt-5.4-mini",
+				IncludeUsage:   tt.includeUsage,
+			}, source))
+			require.NoError(t, err)
+			if !tt.want {
+				assert.NotContains(t, string(output), "tool_usage")
+				return
+			}
+			frames := splitDataFrames(string(output))
+			var usageChunk map[string]any
+			require.NoError(t, json.Unmarshal([]byte(frames[len(frames)-2]), &usageChunk))
+			encoded, err := json.Marshal(usageChunk["tool_usage"])
+			require.NoError(t, err)
+			assert.JSONEq(t, toolUsage, string(encoded))
+			if tt.usage == "" {
+				assert.Equal(t, []any{}, usageChunk["choices"], "a report without usage keeps OpenAI's empty choices")
+			}
+		})
+	}
+}
+
+// The tool usage moves to the usage chunk once, also when it arrives on the
+// content chunk, and a usage chunk this layer wrote keeps it when it passes
+// another compatibility layer down a router chain. A report on a content chunk
+// without usage stays there, where the next hop still bills it. Without
+// include_usage the report is dropped wherever it arrives.
+func TestChatStreamMovesToolUsageOnce(t *testing.T) {
+	const toolUsage = `"tool_usage":{"image_gen":{"input_tokens":33,"output_tokens":824}}`
+	ctx := Context{Endpoint: "/v1/chat/completions", RequestedModel: "m", IncludeUsage: true}
+	for _, tt := range []struct{ name, final string }{
+		{"usage on the content chunk", `{"id":"gpt-id","created":10,"choices":[{"index":0,"delta":{"content":"!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2},` + toolUsage + `}`},
+		{"tool usage on the content chunk", `{"id":"gpt-id","created":10,"choices":[{"index":0,"delta":{"content":"!"},"finish_reason":"stop"}],` + toolUsage + `}`},
+		{"tool usage alone", `{"id":"gpt-id","created":10,"choices":[],` + toolUsage + `}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			source := `data: {"id":"gpt-id","created":10,"choices":[{"index":0,"delta":{"role":"assistant","content":"ok"}}]}` + "\n\n" +
+				"data: " + tt.final + "\n\n" + "data: [DONE]\n\n"
+			withoutUsage, err := io.ReadAll(New().Stream(Context{Endpoint: ctx.Endpoint, RequestedModel: "m"}, strings.NewReader(source)))
+			require.NoError(t, err)
+			assert.NotContains(t, string(withoutUsage), "tool_usage")
+
+			first, err := io.ReadAll(New().Stream(ctx, strings.NewReader(source)))
+			require.NoError(t, err)
+			assert.Equal(t, 1, strings.Count(string(first), `"tool_usage"`), string(first))
+
+			second, err := io.ReadAll(New().Stream(ctx, strings.NewReader(string(first))))
+			require.NoError(t, err)
+			assert.Equal(t, 1, strings.Count(string(second), `"tool_usage"`), string(second))
+		})
+	}
+}

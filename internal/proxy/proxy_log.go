@@ -306,7 +306,8 @@ func isUnstartedClientAbort(logCtx *RequestLogContext) bool {
 		usage.OutputImageTokens > 0 ||
 		usage.ReasoningTokens > 0 ||
 		usage.WebSearchRequests > 0 ||
-		usage.ImageCount > 0 {
+		usage.ImageCount > 0 ||
+		!usage.ImageToolTokens.IsZero() {
 		return false
 	}
 	return usage.PromptTokens > 0
@@ -384,6 +385,11 @@ func (p *Proxy) priceUsage(logCtx *RequestLogContext, usage *converter.TokenUsag
 		if tokenCosts == nil {
 			return priceModelID, nil, fmt.Errorf("cost calculation failed for %q", priceModelID)
 		}
+		if tokenCosts.ImageGenerationToolCost == 0 {
+			// The rows looked up last priced nothing.
+			logCtx.ToolPriceModelID, logCtx.ToolPriceWindow = "", ""
+		}
+		p.warnUnpricedImageTool(logCtx, priceModelID, modelPrice.ImageGenerationToolModel, usage, tokenCosts)
 	}
 	// LiteLLM bills a fixed margin only on priced responses; AIR also writes
 	// $0 audit rows for failed requests, which must not be charged the fee.

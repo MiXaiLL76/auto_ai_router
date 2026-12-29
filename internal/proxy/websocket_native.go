@@ -802,6 +802,7 @@ func (s *nativeWSSession) finish(turn *nativeWSTurn, event, clientEvent []byte, 
 	// Each turn is relayed as the provider sent it, so its terminal event is
 	// what says how the answer ended.
 	turn.log.stops().ObservePayload(event)
+	turn.log.observeImageToolTokens(event)
 	// A Qodo-flagged Medium finding: this path requires an OpenAI-compatible
 	// Responses credential (see prepare's passthroughResponses/ProviderType
 	// check), which a DeepSeek-native-capable credential satisfies too -

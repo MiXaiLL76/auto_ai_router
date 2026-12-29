@@ -218,6 +218,10 @@ type Tool struct {
 	// code_interpreter
 	Container interface{} `json:"container,omitempty"`
 
+	// image_generation: the image model. OpenAI names the one it used here in
+	// its answer. Untyped for the same reason as Size.
+	Model interface{} `json:"model,omitempty"`
+
 	// image_generation: "1024x1536", "auto", ... Untyped, so that a value of another
 	// type fails no request; only the Gemini route reads it (a string).
 	Size interface{} `json:"size,omitempty"`
@@ -619,8 +623,9 @@ type Response struct {
 	PromptCacheRetention interface{} `json:"prompt_cache_retention,omitempty"`
 	Billing              interface{} `json:"billing,omitempty"`
 	// ToolUsage is OpenAI's meter for hosted tools (image_gen tokens, web_search
-	// requests), outside usage. Declared so a re-encode keeps it.
-	ToolUsage interface{} `json:"tool_usage,omitempty"`
+	// requests), outside usage. Kept as sent: a re-encode keeps it, and its
+	// counts reach the billing hop without a round trip through float64.
+	ToolUsage json.RawMessage `json:"tool_usage,omitempty"`
 }
 
 // CompactResource represents the response from POST /v1/responses/compact.
