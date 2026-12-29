@@ -162,6 +162,7 @@ func (r *streamReader) readFrame() error {
 		r.writePendingFinishes()
 		usage := r.pendingUsage
 		r.pendingUsage = nil
+		stripRoutingMetadata(usage)
 		r.writeFrame("data: " + string(mustMarshal(stripNulls(usage, false))))
 	}
 	return nil
@@ -224,7 +225,16 @@ func (r *streamReader) normalizeChatChunk(body map[string]any) (bool, bool) {
 	usage, hasUsage := body["usage"].(map[string]any)
 	hasUsage = hasUsage && usage != nil
 	choices, _ := body["choices"].([]any)
-	finalUsage := hasUsage && (len(choices) == 0 || streamUsageHasTokens(usage) || !choicesHaveDelta(choices))
+	// A Responses upstream's hosted tool usage (tool_usage) comes with the
+	// usage chunk, or alone when the upstream reported no usage; it moves to
+	// the usage chunk so a downstream hop can bill it. Like usage, it is sent
+	// only when the client asked for usage, whichever chunk carries it.
+	toolUsage := body["tool_usage"]
+	if !r.ctx.IncludeUsage {
+		delete(body, "tool_usage")
+	}
+	finalUsage := hasUsage && (len(choices) == 0 || streamUsageHasTokens(usage) || !choicesHaveDelta(choices)) ||
+		toolUsage != nil && (len(choices) == 0 || !choicesHaveDelta(choices))
 	if !finalUsage {
 		delete(body, "usage")
 	}
@@ -267,7 +277,7 @@ func (r *streamReader) normalizeChatChunk(body map[string]any) (bool, bool) {
 		if !r.ctx.IncludeUsage {
 			delete(body, "usage")
 			finalUsage = false
-		} else {
+		} else if hasUsage {
 			usage = liteLLMStreamUsage(usage)
 		}
 	}
@@ -341,7 +351,7 @@ func (r *streamReader) normalizeChatChunk(body map[string]any) (bool, bool) {
 	}
 	body["choices"] = emittedChoices
 	if finalUsage {
-		usageBody := r.usageChunk(usage)
+		usageBody := r.usageChunk(usage, toolUsage)
 		if len(choices) == 0 {
 			for key := range body {
 				delete(body, key)
@@ -352,6 +362,7 @@ func (r *streamReader) normalizeChatChunk(body map[string]any) (bool, bool) {
 			return true, true
 		}
 		delete(body, "usage")
+		delete(body, "tool_usage")
 		r.pendingUsage = usageBody
 	}
 	return len(emittedChoices) > 0 || finalUsage, false
@@ -417,15 +428,24 @@ func choicesHaveDelta(choices []any) bool {
 	return false
 }
 
-func (r *streamReader) usageChunk(usage map[string]any) map[string]any {
-	return map[string]any{
+func (r *streamReader) usageChunk(usage map[string]any, toolUsage any) map[string]any {
+	chunk := map[string]any{
 		"id":      r.id,
 		"created": r.created,
 		"model":   r.ctx.RequestedModel,
 		"object":  "chat.completion.chunk",
-		"choices": r.usageChoices(),
-		"usage":   usage,
+		// A report without usage has no LiteLLM framing to match; it keeps
+		// OpenAI's empty choices so a relaying hop passes it through.
+		"choices": []any{},
 	}
+	if usage != nil {
+		chunk["choices"] = r.usageChoices()
+		chunk["usage"] = usage
+	}
+	if toolUsage != nil {
+		chunk["tool_usage"] = toolUsage
+	}
+	return chunk
 }
 
 func mustMarshal(value any) []byte {

@@ -1,6 +1,7 @@
 package responses
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -738,6 +739,37 @@ func TestChatToResponse_WithoutOptions_Unchanged(t *testing.T) {
 	// No extra items — only the message
 	require.Len(t, resp.Output, 1)
 	assert.Equal(t, "message", resp.Output[0].Type)
+}
+
+// The image tool's model survives the re-encode for the client and gets into
+// the Chat answer's tool_usage; an unexpected value fails neither.
+func TestResponse_ImageToolModel(t *testing.T) {
+	const report = `"tool_usage":{"image_gen":{"input_tokens":30,"output_tokens":824}}`
+	for _, tt := range []struct {
+		name, model, wantUsage string
+	}{
+		{"named", `"image-a"`, `{"image_gen":{"input_tokens":30,"output_tokens":824,"model":"image-a"}}`},
+		{"not a string", `{}`, `{"image_gen":{"input_tokens":30,"output_tokens":824}}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			body := `{"id":"resp_1","object":"response","status":"completed","output":[],"tools":[{"type":"image_generation","model":` + tt.model + `}],` + report + `}`
+
+			var resp Response
+			require.NoError(t, json.Unmarshal([]byte(body), &resp))
+			encoded, err := json.Marshal(&resp)
+			require.NoError(t, err)
+			assert.Contains(t, string(encoded), `"model":`+tt.model)
+
+			chat, err := ResponseToChat([]byte(body))
+			require.NoError(t, err)
+			assert.Contains(t, string(chat), `"tool_usage":`+tt.wantUsage)
+
+			var out bytes.Buffer
+			require.NoError(t, TransformResponsesStreamToChat(strings.NewReader(
+				sseLine(`{"type":"response.completed","response":`+body+`}`)), "gpt-5", &out))
+			assert.Contains(t, out.String(), `"tool_usage":`+tt.wantUsage)
+		})
+	}
 }
 
 // The non-streaming passthrough re-encodes the body through Response, which

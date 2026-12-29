@@ -88,17 +88,6 @@ func (s *PriceProfileStore) Price(profileID, modelID string) (*ModelPrice, bool)
 	return profile.Price(modelID)
 }
 
-// ResolvePrice resolves the first candidate with a price row within one
-// profile and returns the key of the row that matched.
-func (s *PriceProfileStore) ResolvePrice(profileID string, candidates ...string) (string, *ModelPrice) {
-	snapshot := *s.snapshot.Load()
-	profile, ok := snapshot[profileID]
-	if !ok {
-		return "", nil
-	}
-	return profile.ResolvePrice(candidates...)
-}
-
 // Profile returns one profile's current version and SHA-256, for /health
 // and audit.
 func (s *PriceProfileStore) Profile(profileID string) (PriceProfileVersion, bool) {

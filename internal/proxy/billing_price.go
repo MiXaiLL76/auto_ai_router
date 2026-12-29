@@ -2,8 +2,10 @@ package proxy
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/mixaill76/auto_ai_router/internal/converter"
 	"github.com/mixaill76/auto_ai_router/internal/models"
 )
 
@@ -56,6 +58,19 @@ func lookupBillingModelPriceWindowAt(registry *models.ModelPriceRegistry, at tim
 	return modelID, nil, ""
 }
 
+// missingPriceReferenceMaxWarnings bounds missingPriceReferenceWarnings, which
+// is reset once it is exceeded: an image model's name comes from the
+// provider's answer, which may repeat whatever the client asked for. It is a
+// var only so a test can shrink it.
+var (
+	missingPriceReferenceCount       atomic.Int64
+	missingPriceReferenceMaxWarnings int64 = 1000
+)
+
+// unpricedImageToolWarnings holds the price source and billed model pairs
+// whose image_generation tool usage was already reported as not charged.
+var unpricedImageToolWarnings sync.Map
+
 // missingPriceReferenceWarnings holds the price source and referenced model
 // pairs already reported missing, so a misconfigured row is logged once
 // rather than on every request using it. The spend rows still carry the
@@ -63,55 +78,80 @@ func lookupBillingModelPriceWindowAt(registry *models.ModelPriceRegistry, at tim
 var missingPriceReferenceWarnings sync.Map
 
 // billingPriceResolver looks up price rows that the billed row refers to by
-// name (ModelPrice.ImageGenerationToolModel) in the same price source the
-// request is billed from, so one request never mixes two tariffs: a live
-// priceProfileStore lookup only when the base price itself came from one
-// this request (logCtx.BillingPriceLive -- canary/full actually selected
-// the DB profile live; see RequestLogContext.BillingPriceLive's doc
-// comment), the organization's own price snapshot otherwise -- which for a
-// DB-only organization (logCtx.BillingPriceSource == priceSourceDB but not
-// Live) is itself DB-derived, just not re-queried live -- or the default
-// price list for everyone else. Looking the reference up live while the
-// base price came from a snapshot (or vice versa) could land the two on
-// different profile versions and silently undercharge or mischarge a
-// referenced row that only exists, or exists at a different rate, on the
-// other side.
+// name (ModelPrice.ImageGenerationToolModel), or that the answer names as
+// the image tool's model, in the same price source the request is billed
+// from, so one request never mixes two tariffs: a live priceProfileStore
+// lookup only when the base price itself came from one this request
+// (logCtx.BillingPriceLive -- canary/full actually selected the DB profile
+// live; see RequestLogContext.BillingPriceLive's doc comment), the
+// organization's own price snapshot otherwise -- which for a DB-only
+// organization (logCtx.BillingPriceSource == priceSourceDB but not Live) is
+// itself DB-derived, just not re-queried live -- or the default price list
+// for everyone else. Looking the reference up live while the base price came
+// from a snapshot (or vice versa) could land the two on different profile
+// versions and silently undercharge or mischarge a referenced row that only
+// exists, or exists at a different rate, on the other side.
 func (p *Proxy) billingPriceResolver(logCtx *RequestLogContext) models.PriceResolver {
+	// One version of a live profile answers every lookup of the request: a
+	// refresh between two of them could leave neither row priced.
+	var live models.PriceProfileVersion
+	fromLive := logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing() && logCtx.BillingPriceSource == priceSourceDB && logCtx.BillingPriceLive && p.priceProfileStore != nil
+	if fromLive {
+		live, _ = p.priceProfileStore.Profile(logCtx.OrganizationPolicy.PriceProfileID)
+	}
 	return func(modelID string) *models.ModelPrice {
 		var price *models.ModelPrice
-		var window string
+		var matchedKey, window string
 		snapshot := p.requestBillingPrices(logCtx)
 		at := logCtx.priceInstant()
 		priceSource := "default"
 		switch {
-		case logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing() && logCtx.BillingPriceSource == priceSourceDB && logCtx.BillingPriceLive && p.priceProfileStore != nil:
-			var matchedKey string
-			matchedKey, price = p.priceProfileStore.ResolvePrice(logCtx.OrganizationPolicy.PriceProfileID, modelID)
+		case fromLive:
+			matchedKey, price = live.ResolvePrice(modelID)
 			price, window = snapshot.ApplyAt(at, matchedKey, price)
 			priceSource = logCtx.OrganizationPolicy.PriceProfileID + "@" + logCtx.BillingProfileVersion
 		case logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing():
-			var matchedKey string
 			matchedKey, price = logCtx.OrganizationPolicy.ResolvePrice(modelID)
 			price, window = snapshot.ApplyAt(at, matchedKey, price)
 			priceSource = logCtx.OrganizationPolicy.CacheKey()
 		case p.priceRegistry != nil:
-			_, price, window = snapshot.LookupAt(at, modelID)
+			matchedKey, price, window = snapshot.LookupAt(at, modelID)
 		}
 		if logCtx != nil {
 			logCtx.ToolPriceWindow = window
+			logCtx.ToolPriceModelID = matchedKey
 		}
 		if price != nil || p.logger == nil {
 			return price
 		}
 		if _, warned := missingPriceReferenceWarnings.LoadOrStore(priceSource+"\x00"+modelID, struct{}{}); !warned {
+			if missingPriceReferenceCount.Add(1) > missingPriceReferenceMaxWarnings {
+				missingPriceReferenceWarnings.Clear()
+				missingPriceReferenceCount.Store(0)
+			}
 			args := []any{"referenced_model", modelID, "price_source", priceSource}
 			if logCtx != nil {
 				args = append(args, "model", logCtx.ModelID, "request_id", logCtx.RequestID)
 			}
-			p.logger.Warn("Referenced price row not found; usage billed at its tariff is not charged (logged once)", args...)
+			p.logger.Warn("Referenced price row not found; the usage is billed at another row's tariff or not charged (logged once)", args...)
 		}
 		return nil
 	}
+}
+
+// warnUnpricedImageTool reports an image_generation tool that drew something
+// no price row covered, so that images given away do not stay unnoticed.
+func (p *Proxy) warnUnpricedImageTool(logCtx *RequestLogContext, priceModelID, reference string, usage *converter.TokenUsage, costs *converter.TokenCosts) {
+	if p.logger == nil || !usage.UsedImageTool() || costs.ImageGenerationToolCost > 0 {
+		return
+	}
+	key := logCtx.BillingProfileID + "\x00" + priceModelID
+	if _, warned := unpricedImageToolWarnings.LoadOrStore(key, struct{}{}); warned {
+		return
+	}
+	p.logger.Warn("image_generation tool usage is not charged: no price row covers it (logged once)",
+		"model", priceModelID, "image_model", usage.ImageToolTokens.Model, "image_generation_tool_model", reference,
+		"request_id", logCtx.RequestID)
 }
 
 // billingModelPrice returns the price row a request is billed by: the one

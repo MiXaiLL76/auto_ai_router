@@ -236,7 +236,7 @@ For reference:
 | `tool_cost_per_call`                                          | Price per successful call: `code_execution`, `attachment_search`, `collections_search`, `web_fetch` (aliases `code_interpreter`, `document_search`, `file_search`, `fetch`)              |
 | `x_search_cost_per_post`                                      | X Search price per fetched post (parent and quoted posts included, not de-duplicated)                                                                                                    |
 | `x_search_cost_per_profile`                                   | X Search price per fetched user profile                                                                                                                                                  |
-| `image_generation_tool_model`                                 | Price row (same price source) for images of a built-in `image_generation` tool, e.g. `grok-imagine-image-2.0`                                                                            |
+| `image_generation_tool_model`                                 | Price row (same price source) for a built-in `image_generation` tool, per image (e.g. `grok-imagine-image-2.0`) or by reported tool tokens                                               |
 | `long_context_pricing_mode`                                   | `full_request_200k_inclusive`: from 200k prompt tokens (inclusive) the whole request uses the `*_above_200k_tokens` rates                                                                |
 | `reasoning_tokens_additive`                                   | Boolean. `true` when the provider reports reasoning on top of `completion_tokens` instead of inside it                                                                                   |
 | `reasoning_tokens_accounting`                                 | `auto`: reasoning semantics decided per response from `total_tokens`, falling back to `reasoning_tokens_additive`                                                                        |
@@ -334,6 +334,30 @@ When the object is present, the counters it carries are authoritative, zeros inc
 Spend metadata gets the counters in `usage_object.server_tool_use` (`x_search_calls`, `x_posts_fetched`, `x_users_fetched`, `code_execution_calls`, `attachment_search_calls`, `collections_search_calls`, `mcp_calls`, `image_generation_calls`, `image_edit_calls`) and the charges in `cost_breakdown` (`x_search_cost`, `code_execution_cost`, `attachment_search_cost`, `collections_search_cost`, `image_generation_tool_cost`). `cost_breakdown.tool_usage_cost` is the sum of all tool charges, Web Search included, and is already part of `total_cost`. The Kafka spend event carries the same fields (see `clickhouse/migrations/005_tool_usage_columns.sql`).
 
 The provider's own cost of the request (xAI `usage.cost_in_usd_ticks` / `cost_in_nano_usd`, aggregators' `usage.cost`) is logged as `provider_reported_cost` for reconciliation only: it is never added to the billed price, and LiteLLM compatibility mode removes it from client responses. When AIR adds its own [request cost to the response](#request-cost-in-the-response), `usage.cost` carries only that.
+
+### Built-in image_generation billed by tokens (OpenAI Responses)
+
+A chat model on OpenAI's Responses API draws images with a separate image model and reports its tokens in `tool_usage.image_gen`, outside `usage`. To bill them, set `image_generation_tool_model` on the chat model's row; without it the images are free.
+
+The price comes from the first of these rows that gives a cost above zero:
+
+1. the image model the answer names in `tools[].model`;
+2. the `image_generation_tool_model` row. Point it at the provider's default image model: it prices the models that have no row.
+
+| Tokens       | Rate                                                         |
+| ------------ | ------------------------------------------------------------ |
+| Input text   | `input_cost_per_token`                                       |
+| Input image  | `input_cost_per_image_token`, or else `input_cost_per_token` |
+| Output image | `output_cost_per_image_token`                                |
+| Output text  | `output_cost_per_token`                                      |
+
+- Long-context tiers do not apply.
+- Without a valid breakdown, input counts as text and output as image.
+- If the row cannot price the usage by tokens, AIR tries its per-image price, as for xAI above. That needs an image count, which `responses_only` answers do not have. A report of zero tokens costs nothing.
+- When nothing prices the images, a warning is logged once per billed model.
+- A failed stream is billed by its `image_gen` report. A failed non-streaming answer is not billed when AIR calls the provider directly.
+
+Spend metadata: the report and the image model are in `usage_object.server_tool_use.image_generation_tool_tokens`, the charge in `cost_breakdown.image_generation_tool_cost`, the row used in `spend_logs_metadata.billing_tool_price_model_name`.
 
 ### Cost margin
 

@@ -494,3 +494,123 @@ func TestDecodeStrictPriceRow_RejectsUnreachableTiers(t *testing.T) {
 	_, err := decodeStrictPriceRow("organization tariff", "image-model", json.RawMessage(`{"output_cost_per_image":0.117,"output_cost_per_image_tiers":[{"max_pixels":2000000,"output_cost_per_image":0.0585},{"output_cost_per_image":0.117}]}`))
 	assert.NoError(t, err)
 }
+
+// A built-in image_generation tool whose provider reports its tokens
+// (OpenAI Responses tool_usage.image_gen) is priced at the image row's token
+// rates when that row has them, per image otherwise.
+func TestImageGenerationToolCost_ReportedTokens(t *testing.T) {
+	chat := &ModelPrice{InputCostPerToken: 1e-6, OutputCostPerToken: 4e-6, ImageGenerationToolModel: "image-model"}
+	tokenRates := ModelPrice{
+		InputCostPerToken:       5e-6,
+		InputCostPerImageToken:  8e-6,
+		OutputCostPerImageToken: 30e-6,
+		OutputCostPerToken:      10e-6,
+	}
+	perImage := ModelPrice{OutputCostPerImage: 0.04}
+	report := converter.ImageToolTokens{InputText: 33, OutputImage: 824, Reported: true}
+
+	for _, tt := range []struct {
+		name   string
+		image  ModelPrice
+		usage  converter.TokenUsage
+		want   float64
+		reason string
+	}{
+		{"token rates", tokenRates, converter.TokenUsage{ImageToolTokens: report, ImageToolGenerations: 1},
+			33*5e-6 + 824*30e-6, "the report wins over the image count"},
+		{"every category", tokenRates, converter.TokenUsage{ImageToolTokens: converter.ImageToolTokens{
+			InputText: 40, InputImage: 60, OutputImage: 8, OutputText: 2, Reported: true,
+		}}, 40*5e-6 + 60*8e-6 + 8*30e-6 + 2*10e-6, ""},
+		{"long-context tier", ModelPrice{InputCostPerToken: 5e-6, InputCostPerTokenAbove32k: 50e-6, OutputCostPerImageToken: 30e-6},
+			converter.TokenUsage{ImageToolTokens: converter.ImageToolTokens{InputText: 40000, OutputImage: 824, Reported: true}},
+			40000*5e-6 + 824*30e-6, "the report is priced at the row's base rates"},
+		{"per-image row", perImage, converter.TokenUsage{ImageToolTokens: report, ImageToolGenerations: 1},
+			0.04, "a row without token rates prices the image instead"},
+		{"input image rate only", ModelPrice{InputCostPerToken: 5e-6, InputCostPerImageToken: 8e-6, OutputCostPerImage: 0.04},
+			converter.TokenUsage{ImageToolTokens: report, ImageToolGenerations: 1},
+			0.04, "image output tokens need an image output rate"},
+		{"zero report", tokenRates, converter.TokenUsage{ImageToolTokens: converter.ImageToolTokens{Reported: true}, ImageToolGenerations: 1},
+			0, "a report of zero tokens is authoritative over the image count"},
+		{"no report", perImage, converter.TokenUsage{ImageToolGenerations: 2}, 0.08, "per image as before"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			image := tt.image
+			usage := tt.usage
+			usage.PromptTokens, usage.CompletionTokens = 100, 10
+			costs := chat.CalculateCostsWithResolver(&usage, func(model string) *ModelPrice {
+				if model == "image-model" {
+					return &image
+				}
+				return nil
+			})
+			require.NotNil(t, costs)
+			assert.InDelta(t, tt.want, costs.ImageGenerationToolCost, 1e-12, tt.reason)
+			assert.InDelta(t, 100*1e-6+10*4e-6+tt.want, costs.TotalCost, 1e-12, "the tool is added to the model once")
+		})
+	}
+}
+
+// The row of the model the answer names prices the tool; the reference row does
+// when that one cannot. Without a reference nothing is charged.
+func TestImageGenerationToolCost_RowOrder(t *testing.T) {
+	const (
+		text, image = 33, 824
+		reference   = text*5 + image*30.0 // the reference row's price of the report
+	)
+	drawn := converter.ImageToolTokens{InputText: text, OutputImage: image, Model: "named", Reported: true}
+	unnamed := drawn
+	unnamed.Model = ""
+	perImage := ModelPrice{OutputCostPerImage: 1000}
+
+	for _, tt := range []struct {
+		name        string
+		named       *ModelPrice
+		reference   *ModelPrice
+		noReference bool
+		tokens      converter.ImageToolTokens
+		images      int
+		want        float64
+	}{
+		{name: "cheaper named model", named: &ModelPrice{InputCostPerToken: 1, OutputCostPerImageToken: 8}, tokens: drawn, want: text + image*8},
+		{name: "dearer named model", named: &ModelPrice{InputCostPerToken: 9, OutputCostPerImageToken: 90}, tokens: drawn, want: text*9 + image*90},
+		{name: "named model over a per-image reference", named: &ModelPrice{OutputCostPerImageToken: 8}, reference: &perImage, tokens: drawn, images: 1, want: image * 8},
+		{name: "named model priced per image", named: &ModelPrice{OutputCostPerImage: 7}, tokens: drawn, images: 2, want: 14},
+		{name: "named model priced per image, images not counted", named: &ModelPrice{OutputCostPerImage: 7}, tokens: drawn, want: reference},
+		{name: "named model without a row", tokens: drawn, want: reference},
+		{name: "named model without image rates", named: &ModelPrice{InputCostPerToken: 1, OutputCostPerToken: 1}, tokens: drawn, want: reference},
+		{name: "named model with an image input rate only", named: &ModelPrice{InputCostPerImageToken: 1}, tokens: drawn, want: reference},
+		{name: "no model named", named: &ModelPrice{OutputCostPerImageToken: 8}, tokens: unnamed, want: reference},
+		{name: "no text rate", named: &ModelPrice{OutputCostPerImageToken: 8}, tokens: drawn, want: image * 8},
+		{
+			name: "no image input rate", named: &ModelPrice{InputCostPerToken: 2, OutputCostPerImageToken: 8},
+			tokens: converter.ImageToolTokens{InputText: 10, InputImage: 100, OutputImage: 5, Model: "named", Reported: true},
+			want:   10*2 + 100*2 + 5*8,
+		},
+		{
+			name: "input text only", named: &ModelPrice{OutputCostPerImageToken: 8}, reference: &ModelPrice{InputCostPerToken: 5, InputCostPerImageToken: 8},
+			tokens: converter.ImageToolTokens{InputText: 10, Model: "named", Reported: true}, want: 50,
+		},
+		{name: "neither row can price it", named: &ModelPrice{InputCostPerToken: 1}, reference: &ModelPrice{InputCostPerToken: 1}, tokens: drawn},
+		{name: "no reference", named: &ModelPrice{OutputCostPerImageToken: 8}, noReference: true, tokens: drawn},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			chat := &ModelPrice{InputCostPerToken: 1, ImageGenerationToolModel: "reference"}
+			if tt.noReference {
+				chat.ImageGenerationToolModel = ""
+			}
+			rows := map[string]*ModelPrice{"reference": {InputCostPerToken: 5, OutputCostPerImageToken: 30}}
+			if tt.reference != nil {
+				rows["reference"] = tt.reference
+			}
+			if tt.named != nil {
+				rows["named"] = tt.named
+			}
+			costs := chat.CalculateCostsWithResolver(
+				&converter.TokenUsage{PromptTokens: 1, ImageToolTokens: tt.tokens, ImageToolGenerations: tt.images},
+				func(model string) *ModelPrice { return rows[model] },
+			)
+			require.NotNil(t, costs)
+			assert.InDelta(t, tt.want, costs.ImageGenerationToolCost, 1e-9)
+		})
+	}
+}

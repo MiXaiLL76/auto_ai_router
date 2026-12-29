@@ -552,6 +552,11 @@ type RequestLogContext struct {
 	// overwriting PriceWindow with the tool model's window would misreport
 	// which window actually applied to the primary charge.
 	ToolPriceWindow string
+	// ToolPriceModelID is the row the image_generation tool was billed at,
+	// empty when it was not charged. billingPriceResolver sets it on every
+	// lookup (with ToolPriceWindow), and pricing stops at the first row that
+	// prices the tool.
+	ToolPriceModelID string
 	// priceAt freezes the instant pricing_schedule windows are resolved at for
 	// this request, so estimate, retry and final billing agree even at an hour
 	// boundary. Zero means "use StartTime" (or now when StartTime is zero).

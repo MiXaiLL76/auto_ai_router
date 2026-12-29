@@ -469,8 +469,12 @@ Limitations of the `/v1/chat/completions` conversion:
   become `input_file` (`file_data`, or `file_url` for a document given by URL).
 - **Hosted tools** (`image_generation`, `web_search`, `file_search`, `code_interpreter`,
   `mcp`, ...) are forwarded as-is. Only `image_generation` results reach the client (as
-  `message.images` / `delta.images`); other hosted-tool calls are not shown, but their cost
-  is in `usage`.
+  `message.images` / `delta.images`); other hosted-tool calls are not shown. The provider's
+  `tool_usage` is passed on in the Chat response and its last stream chunk, with the image
+  model's name in `image_gen.model`. Its web searches and
+  [images](../litellm-integration/pricing.md#built-in-image_generation-billed-by-tokens-openai-responses)
+  are billed if the price rows say so. With LiteLLM compatibility a stream carries it only with
+  `stream_options.include_usage`.
 - **Reasoning continuity**: each turn is sent with `store: false`, and the reasoning items
   come back to the client as `thinking_blocks` with `encrypted_content`. The client has to
   send the assistant message back with `thinking_blocks` unchanged. Encrypted reasoning

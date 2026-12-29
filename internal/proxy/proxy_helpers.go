@@ -1008,6 +1008,18 @@ func buildMetadata(hashedToken string, tokenInfo *litellmdb.TokenInfo, errorMsg 
 		if usage.DeepSeekImageSearchCalls > 0 {
 			serverToolUse["deepseek_image_search_calls"] = usage.DeepSeekImageSearchCalls
 		}
+		if tokens := usage.ImageToolTokens; tokens.Reported {
+			report := map[string]any{
+				"input_text_tokens":   tokens.InputText,
+				"input_image_tokens":  tokens.InputImage,
+				"output_image_tokens": tokens.OutputImage,
+				"output_text_tokens":  tokens.OutputText,
+			}
+			if tokens.Model != "" {
+				report["model"] = tokens.Model
+			}
+			serverToolUse["image_generation_tool_tokens"] = report
+		}
 		if usage.HasServerToolUsage() {
 			serverToolUse["x_search_calls"] = usage.XSearchCalls
 			serverToolUse["x_posts_fetched"] = usage.XSearchPosts
@@ -1281,6 +1293,9 @@ func addOrganizationPolicySpendMetadata(metadata string, logCtx *RequestLogConte
 	// primary model (or vice versa) can land on a different window, or none.
 	if logCtx.ToolPriceWindow != "" {
 		spendMetadata["billing_tool_price_window"] = logCtx.ToolPriceWindow
+	}
+	if logCtx.ToolPriceModelID != "" {
+		spendMetadata["billing_tool_price_model_name"] = logCtx.ToolPriceModelID
 	}
 	if logCtx.OrganizationPolicy.HasCustomPricing() || logCtx.BillingProfileID != "" {
 		spendMetadata["billing_profile_id"] = logCtx.BillingProfileID
