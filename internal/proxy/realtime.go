@@ -50,6 +50,10 @@ var realtimeUpgrader = websocket.Upgrader{
 	WriteBufferSize: 4096,
 }
 
+// errRealtimeMessageRateLimit is returned by the client relay when the
+// client exceeds the session's message or byte rate limit.
+var errRealtimeMessageRateLimit = errors.New("realtime message rate limit exceeded")
+
 const (
 	// realtimeBudgetInterval is how often a running session re-reserves
 	// budget for the next interval of usage. One interval of overspend is
@@ -149,11 +153,29 @@ type realtimeSession struct {
 	// keyID is the identity whose per-key session slot the session holds
 	// (empty for the master key, which is exempt from the per-key cap).
 	keyID string
+	// member is the session's unique lease member in the cluster store (the
+	// request id).
+	member string
+	// clusterGlobal records that the global and per-key slots are held in
+	// the cluster store rather than in the process-local registry.
+	clusterGlobal bool
+	// clusterCredential records that the credential slot is held in the
+	// cluster store.
+	clusterCredential bool
 	// slotAcquired records that the session holds one of the credential's
 	// concurrent-session slots. The slot is given back when the session is
 	// closed, including on the paths that refuse the session before the
 	// upgrade.
 	slotAcquired bool
+	// clientLimiter bounds the client-to-provider message and byte rate.
+	clientLimiter *realtimeRateLimiter
+	// bookingMu guards bookingCh/bookingClosed. Spend logging and TPM
+	// consumption run on a per-session worker so a slow spend sink never
+	// blocks the relay goroutine.
+	bookingMu     sync.Mutex
+	bookingCh     chan realtimeUsageBooking
+	bookingClosed bool
+	bookingWG     sync.WaitGroup
 	// registered records that the session is in the registry of live
 	// sessions: it is taken out of it when the session is closed.
 	registered bool
@@ -217,10 +239,10 @@ func (p *Proxy) HandleRealtimeWebSocket(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// The process-wide and per-key slots are released after the session
-	// itself is closed, so the registry never shows a closed session
-	// occupying a slot.
-	defer p.realtimeSessions.releaseGlobalAndKey(session.keyID)
+	// close() releases the process-wide, per-key and per-credential slots as
+	// soon as the sockets are closed, then drains the session's spend
+	// bookings before taking it out of the registry. A slow spend sink must
+	// not keep the session's admission slots occupied.
 	defer func() {
 		session.close()
 		p.metrics.RecordRealtimeSession(session.credential.Name, logCtx.ModelID, session.outcome)
@@ -380,8 +402,10 @@ func (p *Proxy) prepareRealtimeSession(
 	// session must not cost the key an RPM slot or leave the pod holding a
 	// provider connection. The key's own metadata may override the
 	// per-key cap; the master key is exempt (only the process cap bounds it).
+	member := logCtx.RequestID
 	keyID, keyLimit := p.realtimeKeyAdmission(r.Context(), logCtx)
-	if reason := p.realtimeSessions.acquireGlobalAndKey(keyID, keyLimit, p.realtimeMaxConcurrentSessions); reason != "" {
+	clusterGlobal, reason := p.acquireRealtimeGlobalAndKey(r.Context(), member, keyID, keyLimit, p.realtimeMaxConcurrentSessions)
+	if reason != "" {
 		p.metrics.RecordRealtimeSession("", logCtx.ModelID, reason)
 		p.rejectRealtime(w, r, logCtx, http.StatusTooManyRequests, "too many concurrent realtime sessions")
 		return nil, false
@@ -389,7 +413,7 @@ func (p *Proxy) prepareRealtimeSession(
 	keepSlot := false
 	defer func() {
 		if !keepSlot {
-			p.realtimeSessions.releaseGlobalAndKey(keyID)
+			p.releaseRealtimeGlobalAndKey(context.Background(), member, keyID, clusterGlobal)
 		}
 	}()
 
@@ -411,7 +435,8 @@ func (p *Proxy) prepareRealtimeSession(
 	retries := p.maxProviderRetries
 	for ; cred != nil; cred = p.nextRealtimeCredential(modelID, exclusions, logCtx) {
 		exclusions[cred.Name] = true
-		if !p.realtimeSessions.acquireCredential(cred.Name, cred.EffectiveRealtimeSessionLimit()) {
+		clusterCredential, admitted := p.acquireRealtimeCredential(r.Context(), member, cred.Name, cred.EffectiveRealtimeSessionLimit())
+		if !admitted {
 			p.metrics.RecordRealtimeSession(cred.Name, logCtx.ModelID, realtimeOutcomeCredentialLimit)
 			atCapacity = true
 			continue
@@ -432,7 +457,7 @@ func (p *Proxy) prepareRealtimeSession(
 		logCtx.setBillingPrice(priceID, price, window)
 		applyPriceSourceToLogCtx(logCtx, priceSource)
 		if price == nil && p.spendTrackingEnabled() {
-			p.realtimeSessions.releaseCredential(cred.Name)
+			p.releaseRealtimeCredential(context.Background(), member, cred.Name, clusterCredential)
 			unpriced = true
 			continue
 		}
@@ -446,7 +471,7 @@ func (p *Proxy) prepareRealtimeSession(
 				"error", err,
 				"request_id", logCtx.RequestID,
 			)
-			p.realtimeSessions.releaseCredential(cred.Name)
+			p.releaseRealtimeCredential(context.Background(), member, cred.Name, clusterCredential)
 			if retries <= 0 {
 				break
 			}
@@ -455,18 +480,21 @@ func (p *Proxy) prepareRealtimeSession(
 		}
 
 		session := &realtimeSession{
-			proxy:        p,
-			request:      r,
-			log:          logCtx,
-			credential:   cred,
-			provider:     provider,
-			protocol:     protocol,
-			realModel:    realModelID,
-			targetURL:    provider.url,
-			sessionID:    logCtx.RequestID,
-			maxDuration:  maxDuration,
-			keyID:        keyID,
-			slotAcquired: true,
+			proxy:             p,
+			request:           r,
+			log:               logCtx,
+			credential:        cred,
+			provider:          provider,
+			protocol:          protocol,
+			realModel:         realModelID,
+			targetURL:         provider.url,
+			sessionID:         logCtx.RequestID,
+			maxDuration:       maxDuration,
+			keyID:             keyID,
+			member:            member,
+			clusterGlobal:     clusterGlobal,
+			clusterCredential: clusterCredential,
+			slotAcquired:      true,
 		}
 		if !p.reserveRealtimeInterval(r.Context(), session) {
 			session.close()
@@ -723,6 +751,12 @@ func (s *realtimeSession) run(parent context.Context) {
 	ctx, cancel := context.WithTimeout(parent, s.maxDuration)
 	defer cancel()
 	s.setCancel(cancel)
+	s.startBookingWorker()
+	s.clientLimiter = newRealtimeSessionRateLimiter(
+		s.proxy.realtimeMaxMessagesPerSecond,
+		s.proxy.realtimeMaxMBPerSecond,
+		s.proxy.realtimeReadLimit(),
+	)
 
 	// The relays run on their own context: the session's context is
 	// cancelled when the session is over (a timeout, a shutdown), and the
@@ -774,6 +808,7 @@ func (s *realtimeSession) run(parent context.Context) {
 			return
 		case <-ping.C:
 			s.ping()
+			s.proxy.refreshRealtimeLease(ctx, s.member, s.keyID, s.credential.Name, s.clusterGlobal, s.clusterCredential)
 		case <-budget.C:
 			// Settle the interval that just ended and reserve the next
 			// one. A budget that ran out closes the session.
@@ -805,6 +840,8 @@ func (s *realtimeSession) run(parent context.Context) {
 				// gorilla/websocket already answered with close 1009
 				// (message too big); the limit is the router's frame cap.
 				s.setOutcome("frame_too_large")
+			} else if errors.Is(err, errRealtimeMessageRateLimit) {
+				s.setOutcome("message_rate_limit")
 			} else {
 				s.setOutcome("client_closed")
 			}
@@ -998,6 +1035,10 @@ func (s *realtimeSession) relayClientToUpstream(ctx context.Context) error {
 		kind, body, err := s.client.ReadMessage()
 		if err != nil {
 			return err
+		}
+		if s.clientLimiter != nil && !s.clientLimiter.allow(time.Now(), len(body)) {
+			s.notifyClient("rate_limit_exceeded", "Realtime session closed: message rate limit exceeded")
+			return errRealtimeMessageRateLimit
 		}
 		if s.provider.setupModel != "" && !s.setupSent {
 			patched, patchErr := s.patchSetupModel(body)
@@ -1244,6 +1285,7 @@ func (s *realtimeSession) close() {
 	s.closed = true
 	registered := s.registered
 	slotAcquired := s.slotAcquired
+	clusterCredential := s.clusterCredential
 	s.registered = false
 	s.slotAcquired = false
 	s.mu.Unlock()
@@ -1256,11 +1298,23 @@ func (s *realtimeSession) close() {
 	if s.client != nil {
 		_ = s.client.Close()
 	}
+	// The provider connection is gone, so the session no longer occupies any
+	// admission slot. Give the slots back before draining the spend worker:
+	// a slow spend sink must not hold capacity.
+	if slotAcquired && s.proxy != nil {
+		s.proxy.releaseRealtimeCredential(context.Background(), s.member, s.credential.Name, clusterCredential)
+	}
+	if registered && s.proxy != nil {
+		s.proxy.releaseRealtimeGlobalAndKey(context.Background(), s.member, s.keyID, s.clusterGlobal)
+	}
+	// The relays are already stopped (run waits for them before the handler
+	// closes the session), so no more usage can be queued. Drain the
+	// booking worker before leaving the registry: CloseRealtimeSessions
+	// waits for the registry to empty, and the spend sinks are shut down
+	// only after that.
+	s.stopBookingWorker()
 	if registered && s.proxy != nil && s.proxy.realtimeSessions != nil {
 		s.proxy.realtimeSessions.remove(s)
-	}
-	if slotAcquired && s.proxy != nil && s.proxy.realtimeSessions != nil {
-		s.proxy.realtimeSessions.releaseCredential(s.credential.Name)
 	}
 }
 

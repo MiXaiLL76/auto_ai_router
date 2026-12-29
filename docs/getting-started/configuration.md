@@ -100,40 +100,42 @@ litellm_db:
 
 ## Server Parameters
 
-| Parameter                          | Type     | Default     | Description                                                                                                      |
-| ---------------------------------- | -------- | ----------- | ---------------------------------------------------------------------------------------------------------------- |
-| `port`                             | int      | 8080        | Listen port                                                                                                      |
-| `max_body_size_mb`                 | int      | 100         | Maximum request body size (MB)                                                                                   |
-| `response_body_multiplier`         | int      | 10          | Response body limit = max_body_size_mb * this value                                                              |
-| `response_compatibility`           | string   | native      | Response contract: `native` or LiteLLM-compatible `litellm`                                                      |
-| `response_cost_in_body`            | bool     | false       | Add the request cost to every client response as `usage.cost` (see below)                                        |
-| `request_timeout`                  | duration | 60s         | Request timeout                                                                                                  |
-| `write_timeout`                    | duration | 60s         | HTTP server write timeout                                                                                        |
-| `idle_timeout`                     | duration | 2m          | HTTP server idle timeout (default: 2 * write_timeout)                                                            |
-| `shutdown_delay`                   | duration | 5s          | After SIGTERM: how long the router keeps serving while not ready, before it stops (see below)                    |
-| `shutdown_timeout`                 | duration | 30s         | Then: how long in-flight requests get to finish before the rest are cancelled                                    |
-| `idle_conn_timeout`                | duration | 120s        | Idle connection timeout for keep-alive connections                                                               |
-| `max_idle_conns`                   | int      | 200         | Maximum idle connections                                                                                         |
-| `max_idle_conns_per_host`          | int      | 20          | Maximum idle connections per host                                                                                |
-| `max_connection_lifetime`          | duration | 0           | How long a provider connection takes new requests (0 = reused while requests come, see below)                    |
-| `max_in_flight_requests`           | int      | 0           | API requests served at once; more get `503` before their body is read (0 = no cap, see below)                    |
-| `max_concurrent_realtime_sessions` | int      | 50          | Concurrent realtime sessions per router process; more get `429` before the upgrade (0 = default, -1 = unlimited) |
-| `realtime_key_session_limit`       | int      | 5           | Concurrent realtime sessions per API key per process (0 = default, -1 = unlimited, metadata can override)        |
-| `realtime_max_frame_mb`            | int      | 4           | Largest WebSocket message a realtime session accepts, in MB (1–1024, 0 = default, see below)                     |
-| `realtime_max_session_duration`    | duration | 15m         | Default cap on one realtime session when the model sets no `max_session_duration` (0 = default)                  |
-| `realtime_shutdown_grace`          | duration | 30s         | How long live realtime sessions get to close and book their last usage on shutdown (0 = default)                 |
-| `logging_level`                    | string   | info        | Logging level: `info`, `debug`, `error`                                                                          |
-| `master_key`                       | string   | —           | **Required.** Master key for client authentication                                                               |
-| `default_models_rpm`               | int      | -1          | Default RPM limit for models (-1 = unlimited)                                                                    |
-| `credential_name_as_team_id`       | bool     | false       | Use the selected provider credential name as `team_id` in spend logs when auth has no team assignment            |
-| `model_prices_link`                | string   | —           | URL or file path to model prices JSON                                                                            |
-| `model_prices_sync_interval`       | duration | 5m          | How often model prices are re-fetched from `model_prices_link`                                                   |
-| `proxy_health_timeout`             | duration | 15s         | Timeout for fetching `/health` from remote proxy credentials                                                     |
-| `response_headers.mode`            | string   | passthrough | Response header policy. Supported values are `passthrough` and `allowlist`                                       |
-| `tiktoken_enabled`                 | bool     | true        | Local tiktoken-based fallback token estimation for streaming responses (see below)                               |
-| `anthropic_default_max_tokens`     | int      | 32000       | `max_tokens` sent to a Claude model when the client sends none (see below)                                       |
-| `image_policy_cache_enabled`       | bool     | false       | Cache image content-policy refusals in Redis (opt-in, see below)                                                 |
-| `image_policy_cache_ttl`           | duration | 5m          | How long a cached refusal lives from its first write when the cache is enabled                                   |
+| Parameter                          | Type     | Default     | Description                                                                                                                                |
+| ---------------------------------- | -------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `port`                             | int      | 8080        | Listen port                                                                                                                                |
+| `max_body_size_mb`                 | int      | 100         | Maximum request body size (MB)                                                                                                             |
+| `response_body_multiplier`         | int      | 10          | Response body limit = max_body_size_mb * this value                                                                                        |
+| `response_compatibility`           | string   | native      | Response contract: `native` or LiteLLM-compatible `litellm`                                                                                |
+| `response_cost_in_body`            | bool     | false       | Add the request cost to every client response as `usage.cost` (see below)                                                                  |
+| `request_timeout`                  | duration | 60s         | Request timeout                                                                                                                            |
+| `write_timeout`                    | duration | 60s         | HTTP server write timeout                                                                                                                  |
+| `idle_timeout`                     | duration | 2m          | HTTP server idle timeout (default: 2 * write_timeout)                                                                                      |
+| `shutdown_delay`                   | duration | 5s          | After SIGTERM: how long the router keeps serving while not ready, before it stops (see below)                                              |
+| `shutdown_timeout`                 | duration | 30s         | Then: how long in-flight requests get to finish before the rest are cancelled                                                              |
+| `idle_conn_timeout`                | duration | 120s        | Idle connection timeout for keep-alive connections                                                                                         |
+| `max_idle_conns`                   | int      | 200         | Maximum idle connections                                                                                                                   |
+| `max_idle_conns_per_host`          | int      | 20          | Maximum idle connections per host                                                                                                          |
+| `max_connection_lifetime`          | duration | 0           | How long a provider connection takes new requests (0 = reused while requests come, see below)                                              |
+| `max_in_flight_requests`           | int      | 0           | API requests served at once; more get `503` before their body is read (0 = no cap, see below)                                              |
+| `max_concurrent_realtime_sessions` | int      | 50          | Concurrent realtime sessions; more get `429` before the upgrade (per cluster with Redis, per process without; 0 = default, -1 = unlimited) |
+| `realtime_key_session_limit`       | int      | 5           | Concurrent realtime sessions per API key (per cluster with Redis, per process without; 0 = default, -1 = unlimited, metadata can override) |
+| `realtime_max_frame_mb`            | int      | 4           | Largest WebSocket message a realtime session accepts, in MB (1–1024, 0 = default, see below)                                               |
+| `realtime_max_messages_per_second` | int      | 100         | Client-to-provider realtime messages per second per session (0 = default, -1 = unlimited)                                                  |
+| `realtime_max_mb_per_second`       | int      | 4           | Client-to-provider realtime MB per second per session (0 = default, -1 = unlimited)                                                        |
+| `realtime_max_session_duration`    | duration | 15m         | Default cap on one realtime session when the model sets no `max_session_duration` (0 = default)                                            |
+| `realtime_shutdown_grace`          | duration | 30s         | How long live realtime sessions get to close and book their last usage on shutdown (0 = default)                                           |
+| `logging_level`                    | string   | info        | Logging level: `info`, `debug`, `error`                                                                                                    |
+| `master_key`                       | string   | —           | **Required.** Master key for client authentication                                                                                         |
+| `default_models_rpm`               | int      | -1          | Default RPM limit for models (-1 = unlimited)                                                                                              |
+| `credential_name_as_team_id`       | bool     | false       | Use the selected provider credential name as `team_id` in spend logs when auth has no team assignment                                      |
+| `model_prices_link`                | string   | —           | URL or file path to model prices JSON                                                                                                      |
+| `model_prices_sync_interval`       | duration | 5m          | How often model prices are re-fetched from `model_prices_link`                                                                             |
+| `proxy_health_timeout`             | duration | 15s         | Timeout for fetching `/health` from remote proxy credentials                                                                               |
+| `response_headers.mode`            | string   | passthrough | Response header policy. Supported values are `passthrough` and `allowlist`                                                                 |
+| `tiktoken_enabled`                 | bool     | true        | Local tiktoken-based fallback token estimation for streaming responses (see below)                                                         |
+| `anthropic_default_max_tokens`     | int      | 32000       | `max_tokens` sent to a Claude model when the client sends none (see below)                                                                 |
+| `image_policy_cache_enabled`       | bool     | false       | Cache image content-policy refusals in Redis (opt-in, see below)                                                                           |
+| `image_policy_cache_ttl`           | duration | 5m          | How long a cached refusal lives from its first write when the cache is enabled                                                             |
 
 The `allowlist` mode forwards `Content-Type`, `Cache-Control`, `Retry-After`, `Content-Disposition`, `Content-Range`, `Last-Modified`, and `Location`. Transport headers are generated by the router. Other upstream response headers are removed.
 
@@ -1072,15 +1074,21 @@ credentials:
 
 `realtime` names the provider's native protocol: `qwen-livetranslate` for Alibaba Model Studio and `gemini-live` for Google's Live API (Gemini API and Vertex AI). `realtime_base_url` overrides the provider's WebSocket endpoint, and `realtime_session_limit` caps how many realtime sessions one credential admits at the same time (default `10`; `0` = default, `-1` = unlimited).
 
-A realtime session is a long-lived WebSocket holding memory, CPU and a provider connection, so the router bounds it on three levels. Each level answers `429` before the WebSocket upgrade, and each counter is per router process: with N replicas the effective cap is N × the limit, so size provider-side caps (Vertex allows 20 concurrent Bidi sessions per project) to at most quota / N. Every limit accepts `0` for the default and `-1` for unlimited.
+A realtime session is a long-lived WebSocket holding memory, CPU and a provider connection, so the router bounds it on three levels. Each level answers `429` before the WebSocket upgrade. Every limit accepts `0` for the default and `-1` for unlimited (the unlimited opt-out is `-1`; a literal `0` in the config, including `realtime_session_limit: 0` on a credential, means the default, not unlimited).
 
-- `max_concurrent_realtime_sessions` (default `50`) caps all realtime sessions served by one process.
-- `realtime_key_session_limit` (default `5`) caps sessions per API key per process. The master key is exempt (only the process cap bounds it). A LiteLLM key, team or organization metadata field `realtime_session_limit` overrides the cap for that identity (key wins over team, team over organization; `0` inherits the next level, `-1` is unlimited, a malformed value is ignored and logged).
+- `max_concurrent_realtime_sessions` (default `50`) caps all realtime sessions.
+- `realtime_key_session_limit` (default `5`) caps sessions per API key. The master key is exempt (only the global cap bounds it). A LiteLLM key, team or organization metadata field `realtime_session_limit` overrides the cap for that identity (key wins over team, team over organization; `0` inherits the next level, `-1` is unlimited, a malformed value is ignored and logged).
 - `realtime_session_limit` on a credential (default `10`) caps sessions on that provider account. A credential at its cap is skipped in favour of the next one; if none is free the session is refused.
+
+With Redis enabled (`redis.enabled`), the three counters are shared by every replica through short Redis leases (`<key_prefix>realtime:` keys): the global and per-key slots are checked and taken atomically, each slot is a lease refreshed every 30 seconds and expires after 90 seconds if a pod dies, and the session gives its slots back as soon as the provider connection closes. A Redis outage does not fail sessions: admission falls back to a conservative per-process cap of `10` (or the configured cap if lower), so a Redis failure cannot multiply the cluster limit by the number of replicas. Without Redis the counters are per router process: with N replicas the effective cap is N × the limit, so size provider-side caps (Vertex allows 20 concurrent Bidi sessions per project) to at most quota / N.
 
 `realtime_max_frame_mb` (default `4`, at most `1024`) is the largest WebSocket message the session accepts on either side, independent of `max_body_size_mb`: a body limit sized for large JSON requests must not turn into a per-session message allocation. A client message over it closes the session with WebSocket close `1009` (outcome `frame_too_large`); a provider message over it closes the session with outcome `upstream_frame_too_large`.
 
+`realtime_max_messages_per_second` (default `100`) and `realtime_max_mb_per_second` (default `4`) bound how fast one client may send messages and bytes into its session with a token bucket. The burst is one second's worth and at least one maximum-size frame, so a single legitimate large frame is admitted. Exceeding either limit closes the session with outcome `message_rate_limit` after telling the client `rate_limit_exceeded`.
+
 `realtime_max_session_duration` (default `15m`) caps one session when the model does not set `max_session_duration`; a model's value wins. It stays below the gateway request timeout so the router closes the session with a clear `session_timeout` event instead of the gateway cutting it mid-stream. `realtime_shutdown_grace` (default `30s`) is how long live sessions get on shutdown to finish with the provider and book their last usage; it has to fit inside the pod's `terminationGracePeriodSeconds` after `shutdown_timeout`.
+
+Spend booking is asynchronous: the relay only updates the session's budget counters, and a per-session worker writes the spend row and charges the key's TPM. A full Kafka or LiteLLM spend queue therefore cannot stall the audio relay; if the per-session queue stays full the report is dropped and counted in `auto_ai_router_realtime_booking_dropped_total`. The session drains its worker before leaving the registry, and the shutdown sequence waits for the registry before flushing the spend sinks.
 
 Refusals at the process, key and credential caps are counted in `auto_ai_router_realtime_sessions_total` with the outcome `global_session_limit`, `key_session_limit` or `session_limit`. HTTP endpoints reject realtime models with 400. A client over its own RPM or TPM limit receives 429 before provider selection.
 

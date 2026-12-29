@@ -66,14 +66,18 @@ const DefaultRealtimeMaxSessionDuration = 15 * time.Minute
 // what bounds them.
 //
 // Every limit can be overridden:
-//   - MaxConcurrentRealtimeSessions is per router process (pod); 0 = default,
-//     -1 = unlimited.
-//   - RealtimeKeySessionLimit is per API key per process; 0 = default,
-//     -1 = unlimited; a key's LiteLLM metadata can override it per key/team/
-//     organization.
-//   - RealtimeSessionLimit is per credential per process; 0 = default,
-//     -1 = unlimited.
+//   - MaxConcurrentRealtimeSessions is per router cluster when Redis is
+//     configured (shared by every replica through the Redis lease counter),
+//     and per process without Redis; 0 = default, -1 = unlimited.
+//   - RealtimeKeySessionLimit is per API key per cluster (per process without
+//     Redis); 0 = default, -1 = unlimited; a key's LiteLLM metadata can
+//     override it per key/team/organization.
+//   - RealtimeSessionLimit is per credential per cluster (per process without
+//     Redis); 0 = default, -1 = unlimited.
 //   - RealtimeMaxFrameMB bounds one WebSocket message; 0 = default.
+//   - RealtimeMaxMessagesPerSecond and RealtimeMaxMBPerSecond bound how fast
+//     one client may send messages/bytes into its session; 0 = default,
+//     -1 = unlimited.
 //   - RealtimeMaxSessionDuration is the server default; a model's
 //     max_session_duration overrides it.
 //   - RealtimeShutdownGrace bounds how long CloseRealtimeSessions waits on
@@ -83,11 +87,22 @@ const (
 	DefaultRealtimeKeySessionLimit       = 5
 	DefaultRealtimeSessionLimit          = 10
 	DefaultRealtimeMaxFrameMB            = 4
+	DefaultRealtimeMaxMessagesPerSecond  = 100
+	DefaultRealtimeMaxMBPerSecond        = 4
 	DefaultRealtimeShutdownGrace         = 30 * time.Second
 	// MaxRealtimeMaxFrameMB bounds server.realtime_max_frame_mb so the
 	// byte limit cannot overflow and silently disable gorilla/websocket's
 	// positive-only read limit. 1 GiB is far above any legitimate frame.
 	MaxRealtimeMaxFrameMB = 1024
+	// MaxRealtimeMaxMessagesPerSecond and MaxRealtimeMaxMBPerSecond keep the
+	// per-session token buckets from being configured into absurd values.
+	MaxRealtimeMaxMessagesPerSecond = 10000
+	MaxRealtimeMaxMBPerSecond       = 1024
+	// DefaultRealtimeLocalFallbackLimit is the conservative per-process cap
+	// used when Redis is configured but unavailable: without it a Redis outage
+	// would multiply the cluster cap by the number of replicas (6 x 50 = 300
+	// sessions, above what the spend pipeline was measured to absorb).
+	DefaultRealtimeLocalFallbackLimit = 10
 )
 
 var DefaultErrorCodes = []int{429}
@@ -1201,9 +1216,11 @@ type ServerConfig struct {
 	HTTP2PingTimeout              time.Duration         `yaml:"http2_ping_timeout"`                // How long to wait for a liveness PING to be acked before closing the connection (default: 10s; a negative duration, e.g. -1s, disables the check — same as http2_idle_ping_timeout, either field alone turns it off)
 	MaxConnectionLifetime         time.Duration         `yaml:"max_connection_lifetime"`           // How long a provider connection takes new requests; it closes once its last request ends (default: 0, reused for as long as requests come)
 	MaxInFlightRequests           int                   `yaml:"max_in_flight_requests"`            // API requests served at once; more are answered 503 with Retry-After before their body is read (default: 0, no cap)
-	MaxConcurrentRealtimeSessions int                   `yaml:"max_concurrent_realtime_sessions"`  // Concurrent realtime sessions (GET /v1/realtime) served by one router process; more are answered 429 before the WebSocket upgrade (default: 50; 0 = default, -1 = unlimited)
-	RealtimeKeySessionLimit       int                   `yaml:"realtime_key_session_limit"`        // Concurrent realtime sessions per API key per router process; a key/team/organization metadata "realtime_session_limit" overrides it (default: 5; 0 = default, -1 = unlimited; master key is exempt)
+	MaxConcurrentRealtimeSessions int                   `yaml:"max_concurrent_realtime_sessions"`  // Concurrent realtime sessions (GET /v1/realtime); more are answered 429 before the WebSocket upgrade (default: 50; 0 = default, -1 = unlimited; cluster-wide with Redis, per process without, local fallback 10 when Redis fails)
+	RealtimeKeySessionLimit       int                   `yaml:"realtime_key_session_limit"`        // Concurrent realtime sessions per API key; a key/team/organization metadata "realtime_session_limit" overrides it (default: 5; 0 = default, -1 = unlimited; master key is exempt; cluster-wide with Redis, per process without)
 	RealtimeMaxFrameMB            int                   `yaml:"realtime_max_frame_mb"`             // Largest WebSocket message a realtime session accepts, in MB, independent of max_body_size_mb (default: 4; 0 = default; at most 1024)
+	RealtimeMaxMessagesPerSecond  int                   `yaml:"realtime_max_messages_per_second"`  // Client-to-provider realtime messages per second per session (default: 100; 0 = default, -1 = unlimited)
+	RealtimeMaxMBPerSecond        int                   `yaml:"realtime_max_mb_per_second"`        // Client-to-provider realtime bytes per second per session, in MB (default: 4; 0 = default, -1 = unlimited)
 	RealtimeMaxSessionDuration    time.Duration         `yaml:"realtime_max_session_duration"`     // Default cap on one realtime session when the model sets no max_session_duration (default: 15m; 0 = default)
 	RealtimeShutdownGrace         time.Duration         `yaml:"realtime_shutdown_grace"`           // How long live realtime sessions get to close and book their last usage on shutdown (default: 30s; 0 = default)
 	ReadTimeout                   time.Duration         `yaml:"-"`                                 // HTTP server read timeout (equals request_timeout, not configurable via YAML)
@@ -1340,6 +1357,8 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 		MaxConcurrentRealtimeSessions string                `yaml:"max_concurrent_realtime_sessions"`
 		RealtimeKeySessionLimit       string                `yaml:"realtime_key_session_limit"`
 		RealtimeMaxFrameMB            string                `yaml:"realtime_max_frame_mb"`
+		RealtimeMaxMessagesPerSecond  string                `yaml:"realtime_max_messages_per_second"`
+		RealtimeMaxMBPerSecond        string                `yaml:"realtime_max_mb_per_second"`
 		RealtimeMaxSessionDuration    string                `yaml:"realtime_max_session_duration"`
 		RealtimeShutdownGrace         string                `yaml:"realtime_shutdown_grace"`
 		WriteTimeout                  string                `yaml:"write_timeout"`
@@ -1427,6 +1446,12 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if s.RealtimeMaxFrameMB, err = parseField(temp.RealtimeMaxFrameMB, DefaultRealtimeMaxFrameMB, strconv.Atoi, "realtime_max_frame_mb"); err != nil {
+		return err
+	}
+	if s.RealtimeMaxMessagesPerSecond, err = parseField(temp.RealtimeMaxMessagesPerSecond, DefaultRealtimeMaxMessagesPerSecond, strconv.Atoi, "realtime_max_messages_per_second"); err != nil {
+		return err
+	}
+	if s.RealtimeMaxMBPerSecond, err = parseField(temp.RealtimeMaxMBPerSecond, DefaultRealtimeMaxMBPerSecond, strconv.Atoi, "realtime_max_mb_per_second"); err != nil {
 		return err
 	}
 

@@ -125,6 +125,8 @@ func TestServerConfigRealtimeLimitsDefaultsAndOverrides(t *testing.T) {
 	assert.Equal(t, DefaultMaxConcurrentRealtimeSessions, defaults.MaxConcurrentRealtimeSessions)
 	assert.Equal(t, DefaultRealtimeKeySessionLimit, defaults.RealtimeKeySessionLimit)
 	assert.Equal(t, DefaultRealtimeMaxFrameMB, defaults.RealtimeMaxFrameMB)
+	assert.Equal(t, DefaultRealtimeMaxMessagesPerSecond, defaults.RealtimeMaxMessagesPerSecond)
+	assert.Equal(t, DefaultRealtimeMaxMBPerSecond, defaults.RealtimeMaxMBPerSecond)
 	assert.Equal(t, DefaultRealtimeMaxSessionDuration, defaults.RealtimeMaxSessionDuration)
 	assert.Equal(t, DefaultRealtimeShutdownGrace, defaults.RealtimeShutdownGrace)
 
@@ -134,12 +136,16 @@ port: 8080
 max_concurrent_realtime_sessions: 12
 realtime_key_session_limit: 3
 realtime_max_frame_mb: 8
+realtime_max_messages_per_second: 40
+realtime_max_mb_per_second: 2
 realtime_max_session_duration: 10m
 realtime_shutdown_grace: 45s
 `), &overridden))
 	assert.Equal(t, 12, overridden.MaxConcurrentRealtimeSessions)
 	assert.Equal(t, 3, overridden.RealtimeKeySessionLimit)
 	assert.Equal(t, 8, overridden.RealtimeMaxFrameMB)
+	assert.Equal(t, 40, overridden.RealtimeMaxMessagesPerSecond)
+	assert.Equal(t, 2, overridden.RealtimeMaxMBPerSecond)
 	assert.Equal(t, 10*time.Minute, overridden.RealtimeMaxSessionDuration)
 	assert.Equal(t, 45*time.Second, overridden.RealtimeShutdownGrace)
 
@@ -149,12 +155,16 @@ port: 8080
 max_concurrent_realtime_sessions: 0
 realtime_key_session_limit: 0
 realtime_max_frame_mb: 0
+realtime_max_messages_per_second: 0
+realtime_max_mb_per_second: 0
 realtime_max_session_duration: 0s
 realtime_shutdown_grace: 0s
 `), &explicitZero))
 	assert.Zero(t, explicitZero.MaxConcurrentRealtimeSessions)
 	assert.Zero(t, explicitZero.RealtimeKeySessionLimit)
 	assert.Zero(t, explicitZero.RealtimeMaxFrameMB)
+	assert.Zero(t, explicitZero.RealtimeMaxMessagesPerSecond)
+	assert.Zero(t, explicitZero.RealtimeMaxMBPerSecond)
 	assert.Zero(t, explicitZero.RealtimeMaxSessionDuration)
 	assert.Zero(t, explicitZero.RealtimeShutdownGrace)
 
@@ -163,6 +173,8 @@ realtime_shutdown_grace: 0s
 	assert.Equal(t, DefaultMaxConcurrentRealtimeSessions, c.Server.MaxConcurrentRealtimeSessions, "0 normalizes to the default")
 	assert.Equal(t, DefaultRealtimeKeySessionLimit, c.Server.RealtimeKeySessionLimit)
 	assert.Equal(t, DefaultRealtimeMaxFrameMB, c.Server.RealtimeMaxFrameMB)
+	assert.Equal(t, DefaultRealtimeMaxMessagesPerSecond, c.Server.RealtimeMaxMessagesPerSecond)
+	assert.Equal(t, DefaultRealtimeMaxMBPerSecond, c.Server.RealtimeMaxMBPerSecond)
 	assert.Equal(t, DefaultRealtimeMaxSessionDuration, c.Server.RealtimeMaxSessionDuration)
 	assert.Equal(t, DefaultRealtimeShutdownGrace, c.Server.RealtimeShutdownGrace)
 }
@@ -172,6 +184,8 @@ func TestServerConfigRealtimeLimitsValidation(t *testing.T) {
 	c := baseValidConfigForKafkaTests()
 	c.Server.MaxConcurrentRealtimeSessions = -1
 	c.Server.RealtimeKeySessionLimit = -1
+	c.Server.RealtimeMaxMessagesPerSecond = -1
+	c.Server.RealtimeMaxMBPerSecond = -1
 	require.NoError(t, c.Validate())
 
 	tests := []struct {
@@ -198,6 +212,26 @@ func TestServerConfigRealtimeLimitsValidation(t *testing.T) {
 			name:    "frame limit above the maximum",
 			mutate:  func(s *ServerConfig) { s.RealtimeMaxFrameMB = MaxRealtimeMaxFrameMB + 1 },
 			wantErr: "realtime_max_frame_mb",
+		},
+		{
+			name:    "message rate below unlimited",
+			mutate:  func(s *ServerConfig) { s.RealtimeMaxMessagesPerSecond = -2 },
+			wantErr: "realtime_max_messages_per_second",
+		},
+		{
+			name:    "message rate above the maximum",
+			mutate:  func(s *ServerConfig) { s.RealtimeMaxMessagesPerSecond = MaxRealtimeMaxMessagesPerSecond + 1 },
+			wantErr: "realtime_max_messages_per_second",
+		},
+		{
+			name:    "byte rate below unlimited",
+			mutate:  func(s *ServerConfig) { s.RealtimeMaxMBPerSecond = -2 },
+			wantErr: "realtime_max_mb_per_second",
+		},
+		{
+			name:    "byte rate above the maximum",
+			mutate:  func(s *ServerConfig) { s.RealtimeMaxMBPerSecond = MaxRealtimeMaxMBPerSecond + 1 },
+			wantErr: "realtime_max_mb_per_second",
 		},
 		{
 			name:    "negative session duration",

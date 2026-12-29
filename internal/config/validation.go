@@ -246,6 +246,18 @@ func (s *ServerConfig) validate() error {
 	if s.RealtimeMaxFrameMB < 1 || s.RealtimeMaxFrameMB > MaxRealtimeMaxFrameMB {
 		return fmt.Errorf("invalid realtime_max_frame_mb: %d (must be positive, 0 for default, at most %d)", s.RealtimeMaxFrameMB, MaxRealtimeMaxFrameMB)
 	}
+	if s.RealtimeMaxMessagesPerSecond == 0 {
+		s.RealtimeMaxMessagesPerSecond = DefaultRealtimeMaxMessagesPerSecond
+	}
+	if s.RealtimeMaxMessagesPerSecond < -1 || s.RealtimeMaxMessagesPerSecond > MaxRealtimeMaxMessagesPerSecond {
+		return fmt.Errorf("invalid realtime_max_messages_per_second: %d (must be -1 for unlimited, 0 for default, or 1..%d)", s.RealtimeMaxMessagesPerSecond, MaxRealtimeMaxMessagesPerSecond)
+	}
+	if s.RealtimeMaxMBPerSecond == 0 {
+		s.RealtimeMaxMBPerSecond = DefaultRealtimeMaxMBPerSecond
+	}
+	if s.RealtimeMaxMBPerSecond < -1 || s.RealtimeMaxMBPerSecond > MaxRealtimeMaxMBPerSecond {
+		return fmt.Errorf("invalid realtime_max_mb_per_second: %d (must be -1 for unlimited, 0 for default, or 1..%d)", s.RealtimeMaxMBPerSecond, MaxRealtimeMaxMBPerSecond)
+	}
 	if s.RealtimeMaxSessionDuration == 0 {
 		s.RealtimeMaxSessionDuration = DefaultRealtimeMaxSessionDuration
 	}

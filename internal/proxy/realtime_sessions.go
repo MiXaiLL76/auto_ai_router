@@ -16,11 +16,13 @@ package proxy
 // any of the caps instead of letting the provider reject it with an opaque
 // error or the pod run out of memory.
 //
-// The counters are per router instance. A deployment with several replicas
-// therefore admits up to <replicas> x <limit> sessions per credential or key;
-// the provider's own quota is the hard limit. Sharing the counters between
-// replicas needs the Redis-backed session store the router already has for
-// sticky routing.
+// The registry keeps the in-process counters. When Redis is configured the
+// admission checks run against the cluster-wide lease counters (see
+// realtime_cluster_limits.go) and the registry only tracks the local sessions
+// (and is the conservative fallback when Redis is unavailable). Without
+// Redis the counters are per router instance: a deployment with several
+// replicas then admits up to <replicas> x <limit> sessions per credential or
+// key.
 //
 // Every limit is overridden by -1 (unlimited); a limit <= 0 is not enforced.
 // The callers resolve 0 to the configured default before calling.
@@ -137,6 +139,22 @@ func (r *realtimeSessionRegistry) acquireGlobalAndKey(keyID string, keyLimit, gl
 	return ""
 }
 
+// trackGlobalAndKey records a process-wide slot and a key slot that were
+// already admitted by the cluster store. The local counters stay accurate so
+// that a later Redis failure falls back to a count that includes these
+// sessions.
+func (r *realtimeSessionRegistry) trackGlobalAndKey(keyID string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.total++
+	if keyID != "" {
+		r.keyCounts[keyID]++
+	}
+}
+
 // releaseGlobalAndKey gives back the process-wide slot and the key's slot.
 func (r *realtimeSessionRegistry) releaseGlobalAndKey(keyID string) {
 	if r == nil {
@@ -168,6 +186,17 @@ func (r *realtimeSessionRegistry) acquireCredential(credential string, limit int
 	}
 	r.counts[credential]++
 	return true
+}
+
+// trackCredential records a credential slot already admitted by the cluster
+// store, keeping the local counter accurate for the fallback path.
+func (r *realtimeSessionRegistry) trackCredential(credential string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.counts[credential]++
 }
 
 // releaseCredential gives a credential's session slot back.

@@ -59,7 +59,10 @@ func TestProxyRealtimeLimitDefaults(t *testing.T) {
 	assert.Equal(t, config.DefaultMaxConcurrentRealtimeSessions, prx.realtimeMaxConcurrentSessions)
 	assert.Equal(t, config.DefaultRealtimeKeySessionLimit, prx.realtimeKeySessionLimit)
 	assert.Equal(t, config.DefaultRealtimeMaxFrameMB, prx.realtimeMaxFrameMB)
+	assert.Equal(t, config.DefaultRealtimeMaxMessagesPerSecond, prx.realtimeMaxMessagesPerSecond)
+	assert.Equal(t, config.DefaultRealtimeMaxMBPerSecond, prx.realtimeMaxMBPerSecond)
 	assert.Equal(t, config.DefaultRealtimeMaxSessionDuration, prx.realtimeMaxSessionDuration)
+	assert.Nil(t, prx.realtimeCluster, "without Redis the session counters stay per process")
 
 	// The frame limit does not follow max_body_size_mb: a large HTTP body
 	// limit must not become a large per-session frame allocation.

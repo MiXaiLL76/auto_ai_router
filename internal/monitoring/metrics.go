@@ -743,6 +743,16 @@ var (
 		},
 		[]string{"credential"},
 	)
+
+	// RealtimeBookingDroppedTotal counts usage reports dropped because the
+	// per-session booking queue stayed full (the spend sink was stalled).
+	RealtimeBookingDroppedTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "auto_ai_router_realtime_booking_dropped_total",
+			Help: "Realtime usage reports dropped because the booking queue was full, by model",
+		},
+		[]string{"model"},
+	)
 )
 
 // SpendSnapshot contains instantaneous spend writer state. Loss/error
@@ -1087,6 +1097,14 @@ func (m *Metrics) RecordRealtimeHandshakeError(credential string) {
 		return
 	}
 	RealtimeHandshakeErrorsTotal.WithLabelValues(credential).Inc()
+}
+
+// RecordRealtimeBookingDropped records one dropped realtime usage report.
+func (m *Metrics) RecordRealtimeBookingDropped(model string) {
+	if !m.isEnabled() {
+		return
+	}
+	RealtimeBookingDroppedTotal.WithLabelValues(model).Inc()
 }
 
 // RecordRedisConnectionError records a Redis connection error.
