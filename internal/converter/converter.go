@@ -31,9 +31,12 @@ import (
 type RequestMode struct {
 	IsImageGeneration bool // true for /images/generations requests
 	IsImageEdit       bool // true for /images/edits requests
-	IsEmbeddings      bool // true for /embeddings requests
-	IsStreaming       bool // true for streaming (stream: true) requests
-	IsResponsesAPI    bool // true when the outbound request uses /v1/responses
+	// ImageEditsViaGenerations sends an image edit to /images/generations (see
+	// config.CredentialConfig.ImageEditsViaGenerations).
+	ImageEditsViaGenerations bool
+	IsEmbeddings             bool // true for /embeddings requests
+	IsStreaming              bool // true for streaming (stream: true) requests
+	IsResponsesAPI           bool // true when the outbound request uses /v1/responses
 	// IsSystemOne is true for /v1/systemone requests (the native System One
 	// API). The body goes upstream as is (the orchestrator has already put the
 	// provider's model id in it) and the reply comes back unconverted: no
@@ -401,6 +404,15 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 		}.Apply(body)
 		return openaiconv.ConvertDocumentParts(body)
 	default:
+		if c.SendsImageEditAsGeneration() {
+			var err error
+			body, err = openaiconv.ImageEditToGeneration(body, c.mode.ContentType, c.mode.ModelID)
+			if err != nil {
+				return nil, err
+			}
+			c.rewrittenContentType = "application/json"
+		}
+
 		// ProviderTypeOpenAI, ProviderTypeProxy, ProviderTypeAIR, and others:
 		// Chat Completions and Responses have different built-in tool contracts.
 		// Native Responses requests must pass through unchanged, while Chat
@@ -497,7 +509,7 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 		//   2. Fix image parts sent as application/octet-stream (detect real MIME from magic bytes).
 		//   3. Strip the response_format field for gpt-image-1 (JSON stripping won't work on multipart).
 		//   4. Force watermark=false for watermarking families, as for JSON above.
-		if c.mode.IsImageEdit && strings.Contains(strings.ToLower(c.mode.ContentType), "multipart/form-data") {
+		if c.mode.IsImageEdit && !c.SendsImageEditAsGeneration() && strings.Contains(strings.ToLower(c.mode.ContentType), "multipart/form-data") {
 			stripRF := openaiconv.IsGptImage1Model(c.mode.ModelID)
 			newBody, newCT := openaiconv.RewriteImageEditMultipart(body, c.mode.ContentType, c.mode.ModelID, stripRF)
 			// Only replace when something actually changed (boundary or content differs).
@@ -673,6 +685,12 @@ func (c *ProviderConverter) EmbeddingFanOutBodies() [][]byte {
 // parts are not in that estimate, so the caller should log it.
 func (c *ProviderConverter) EmbeddingUsageEstimated() bool {
 	return c.embeddingUsageEstimated
+}
+
+// SendsImageEditAsGeneration reports whether this attempt sends an image edit to the
+// provider's /images/generations.
+func (c *ProviderConverter) SendsImageEditAsGeneration() bool {
+	return c.mode.IsImageEdit && c.mode.ImageEditsViaGenerations
 }
 
 // RewrittenContentType returns the new Content-Type header value when RequestFrom rewrote
