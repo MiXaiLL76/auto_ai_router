@@ -131,7 +131,11 @@ func newBackend(cfg config.ModerationConfig) (*Moderator, error) {
 	m := &Moderator{config: cfg, client: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, questions: questions, questionsVersion: version}
 	switch cfg.Provider {
 	case config.ModerationChat, config.ModerationGuard:
-		m.adapter = chatAdapter{guard: cfg.Provider == config.ModerationGuard, blockControversial: cfg.BlockControversial}
+		adapter := chatAdapter{guard: cfg.Provider == config.ModerationGuard, blockControversial: cfg.BlockControversial}
+		if !adapter.guard && strings.HasPrefix(cfg.Endpoint, "https://generativelanguage.googleapis.com/") {
+			adapter.responseFormat = scoreResponseFormat(questions)
+		}
+		m.adapter = adapter
 		m.bearer = func(context.Context) (string, error) { return cfg.APIKey, nil }
 	case config.ModerationGoogle:
 		if !strings.HasPrefix(cfg.Model, "gemini-") {

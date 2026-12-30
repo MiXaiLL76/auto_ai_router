@@ -249,3 +249,31 @@ func TestJSONObjectExtraction(t *testing.T) {
 		})
 	}
 }
+func TestGeminiScoreSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "questions.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"spam":{"instructions":"Spam?"},"ads":{"instructions":"Ads?"}}`), 0600))
+	const google = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+	for _, tc := range []struct {
+		endpoint, provider string
+		schema             bool
+	}{
+		{google, config.ModerationChat, true},
+		{google, config.ModerationGuard, false},
+		{"https://example.org/v1/chat/completions", config.ModerationChat, false},
+	} {
+		m, err := newBackend(config.ModerationConfig{Provider: tc.provider, Endpoint: tc.endpoint, QuestionsFile: path})
+		require.NoError(t, err)
+		payload, _, err := m.adapter.Encode("gemini-3.1-flash-lite", []InputBlock{{Text: "hello"}}, m.questions)
+		require.NoError(t, err)
+		var body map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(payload, &body))
+		if !tc.schema {
+			require.NotContains(t, body, "response_format")
+			continue
+		}
+		require.JSONEq(t, `{"type":"json_schema","json_schema":{"name":"moderation_scores","schema":{
+ "type":"object","required":["ads","spam"],"additionalProperties":false,
+ "properties":{"ads":{"type":"number","minimum":0,"maximum":1},"spam":{"type":"number","minimum":0,"maximum":1}}
+ }}}`, string(body["response_format"]))
+	}
+}

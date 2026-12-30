@@ -5,10 +5,33 @@ import (
 	"encoding/json"
 	"fmt"
 	"mime"
+	"sort"
 	"strings"
 )
 
+// Gemini can otherwise return prose or omit questions even on a successful completion.
+func scoreResponseFormat(questions map[string]Question) map[string]any {
+	keys := make([]string, 0, len(questions))
+	properties := make(map[string]any, len(questions))
+	for key := range questions {
+		keys = append(keys, key)
+		properties[key] = map[string]any{"type": "number", "minimum": 0, "maximum": 1}
+	}
+	sort.Strings(keys)
+	return map[string]any{
+		"type": "json_schema",
+		"json_schema": map[string]any{
+			"name": "moderation_scores",
+			"schema": map[string]any{
+				"type": "object", "properties": properties,
+				"required": keys, "additionalProperties": false,
+			},
+		},
+	}
+}
+
 type chatAdapter struct {
+	responseFormat     map[string]any
 	guard              bool
 	blockControversial bool
 }
@@ -79,10 +102,11 @@ func (a chatAdapter) Encode(model string, input []InputBlock, questions map[stri
 	}
 	messages = append(messages, chatMessage{"user", content})
 	payload, err := json.Marshal(struct {
-		Model    string        `json:"model"`
-		Messages []chatMessage `json:"messages"`
-		Stream   bool          `json:"stream"`
-	}{model, messages, false})
+		Model          string         `json:"model"`
+		Messages       []chatMessage  `json:"messages"`
+		Stream         bool           `json:"stream"`
+		ResponseFormat map[string]any `json:"response_format,omitempty"`
+	}{Model: model, Messages: messages, ResponseFormat: a.responseFormat})
 	return payload, skipped, err
 }
 
