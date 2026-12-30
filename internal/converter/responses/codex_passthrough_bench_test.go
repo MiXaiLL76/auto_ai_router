@@ -5,10 +5,9 @@ import (
 	"testing"
 )
 
-// benchCodexResponsesBody is a synthetic ~1.2 MB Responses-shaped body with
-// many plain message items (no audio/video), matching the size the perf
-// report benchmarked against. Its "input" array is what normalizeCodexInput
-// walks item by item.
+// benchCodexResponsesBody is a synthetic ~0.5 MB Responses-shaped body with
+// many plain message items (no audio/video). Its "input" array is what
+// normalizeCodexInput walks item by item.
 func benchCodexResponsesBody(b *testing.B) []byte {
 	b.Helper()
 	var sb strings.Builder

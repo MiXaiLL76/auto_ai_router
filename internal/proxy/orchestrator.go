@@ -484,6 +484,26 @@ func (p *Proxy) orchestrateRequest(
 		return nil, false
 	}
 
+	// Images sent to a model configured with supports_vision: false are handled once
+	// per request on the base body, before a credential is picked, so a rejected
+	// request never takes a rate-limit slot and no slot is held while images are
+	// described.
+	visionFormat := visionFormatChat
+	switch {
+	case isResponsesAPI:
+		visionFormat = visionFormatResponses
+	case isMessagesAPI:
+		visionFormat = visionFormatMessages
+	}
+	// One walk of the base body serves both what follows: the media the
+	// request requires of its serving credential (mediaNeeds, used right
+	// below by applyMediaRouting) and the media the CLIENT sent, for the spend
+	// log (inputMediaInfo, independent of the credential that ends up serving
+	// the request). analyzeRequestMedia is the one jsonscan pass that used to
+	// be two (detectMediaNeeds's own, gated by a substring prefilter, and this
+	// one) -- see its doc comment.
+	inputMedia, requestMediaNeeds := analyzeRequestMedia(baseBody, visionFormat)
+
 	// Media capabilities (audio input, client/server-mode video): a request
 	// that carries such media must not reach a credential of the model that
 	// declared the capability false. Excluded credentials are added to the
@@ -496,7 +516,7 @@ func (p *Proxy) orchestrateRequest(
 	mediaExcluded, ok := p.applyMediaRouting(w, logCtx, mediaRoutingRequest{
 		modelID:             modelID,
 		realModelID:         baseRealModelID,
-		needs:               detectMediaNeeds(baseBody),
+		needs:               requestMediaNeeds,
 		permanentExclusions: routingExclusions,
 		isResponsesAPI:      isResponsesAPI,
 		body:                baseBody,
@@ -519,23 +539,9 @@ func (p *Proxy) orchestrateRequest(
 		r = r.WithContext(SetTried(r.Context(), triedCreds))
 	}
 
-	// Images sent to a model configured with supports_vision: false are handled once
-	// per request on the base body, before a credential is picked, so a rejected
-	// request never takes a rate-limit slot and no slot is held while images are
-	// described.
-	visionFormat := visionFormatChat
-	switch {
-	case isResponsesAPI:
-		visionFormat = visionFormatResponses
-	case isMessagesAPI:
-		visionFormat = visionFormatMessages
-	}
-	// The media the CLIENT sent, read once here from the base body -- before the
-	// vision fallback rewrites the images into placeholders, and independent of
-	// the credential that ends up serving the request. Only the log reads it, so
-	// nothing here waits on the hashes (they are calculated in the background
-	// once the request is on its way).
-	logCtx.inputMedia = analyzeInputMedia(baseBody, visionFormat)
+	// Only the log reads inputMedia, so nothing here waits on the hashes
+	// (they are calculated in the background once the request is on its way).
+	logCtx.inputMedia = inputMedia
 	// The fingerprints start now, before the credential is picked: a request
 	// rejected here (a vision-fallback refusal, a cached image-policy refusal)
 	// never reaches sendToCredential, and a fingerprint cannot be calculated

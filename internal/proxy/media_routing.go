@@ -25,7 +25,6 @@ package proxy
 // explains that the router does not provide the Files API.
 
 import (
-	"bytes"
 	"net/http"
 	"strings"
 
@@ -54,19 +53,6 @@ func (n mediaNeeds) needsVideoClient() bool {
 	return n.videoReadClient || n.videoInputClient
 }
 
-// mediaDetectionTokens is the substring prefilter in front of the scan: every
-// key/type the detector reacts to contains one of them. An escaped-ASCII body
-// skips the prefilter (jsonscan.HasEscapedASCII), because \u escapes hide the
-// spelling.
-var mediaDetectionTokens = [][]byte{
-	[]byte("input_audio"),
-	[]byte("video_read"),
-	[]byte("video_metadata_call"),
-	[]byte("input_video"),
-	[]byte("video_url"),
-	[]byte(`"video"`),
-}
-
 // detectMediaNeeds reads the media a request requires from the body, after
 // PrependHistoryToInput has folded the stored conversation into it. It
 // understands both wire shapes the router accepts:
@@ -78,12 +64,16 @@ var mediaDetectionTokens = [][]byte{
 //   - both: the tools[] array (a video_read tool with execution).
 //
 // A missing execution field means client, the default mode of the tool.
+//
+// Format-agnostic (it checks both messages and input, unlike
+// analyzeRequestMedia, which only reads the one key its caller's format
+// names): orchestrator.go's hot path gets mediaNeeds from analyzeRequestMedia
+// instead, in the single walk it already does for inputMediaInfo. This one
+// remains the reference implementation its own tests check the shared
+// scanMediaInput/scanMediaMessages/scanMediaTools helpers against.
 func detectMediaNeeds(body []byte) mediaNeeds {
 	var needs mediaNeeds
 	if len(body) == 0 {
-		return needs
-	}
-	if !mediaBodyMentions(body) {
 		return needs
 	}
 	top, ok := jsonscan.ScanTop(body)
@@ -105,21 +95,6 @@ func detectMediaNeeds(body []byte) mediaNeeds {
 		scanMediaTools(raw, &needs)
 	}
 	return needs
-}
-
-// mediaBodyMentions is the cheap prefilter: without any of the tokens (and
-// without escaped ASCII, which can spell any of them) the body cannot carry a
-// media part the detector knows.
-func mediaBodyMentions(body []byte) bool {
-	if jsonscan.HasEscapedASCII(body) {
-		return true
-	}
-	for _, token := range mediaDetectionTokens {
-		if bytes.Contains(body, token) {
-			return true
-		}
-	}
-	return false
 }
 
 // scanMediaMessages walks Chat/Messages messages[].content[] parts.
