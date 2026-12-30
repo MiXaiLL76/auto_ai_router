@@ -181,8 +181,11 @@ type ImageBillingDetails struct {
 	// "resolution", "quality", "layer_decomposition"), keys and values lower-cased.
 	RequestParams map[string]string
 	// OutputPixels lists width×height of each delivered image in response
-	// order; 0 means that image's size is unknown.
+	// order; 0 means the image doesn't state its size.
 	OutputPixels []int64
+	// BatchPixels is the size shared by the images that don't state their own;
+	// 0 means it is unknown.
+	BatchPixels int64
 	// InputImages is the number of source images the request carried.
 	InputImages int
 }

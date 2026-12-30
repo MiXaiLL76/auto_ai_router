@@ -230,7 +230,9 @@ For reference:
 | `explicit_cache_read_input_token_cost_above_256k_tokens`      | Full-session explicit cache read rate when prompt exceeds 256k tokens                                                                                                                    |
 | `output_cost_per_cached_token`                                | Cached output tokens (falls back to `output_cost_per_token`)                                                                                                                             |
 | `output_cost_per_prediction_token`                            | Accepted predicted-output tokens. Set it to bill predictions apart; without it the prediction counters are already covered by `completion_tokens` and add nothing                        |
-| `output_cost_per_image`                                       | Cost per generated image (takes priority over `output_cost_per_image_token`)                                                                                                             |
+| `output_cost_per_image`                                       | Cost per generated image, for responses that report no image output tokens                                                                                                               |
+| `output_cost_per_image_tiers`                                 | Cost per generated image by `max_pixels`, operation or request parameters; `output_cost_per_image` applies when no tier matches. See [Per-image billing](#per-image-billing)             |
+| `input_cost_per_image`                                        | Cost per source image beyond `input_images_free_per_request`, when the request produced an image. See [Per-image billing](#per-image-billing)                                            |
 | `search_context_cost_per_query`                               | Web Search cost per request/call, keyed by `search_context_size_*`                                                                                                                       |
 | `web_search_billing_unit`                                     | `per_query` or `per_prompt` Web Search charging mode                                                                                                                                     |
 | `tool_cost_per_call`                                          | Price per successful call: `code_execution`, `attachment_search`, `collections_search`, `web_fetch` (aliases `code_interpreter`, `document_search`, `file_search`, `fetch`)              |
@@ -290,6 +292,14 @@ zero. This matters for providers whose counters are speculative-decoding statist
 token class — Baseten reports counters that overlap `reasoning_tokens` and can exceed `completion_tokens`
 altogether. The counters are still logged in `air.logs` and returned to the client; only the charge ignores
 them.
+
+### Per-image billing
+
+The size and number of images come from the provider's response: `data[].size`, `usage.generated_images` and `usage.input_images`. In JSON responses, not in streams, AIR also reads the names Qwen-Image 3.0 uses, when the ones above are absent or invalid:
+
+- `usage.output_width` × `usage.output_height`: the size of every image that has none of its own.
+- `usage.input_image_count`: the number of source images.
+- `usage.output_image_count`: the number of delivered images. It can lower the number the request asked for, never raise it.
 
 ### Web Search billing
 
