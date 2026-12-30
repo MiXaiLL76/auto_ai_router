@@ -372,8 +372,8 @@ func TestRewritePreservesLastMemberAndEditOrder(t *testing.T) {
 		Edit{Name: "other", Raw: []byte("5")},
 		Edit{Name: "new", Raw: []byte("6")},
 		Edit{Name: "a"},
-		Edit{Name: "a", Raw: []byte("7")},
-		Edit{Name: "other", Raw: []byte("8")},
+		Edit{Name: "a", Raw: []byte(" \t7\r\n")},
+		Edit{Name: "other", Raw: []byte(" \t8\r\n")},
 		Edit{Name: "c"},
 	)
 	if want := `{"b":2,"a":7,"other":8,"new":6}`; string(got.Bytes()) != want || got.HasDuplicates() {

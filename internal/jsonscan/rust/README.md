@@ -2,11 +2,11 @@
 
 This Cargo crate is the native backend for `internal/jsonscan`. It
 validates and indexes JSON, searches values, decodes JSON strings and
-dynamic values, rewrites and edits objects, and assembles and splices
-arrays. On x86-64, the parser skips plain string bytes in 16-byte SSE2
-blocks. The parser uses byte offsets and explicit frames, preserves raw
-JSON spellings, and accepts nesting up to the Go scanner's 10,000-container
-limit.
+dynamic values, walks objects for editing, and assembles and splices
+arrays. Go handles top-level rewrites through `RewriteTop`.
+On x86-64, the parser skips plain string bytes in 16-byte SSE2 blocks. The
+parser uses byte offsets and explicit frames, preserves raw JSON spellings,
+and accepts nesting up to the Go scanner's 10,000-container limit.
 
 Go owns the original byte slices, public types and maps, and the callback
 functions passed to `EditObjects`. Rust calls those functions through cgo

@@ -13,6 +13,7 @@ package jsonscan
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"slices"
 	"strings"
 )
@@ -250,7 +251,67 @@ func (t *Top) Rewrite(edits ...Edit) []byte {
 // the new document is known while it is being written, so the next reader
 // does not have to scan it again. Bytes returns the document.
 func (t *Top) RewriteTop(edits ...Edit) *Top {
-	return rewriteTopBackend(t, edits)
+	if t == nil {
+		return nil
+	}
+	size := len(t.body) + 2
+	lastEdit := make(map[string][]byte, len(edits))
+	for _, e := range edits {
+		size += len(e.Name) + len(e.Raw) + 8
+		lastEdit[e.Name] = e.Raw
+	}
+	out := make([]byte, 0, size)
+	out = append(out, '{')
+	entries := make([]entry, 0, len(t.entries)+len(edits))
+	lastPosition := make(map[string]int, len(t.entries))
+	for i, entry := range t.entries {
+		lastPosition[entry.name] = i
+	}
+	for i, entry := range t.entries {
+		if lastPosition[entry.name] != i {
+			continue
+		}
+		raw := t.body[entry.start:entry.end]
+		if edited, ok := lastEdit[entry.name]; ok {
+			if edited != nil {
+				out, entries = appendMember(out, entries, entry.name, bytes.Trim(edited, " \t\r\n"))
+			}
+			delete(lastEdit, entry.name)
+			continue
+		}
+		out, entries = appendMember(out, entries, entry.name, raw)
+	}
+	for _, e := range edits {
+		// An added name takes the position of its first non-delete edit,
+		// with the value (or deletion) from its last edit.
+		if e.Raw == nil {
+			continue
+		}
+		raw := lastEdit[e.Name]
+		delete(lastEdit, e.Name)
+		if raw == nil {
+			continue
+		}
+		out, entries = appendMember(out, entries, e.Name, bytes.Trim(raw, " \t\r\n"))
+	}
+	// Keep the flag conservative for escapes in the source or any edit.
+	escaped := t.escapedASCII
+	for _, e := range edits {
+		escaped = escaped || HasEscapedASCII(e.Raw)
+	}
+	// Names are written from their decoded form, so they are valid now.
+	return &Top{body: append(out, '}'), entries: entries, escapedASCII: escaped}
+}
+
+func appendMember(out []byte, entries []entry, name string, raw []byte) ([]byte, []entry) {
+	if len(out) > 1 {
+		out = append(out, ',')
+	}
+	out, _ = jsontext.AppendQuote(out, name)
+	out = append(out, ':')
+	start := len(out)
+	out = append(out, raw...)
+	return out, append(entries, entry{name: name, start: int64(start), end: int64(len(out))})
 }
 
 // FitsFloat64 reports whether every number in the object fits in float64.

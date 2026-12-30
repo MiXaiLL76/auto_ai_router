@@ -1,20 +1,4 @@
-use std::{collections::HashMap, slice};
-
-#[repr(C)]
-pub struct RewriteField {
-    name_start: usize,
-    name_end: usize,
-    value_start: usize,
-    value_end: usize,
-    present: usize,
-}
-
-#[repr(C)]
-pub struct RewrittenField {
-    field: usize,
-    start: usize,
-    end: usize,
-}
+use std::slice;
 
 #[repr(C)]
 pub struct Bytes {
@@ -32,10 +16,6 @@ impl Bytes {
             unsafe { slice::from_raw_parts(self.data, self.len) }
         }
     }
-}
-
-fn quote(out: &mut Output<'_>, name: &[u8]) {
-    quote_string(out, name, false);
 }
 
 fn quote_string(out: &mut Output<'_>, name: &[u8], html: bool) {
@@ -149,90 +129,6 @@ fn escaped_ascii(input: &[u8]) -> bool {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn jsonscan_escaped_ascii(input: Bytes) -> bool {
     escaped_ascii(unsafe { input.get() })
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn jsonscan_rewrite(
-    body: Bytes,
-    packed: Bytes,
-    fields: *const RewriteField,
-    source_count: usize,
-    field_count: usize,
-    output: *mut u8,
-    output_len: usize,
-    layout: *mut RewrittenField,
-    layout_len: *mut usize,
-    escaped: *mut bool,
-) -> usize {
-    let body = unsafe { body.get() };
-    let packed = unsafe { packed.get() };
-    let fields = if field_count == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(fields, field_count) }
-    };
-    let mut out = Output {
-        bytes: unsafe { slice::from_raw_parts_mut(output, output_len) },
-        at: 0,
-    };
-    let name = |field: &RewriteField| &packed[field.name_start..field.name_end];
-    let mut source_last = HashMap::with_capacity(source_count);
-    let mut edits = HashMap::with_capacity(field_count - source_count);
-    for (index, field) in fields.iter().enumerate() {
-        if index < source_count {
-            source_last.insert(name(field), index);
-        } else {
-            edits.insert(name(field), index);
-        }
-    }
-
-    let mut count = 0;
-    out.write(b"{");
-    let mut write_field = |index: usize, value: &RewriteField, data: &[u8]| {
-        if count > 0 {
-            out.write(b",");
-        }
-        quote(&mut out, name(&fields[index]));
-        out.write(b":");
-        let start = out.at;
-        out.write(&data[value.value_start..value.value_end]);
-        unsafe {
-            layout.add(count).write(RewrittenField {
-                field: index,
-                start,
-                end: out.at,
-            })
-        };
-        count += 1;
-    };
-    for (index, field) in fields.iter().take(source_count).enumerate() {
-        if source_last[name(field)] != index {
-            continue;
-        }
-        match edits.remove(name(field)) {
-            Some(edit) if fields[edit].present != 0 => write_field(index, &fields[edit], packed),
-            Some(_) => {}
-            None => write_field(index, field, body),
-        }
-    }
-    for (index, field) in fields.iter().enumerate().skip(source_count) {
-        if field.present == 0 {
-            continue;
-        }
-        if let Some(edit) = edits.remove(name(field))
-            && fields[edit].present != 0
-        {
-            write_field(index, &fields[edit], packed);
-        }
-    }
-    out.write(b"}");
-    unsafe {
-        *layout_len = count;
-        *escaped |= fields[source_count..]
-            .iter()
-            .any(|field| escaped_ascii(&packed[field.value_start..field.value_end]));
-    }
-    out.at
 }
 
 #[unsafe(no_mangle)]

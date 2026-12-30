@@ -6,14 +6,6 @@ package jsonscan
 #include <stdint.h>
 
 #include "rust_editor.h"
-typedef struct { size_t name_start, name_end, value_start, value_end, present; } rewrite_field;
-typedef struct { size_t field, start, end; } rewritten_field;
-
-#cgo noescape jsonscan_rewrite
-#cgo nocallback jsonscan_rewrite
-size_t jsonscan_rewrite(jsonscan_bytes, jsonscan_bytes, const rewrite_field *, size_t, size_t,
-	uint8_t *, size_t, rewritten_field *, size_t *, bool *);
-
 #cgo noescape jsonscan_splice
 #cgo nocallback jsonscan_splice
 int32_t jsonscan_splice(jsonscan_bytes, size_t, size_t, jsonscan_bytes, const size_t *, size_t,
@@ -54,72 +46,6 @@ func pinNativeBytes(pins *runtime.Pinner, data []byte) C.jsonscan_bytes {
 	}
 	pins.Pin(unsafe.SliceData(data))
 	return nativeBytes(data)
-}
-
-func rewriteTopBackend(top *Top, edits []Edit) *Top {
-	if top == nil {
-		return nil
-	}
-	var smallFields [32]C.rewrite_field
-	var smallLayout [32]C.rewritten_field
-	fieldCount := len(top.entries) + len(edits)
-	fields := smallFields[:0]
-	layout := smallLayout[:0]
-	if fieldCount > len(smallFields) {
-		fields = make([]C.rewrite_field, 0, fieldCount)
-		layout = make([]C.rewritten_field, 0, fieldCount)
-	}
-	layout = layout[:fieldCount]
-
-	var smallPacked [4096]byte
-	packed := smallPacked[:0]
-	size := len(top.body) + 2
-	for _, e := range top.entries {
-		start := len(packed)
-		packed = append(packed, e.name...)
-		fields = append(fields, C.rewrite_field{
-			name_start: C.size_t(start), name_end: C.size_t(len(packed)),
-			value_start: C.size_t(e.start), value_end: C.size_t(e.end), present: 1,
-		})
-		size += 6*len(e.name) + 4
-	}
-	for _, edit := range edits {
-		raw := bytes.Trim(edit.Raw, " \t\r\n")
-		start := len(packed)
-		packed = append(packed, edit.Name...)
-		middle := len(packed)
-		packed = append(packed, raw...)
-		field := C.rewrite_field{
-			name_start: C.size_t(start), name_end: C.size_t(middle),
-			value_start: C.size_t(middle), value_end: C.size_t(len(packed)),
-		}
-		if edit.Raw != nil {
-			field.present = 1
-		}
-		fields = append(fields, field)
-		size += 6*len(edit.Name) + len(raw) + 4
-	}
-	out := make([]byte, size)
-	var count C.size_t
-	escaped := C.bool(top.escapedASCII)
-	length := C.jsonscan_rewrite(
-		nativeBytes(top.body), nativeBytes(packed),
-		unsafe.SliceData(fields), C.size_t(len(top.entries)), C.size_t(fieldCount),
-		(*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(out))), C.size_t(len(out)),
-		unsafe.SliceData(layout), &count, &escaped,
-	)
-	entries := make([]entry, count)
-	for i, field := range layout[:count] {
-		index := int(field.field)
-		var name string
-		if index < len(top.entries) {
-			name = top.entries[index].name
-		} else {
-			name = edits[index-len(top.entries)].Name
-		}
-		entries[i] = entry{name: name, start: int64(field.start), end: int64(field.end)}
-	}
-	return &Top{body: out[:length], entries: entries, escapedASCII: bool(escaped)}
 }
 
 // SpliceArray returns body with body[offset:offset+n] replaced by a JSON array
