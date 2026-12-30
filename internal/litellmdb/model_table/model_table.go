@@ -390,10 +390,6 @@ func buildAIRModels(
 			logger.Info("Skipping blocked model", "model", modelName, "model_id", derefStr(model.ModelID, ""))
 			continue
 		}
-		if model.Mode() == "rerank" {
-			logger.Info("Skipping rerank model: /rerank is not supported", "model", modelName)
-			continue
-		}
 
 		// Determine which credential this model uses
 		var credName string
@@ -438,7 +434,7 @@ func buildAIRModels(
 			Credential: credName,
 			// A model whose upstream only accepts OpenAI's native Responses API (not
 			// Chat Completions) is marked model_info.mode: "responses" by LiteLLM, the
-			// same convention already used for "rerank" above. Without this, a
+			// same convention it uses for "rerank" and "embedding". Without this, a
 			// responses_only model synced from the DB (the primary "AIR instead of
 			// LiteLLM" deployment shape) never gets its Chat->Responses conversion and
 			// every request to it 400s -- static config.yaml is the only place the

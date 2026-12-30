@@ -30,6 +30,11 @@ const (
 	openAIChatReplyPrimer      = 3
 )
 
+// Tokens a cross-encoder puts around each query-document pair: <s> query
+// </s></s> document </s> for XLM-RoBERTa models such as bge-reranker-v2-m3.
+// BERT models use one fewer.
+const rerankTokensPerPair = 4
+
 const (
 	promptSampleWindows     = 32
 	promptSampleWindowBytes = 512
@@ -91,6 +96,9 @@ func estimatePromptTokensWithCodec(raw map[string]interface{}, enc tokenizer.Cod
 	if tokens := countSystemOnePromptTokens(enc, raw); tokens > 0 {
 		return tokens
 	}
+	if tokens := countRerankPromptTokens(enc, raw); tokens > 0 {
+		return tokens
+	}
 	if tokens := countPromptTextTokens(enc, raw); tokens > 0 {
 		return tokens
 	}
@@ -150,6 +158,30 @@ func countSystemOnePromptTokens(enc tokenizer.Codec, raw map[string]interface{})
 	}
 	if questions != nil {
 		total += countCompactJSONTokens(enc, questions)
+	}
+	return total
+}
+
+// countRerankPromptTokens estimates a rerank body (POST /v1/rerank). The model
+// scores the query against every document as a separate pair, and the upstream
+// counts each pair's tokens, so the query and the pair framing are counted once
+// per document. A document is a string or an object with text or content parts;
+// a lone document may come without the list around it. 0 for a body without
+// documents, i.e. another API's.
+func countRerankPromptTokens(enc tokenizer.Codec, raw map[string]interface{}) int {
+	var documents []interface{}
+	switch v := raw["documents"].(type) {
+	case []interface{}:
+		documents = v
+	case string, map[string]interface{}:
+		documents = []interface{}{v}
+	}
+	if len(documents) == 0 {
+		return 0
+	}
+	total := len(documents) * (countPromptValueTokens(enc, raw["query"]) + rerankTokensPerPair)
+	for _, document := range documents {
+		total += countPromptValueTokens(enc, document)
 	}
 	return total
 }

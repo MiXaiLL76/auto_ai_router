@@ -636,6 +636,7 @@ type RequestLogContext struct {
 	spendErrorClassSet    bool
 	IsResponsesAPI        bool   // True if this is a Responses API request (converted to Chat Completions)
 	IsSystemOne           bool   // True for a /v1/systemone request (native System One API, see systemone.go)
+	IsRerank              bool   // True for a /v1/rerank request (see rerank.go)
 	RequestCompleted      bool   // True only after the response was fully and successfully delivered
 	ActualCredentialName  string // Real credential name from upstream when Credential.Type == ProviderTypeProxy
 	IsProxyRequest        bool   // True when this request came from another auto_ai_router (HeaderAIRProxyClient)
@@ -2194,9 +2195,10 @@ func (p *Proxy) WithResponseCompatibility(
 	r *http.Request,
 	next func(http.ResponseWriter, *http.Request),
 ) {
-	// Native Anthropic Messages and System One replies are not OpenAI-shaped:
-	// the LiteLLM layer would rewrite and drop fields of them (nulls included).
-	if p.responseCompat == nil || r.URL.Path == "/v1/messages" || isSystemOnePath(r.URL.Path) {
+	// Native Anthropic Messages, System One and rerank replies are not shaped
+	// like the OpenAI responses the LiteLLM layer knows: it would rewrite and
+	// drop fields of them (nulls included).
+	if p.responseCompat == nil || r.URL.Path == "/v1/messages" || isSystemOnePath(r.URL.Path) || isRerankPath(r.URL.Path) {
 		next(w, r)
 		return
 	}
@@ -2494,6 +2496,7 @@ func (p *Proxy) sendToCredential(
 			// (unlike Chat Completions) actually supports.
 			IsResponsesAPI:      prepared.passthroughResponses || prepared.convertedToResponses,
 			IsSystemOne:         logCtx.IsSystemOne,
+			IsRerank:            logCtx.IsRerank,
 			AllowDeepSeekNative: deepSeekNativeCapableFor(modelID, realModelID, cred),
 			MessagesPassthrough: prepared.convertedMessages && r.URL.Path == "/v1/messages",
 			ModelID:             realModelID,
@@ -2827,7 +2830,7 @@ func (p *Proxy) sendToCredential(
 	// client is bounded to its first token by attemptPeekBudget instead and
 	// must NOT be cut after commit, so it gets no context deadline here.
 	var commitCancel context.CancelFunc
-	if !streaming && !isEmbeddings && !logCtx.IsImageGeneration && !isImageEdit {
+	if !streaming && !isEmbeddings && !logCtx.IsRerank && !logCtx.IsImageGeneration && !isImageEdit {
 		if deadline, ok := p.commitDeadlineInstant(start, cred, modelID); ok {
 			ctx, cancel := context.WithDeadline(proxyReq.Context(), deadline)
 			proxyReq = proxyReq.WithContext(ctx)
@@ -3806,6 +3809,7 @@ dispatch:
 			}
 			p.writeProxyResponse(w, proxyResp, r, cred, modelID, logCtx, usage, tokenUsageOptions)
 			tokens, usage = p.systemOneUsage(r.Context(), logCtx, cred.Name, proxyResp.StatusCode, proxyBody, realModelID, tokens, usage)
+			tokens, usage = p.rerankUsage(r.Context(), logCtx, cred.Name, proxyResp.StatusCode, proxyBody, realModelID, tokens, usage)
 			nonStreamingTokenUsage = usage
 			if tokens > 0 {
 				p.rateLimiter.ConsumeTokens(cred.Name, tokens)
@@ -3884,9 +3888,9 @@ dispatch:
 	// commitDeadlineApplies: the commit_deadline bounds the client-visible time
 	// to the commit point -- the first generated token for a stream, or the
 	// complete buffered response for a plain stream:false request. It does not
-	// apply to embeddings or image requests, whose latency is not a chat TTFT
-	// and whose generation can legitimately take far longer.
-	commitDeadlineApplies := !isEmbeddings && !logCtx.IsImageGeneration && !isImageEdit
+	// apply to embeddings, rerank or image requests, whose latency is not a chat
+	// TTFT and whose generation can legitimately take far longer.
+	commitDeadlineApplies := !isEmbeddings && !logCtx.IsRerank && !logCtx.IsImageGeneration && !isImageEdit
 
 	var (
 		resp            *http.Response
@@ -5484,6 +5488,7 @@ func (p *Proxy) prepareDirectBufferedResponse(
 	// below.
 	tokens, directProviderTokenUsage := extractOpenAITokensAndUsage(bodyForTokenExtraction, tokenUsageOptions)
 	tokens, directProviderTokenUsage = p.systemOneUsage(r.Context(), logCtx, cred.Name, resp.StatusCode, body, realModelID, tokens, directProviderTokenUsage)
+	tokens, directProviderTokenUsage = p.rerankUsage(r.Context(), logCtx, cred.Name, resp.StatusCode, body, realModelID, tokens, directProviderTokenUsage)
 	// A fan-out consumed its replies' tokens on the credentials that served
 	// them, call by call.
 	if tokens > 0 && !fannedOut {

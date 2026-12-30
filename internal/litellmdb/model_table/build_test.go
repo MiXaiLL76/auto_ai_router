@@ -136,7 +136,7 @@ func fixtureModels(t *testing.T) []queries.ModelTable {
 		modelRow(t, "id-kimi", "kimi-k26", vllmParams(t, "kimi-k26", "vllm-only-h200x8-deployment-nodeport", priced(1e-6, 4e-6)), chatInfo(), false),
 		modelRow(t, "id-frida-1", "frida", vllmParams(t, "frida", "rgm-s-dsapp01-frida-1", map[string]any{"input_cost_per_token": 1e-8}), embedInfo, false),
 		modelRow(t, "id-frida-2", "frida", vllmParams(t, "frida", "rgm-s-dsapp01-frida-2", map[string]any{"input_cost_per_token": 1e-8}), embedInfo, false),
-		modelRow(t, "id-rerank", "bge-reranker-v2-m3", vllmParams(t, "bge-reranker-v2-m3", "rgm-s-dsapp01-rerank-1", nil), map[string]any{"mode": "rerank"}, false),
+		modelRow(t, "id-rerank", "bge-reranker-v2-m3", vllmParams(t, "bge-reranker-v2-m3", "rgm-s-dsapp01-rerank-1", map[string]any{"input_cost_per_token": 2e-8}), map[string]any{"mode": "rerank"}, false),
 		// A deployment whose upstream only accepts the Responses API -- LiteLLM marks
 		// these model_info.mode: "responses", same convention as "rerank" above.
 		modelRow(t, "id-gpt5-pro", "gpt-5-pro", vllmParams(t, "gpt-5-pro", "ray-service-prod", nil), map[string]any{"mode": "responses"}, false),
@@ -251,10 +251,27 @@ func TestBuildAIRModels_RealModelNames(t *testing.T) {
 	assert.Equal(t, "Qwen/Qwen3-8B", f.only(t, "hf-model").Model)
 }
 
-func TestBuildAIRModels_SkipsBlockedAndRerank(t *testing.T) {
+func TestBuildAIRModels_SkipsBlocked(t *testing.T) {
 	f := buildFixture(t)
 	assert.Empty(t, f.modelsNamed("deepseek-v4-flash"), "blocked deployments must not serve traffic")
-	assert.Empty(t, f.modelsNamed("bge-reranker-v2-m3"), "/rerank is not supported")
+}
+
+// TestBuildAIRModels_LoadsRerank verifies that a model_info.mode: "rerank" deployment is
+// served like any other: bound to its credential, priced from its litellm_params, and not
+// mistaken for a Responses-only model.
+func TestBuildAIRModels_LoadsRerank(t *testing.T) {
+	f := buildFixture(t)
+
+	rerank := f.only(t, "bge-reranker-v2-m3")
+	assert.Equal(t, "rgm-s-dsapp01-rerank-1", rerank.Credential)
+	assert.Empty(t, rerank.Model, "same real name as the group: nothing to map")
+	assert.False(t, rerank.ResponsesOnly)
+
+	cred := f.credential(t, "rgm-s-dsapp01-rerank-1")
+	assert.Equal(t, config.ProviderTypeVLLM, cred.Type)
+	assert.Equal(t, "http://rerank:8000", cred.BaseURL)
+
+	assert.InDelta(t, 2e-8, f.priced["bge-reranker-v2-m3"], 1e-15)
 }
 
 // TestBuildAIRModels_ResponsesOnly verifies that model_info.mode: "responses" (LiteLLM's

@@ -485,6 +485,8 @@ func TestCanonicalPublicPath(t *testing.T) {
 		{"/responses/resp_123", "/v1/responses/resp_123"},
 		{"/responses/resp_123/", "/v1/responses/resp_123/"},
 		{"/realtime", "/v1/realtime"},
+		{"/rerank", "/v1/rerank"},
+		{"/rerank/", "/v1/rerank"},
 		{"/systemone", "/v1/systemone"},
 		{"/v1/chat/completions", "/v1/chat/completions"},
 		{"/health", "/health"},
@@ -519,6 +521,48 @@ func TestServeHTTPLegacyChatCompletionsAlias(t *testing.T) {
 	router.ServeHTTP(result, req)
 
 	require.Equal(t, http.StatusOK, result.Code)
+}
+
+func TestServeHTTPRerankAndLegacyAlias(t *testing.T) {
+	const reply = `{"id":"score-1","model":"test-model","usage":{"prompt_tokens":12,"total_tokens":12},"results":[{"index":1,"relevance_score":0.9},{"index":0,"relevance_score":0.1}]}`
+	upstream := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v1/rerank", r.URL.Path)
+		var body map[string]interface{}
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		assert.Equal(t, "test", body["query"])
+		assert.Len(t, body["documents"], 2)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, reply)
+	}))
+	defer upstream.Close()
+
+	prx := createProxyWithConfig([]config.CredentialConfig{
+		{Name: "vllm", Type: config.ProviderTypeVLLM, APIKey: "key1", BaseURL: upstream.URL + "/v1", RPM: 100},
+	}, nil)
+	router := New(prx, nil, testhelpers.NewTestMonitoringConfig("/health", false, ""), testhelpers.NewTestLogger(), nil)
+
+	for _, path := range []string{"/v1/rerank", "/rerank"} {
+		t.Run(path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"test-model","query":"test","documents":["a","b"]}`))
+			req.Header.Set("Authorization", "Bearer test-key")
+			req.Header.Set("Content-Type", "application/json")
+			result := httptest.NewRecorder()
+
+			router.ServeHTTP(result, req)
+
+			require.Equal(t, http.StatusOK, result.Code, result.Body.String())
+			assert.JSONEq(t, reply, result.Body.String())
+		})
+	}
+
+	t.Run("GET is not allowed", func(t *testing.T) {
+		result := httptest.NewRecorder()
+
+		router.ServeHTTP(result, httptest.NewRequest(http.MethodGet, "/v1/rerank", nil))
+
+		assert.Equal(t, http.StatusMethodNotAllowed, result.Code)
+		assert.Equal(t, http.MethodPost, result.Header().Get("Allow"))
+	})
 }
 
 func TestServeHTTP_Messages(t *testing.T) {
@@ -676,6 +720,7 @@ func TestServeHTTP_NotFound(t *testing.T) {
 		{"api path", "/api/test"},
 		{"random path", "/random"},
 		{"v2 path", "/v2/chat"},
+		{"v2 rerank", "/v2/rerank"},
 	}
 
 	for _, tt := range tests {

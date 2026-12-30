@@ -153,12 +153,12 @@ func TestExport_LoaderServesTheWholeFleet(t *testing.T) {
 		assert.NotContains(t, c.BaseURL, "hosted_vllm")
 	}
 
-	// Independent expectation: serve every row that is neither blocked nor a rerank
-	// model; aliases resolve to their target group instead of adding models.
+	// Independent expectation: serve every row that is not blocked, rerank deployments
+	// included; aliases resolve to their target group instead of adding models.
 	groups := map[string]int{}
 	served := 0
 	for _, row := range export.rows {
-		if row.ModelName == nil || row.Blocked || row.Mode() == "rerank" {
+		if row.ModelName == nil || row.Blocked {
 			continue
 		}
 		groups[*row.ModelName]++
@@ -173,7 +173,7 @@ func TestExport_LoaderServesTheWholeFleet(t *testing.T) {
 		assert.NotEmpty(t, m.Credential, m.Name)
 	}
 	for _, row := range export.rows {
-		if row.ModelName != nil && (row.Blocked || row.Mode() == "rerank") && groups[*row.ModelName] == 0 {
+		if row.ModelName != nil && row.Blocked && groups[*row.ModelName] == 0 {
 			assert.False(t, names[*row.ModelName], "%s must not be served", *row.ModelName)
 		}
 	}

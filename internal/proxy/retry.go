@@ -430,10 +430,10 @@ func (p *Proxy) TryFallbackProxy(
 		maxAttempts = defaultMaxFallbackAttempts
 	}
 
-	// System One never streams, so no streaming entry path armed the prompt
-	// estimate that systemOneUsage bills a reply without usage on; in
-	// writeFallbackResponse it has no request body of its own.
-	if logCtx != nil && logCtx.IsSystemOne {
+	// System One and rerank never stream, so no streaming entry path armed the
+	// prompt estimate that systemOneUsage and rerankUsage bill a reply without
+	// usage on; in writeFallbackResponse they have no request body of their own.
+	if logCtx != nil && (logCtx.IsSystemOne || logCtx.IsRerank) {
 		p.setPromptTokensEstimate(logCtx, body, modelID)
 	}
 
@@ -708,6 +708,7 @@ func (p *Proxy) writeFallbackResponse(
 		// converter.ExtractTotalTokensAndUsageWithOptions's doc comment.
 		tokens, usage := extractOpenAITokensAndUsage(proxyResp.Body, usageOptions)
 		tokens, usage = p.systemOneUsage(r.Context(), logCtx, fallbackCred.Name, proxyResp.StatusCode, nil, modelID, tokens, usage)
+		tokens, usage = p.rerankUsage(r.Context(), logCtx, fallbackCred.Name, proxyResp.StatusCode, nil, modelID, tokens, usage)
 		billedUsage = usage
 		if logCtx != nil {
 			logCtx.TokenUsage = usage

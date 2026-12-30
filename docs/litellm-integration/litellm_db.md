@@ -126,8 +126,9 @@ in `config.yaml`. The mapping follows LiteLLM's own semantics:
   state and price; the alias is still listed in `/v1/models`. A key whose model list contains
   either name may use the alias. A real model group with the alias's name wins over the alias,
   and a `public_model_alias` from the config wins over the imported one.
-- **Skipped** — deployments with `blocked = true`, and `mode: rerank` deployments (`/rerank`
-  is not supported).
+- **Rerank** — `mode: rerank` deployments are loaded like any other and served on
+  [`/v1/rerank`](../providers/vllm.md#rerank).
+- **Skipped** — deployments with `blocked = true`.
 - **Not imported** — `router_settings.fallbacks`. AIR fails over between credentials of one
   model, not between models, so `coder-ultra -> qwen-ultra` style rules are ignored.
 - **Default parameters** — see [vLLM](../providers/vllm.md#default-parameters).
