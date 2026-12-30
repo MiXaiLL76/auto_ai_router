@@ -232,13 +232,23 @@ func (w *Worker) settle(ctx context.Context, j *Job) error {
 }
 func (w *Worker) cancel(ctx context.Context, j *Job) error {
 	r, err := w.cfg.Provider.Poll(ctx, j.ProviderJobID)
-	if err != nil && !errors.Is(err, ErrNotFound) && j.Attempts+1 < min(3, w.cfg.MaxAttempts) {
+	if err != nil && !errors.Is(err, ErrNotFound) {
 		return w.retryOrFail(ctx, j, err)
 	}
 
 	code := "cancelled"
+	kept := "" // clears the code set when the cancellation was accepted
 	switch r.Status {
-	case StatusCompleted, StatusFailed, StatusCancelled:
+	case StatusInProgress:
+		// Generation started after the request was accepted. Runway keeps the
+		// credits of a running task, so the job goes on.
+		next := w.cfg.Now().Add(w.cfg.PollInterval)
+		_, err = w.cfg.Store.Transition(ctx, j, StateProcessing, JobUpdate{ErrorCode: &kept, NextRunAt: &next})
+		return err
+	case StatusCompleted:
+		_, err = w.cfg.Store.Transition(ctx, j, StateStoring, JobUpdate{ErrorCode: &kept, ResultURL: &r.ResultURL})
+		return err
+	case StatusFailed, StatusCancelled:
 		// The provider has already finished. Persist its final charge before
 		// attempting billing, while the result is still available.
 		reason := first(r.ProviderErrorCode, code)

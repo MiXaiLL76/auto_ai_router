@@ -717,15 +717,14 @@ func TestRunwayChargeOfUnfinishedJobIsSettled(t *testing.T) {
 		readFailures, settleFailures, reads, deletes int
 		chargeUnknown, rejectDelete                  bool
 	}{
-		"moderation":              {task: `{"status":"FAILED","failure":"Text prompt did not pass moderation","failureCode":"SAFETY.INPUT.PUBLIC_FIGURE","cost":{"credits":24}}`, status: StatusFailed, charged: "0.24 SAFETY.INPUT.PUBLIC_FIGURE", settleFailures: 3, reads: 1, logged: "SAFETY.INPUT.PUBLIC_FIGURE"},
-		"internal failure":        {task: `{"status":"FAILED","failure":"An unexpected error occurred","failureCode":"INTERNAL.BAD_OUTPUT.CODE01","cost":{"credits":24}}`, status: StatusFailed, reads: 1, logged: "INTERNAL.BAD_OUTPUT.CODE01"},
-		"cancelled while running": {task: `{"status":"RUNNING","estimatedCost":{"credits":60}}`, cancel: true, status: StatusCancelled, reads: 1, deletes: 1, chargeUnknown: true, logged: "cancelled"},
-		"cancelled while queued":  {task: `{"status":"PENDING","estimatedCost":{"credits":60}}`, cancel: true, status: StatusCancelled, reads: 1, deletes: 1, chargeUnknown: true, logged: "cancelled"},
-		"cancel rejected":         {task: `{"status":"RUNNING","cost":{"credits":60}}`, cancel: true, status: StatusFailed, reads: 2, deletes: 2, rejectDelete: true, logged: "internal_error"},
-		"cancelled when finished": {task: `{"status":"SUCCEEDED","output":["https://example.com/v.mp4"],"cost":{"credits":60}}`, cancel: true, status: StatusCancelled, charged: "0.60 cancelled", settleFailures: 3, reads: 1, logged: "cancelled"},
-		"already cancelled":       {task: `{"status":"CANCELLED","estimatedCost":{"credits":60}}`, cancel: true, status: StatusCancelled, reads: 1, logged: "cancelled"},
-		"transient read failure":  {task: `{"status":"FAILED","failureCode":"SAFETY.INPUT.PUBLIC_FIGURE","cost":{"credits":24}}`, cancel: true, status: StatusCancelled, charged: "0.24 SAFETY.INPUT.PUBLIC_FIGURE", readFailures: 1, reads: 2, logged: "SAFETY.INPUT.PUBLIC_FIGURE"},
-		"persistent read failure": {cancel: true, status: StatusCancelled, readFailures: 2, reads: 2, deletes: 1, chargeUnknown: true, logged: "cancelled"},
+		"moderation":                {task: `{"status":"FAILED","failure":"Text prompt did not pass moderation","failureCode":"SAFETY.INPUT.PUBLIC_FIGURE","cost":{"credits":24}}`, status: StatusFailed, charged: "0.24 SAFETY.INPUT.PUBLIC_FIGURE", settleFailures: 3, reads: 1, logged: "SAFETY.INPUT.PUBLIC_FIGURE"},
+		"internal failure":          {task: `{"status":"FAILED","failure":"An unexpected error occurred","failureCode":"INTERNAL.BAD_OUTPUT.CODE01","cost":{"credits":24}}`, status: StatusFailed, reads: 1, logged: "INTERNAL.BAD_OUTPUT.CODE01"},
+		"cancelled while throttled": {task: `{"status":"THROTTLED"}`, cancel: true, status: StatusCancelled, reads: 1, deletes: 1, chargeUnknown: true, logged: "cancelled"},
+		"cancelled while queued":    {task: `{"status":"PENDING","estimatedCost":{"credits":60}}`, cancel: true, status: StatusCancelled, reads: 1, deletes: 1, chargeUnknown: true, logged: "cancelled"},
+		"cancel rejected":           {task: `{"status":"PENDING","cost":{"credits":60}}`, cancel: true, status: StatusFailed, reads: 2, deletes: 2, rejectDelete: true, logged: "internal_error"},
+		"already cancelled":         {task: `{"status":"CANCELLED","estimatedCost":{"credits":60}}`, cancel: true, status: StatusCancelled, reads: 1, logged: "cancelled"},
+		"transient read failure":    {task: `{"status":"FAILED","failureCode":"SAFETY.INPUT.PUBLIC_FIGURE","cost":{"credits":24}}`, cancel: true, status: StatusCancelled, charged: "0.24 SAFETY.INPUT.PUBLIC_FIGURE", readFailures: 1, reads: 2, logged: "SAFETY.INPUT.PUBLIC_FIGURE"},
+		"persistent read failure":   {cancel: true, status: StatusFailed, readFailures: 2, reads: 2, logged: "internal_error"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var reads, deletes atomic.Int32
@@ -784,6 +783,115 @@ func TestRunwayChargeOfUnfinishedJobIsSettled(t *testing.T) {
 			require.Equal(t, int32(tc.reads), reads.Load())
 			require.Equal(t, int32(tc.deletes), deletes.Load())
 			require.Equal(t, tc.chargeUnknown, strings.Contains(job.ErrorMessage, "charge could not be confirmed"))
+		})
+	}
+}
+
+// taskProvider answers every poll with the same task.
+type taskProvider struct {
+	neverProvider
+	task    ProviderResult
+	err     error
+	deletes int
+}
+
+func (*taskProvider) Submit(context.Context, *Job, string) (string, error) { return "task-1", nil }
+func (p *taskProvider) Poll(context.Context, string) (ProviderResult, error) {
+	return p.task, p.err
+}
+func (p *taskProvider) Cancel(context.Context, string) error {
+	p.deletes++
+	return nil
+}
+
+func cancelFixture(t *testing.T, provider, checked Provider) (*Service, *Worker, *testBilling, *Job) {
+	t.Helper()
+	repo, objects, billing := NewMemoryStore(), NewMemoryObjectStore(), new(testBilling)
+	service, err := NewService(ServiceConfig{Store: repo, Objects: objects, Billing: billing, Provider: checked})
+	require.NoError(t, err)
+	job, _, err := service.Create(t.Context(), Principal{APIKeyHash: "key", RatePerSecond: "0.12", Currency: "USD"}, "idem", CreateRequest{Model: "runway/gen4.5", Prompt: "test"})
+	require.NoError(t, err)
+	clock := time.Now().UTC()
+	worker, err := NewWorker(WorkerConfig{
+		Store: repo, Provider: provider, Objects: objects, Billing: billing,
+		Now: func() time.Time { clock = clock.Add(time.Hour); return clock },
+	})
+	require.NoError(t, err)
+	for job.State != StateSubmitted {
+		require.NoError(t, worker.RunOnce(t.Context()))
+		job, err = service.Get(t.Context(), job.OrganizationID, job.ID)
+		require.NoError(t, err)
+	}
+	return service, worker, billing, job
+}
+
+func TestCancelIsAcceptedOnlyWhileTheProviderQueuesTheTask(t *testing.T) {
+	for name, tc := range map[string]struct {
+		task     ProviderResult
+		err      error
+		status   int
+		code     string
+		accepted bool
+	}{
+		"queued":      {task: ProviderResult{Status: StatusQueued}, status: http.StatusOK, accepted: true},
+		"running":     {task: ProviderResult{Status: StatusInProgress}, status: http.StatusConflict, code: "generation_started"},
+		"finished":    {task: ProviderResult{Status: StatusCompleted}, status: http.StatusConflict, code: "generation_started"},
+		"gone":        {err: ErrNotFound, status: http.StatusOK, accepted: true},
+		"unreachable": {err: errors.New("runway status 500"), status: http.StatusServiceUnavailable, code: "provider_unavailable"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			provider := &taskProvider{task: tc.task, err: tc.err}
+			service, _, _, job := cancelFixture(t, provider, provider)
+			handler, err := NewHandler(HandlerConfig{Service: service, Resolver: testResolver{"key": {APIKeyHash: "key"}}, UploadSigningKey: bytes.Repeat([]byte("k"), 32)})
+			require.NoError(t, err)
+			request := httptest.NewRequest(http.MethodDelete, "/v1/videos/"+job.ID, nil)
+			request.Header.Set("Authorization", "Bearer key")
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			require.Equal(t, tc.status, response.Code, response.Body.String())
+			require.Contains(t, response.Body.String(), tc.code)
+			job, err = service.Get(t.Context(), job.OrganizationID, job.ID)
+			require.NoError(t, err)
+			if tc.accepted {
+				require.Equal(t, StateCancelRequested, job.State)
+			} else {
+				require.Equal(t, StateSubmitted, job.State)
+				require.False(t, job.CancelRequested)
+			}
+		})
+	}
+}
+
+// The task leaves the provider's queue between the accepted DELETE and the
+// worker's own check: the video is delivered and billed, not cancelled.
+func TestAcceptedCancelDoesNotStopAStartedGeneration(t *testing.T) {
+	for _, started := range []Status{StatusInProgress, StatusCompleted} {
+		t.Run(string(started), func(t *testing.T) {
+			provider := &taskProvider{task: ProviderResult{Status: started, ResultURL: "data:video/mp4;base64,dmlkZW8="}}
+			service, worker, billing, job := cancelFixture(t, provider, nil)
+			job, err := service.Cancel(t.Context(), job.OrganizationID, job.ID)
+			require.NoError(t, err)
+			require.Equal(t, StateCancelRequested, job.State)
+			for range 2 {
+				require.NoError(t, worker.RunOnce(t.Context()))
+			}
+			job, err = service.Get(t.Context(), job.OrganizationID, job.ID)
+			require.NoError(t, err)
+			require.Equal(t, StatusInProgress, job.Status)
+			require.Empty(t, job.ErrorCode)
+			require.False(t, job.CancelRequested)
+
+			provider.task.Status = StatusCompleted
+			for err == nil {
+				err = worker.RunOnce(t.Context())
+			}
+			require.ErrorIs(t, err, ErrNotFound)
+			job, err = service.Get(t.Context(), job.OrganizationID, job.ID)
+			require.NoError(t, err)
+			require.Equal(t, StatusCompleted, job.Status)
+			require.Equal(t, 1, billing.settled)
+			require.Empty(t, billing.failures)
+			require.Zero(t, provider.deletes)
 		})
 	}
 }

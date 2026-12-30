@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"strings"
@@ -18,6 +19,7 @@ type ServiceConfig struct {
 	Store     Store
 	Objects   ObjectStore
 	Billing   Billing
+	Provider  Provider          // asked on cancel whether generation has started; nil leaves that to the worker
 	Models    map[string]string // public model name -> provider model
 	UploadTTL time.Duration
 	Now       func() time.Time
@@ -27,6 +29,7 @@ type Service struct {
 	store     Store
 	objects   ObjectStore
 	billing   Billing
+	provider  Provider
 	models    map[string]string
 	uploadTTL time.Duration
 	now       func() time.Time
@@ -45,7 +48,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Service{store: cfg.Store, objects: cfg.Objects, billing: cfg.Billing, models: cfg.Models, uploadTTL: cfg.UploadTTL, now: cfg.Now}, nil
+	return &Service{store: cfg.Store, objects: cfg.Objects, billing: cfg.Billing, provider: cfg.Provider, models: cfg.Models, uploadTTL: cfg.UploadTTL, now: cfg.Now}, nil
 }
 
 func (s *Service) Create(ctx context.Context, p Principal, idem string, request CreateRequest) (*Job, bool, error) {
@@ -128,7 +131,31 @@ func (s *Service) Create(ctx context.Context, p Principal, idem string, request 
 func (s *Service) Get(ctx context.Context, org, id string) (*Job, error) {
 	return s.store.GetJob(ctx, org, id)
 }
+
+// Cancel refuses a job the provider has taken out of its queue: it keeps the
+// credits of a generation cancelled while running. The worker checks again
+// before cancelling, since the task may start after this check.
 func (s *Service) Cancel(ctx context.Context, org, id string) (*Job, error) {
+	job, err := s.store.GetJob(ctx, org, id)
+	if err != nil {
+		return nil, err
+	}
+	switch job.State {
+	case StateStoring, StateSettling:
+		return nil, ErrGenerating
+	case StateSubmitted, StateProcessing:
+		if s.provider == nil {
+			break
+		}
+		task, err := s.provider.Poll(ctx, job.ProviderJobID)
+		switch {
+		case errors.Is(err, ErrNotFound): // nothing is left to generate
+		case err != nil:
+			return nil, fmt.Errorf("%w: %v", ErrProviderUnavailable, err)
+		case task.Status != StatusQueued:
+			return nil, ErrGenerating
+		}
+	}
 	return s.store.RequestCancel(ctx, org, id)
 }
 func (s *Service) Content(ctx context.Context, org, id string) (*Object, error) {

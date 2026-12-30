@@ -283,6 +283,14 @@ func writeDomainError(w http.ResponseWriter, r *http.Request, err error) {
 		status = http.StatusConflict
 		code = "job_not_ready"
 		message = "resource is not ready"
+	case errors.Is(err, ErrGenerating):
+		status = http.StatusConflict
+		code = "generation_started"
+		message = "the video is already being generated and cannot be cancelled"
+	case errors.Is(err, ErrProviderUnavailable):
+		status = http.StatusServiceUnavailable
+		code = "provider_unavailable"
+		message = "the video provider is unavailable, try again later"
 	case errors.Is(err, ErrQuota):
 		status = http.StatusPaymentRequired
 		code = "insufficient_quota"

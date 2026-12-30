@@ -10,7 +10,7 @@ var transitions = map[State]map[State]bool{
 	StateStoring:         {StateStoring: true, StateSettling: true, StateReleasing: true},
 	StateSettling:        {StateSettling: true, StateCompleted: true},
 	StateCancelRequested: {StateCancelling: true, StateReleasing: true, StateStoring: true},
-	StateCancelling:      {StateCancelling: true, StateReleasing: true, StateStoring: true},
+	StateCancelling:      {StateCancelling: true, StateProcessing: true, StateReleasing: true, StateStoring: true},
 	StateReleasing:       {StateReleasing: true, StateFailed: true, StateCancelled: true},
 }
 
