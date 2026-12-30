@@ -3,17 +3,17 @@
 package jsonscan
 
 /*
-#include "rust_editor.h"
+#include "rust.h"
 
 typedef struct { size_t start, end; uint8_t kind; } typed_field;
 typedef struct { size_t start, end; uint64_t bits; } typed_value;
 
 #cgo noescape jsonscan_struct_decode
 #cgo nocallback jsonscan_struct_decode
-bool jsonscan_struct_decode(jsonscan_bytes, jsonscan_bytes, const typed_field *, size_t, typed_value *);
+ptrdiff_t jsonscan_struct_decode(jsonscan_bytes, jsonscan_bytes, const typed_field *, size_t, typed_value *);
 #cgo noescape jsonscan_struct_encode
 #cgo nocallback jsonscan_struct_encode
-size_t jsonscan_struct_encode(jsonscan_bytes, jsonscan_bytes, const typed_field *,
+ptrdiff_t jsonscan_struct_encode(jsonscan_bytes, jsonscan_bytes, const typed_field *,
 	const typed_value *, size_t, uint32_t, uint8_t *, size_t);
 */
 import "C"
@@ -158,10 +158,11 @@ func unmarshalRustStruct(data []byte, dst any) bool {
 	}
 	var local [maxStructFields]C.typed_value
 	values := local[:len(plan.fields)]
-	if !C.jsonscan_struct_decode(
+	status := C.jsonscan_struct_decode(
 		nativeBytes(data), nativeBytes(plan.names), unsafe.SliceData(plan.fields),
 		C.size_t(len(values)), unsafe.SliceData(values),
-	) {
+	)
+	if checkedRustResult("struct_decode", int(status)) == 0 {
 		return false
 	}
 	// Check everything before changing dst. Errors and observable RawMessage
@@ -268,9 +269,10 @@ func marshalRustStruct(input any) ([]byte, bool) {
 }
 
 func rustEncodeStruct(plan *structPlan, packed []byte, values []C.typed_value, omit uint32, out []byte) int {
-	return int(C.jsonscan_struct_encode(
+	status := C.jsonscan_struct_encode(
 		nativeBytes(plan.names), nativeBytes(packed), unsafe.SliceData(plan.fields),
 		unsafe.SliceData(values), C.size_t(len(values)), C.uint32_t(omit),
 		(*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(out))), C.size_t(len(out)),
-	))
+	)
+	return checkedRustResult("struct_encode", int(status))
 }

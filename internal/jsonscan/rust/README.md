@@ -47,8 +47,8 @@ For a pure Go build, use `CGO_ENABLED=0 go build ./cmd/server`.
 The `jsonscan_go` build tag selects the Go backend when cgo is enabled.
 Run its package tests with `go test -tags jsonscan_go ./internal/jsonscan`.
 
-To compare complete router workloads, follow the dataset replay setup in
-`issue_jsonscan_router_profile.md` and run each build with the same
-config, dataset, and replay flags. For total CPU time, measure the router
+The [router benchmark results](https://github.com/MiXaiLL76/auto_ai_router/pull/580)
+record the workload, toolchain, and replay settings. Use the same config,
+dataset, and replay flags for each build. For total CPU time, measure the router
 process as well as collecting Go pprof profiles. Go's allocation profiles
 cover Go allocations.

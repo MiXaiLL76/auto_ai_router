@@ -666,6 +666,26 @@ func TestScanArrayMembersMatchesDecoding(t *testing.T) {
 	}
 }
 
+func TestScanArrayMembersBufferBoundaries(t *testing.T) {
+	for _, size := range []int{64, 65, 256, 257, 1000} {
+		item := `{"type":"item"}`
+		body := []byte("[" + strings.Repeat(item+",", size-1) + item + "]")
+		elements, values, ok := ScanArrayMembers(body, "type")
+		if !ok || len(elements) != size || len(values) != size {
+			t.Fatalf("ScanArrayMembers with %d items returned %d elements, %d values, ok=%v", size, len(elements), len(values), ok)
+		}
+		for i, value := range values {
+			if string(value) != `"item"` || string(elements[i]) != item {
+				t.Fatalf("ScanArrayMembers with %d items returned wrong spans at %d", size, i)
+			}
+		}
+	}
+	body := []byte("[] trailing")
+	if elements, values, ok := ScanArrayMembers(body, "type"); ok || elements != nil || values != nil {
+		t.Fatalf("ScanArrayMembers accepted trailing bytes: %v, %v, %v", elements, values, ok)
+	}
+}
+
 func FuzzScanArrayMembers(f *testing.F) {
 	f.Add([]byte(`[{"type":"a","x":[1,{"type":2}]},3,{"type":"b","type":"c"}]`), "type")
 	f.Fuzz(func(t *testing.T, doc []byte, member string) {

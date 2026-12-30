@@ -673,7 +673,7 @@ func TestStringDecodesOnlyStrings(t *testing.T) {
 	}
 }
 
-func TestRustEditorPropagatesPanic(t *testing.T) {
+func TestEditorPropagatesPanic(t *testing.T) {
 	sentinel := new(int)
 	for _, panicOnName := range []bool{false, true} {
 		func() {

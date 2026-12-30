@@ -7,29 +7,28 @@ package jsonscan
 #include <stddef.h>
 #include <stdint.h>
 
-#include "rust_editor.h"
+#include "rust.h"
 #cgo noescape jsonscan_splice
 #cgo nocallback jsonscan_splice
-int32_t jsonscan_splice(jsonscan_bytes, size_t, size_t, jsonscan_bytes, const size_t *, size_t,
-	uint8_t *, size_t, bool);
+ptrdiff_t jsonscan_splice(jsonscan_bytes, size_t, size_t, jsonscan_bytes, const size_t *, size_t,
+	uint8_t *, size_t);
 #cgo noescape jsonscan_escaped_ascii
 #cgo nocallback jsonscan_escaped_ascii
-bool jsonscan_escaped_ascii(jsonscan_bytes);
+ptrdiff_t jsonscan_escaped_ascii(jsonscan_bytes);
 #cgo noescape jsonscan_decode_string
 #cgo nocallback jsonscan_decode_string
 ptrdiff_t jsonscan_decode_string(jsonscan_bytes, uint8_t *, size_t);
 #cgo noescape jsonscan_replace
 #cgo nocallback jsonscan_replace
-int32_t jsonscan_replace(jsonscan_bytes, size_t, size_t, jsonscan_bytes, uint8_t *, size_t);
+ptrdiff_t jsonscan_replace(jsonscan_bytes, size_t, size_t, jsonscan_bytes, uint8_t *, size_t);
 #cgo noescape jsonscan_normalize
 #cgo nocallback jsonscan_normalize
-size_t jsonscan_normalize(jsonscan_bytes, uint8_t *, size_t, bool *);
+ptrdiff_t jsonscan_normalize(jsonscan_bytes, uint8_t *, size_t, bool *);
 */
 import "C"
 
 import (
 	"bytes"
-	"runtime"
 	"slices"
 	"unicode/utf8"
 	"unsafe"
@@ -42,12 +41,13 @@ func nativeBytes(data []byte) C.jsonscan_bytes {
 	}
 }
 
-func pinNativeBytes(pins *runtime.Pinner, data []byte) C.jsonscan_bytes {
-	if len(data) == 0 {
-		return C.jsonscan_bytes{}
+// Negative statuses other than -2 describe ordinary input rejection.
+// -2 is reserved for an unwinding Rust panic at the FFI boundary.
+func checkedRustResult(operation string, status int) int {
+	if status == -2 {
+		panic("jsonscan: Rust panic in " + operation)
 	}
-	pins.Pin(unsafe.SliceData(data))
-	return nativeBytes(data)
+	return status
 }
 
 func spliceArray(body []byte, offset, n int, elements [][]byte) ([]byte, int) {
@@ -70,13 +70,13 @@ func spliceArray(body []byte, offset, n int, elements [][]byte) ([]byte, int) {
 	flags := C.jsonscan_splice(
 		nativeBytes(body), C.size_t(offset), C.size_t(offset+n), nativeBytes(packed),
 		unsafe.SliceData(lengths), C.size_t(len(lengths)),
-		(*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(out))), C.size_t(size), C.bool(true),
+		(*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(out))), C.size_t(size),
 	)
-	return out, int(flags)
+	return out, checkedRustResult("splice", int(flags))
 }
 
 func hasEscapedASCIIBackend(data []byte) bool {
-	return len(data) >= 5 && bool(C.jsonscan_escaped_ascii(nativeBytes(data)))
+	return len(data) >= 5 && checkedRustResult("escaped_ascii", int(C.jsonscan_escaped_ascii(nativeBytes(data)))) != 0
 }
 
 func decodeNameBackend(quoted []byte, escaped bool) (string, bool) {
@@ -103,10 +103,11 @@ func decodeNameBackend(quoted []byte, escaped bool) (string, bool) {
 		nativeBytes(quoted), (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(output))),
 		C.size_t(len(output)),
 	)
-	if size < 0 {
+	n := checkedRustResult("decode_string", int(size))
+	if n < 0 {
 		return "", false
 	}
-	return string(output[:size]), true
+	return string(output[:n]), true
 }
 
 // Normalize gives an incoming JSON object a stable spelling for byte searches.
@@ -121,8 +122,8 @@ func Normalize(body []byte) (*Top, bool) {
 		out := make([]byte, len(body))
 		var changed C.bool
 		normalize := func() int {
-			return int(C.jsonscan_normalize(nativeBytes(body),
-				(*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(out))), C.size_t(len(out)), &changed))
+			return checkedRustResult("normalize", int(C.jsonscan_normalize(nativeBytes(body),
+				(*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(out))), C.size_t(len(out)), &changed)))
 		}
 		size := normalize()
 		if size > len(out) {
@@ -150,7 +151,7 @@ func (t *Top) ReplaceValue(name string, raw []byte) (*Top, bool) {
 		out := make([]byte, len(t.body)-int(old.end-old.start)+len(raw))
 		flags := C.jsonscan_replace(nativeBytes(t.body), C.size_t(old.start), C.size_t(old.end), nativeBytes(raw),
 			(*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(out))), C.size_t(len(out)))
-		return out, int(flags)
+		return out, checkedRustResult("replace", int(flags))
 	})
 }
 

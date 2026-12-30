@@ -118,6 +118,14 @@ jobs:
         # Unpinned on purpose, like `make vuln`: a fresh advisory must fail here the same day.
         retry go install golang.org/x/vuln/cmd/govulncheck@latest || fail "govulncheck install failed 3 times"
 
+    - name: Test jsonscan backends
+      if: ${{ !cancelled() }}
+      run: |
+        export PATH="$HOME/.cargo/bin:$PATH"
+        cargo test --release --locked --manifest-path internal/jsonscan/rust/Cargo.toml
+        go vet -tags jsonscan_go ./internal/jsonscan
+        go test -tags jsonscan_go ./internal/jsonscan
+
     - name: gofmt
       if: ${{ !cancelled() }}
       run: |

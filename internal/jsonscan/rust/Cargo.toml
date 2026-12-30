@@ -12,4 +12,4 @@ crate-type = ["staticlib"]
 memchr = "2.8"
 
 [profile.release]
-panic = "abort"
+panic = "unwind"

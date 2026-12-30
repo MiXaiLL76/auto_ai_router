@@ -21,7 +21,6 @@ ptrdiff_t jsonscan_scan(const uint8_t *, size_t, const uint8_t *, size_t,
 import "C"
 
 import (
-	"bytes"
 	"math"
 	"unicode/utf8"
 	"unsafe"
@@ -56,7 +55,7 @@ func rustScan(body []byte, key string, op uint32, float64Numbers bool, spans []C
 		C.uint32_t(op), C.bool(float64Numbers), unsafe.SliceData(spans),
 		C.size_t(len(spans)), &flags,
 	)
-	return int(count), uint8(flags)
+	return checkedRustResult("scan", int(count)), uint8(flags)
 }
 
 func scanTop(body []byte, float64Numbers bool) (*Top, bool) {
@@ -68,7 +67,11 @@ func scanTop(body []byte, float64Numbers bool) (*Top, bool) {
 	}
 	if count > len(spans) {
 		spans = make([]C.scan_span, count)
-		rustScan(body, "", rustTop, float64Numbers, spans)
+		var filled int
+		filled, flags = rustScan(body, "", rustTop, float64Numbers, spans)
+		if filled != count {
+			return nil, false
+		}
 	}
 	top := &Top{body: body, entries: make([]entry, count, max(16, count)), escapedASCII: flags&scanEscapedASCII != 0, numberFitKnown: true, numbersFit: flags&scanWideNumber == 0}
 	for i, span := range spans[:count] {
@@ -115,7 +118,9 @@ func ScanItems(raw []byte) ([]Item, bool) {
 	}
 	if count > len(spans) {
 		spans = make([]C.scan_span, count)
-		rustScan(raw, "", rustItems, false, spans)
+		if filled, _ := rustScan(raw, "", rustItems, false, spans); filled != count {
+			return nil, false
+		}
 	}
 	items := make([]Item, count/spansPerItem)
 	for i := range items {
@@ -158,23 +163,10 @@ func FindKey(raw []byte, key string) ([][]byte, bool) {
 }
 
 func rustArraySpans(raw []byte, key string, op uint32) (elements, values [][]byte, ok bool) {
-	var local [64]C.scan_span
+	var local [256]C.scan_span
 	spans := local[:]
 	count, _ := rustScan(raw, key, op, op == rustFind, spans)
 	if count < 0 {
-		// Historically an empty array followed by garbage returns empty slices.
-		if op != rustFind {
-			tail := bytes.TrimLeft(raw, " \t\r\n")
-			if len(tail) != 0 && tail[0] == '[' {
-				tail = bytes.TrimLeft(tail[1:], " \t\r\n")
-				if len(tail) != 0 && tail[0] == ']' {
-					if op == rustArrayMembers {
-						values = make([][]byte, 0, 64)
-					}
-					return make([][]byte, 0, 64), values, false
-				}
-			}
-		}
 		return nil, nil, false
 	}
 	if op == rustFind && count == 0 {
@@ -182,7 +174,9 @@ func rustArraySpans(raw []byte, key string, op uint32) (elements, values [][]byt
 	}
 	if count > len(spans) {
 		spans = make([]C.scan_span, count)
-		rustScan(raw, key, op, op == rustFind, spans)
+		if filled, _ := rustScan(raw, key, op, op == rustFind, spans); filled != count {
+			return nil, nil, false
+		}
 	}
 	elements = make([][]byte, count)
 	if op == rustArrayMembers {
@@ -219,7 +213,9 @@ func decodeValueBackend(raw []byte) (any, bool) {
 	}
 	if count > len(tape) {
 		tape = make([]C.scan_span, count)
-		rustScan(raw, "", rustDecode, false, tape)
+		if filled, _ := rustScan(raw, "", rustDecode, false, tape); filled != count {
+			return nil, false
+		}
 	}
 	at := 0
 	return decodeTape(raw, tape[:count], &at), true

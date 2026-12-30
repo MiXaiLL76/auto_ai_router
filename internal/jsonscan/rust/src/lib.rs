@@ -1,4 +1,28 @@
-use std::{slice, str};
+#[cfg(not(panic = "unwind"))]
+compile_error!("jsonscan requires panic=unwind to contain panics at the Go FFI boundary");
+
+use std::{panic, slice, str};
+
+const FFI_PANIC: isize = -2;
+
+// A panic must never unwind into Go. A separate status lets Go surface an
+// internal failure through its own recovery path instead of treating the
+// input as invalid JSON or consuming a partially written output buffer.
+fn ffi_boundary(operation: impl FnOnce() -> isize + panic::UnwindSafe) -> isize {
+    match panic::catch_unwind(operation) {
+        Ok(status) => status,
+        Err(payload) => {
+            // Bounds checks and ordinary panic! calls use these payloads.
+            // Dropping an arbitrary custom payload can itself panic.
+            if payload.is::<String>() || payload.is::<&'static str>() {
+                drop(payload);
+            } else {
+                std::mem::forget(payload);
+            }
+            FFI_PANIC
+        }
+    }
+}
 
 const MAX_DEPTH: usize = 10_000;
 
@@ -511,45 +535,47 @@ unsafe extern "C" fn jsonscan_scan(
     capacity: usize,
     flags: *mut u8,
 ) -> isize {
-    let input = if len == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(input, len) }
-    };
-    let key = if key_len == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(key, key_len) }
-    };
-    let output = unsafe { slice::from_raw_parts_mut(output, capacity) };
-    let mode = match operation {
-        0 => Mode::Top,
-        1 => Mode::Array,
-        2 => Mode::ArrayMembers,
-        3 => Mode::Find,
-        4 => Mode::Validate,
-        5 => Mode::Decode,
-        6 => Mode::Items,
-        _ => return -1,
-    };
-    let mut scanner = Scanner {
-        input,
-        at: 0,
-        escaped_ascii: false,
-        check_float,
-        track_float: mode == Mode::Top,
-        wide_number: false,
-        max_depth: MAX_DEPTH,
-    };
-    match scan(&mut scanner, mode, key, output) {
-        Some(count) => {
-            unsafe {
-                *flags = u8::from(scanner.escaped_ascii) | (u8::from(scanner.wide_number) << 1)
-            };
-            count as isize
+    ffi_boundary(|| {
+        let input = if len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(input, len) }
+        };
+        let key = if key_len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(key, key_len) }
+        };
+        let output = unsafe { slice::from_raw_parts_mut(output, capacity) };
+        let mode = match operation {
+            0 => Mode::Top,
+            1 => Mode::Array,
+            2 => Mode::ArrayMembers,
+            3 => Mode::Find,
+            4 => Mode::Validate,
+            5 => Mode::Decode,
+            6 => Mode::Items,
+            _ => return -1,
+        };
+        let mut scanner = Scanner {
+            input,
+            at: 0,
+            escaped_ascii: false,
+            check_float,
+            track_float: mode == Mode::Top,
+            wide_number: false,
+            max_depth: MAX_DEPTH,
+        };
+        match scan(&mut scanner, mode, key, output) {
+            Some(count) => {
+                unsafe {
+                    *flags = u8::from(scanner.escaped_ascii) | (u8::from(scanner.wide_number) << 1)
+                };
+                count as isize
+            }
+            None => -1,
         }
-        None => -1,
-    }
+    })
 }
 
 mod mutations;
