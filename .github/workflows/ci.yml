@@ -10,6 +10,12 @@ on:
     paths-ignore:
       - '**.md'
       - 'docs/**'
+  # Two PRs that are green on their own can still break main together.
+  push:
+    branches: [ main, develop ]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
 
 permissions:
   contents: read

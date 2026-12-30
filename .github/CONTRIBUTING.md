@@ -10,6 +10,29 @@ See the [repository map](../AGENTS.md) for entry points and local checks.
 - Use the [PR template](PULL_REQUEST_TEMPLATE.md). For contract changes, show representative input and output before and after, including error statuses and any affected SSE or WebSocket events. For operational changes, describe the default, rollout, rollback and how operators can tell which path is active.
 - Changes to access policies, budgets, pricing, Redis scripts or retry order require approval from another contributor before merge. The reviewer confirms the applicable scenarios below and asks for missing evidence before approving.
 
+## Changing code other people depend on
+
+These rules apply to the paths listed under [Critical code paths](../AGENTS.md#critical-code-paths).
+
+- Keep moves, renames and refactoring apart from behavior changes, in separate PRs. A reviewer cannot find a changed condition inside a moved block, and open branches cannot merge around it.
+- Put new behavior in its own file and call it from `proxy.go`, `orchestrator.go`, `stream.go` or `stream_simulated.go`. Keep the change in those files to the call site.
+- When a shared function, field or config key changes meaning, rename it or change its signature. A branch written against the old meaning then fails to compile instead of merging cleanly and misbehaving. Update every caller in the same PR.
+- Treat an existing test as another contributor's contract. If a PR changes an expected value, deletes a test or skips it, name the test in the PR and explain why the old expectation was wrong or is no longer needed. Ask the author of that test to review when they are still active.
+- Start a regression fix with a test that fails without the fix. Put a comment on it that says what broke, so the next person does not remove the condition as unnecessary.
+- When another PR to the same critical path merges first, merge main into your branch, rerun the full suite and reread the combined diff of that path. An earlier approval does not cover code that changed after it.
+- If main breaks after a merge, revert first and fix in a new PR.
+
+### Invariants enforced by tests
+
+| Invariant                                                                                                        | Test                                                                        |
+| ---------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| Only `recordBanSignal` reports results to the balancer                                                           | [ban_signal_source_test.go](../internal/proxy/ban_signal_source_test.go)    |
+| Only `setBaseBody` assigns `baseBody` and `baseProxyBody`                                                        | [base_body_source_test.go](../internal/proxy/base_body_source_test.go)      |
+| Every `SpendEvent` field has a ClickHouse column or is listed as not stored                                      | [clickhouse_schema_test.go](../internal/kafkalog/clickhouse_schema_test.go) |
+| ClickHouse migration numbers do not repeat or skip, and the latest full table definition matches the init schema | [clickhouse_schema_test.go](../internal/kafkalog/clickhouse_schema_test.go) |
+
+When one of these tests fails, change the code to fit it. Changing the test or extending its list of exceptions needs approval from another contributor. When a review finds the same mistake a second time, add a test for it here instead of another paragraph of guidance.
+
 ## Rules for critical paths
 
 ### Routing, retries and streaming
@@ -33,6 +56,7 @@ See [request orchestration](../internal/proxy/orchestrator.go), [retry policy](.
 - Document Redis keys, Lua scripts, TTLs, write order and compatibility during rollout. For multi-step reservations, check partial failure, cancellation, concurrent requests and repeated execution. Verify the resulting balances and ensure reconciliation accounts for successful writes exactly once.
 - Use the selected route and billing configuration to interpret provider usage. Test similar usage payloads on two differently billed routes and assert final amounts. Check `TokenUsage` for nil before reading fields. For price schedules, use one request timestamp across retries and assert the resulting amount at a window boundary. When migrating prices, include a representative tariff file and its expected charge.
 - For spend schema changes, check both PostgreSQL and Kafka when affected. A new Kafka spend column also needs a ClickHouse migration and an update to the fresh-install schema.
+- A ClickHouse migration recreates `air.spend_logs_kafka` with its full column list, so two migrations written in parallel can remove each other's columns. The one that merges second takes the next number and copies the column list again from the init schema on main.
 
 See [budget enforcement](../internal/proxy/budget_enforcement.go), [pricing schedules](../internal/models/price_schedule.go), [Kafka events](../internal/kafkalog/event.go) and [ClickHouse migrations](../clickhouse/migrations/).
 

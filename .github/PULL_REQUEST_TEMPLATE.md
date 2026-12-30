@@ -12,6 +12,14 @@
 - New body passes or external calls, applicability checks and before/after benchmarks for common paths.
 -->
 
+## Effect on other contributors
+
+<!-- For critical paths only:
+- Open PRs that touch the same path, and the merge order.
+- Existing tests whose expectations changed or that were removed, and why.
+- Shared functions, fields or config keys that changed meaning, and how old callers are caught.
+-->
+
 ## Verification
 
 <!-- List commands and outcomes. Include the normal and affected failure scenarios, any main-branch baseline failures, and checks still pending. -->

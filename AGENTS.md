@@ -46,6 +46,7 @@ Use [CONTRIBUTING.md](.github/CONTRIBUTING.md) and the [PR template](.github/PUL
 
 ## Editing invariants
 
+- Follow [Changing code other people depend on](.github/CONTRIBUTING.md#changing-code-other-people-depend-on) in critical paths. Do not edit an existing test's expectation, an invariant test or its list of exceptions to make a change pass. Report the conflict instead.
 - Update `baseBody` and `baseProxyBody` through `setBaseBody` in `orchestrator.go`. Direct routes receive the upstream model name and proxy/AIR routes receive the original alias.
 - Use [jsonscan](internal/jsonscan/) to project fields on common request paths. Reuse scan results for the same body version and refresh them after mutation. For fixtures that exercise escaped code points, follow adjacent tests using `realEscapes` and the `%u` marker.
 - Advance round-robin counters only when returning an eligible candidate. Check `TokenUsage` for nil before reading fields. When changing retries, verify candidate selection, reservation and send order. For streaming changes, verify behavior before and after committing the response.
