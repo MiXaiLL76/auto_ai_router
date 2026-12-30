@@ -6,6 +6,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
 	"github.com/mixaill76/auto_ai_router/internal/deepseektools"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // deepSeekModelFor resolves the provider-facing model of a request against its
@@ -39,7 +40,7 @@ func deepSeekToolsEnabledFor(modelID, realModelID string, cred *config.Credentia
 // and a DeepSeek model), the DeepSeek flash model (the only family whose
 // native web tools are documented), and the request must actually declare one
 // of the native tools. On every other credential the native tools stay dropped.
-func deepSeekNativeToolsAllowedFor(modelID, realModelID string, cred *config.CredentialConfig, body []byte) bool {
+func deepSeekNativeToolsAllowedFor(modelID, realModelID string, cred *config.CredentialConfig, body *reqbody.Body) bool {
 	if !deepSeekNativeCapableFor(modelID, realModelID, cred) {
 		return false
 	}
@@ -50,7 +51,7 @@ func deepSeekNativeToolsAllowedFor(modelID, realModelID string, cred *config.Cre
 // credential that runs the native server tools. When it does, the router's own
 // adapter must stay out of the request: its search function is named
 // deepseek_web_search, the same as the provider's native tool.
-func deepSeekNativeMode(modelID, realModelID string, cred *config.CredentialConfig, body []byte) bool {
+func deepSeekNativeMode(modelID, realModelID string, cred *config.CredentialConfig, body *reqbody.Body) bool {
 	return deepSeekNativeToolsAllowedFor(modelID, realModelID, cred, body)
 }
 

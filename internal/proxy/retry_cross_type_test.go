@@ -14,6 +14,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	"github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/mixaill76/auto_ai_router/internal/scope"
 	"github.com/mixaill76/auto_ai_router/internal/testhelpers"
 )
@@ -251,7 +252,7 @@ func TestSimulatedStreamRetryDoesNotSelectAIRForDirectSend(t *testing.T) {
 	_, _, ready, _, prepFault := prx.nextRetryCredential(
 		httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
 		&RequestLogContext{Scope: scope.PublicContext()}, "gpt-4", &direct,
-		&orchestratedRequest{baseBody: []byte(requestHeadersCases[0].body), baseProxyBody: []byte(requestHeadersCases[0].body), basePath: "/v1/chat/completions"},
+		&orchestratedRequest{baseBody: reqbody.New([]byte(requestHeadersCases[0].body)), baseProxyBody: reqbody.New([]byte(requestHeadersCases[0].body)), basePath: "/v1/chat/completions"},
 		false, 1, tried, map[string]bool{"direct": true},
 	)
 	assert.False(t, ready)
@@ -305,7 +306,7 @@ func TestNextCrossTypeRetryCredential_DoesNotWriteBillingPriceUntilUsed(t *testi
 
 	nextCred, nextReq, ready, _, prepFault := prx.nextCrossTypeRetryCredential(
 		httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
-		&orchestratedRequest{modelID: "embed-alias", baseBody: body, baseProxyBody: body, basePath: "/v1/chat/completions"},
+		&orchestratedRequest{modelID: "embed-alias", baseBody: reqbody.New(body), baseProxyBody: reqbody.New(body), basePath: "/v1/chat/completions"},
 		logCtx, &first, tried, map[string]bool{"first": true}, 1, true,
 	)
 

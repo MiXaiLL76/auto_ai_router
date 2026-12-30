@@ -14,6 +14,7 @@ import (
 
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 func (p *Proxy) effectiveOrganizationPolicy(info *dbmodels.TokenInfo) (*routermodels.OrganizationPolicy, string, bool) {
@@ -88,10 +89,10 @@ func (p *Proxy) selectOrganizationPolicy(w http.ResponseWriter, logCtx *RequestL
 func (p *Proxy) admitOrganizationModel(
 	w http.ResponseWriter,
 	r *http.Request,
-	body []byte,
+	body *reqbody.Body,
 	publicModelID string,
 	logCtx *RequestLogContext,
-) ([]byte, string, string, bool) {
+) (*reqbody.Body, string, string, bool) {
 	policy, ok := p.selectOrganizationPolicy(w, logCtx)
 	if !ok {
 		return nil, "", "", false
@@ -663,7 +664,7 @@ func organizationPriceCandidates(publicModelID, canonicalModelID, modelID, realM
 	return candidates
 }
 
-func replaceModelInBodyPreserveContentType(body []byte, contentType, oldModel, newModel string) []byte {
+func replaceModelInBodyPreserveContentType(body *reqbody.Body, contentType, oldModel, newModel string) *reqbody.Body {
 	if oldModel == "" || newModel == "" || oldModel == newModel {
 		return body
 	}

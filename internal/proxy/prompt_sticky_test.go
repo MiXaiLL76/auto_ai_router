@@ -14,6 +14,7 @@ import (
 	anthropicconv "github.com/mixaill76/auto_ai_router/internal/converter/anthropic"
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/mixaill76/auto_ai_router/internal/responsestore"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -29,8 +30,8 @@ const (
 
 func promptSessionIDFor(body, token string) string {
 	prx := &Proxy{stickyPromptHash: true, sessionStore: NewSessionStore(time.Minute)}
-	logCtx := &RequestLogContext{Token: token, CacheMarkersIn: anthropicconv.CountCacheMarkers([]byte(body))}
-	prx.bindPromptSession(logCtx, []byte(body))
+	logCtx := &RequestLogContext{Token: token, CacheMarkersIn: anthropicconv.CountCacheMarkers(reqbody.Parse([]byte(body)))}
+	prx.bindPromptSession(logCtx, reqbody.New([]byte(body)))
 	return logCtx.SessionID
 }
 
@@ -41,14 +42,15 @@ func TestBindPromptSession(t *testing.T) {
 	assert.Equal(t, base, promptSessionIDFor(stickyChatMovedBP, "sk-a"), "later turns and a moved breakpoint keep the key")
 	assert.NotEqual(t, base, promptSessionIDFor(stickyChatCached, "sk-b"), "client key")
 	assert.NotEqual(t, base, promptSessionIDFor(stickyChatOtherMsg, "sk-a"), "first user message")
+	assert.Equal(t, base, promptSessionIDFor(strings.Replace(stickyChatCached, `"tools"`, `"Tools"`, 1), "sk-a"), "names match in any case")
 	assert.Empty(t, promptSessionIDFor(stickyChatNoCache, "sk-a"), "no cache_control")
 	assert.Empty(t, promptSessionIDFor(`not json "cache_control"`, "sk-a"))
 	assert.Empty(t, promptSessionIDFor(`{"model":"claude","cache_control":{"type":"other"},"messages":[{"role":"user","content":"hello"}]}`, "sk-a"))
 	assert.Empty(t, promptSessionIDFor(`{"model":"claude","cache_control":{"type":"ephemeral"},"input":{"role":"user","content":"hello"}}`, "sk-a"), "no readable user turn")
 	assert.Empty(t, promptSessionIDFor(`{"model":"claude","cache_control":{"type":"ephemeral"},"system":"rules","messages":[{"role":"assistant","content":"hi"}]}`, "sk-a"), "no user message")
 
-	logCtx := &RequestLogContext{SessionID: "sess-1", CacheMarkersIn: anthropicconv.CountCacheMarkers([]byte(stickyChatCached))}
-	(&Proxy{stickyPromptHash: true, sessionStore: NewSessionStore(time.Minute)}).bindPromptSession(logCtx, []byte(stickyChatCached))
+	logCtx := &RequestLogContext{SessionID: "sess-1", CacheMarkersIn: anthropicconv.CountCacheMarkers(reqbody.Parse([]byte(stickyChatCached)))}
+	(&Proxy{stickyPromptHash: true, sessionStore: NewSessionStore(time.Minute)}).bindPromptSession(logCtx, reqbody.New([]byte(stickyChatCached)))
 	assert.Equal(t, "sess-1", logCtx.SessionID, "client session wins")
 }
 

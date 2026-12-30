@@ -9,14 +9,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/valkey-io/valkey-go"
+
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/budget"
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/mixaill76/auto_ai_router/internal/ratelimit"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-	"github.com/valkey-io/valkey-go"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // reservationProxy is a tiktoken-on proxy with a real Redis reservation, plus a
@@ -76,7 +78,7 @@ func TestMultipartRequestStillReservesTheCompletionEstimate(t *testing.T) {
 	request := httptest.NewRequest("POST", "/v1/images/edits", &buf)
 	request.Header.Set("Content-Type", writer.FormDataContentType())
 
-	allowed := prx.enforceBudgetAndRateLimits(w, request, logCtx, "model-a", "model-a", buf.Bytes())
+	allowed := prx.enforceBudgetAndRateLimits(w, request, logCtx, "model-a", "model-a", reqbody.Parse(buf.Bytes()))
 	assert.False(t, allowed, "a multipart body must still be priced and can exceed the budget")
 	assert.Equal(t, 402, w.Code)
 }
@@ -95,11 +97,11 @@ func TestAdjustReservationForRetryTracksTheEstimate(t *testing.T) {
 	request := httptest.NewRequest("POST", "/v1/chat/completions", nil)
 	small := []byte(`{"messages":[],"max_tokens":10}`)
 	large := []byte(`{"messages":[],"max_tokens":70}`)
-	require.True(t, prx.enforceBudgetAndRateLimits(w, request, logCtx, "model-a", "model-a", small))
+	require.True(t, prx.enforceBudgetAndRateLimits(w, request, logCtx, "model-a", "model-a", reqbody.Parse(small)))
 
-	smallCost, known := prx.estimateRequestCost(logCtx, "model-a", "model-a", "model-a", small)
+	smallCost, known := prx.estimateRequestCost(logCtx, "model-a", "model-a", "model-a", reqbody.Parse(small))
 	require.True(t, known)
-	largeCost, known := prx.estimateRequestCost(logCtx, "model-a", "model-a", "model-a", large)
+	largeCost, known := prx.estimateRequestCost(logCtx, "model-a", "model-a", "model-a", reqbody.Parse(large))
 	require.True(t, known)
 	require.Greater(t, largeCost, smallCost)
 
@@ -107,15 +109,15 @@ func TestAdjustReservationForRetryTracksTheEstimate(t *testing.T) {
 	assert.InDelta(t, smallCost, prx.read(t, entity), 1e-9)
 
 	// A dearer route: the difference is reserved.
-	require.True(t, prx.adjustReservationForRetry(w, request, logCtx, logCtx.Credential, "model-a", "model-a", large))
+	require.True(t, prx.adjustReservationForRetry(w, request, logCtx, logCtx.Credential, "model-a", "model-a", reqbody.Parse(large)))
 	assert.InDelta(t, largeCost, prx.read(t, entity), 1e-9)
 
 	// The same estimate again reserves nothing twice.
-	require.True(t, prx.adjustReservationForRetry(w, request, logCtx, logCtx.Credential, "model-a", "model-a", large))
+	require.True(t, prx.adjustReservationForRetry(w, request, logCtx, logCtx.Credential, "model-a", "model-a", reqbody.Parse(large)))
 	assert.InDelta(t, largeCost, prx.read(t, entity), 1e-9)
 
 	// A cheaper route: the reservation stays until the request ends.
-	require.True(t, prx.adjustReservationForRetry(w, request, logCtx, logCtx.Credential, "model-a", "model-a", small))
+	require.True(t, prx.adjustReservationForRetry(w, request, logCtx, logCtx.Credential, "model-a", "model-a", reqbody.Parse(small)))
 	assert.InDelta(t, largeCost, prx.read(t, entity), 1e-9)
 
 	// The final reconciliation still lands on the true cost.
@@ -137,15 +139,15 @@ func TestAdjustReservationForRetryDefersTheRelease(t *testing.T) {
 	request := httptest.NewRequest("POST", "/v1/chat/completions", nil)
 	large := []byte(`{"messages":[],"max_tokens":70}`)
 	small := []byte(`{"messages":[],"max_tokens":10}`)
-	require.True(t, prx.enforceBudgetAndRateLimits(w, request, logCtx, "model-a", "model-a", large))
+	require.True(t, prx.enforceBudgetAndRateLimits(w, request, logCtx, "model-a", "model-a", reqbody.Parse(large)))
 
 	const entity = "token:defer"
 	largeCost := prx.read(t, entity)
-	smallCost, known := prx.estimateRequestCost(logCtx, "model-a", "model-a", "model-a", small)
+	smallCost, known := prx.estimateRequestCost(logCtx, "model-a", "model-a", "model-a", reqbody.Parse(small))
 	require.True(t, known)
 	require.Greater(t, largeCost, smallCost)
 
-	require.True(t, prx.adjustReservationForRetry(w, request, logCtx, logCtx.Credential, "model-a", "model-a", small))
+	require.True(t, prx.adjustReservationForRetry(w, request, logCtx, logCtx.Credential, "model-a", "model-a", reqbody.Parse(small)))
 
 	require.Len(t, logCtx.reservedEntities, 1)
 	assert.InDelta(t, largeCost, logCtx.reservedEntities[0].amount, 1e-9,
@@ -175,13 +177,13 @@ func TestAdjustReservationRefusalReleasesTheTrackedAmount(t *testing.T) {
 	request := httptest.NewRequest("POST", "/v1/chat/completions", nil)
 	large := []byte(`{"messages":[],"max_tokens":70}`)
 	small := []byte(`{"messages":[],"max_tokens":10}`)
-	require.True(t, prx.enforceBudgetAndRateLimits(w, request, logCtx, "model-a", "model-a", small))
-	require.True(t, prx.adjustReservationForRetry(w, request, logCtx, logCtx.Credential, "model-a", "model-a", large))
+	require.True(t, prx.enforceBudgetAndRateLimits(w, request, logCtx, "model-a", "model-a", reqbody.Parse(small)))
+	require.True(t, prx.adjustReservationForRetry(w, request, logCtx, logCtx.Credential, "model-a", "model-a", reqbody.Parse(large)))
 
 	// Far more than the budget can cover: the request must be refused, and the
 	// reservation released back to nothing.
 	huge := []byte(`{"messages":[],"max_tokens":100000}`)
-	require.False(t, prx.adjustReservationForRetry(w, request, logCtx, logCtx.Credential, "model-a", "model-a", huge))
+	require.False(t, prx.adjustReservationForRetry(w, request, logCtx, logCtx.Credential, "model-a", "model-a", reqbody.Parse(huge)))
 	assert.Equal(t, 402, w.Code)
 	assert.Empty(t, logCtx.reservedEntities)
 
@@ -215,7 +217,7 @@ func TestBudgetCoversRetryPricesTheCandidateNotThePreviousRoute(t *testing.T) {
 	body := []byte(`{"messages":[],"max_tokens":10}`)
 	// Reserve as the cheap first route: the price resolved and cached on logCtx
 	// is the cheap one (1 USD per token).
-	require.True(t, prx.enforceBudgetAndRateLimits(w, request, logCtx, "model-a", "model-a", body))
+	require.True(t, prx.enforceBudgetAndRateLimits(w, request, logCtx, "model-a", "model-a", reqbody.Parse(body)))
 	reserved := prx.read(t, "token:cand-price")
 	require.Greater(t, reserved, 0.0, "sanity: the cheap route reserved something")
 
@@ -226,6 +228,6 @@ func TestBudgetCoversRetryPricesTheCandidateNotThePreviousRoute(t *testing.T) {
 	// must refuse.
 	logCtx.TokenInfo.MaxBudget = pointerTo(reserved + 0.01)
 	candidatePrice := &routermodels.ModelPrice{InputCostPerToken: 5, OutputCostPerToken: 5}
-	budgetOK, _ := prx.budgetCoversRetry(request, logCtx, first, "model-a", "model-a", body, candidatePrice)
+	budgetOK, _ := prx.budgetCoversRetry(request, logCtx, first, "model-a", "model-a", reqbody.Parse(body), candidatePrice)
 	assert.False(t, budgetOK, "a dearer candidate must be priced by its own tariff, not the previous route's")
 }

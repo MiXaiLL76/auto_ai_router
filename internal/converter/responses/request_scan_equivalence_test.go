@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"reflect"
 	"testing"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // The functions below are the implementations IsResponsesAPI and
@@ -80,10 +82,10 @@ var scanEquivalenceBodies = []string{
 func TestScanBasedRequestHelpersMatchFullDecode(t *testing.T) {
 	for _, body := range scanEquivalenceBodies {
 		b := []byte(body)
-		if got, want := IsResponsesAPI(b), legacyIsResponsesAPI(b); got != want {
+		if got, want := IsResponsesAPI(reqbody.Parse(b)), legacyIsResponsesAPI(b); got != want {
 			t.Errorf("IsResponsesAPI(%q) = %v, full decode says %v", body, got, want)
 		}
-		if got, want := ExtractResponsesMetadata(b), legacyExtractResponsesMetadata(b); !reflect.DeepEqual(got, want) {
+		if got, want := ExtractResponsesMetadata(reqbody.Parse(b)), legacyExtractResponsesMetadata(b); !reflect.DeepEqual(got, want) {
 			t.Errorf("ExtractResponsesMetadata(%q) = %#v, full decode says %#v", body, got, want)
 		}
 	}
@@ -99,15 +101,15 @@ func TestScanBasedRequestHelpersOutOfRangeNumber(t *testing.T) {
 	if legacyIsResponsesAPI(unrelated) {
 		t.Fatal("reference changed: a full decode used to fail on 1e999")
 	}
-	if !IsResponsesAPI(unrelated) {
+	if !IsResponsesAPI(reqbody.Parse(unrelated)) {
 		t.Error("IsResponsesAPI must not depend on a number it does not read")
 	}
-	if !ExtractResponsesMetadata(unrelated).Store {
+	if !ExtractResponsesMetadata(reqbody.Parse(unrelated)).Store {
 		t.Error("ExtractResponsesMetadata must not depend on a number it does not read")
 	}
 	// In a field it does read, the value still fails to decode: no metadata.
 	own := []byte(`{"input":[],"store":true,"ttl":1e999}`)
-	if got := ExtractResponsesMetadata(own); !reflect.DeepEqual(got, ResponsesMetadata{}) {
+	if got := ExtractResponsesMetadata(reqbody.Parse(own)); !reflect.DeepEqual(got, ResponsesMetadata{}) {
 		t.Errorf("ExtractResponsesMetadata with ttl=1e999 = %#v, want zero value", got)
 	}
 }
@@ -127,10 +129,10 @@ func FuzzScanBasedRequestHelpers(f *testing.F) {
 				t.Skip("out-of-range number")
 			}
 		}
-		if got, want := IsResponsesAPI(body), legacyIsResponsesAPI(body); got != want {
+		if got, want := IsResponsesAPI(reqbody.Parse(body)), legacyIsResponsesAPI(body); got != want {
 			t.Fatalf("IsResponsesAPI(%q) = %v, full decode says %v", body, got, want)
 		}
-		if got, want := ExtractResponsesMetadata(body), legacyExtractResponsesMetadata(body); !reflect.DeepEqual(got, want) {
+		if got, want := ExtractResponsesMetadata(reqbody.Parse(body)), legacyExtractResponsesMetadata(body); !reflect.DeepEqual(got, want) {
 			t.Fatalf("ExtractResponsesMetadata(%q) = %#v, full decode says %#v", body, got, want)
 		}
 	})

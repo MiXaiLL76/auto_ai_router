@@ -3,6 +3,8 @@ package responses
 import (
 	"strings"
 	"testing"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // Escaped spellings are written with a %u marker and turned into real
@@ -62,10 +64,10 @@ func TestEscapedTestInputsAreReallyEscaped(t *testing.T) {
 		t.Fatalf("test inputs lost their escapes: %s", escapedScanBodies[0])
 	}
 	// And they mean what the plain spelling means.
-	if !IsResponsesAPI([]byte(escapedScanBodies[0])) || IsResponsesAPI([]byte(escapedScanBodies[1])) {
+	if !IsResponsesAPI(reqbody.Parse([]byte(escapedScanBodies[0]))) || IsResponsesAPI(reqbody.Parse([]byte(escapedScanBodies[1]))) {
 		t.Fatal("escaped input/messages keys must be recognised")
 	}
-	if !ExtractResponsesMetadata([]byte(escapedScanBodies[2])).Store {
+	if !ExtractResponsesMetadata(reqbody.Parse([]byte(escapedScanBodies[2]))).Store {
 		t.Fatal("escaped store key must be recognised")
 	}
 }

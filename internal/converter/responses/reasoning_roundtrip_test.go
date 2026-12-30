@@ -8,6 +8,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody/bodytest"
 )
 
 // replayAsChat feeds a converted Responses output back the way a Responses
@@ -16,11 +19,11 @@ import (
 // builds from it.
 func replayAsChat(t *testing.T, output []OutputItem) []map[string]interface{} {
 	t.Helper()
-	next, err := PrependHistoryToInput(
-		[]byte(`{"model": "deepseek-v4-pro", "input": [{"type": "function_call_output", "call_id": "call_1", "output": "Sunny"}]}`),
+	next, err := bodytest.Bytes2(PrependHistoryToInput(
+		reqbody.Parse([]byte(`{"model": "deepseek-v4-pro", "input": [{"type": "function_call_output", "call_id": "call_1", "output": "Sunny"}]}`)),
 		json.RawMessage(`[{"role": "user", "content": "Weather in Paris?"}]`),
 		output,
-	)
+	))
 	require.NoError(t, err)
 	return chatMessages(t, string(next))
 }

@@ -11,14 +11,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/budget"
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/mixaill76/auto_ai_router/internal/ratelimit"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 func pointerTo[T any](value T) *T { return &value }
@@ -147,7 +149,7 @@ func TestEnforceBudgetAndRateLimitsReservationRefusalNamesTheKeyLimit(t *testing
 			logCtx.TokenInfo = tt.info
 
 			allowed := prx.enforceBudgetAndRateLimits(
-				recorder, request, logCtx, "model-a", "model-a", []byte(`{"max_tokens":10,"messages":[]}`),
+				recorder, request, logCtx, "model-a", "model-a", reqbody.Parse([]byte(`{"max_tokens":10,"messages":[]}`)),
 			)
 
 			require.False(t, allowed)
@@ -227,9 +229,9 @@ func TestBudgetLevelsFollowThePayer(t *testing.T) {
 
 func TestEstimateCompletionTokensUsesRequestLimitThenSafeDefault(t *testing.T) {
 	proxy := &Proxy{defaultEstimatedCompletionTokens: 321}
-	assert.Equal(t, 42, proxy.estimateCompletionTokens([]byte(`{"max_completion_tokens":42}`)))
-	assert.Equal(t, 321, proxy.estimateCompletionTokens([]byte(`{"messages":[]}`)))
-	assert.Equal(t, 321, proxy.estimateCompletionTokens([]byte(`not-json`)))
+	assert.Equal(t, 42, proxy.estimateCompletionTokens(reqbody.Parse([]byte(`{"max_completion_tokens":42}`))))
+	assert.Equal(t, 321, proxy.estimateCompletionTokens(reqbody.Parse([]byte(`{"messages":[]}`))))
+	assert.Equal(t, 321, proxy.estimateCompletionTokens(reqbody.Parse([]byte(`not-json`))))
 }
 
 // TestEstimateRequestCostUsesPublicModelPriceBeforeRealModelPrice guards
@@ -253,7 +255,7 @@ func TestEstimateRequestCostUsesPublicModelPriceBeforeRealModelPrice(t *testing.
 		"gpt-5.2-chat",
 		"gpt-5.2-chat",
 		"gpt-chat-latest",
-		[]byte(`{"messages":[],"max_completion_tokens":10}`),
+		reqbody.Parse([]byte(`{"messages":[],"max_completion_tokens":10}`)),
 	)
 
 	require.True(t, ok)
@@ -286,7 +288,7 @@ func TestEstimateRequestCostPrefersPublicModelPriceOverDistinctModelIDPrice(t *t
 		"gpt-5.2-chat-alias",
 		"gpt-5.2-chat",
 		"gpt-chat-latest",
-		[]byte(`{"messages":[],"max_completion_tokens":10}`),
+		reqbody.Parse([]byte(`{"messages":[],"max_completion_tokens":10}`)),
 	)
 
 	require.True(t, ok)
@@ -329,7 +331,7 @@ func TestEnforceBudgetAndRateLimitsRejectsUnknownPriceWhenSpendTrackingEnabled(t
 	logCtx := testLogCtx(t)
 
 	allowed := prx.enforceBudgetAndRateLimits(
-		recorder, request, logCtx, "new-model", "provider/new-model-v2", []byte(`{"messages":[]}`),
+		recorder, request, logCtx, "new-model", "provider/new-model-v2", reqbody.Parse([]byte(`{"messages":[]}`)),
 	)
 
 	assert.False(t, allowed)
@@ -348,7 +350,7 @@ func TestEnforceBudgetAndRateLimitsCachesResolvedAliasPrice(t *testing.T) {
 	logCtx := testLogCtx(t)
 
 	allowed := prx.enforceBudgetAndRateLimits(
-		recorder, request, logCtx, "model-alias", "provider/model-v2", []byte(`{"messages":[]}`),
+		recorder, request, logCtx, "model-alias", "provider/model-v2", reqbody.Parse([]byte(`{"messages":[]}`)),
 	)
 
 	assert.True(t, allowed)
@@ -397,7 +399,7 @@ func TestEstimateRequestCostCountsReasoningMistralIsSent(t *testing.T) {
 	prx.priceRegistry = registry
 	estimate := func(baseURL string, body []byte) float64 {
 		logCtx := &RequestLogContext{Credential: &config.CredentialConfig{Type: config.ProviderTypeOpenAI, BaseURL: baseURL}}
-		cost, ok := prx.estimateRequestCost(logCtx, "mistral-large-4-0", "mistral-large-4-0", "mistral-large-4-0", body)
+		cost, ok := prx.estimateRequestCost(logCtx, "mistral-large-4-0", "mistral-large-4-0", "mistral-large-4-0", reqbody.Parse(body))
 		require.True(t, ok)
 		return cost
 	}
@@ -426,13 +428,13 @@ func TestEstimateRequestCostSkipsPromptTokenEstimateWhenTiktokenDisabled(t *test
 		prx := NewTestProxyBuilder().WithTiktokenEnabled(false).Build()
 		prx.priceRegistry = registry
 
-		cost, ok := prx.estimateRequestCost(&RequestLogContext{}, "gpt-5.2-chat", "gpt-5.2-chat", "gpt-5.2-chat", body)
+		cost, ok := prx.estimateRequestCost(&RequestLogContext{}, "gpt-5.2-chat", "gpt-5.2-chat", "gpt-5.2-chat", reqbody.Parse(body))
 		require.True(t, ok, "costKnown must stay true even with tiktoken_enabled=false")
 
 		_, modelPrice := prx.resolveBillingPrice(&RequestLogContext{}, "gpt-5.2-chat", "gpt-5.2-chat", "gpt-5.2-chat")
 		require.NotNil(t, modelPrice)
 		expected := modelPrice.CalculateCost(&converter.TokenUsage{
-			CompletionTokens: prx.estimateCompletionTokens(body),
+			CompletionTokens: prx.estimateCompletionTokens(reqbody.Parse(body)),
 		})
 		assert.InDelta(t, expected, cost, 0.000000001)
 	})
@@ -441,12 +443,12 @@ func TestEstimateRequestCostSkipsPromptTokenEstimateWhenTiktokenDisabled(t *test
 		prx := NewTestProxyBuilder().WithTiktokenEnabled(true).Build()
 		prx.priceRegistry = registry
 
-		cost, ok := prx.estimateRequestCost(&RequestLogContext{}, "gpt-5.2-chat", "gpt-5.2-chat", "gpt-5.2-chat", body)
+		cost, ok := prx.estimateRequestCost(&RequestLogContext{}, "gpt-5.2-chat", "gpt-5.2-chat", "gpt-5.2-chat", reqbody.Parse(body))
 		require.True(t, ok)
 
-		promptOnlyTokens := estimatePromptTokensForModel(body, "gpt-5.2-chat")
+		promptOnlyTokens := estimatePromptTokensForModel(reqbody.Parse(body), "gpt-5.2-chat")
 		require.Greater(t, promptOnlyTokens, 0, "test setup: body must yield a non-zero prompt-token estimate")
-		assert.Greater(t, cost, modelPriceCompletionOnlyCost(t, registry.GetPrice("gpt-5.2-chat"), prx.estimateCompletionTokens(body)))
+		assert.Greater(t, cost, modelPriceCompletionOnlyCost(t, registry.GetPrice("gpt-5.2-chat"), prx.estimateCompletionTokens(reqbody.Parse(body))))
 	})
 }
 
@@ -470,17 +472,15 @@ func TestEstimateCompletionTokensMatchesFullDecode(t *testing.T) {
 		{"wrong shape and nested key", `{"max_tokens":{"max_tokens":80},"messages":[{"max_output_tokens":90}]}`, 321},
 		{"trailing object", `{"max_tokens":80}{}`, 321},
 		{"invalid nested JSON", `{"max_tokens":80,"data":[1,]}`, 321},
-		{"nested overflow", `{"max_tokens":80,"data":[1e1000]}`, 321},
-		{"overwritten overflow", `{"max_tokens":1e1000,"max_tokens":80}`, 321},
+		{"nested overflow", `{"max_tokens":80,"data":[1e1000]}`, 80},
+		{"overwritten overflow", `{"max_tokens":1e1000,"max_tokens":80}`, 80},
 		{"unpaired surrogate", `{"max_tokens":80,"data":"\ud800"}`, 80},
 		{"invalid UTF-8", "{\"max_tokens\":80,\"data\":\"\xff\"}", 80},
 		{"no positive limit", `{"max_tokens":0}`, 321},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := []byte(tc.body)
-			raw, _ := decodeRequestBody(body)
-			require.Equal(t, tc.want, p.estimateCompletionTokensFromRaw(raw))
-			require.Equal(t, tc.want, p.estimateCompletionTokens(body))
+			require.Equal(t, tc.want, p.estimateCompletionTokens(reqbody.Parse(body)))
 		})
 	}
 }
@@ -517,7 +517,7 @@ func BenchmarkEstimateRequestCostWithoutTiktoken(b *testing.B) {
 			b.SetBytes(int64(len(tc.body)))
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, ok := p.estimateRequestCost(&RequestLogContext{}, model, model, model, tc.body); !ok {
+				if _, ok := p.estimateRequestCost(&RequestLogContext{}, model, model, model, reqbody.Parse(tc.body)); !ok {
 					b.Fatal("request cost unavailable")
 				}
 			}
@@ -541,7 +541,7 @@ func TestBillingPriceOverrideFollowsSourceRow(t *testing.T) {
 						TokenInfo:     &dbmodels.TokenInfo{TeamID: "team"},
 						PublicModelID: model,
 					}
-					reserve, ok := proxy.estimateRequestCost(ctx, model, model, model, []byte(`{"max_completion_tokens":10}`))
+					reserve, ok := proxy.estimateRequestCost(ctx, model, model, model, reqbody.Parse([]byte(`{"max_completion_tokens":10}`)))
 					require.True(t, ok)
 					assert.Equal(t, 60.0, reserve)
 
@@ -578,7 +578,7 @@ func TestBillingPriceOverridesAcrossRetry(t *testing.T) {
 		{dbmodels.TokenInfo{IsMasterKey: true, TeamID: "team"}, 2, 8},
 	} {
 		ctx := &RequestLogContext{TokenInfo: &tc.info, PublicModelID: "alias"}
-		reserve, ok := proxy.estimateRequestCost(ctx, "alias", "model", "deployment", []byte(`{"max_completion_tokens":10}`))
+		reserve, ok := proxy.estimateRequestCost(ctx, "alias", "model", "deployment", reqbody.Parse([]byte(`{"max_completion_tokens":10}`)))
 		require.True(t, ok)
 		require.Equal(t, 10*tc.output, reserve)
 		id, price, _ := proxy.resolveRetryBillingPrice(ctx, "alias", "model", "other-deployment")

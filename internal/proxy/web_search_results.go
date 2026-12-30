@@ -11,6 +11,7 @@ import (
 	json "github.com/goccy/go-json"
 
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // A Z.AI web_search tool only returns its results array when the request asks
@@ -26,11 +27,8 @@ const maxWebSearchResultsSSELineBytes = 16 << 20
 // webSearchResultsHiddenFromClient reports whether the client request enables
 // a Z.AI web_search tool without asking for its results. Only Chat Completions
 // carry that tool shape.
-func webSearchResultsHiddenFromClient(logCtx *RequestLogContext, path string, body []byte) bool {
-	if !isChatCompletionsPath(path) || openai.NoWebSearchTool(logCtx.scanBody(body)) {
-		return false
-	}
-	return openai.WebSearchResultsHidden(body)
+func webSearchResultsHiddenFromClient(path string, body *reqbody.Body) bool {
+	return isChatCompletionsPath(path) && openai.WebSearchResultsHidden(body)
 }
 
 func isChatCompletionsPath(path string) bool {
@@ -40,8 +38,8 @@ func isChatCompletionsPath(path string) bool {
 // forceWebSearchResultsForPath asks for the results on a request forwarded
 // as-is to a remote router, so that router returns them for billing here
 // instead of stripping them as if this router were the end client.
-func forceWebSearchResultsForPath(logCtx *RequestLogContext, path string, body []byte) []byte {
-	if !isChatCompletionsPath(path) || openai.NoWebSearchTool(logCtx.scanBody(body)) {
+func forceWebSearchResultsForPath(path string, body *reqbody.Body) *reqbody.Body {
+	if !isChatCompletionsPath(path) {
 		return body
 	}
 	return openai.ForceWebSearchResults(body)

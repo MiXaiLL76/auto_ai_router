@@ -4,10 +4,13 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/mixaill76/auto_ai_router/internal/config"
-	"github.com/mixaill76/auto_ai_router/internal/converter/vertex"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/converter/vertex"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody/bodytest"
 )
 
 func embeddingsConverter(providerType config.ProviderType, model string) *ProviderConverter {
@@ -16,7 +19,7 @@ func embeddingsConverter(providerType config.ProviderType, model string) *Provid
 
 func TestProviderConverter_VertexGeminiEmbedding2FansOutOneCallPerInput(t *testing.T) {
 	conv := embeddingsConverter(config.ProviderTypeVertexAI, "gemini-embedding-2")
-	body, err := conv.RequestFrom([]byte(`{"model":"google/gemini-embedding-2","input":["first",["second","third"]],"dimensions":768}`))
+	body, err := bodytest.Bytes2(conv.RequestFrom(reqbody.Parse([]byte(`{"model":"google/gemini-embedding-2","input":["first",["second","third"]],"dimensions":768}`))))
 	require.NoError(t, err)
 
 	fanOut := conv.EmbeddingFanOutBodies()
@@ -54,7 +57,7 @@ func TestProviderConverter_VertexGeminiEmbedding2FansOutOneCallPerInput(t *testi
 
 func TestProviderConverter_VertexGeminiEmbedding2SingleInputIsOneCall(t *testing.T) {
 	conv := embeddingsConverter(config.ProviderTypeVertexAI, "gemini-embedding-2")
-	body, err := conv.RequestFrom([]byte(`{"input":"hello"}`))
+	body, err := bodytest.Bytes2(conv.RequestFrom(reqbody.Parse([]byte(`{"input":"hello"}`))))
 	require.NoError(t, err)
 	assert.Nil(t, conv.EmbeddingFanOutBodies())
 	assert.JSONEq(t, `{"content":{"parts":[{"text":"hello"}]}}`, string(body))
@@ -64,14 +67,14 @@ func TestProviderConverter_GeminiAPIGeminiEmbedding2PicksMethodByInputCount(t *t
 	cred := &config.CredentialConfig{BaseURL: "https://generativelanguage.googleapis.com"}
 
 	single := embeddingsConverter(config.ProviderTypeGemini, "gemini-embedding-2")
-	body, err := single.RequestFrom([]byte(`{"input":"hello"}`))
+	body, err := bodytest.Bytes2(single.RequestFrom(reqbody.Parse([]byte(`{"input":"hello"}`))))
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"model":"models/gemini-embedding-2","content":{"parts":[{"text":"hello"}]}}`, string(body))
 	assert.Equal(t, "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-2:embedContent", single.BuildURL(cred))
 	assert.Nil(t, single.EmbeddingFanOutBodies(), "the Gemini API batches natively")
 
 	batch := embeddingsConverter(config.ProviderTypeGemini, "gemini-embedding-2")
-	_, err = batch.RequestFrom([]byte(`{"input":["a","b"]}`))
+	_, err = bodytest.Bytes2(batch.RequestFrom(reqbody.Parse([]byte(`{"input":["a","b"]}`))))
 	require.NoError(t, err)
 	assert.Equal(t, "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-2:batchEmbedContents", batch.BuildURL(cred))
 
@@ -85,7 +88,7 @@ func TestProviderConverter_GeminiAPIGeminiEmbedding2PicksMethodByInputCount(t *t
 
 func TestProviderConverter_GeminiEmbedding2ReplyWithoutUsageIsEstimatedAndFlagged(t *testing.T) {
 	conv := embeddingsConverter(config.ProviderTypeVertexAI, "gemini-embedding-2")
-	_, err := conv.RequestFrom([]byte(`{"input":["What is the meaning of life?","abcd"]}`))
+	_, err := bodytest.Bytes2(conv.RequestFrom(reqbody.Parse([]byte(`{"input":["What is the meaning of life?","abcd"]}`))))
 	require.NoError(t, err)
 
 	openAIBody, err := conv.ResponseTo([]byte(`{"embeddings":[{"values":[1]},{"values":[2]}]}`))
@@ -98,7 +101,7 @@ func TestProviderConverter_GeminiEmbedding2ReplyWithoutUsageIsEstimatedAndFlagge
 
 func TestProviderConverter_GeminiEmbedding001KeepsLegacyPaths(t *testing.T) {
 	vertexConv := embeddingsConverter(config.ProviderTypeVertexAI, "gemini-embedding-001")
-	body, err := vertexConv.RequestFrom([]byte(`{"input":["a","b"]}`))
+	body, err := bodytest.Bytes2(vertexConv.RequestFrom(reqbody.Parse([]byte(`{"input":["a","b"]}`))))
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"instances":[{"content":"a"},{"content":"b"}]}`, string(body))
 	assert.Nil(t, vertexConv.EmbeddingFanOutBodies())
@@ -106,13 +109,13 @@ func TestProviderConverter_GeminiEmbedding001KeepsLegacyPaths(t *testing.T) {
 		vertexConv.BuildURL(&config.CredentialConfig{ProjectID: "grant", Location: "us-central1"}))
 
 	geminiConv := embeddingsConverter(config.ProviderTypeGemini, "gemini-embedding-001")
-	_, err = geminiConv.RequestFrom([]byte(`{"input":"one"}`))
+	_, err = bodytest.Bytes2(geminiConv.RequestFrom(reqbody.Parse([]byte(`{"input":"one"}`))))
 	require.NoError(t, err)
 	assert.Equal(t, "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:batchEmbedContents",
 		geminiConv.BuildURL(&config.CredentialConfig{BaseURL: "https://generativelanguage.googleapis.com"}))
 
 	// A text-only model still refuses multimodal input, now as a 400.
-	_, err = geminiConv.RequestFrom([]byte(`{"input":[{"type":"text","text":"x"}]}`))
+	_, err = bodytest.Bytes2(geminiConv.RequestFrom(reqbody.Parse([]byte(`{"input":[{"type":"text","text":"x"}]}`))))
 	require.Error(t, err)
 }
 

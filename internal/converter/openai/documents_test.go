@@ -4,9 +4,12 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody/bodytest"
 )
 
 func TestConvertDocumentParts(t *testing.T) {
@@ -44,7 +47,7 @@ func TestConvertDocumentParts(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := ConvertDocumentParts([]byte(tt.body))
+			got, err := bodytest.Bytes2(ConvertDocumentParts(reqbody.Parse([]byte(tt.body))))
 			require.NoError(t, err)
 			if tt.wantPart == nil {
 				assert.Equal(t, tt.body, string(got))
@@ -65,7 +68,7 @@ func TestConvertDocumentParts_KeepsOtherFields(t *testing.T) {
 	body := []byte(`{"model":"gpt","seed":12345678901234567890,"messages":[{"role":"system","content":"<b>a & b</b>"},` +
 		`{"role":"user","content":[{"type":"text","text":"<keep>"},{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}}]}]}`)
 
-	converted, err := ConvertDocumentParts(body)
+	converted, err := bodytest.Bytes2(ConvertDocumentParts(reqbody.Parse(body)))
 	require.NoError(t, err)
 	got := string(converted)
 
@@ -84,7 +87,7 @@ func TestConvertDocumentParts_UnsupportedSourceIsRejected(t *testing.T) {
 	} {
 		body := `{"messages":[{"role":"user","content":[{"type":"document","source":` + source + `}]}]}`
 
-		_, err := ConvertDocumentParts([]byte(body))
+		_, err := bodytest.Bytes2(ConvertDocumentParts(reqbody.Parse([]byte(body))))
 
 		var validationErr *converterutil.RequestValidationError
 		require.ErrorAs(t, err, &validationErr, source)
@@ -94,7 +97,7 @@ func TestConvertDocumentParts_UnsupportedSourceIsRejected(t *testing.T) {
 
 func TestConvertDocumentParts_InvalidBase64(t *testing.T) {
 	body := []byte(`{"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"invalid!"}}]}]}`)
-	_, err := ConvertDocumentParts(body)
+	_, err := bodytest.Bytes2(ConvertDocumentParts(reqbody.Parse(body)))
 	var validationErr *converterutil.RequestValidationError
 	require.ErrorAs(t, err, &validationErr)
 	assert.Equal(t, "document.source.data", validationErr.Param)

@@ -6,10 +6,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/mixaill76/auto_ai_router/internal/kafkalog"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
 	pricingmodels "github.com/mixaill76/auto_ai_router/internal/models"
-	"github.com/stretchr/testify/require"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 func captureWindow(start, end time.Time) map[string]any {
@@ -233,11 +235,11 @@ func TestScopedTurnNeverUsesRestoredHistory(t *testing.T) {
 	ctx.TokenInfo = &litellmdb.TokenInfo{TeamMetadata: captureWindow(now.Add(-time.Minute), now.Add(time.Hour))}
 	turn := `{"type":"response.create","input":"current","previous_response_id":"r1"}`
 	ctx.Request = ctx.Request.WithContext(p.withScopedInput(ctx.Context(), []byte(turn)))
-	p.captureScopedBody(ctx, []byte(`{"input":["earlier","current"]}`))
+	p.captureScopedBody(ctx, reqbody.Parse([]byte(`{"input":["earlier","current"]}`)))
 	require.JSONEq(t, turn, ctx.scopedRawRequest)
 	ctx.scopedRawRequest = ""
 	ctx.Request = ctx.Request.WithContext(p.withScopedInput(ctx.Context(), []byte("{")))
-	p.captureScopedBody(ctx, []byte(`{"input":["earlier","current"]}`))
+	p.captureScopedBody(ctx, reqbody.Parse([]byte(`{"input":["earlier","current"]}`)))
 	require.Empty(t, ctx.scopedRawRequest)
 }
 

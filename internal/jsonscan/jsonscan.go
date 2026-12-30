@@ -30,11 +30,13 @@ type entry struct {
 type Top struct {
 	body    []byte
 	entries []entry
-	// escapedASCII: see EscapedASCII.
+	// escapedASCII: see HasEscapedASCII.
 	escapedASCII bool
 	// invalidNames: see HasInvalidNames.
 	invalidNames bool
 	escapedNames bool
+	// wideNumbers: see FitsFloat64.
+	wideNumbers bool
 }
 
 // ScanTop indexes the top-level keys of body. It returns nil, false unless
@@ -47,11 +49,7 @@ type Top struct {
 // map[string]interface{}, it does not convert numbers, so a number literal
 // outside the float64 range (1e999) does not make the document invalid.
 func ScanTop(body []byte) (*Top, bool) {
-	return scanTop(body, false)
-}
-
-func scanTop(body []byte, float64Numbers bool) (*Top, bool) {
-	s := syntaxScanner{b: body, float64Numbers: float64Numbers}
+	s := syntaxScanner{b: body}
 	s.skipSpace()
 	if s.i >= len(body) || body[s.i] != '{' {
 		return nil, false
@@ -108,6 +106,7 @@ func scanTop(body []byte, float64Numbers bool) (*Top, bool) {
 				return nil, false
 			}
 			top.escapedASCII = s.escapedASCII
+			top.wideNumbers = s.wideNumbers
 			return top, true
 		default:
 			return nil, false
@@ -115,16 +114,11 @@ func scanTop(body []byte, float64Numbers bool) (*Top, bool) {
 	}
 }
 
-// EscapedASCII reports whether any string in the document -- at any depth,
-// key or value -- contains an escape of a printable ASCII character. It is
-// HasEscapedASCII's answer for the whole body, learned during the scan
-// instead of by another pass over the bytes.
-//
-// When it is false, every key and every word in the document is spelled as
-// its own text, so "this key does not occur in these bytes" can be decided
-// by a substring search with no false negatives.
-func (t *Top) EscapedASCII() bool {
-	return t != nil && t.escapedASCII
+// FitsFloat64 reports whether every number in the document decodes into
+// float64, i.e. whether a decode into interface{} accepts the document. The
+// values an edit brings in are taken to fit.
+func (t *Top) FitsFloat64() bool {
+	return t != nil && !t.wideNumbers
 }
 
 // HasEscapedNames reports whether any top-level name contains a JSON escape.
@@ -374,16 +368,64 @@ func (t *Top) RewriteTop(edits ...Edit) *Top {
 		}
 		out, entries = appendMember(out, entries, e.Name, raw)
 	}
-	// The edits' own values are not inspected: keeping the flag set when the
-	// source had an escape, and setting it when an edit brings one in, errs
-	// on the side of "may be escaped".
-	escaped := t.escapedASCII
-	for _, e := range edits {
-		escaped = escaped || HasEscapedASCII(e.Raw)
-	}
 	// Names are written from their decoded form, so they are valid now.
-	return &Top{body: append(out, '}'), entries: entries, escapedASCII: escaped}
+	next := &Top{body: append(out, '}'), entries: entries}
+	if t.wideNumbers {
+		// The edits may have removed the number that did not fit.
+		if scanned, ok := ScanTop(next.body); ok {
+			next.wideNumbers = scanned.wideNumbers
+		}
+	}
+	return next
 }
+
+// ReplaceValue returns the document with the value of name replaced by raw and
+// every other byte kept, already scanned. It returns false when the document
+// has no such member, has a repeated name, or raw would change what the scan
+// says about the rest of the document.
+func (t *Top) ReplaceValue(name string, raw []byte) (*Top, bool) {
+	raw = trimSpace(raw)
+	return t.replace(name, len(raw), func(old entry) []byte {
+		return slices.Concat(t.body[:old.start], raw, t.body[old.end:])
+	})
+}
+
+// ReplaceArray is ReplaceValue with the array of elements for the value, without
+// building that array first.
+func (t *Top) ReplaceArray(name string, elements [][]byte) (*Top, bool) {
+	size := 2 + max(len(elements)-1, 0)
+	for _, element := range elements {
+		size += len(element)
+	}
+	return t.replace(name, size, func(old entry) []byte {
+		return SpliceArray(t.body, int(old.start), int(old.end-old.start), elements)
+	})
+}
+
+func (t *Top) replace(name string, size int, splice func(old entry) []byte) (*Top, bool) {
+	if t == nil || t.wideNumbers || t.HasDuplicates() {
+		return nil, false
+	}
+	at := slices.IndexFunc(t.entries, func(e entry) bool { return e.name == name })
+	if at < 0 {
+		return nil, false
+	}
+	old := t.entries[at]
+	next := *t
+	next.body = splice(old)
+	next.entries = slices.Clone(t.entries)
+	shift := int64(size) - (old.end - old.start)
+	next.entries[at].end += shift
+	for i := at + 1; i < len(next.entries); i++ {
+		next.entries[i].start += shift
+		next.entries[i].end += shift
+	}
+	return &next, true
+}
+
+// trimSpace drops the JSON whitespace around a value: an entry spans the value
+// alone.
+func trimSpace(raw []byte) []byte { return bytes.Trim(raw, " \t\r\n") }
 
 func appendMember(out []byte, entries []entry, name string, raw []byte) ([]byte, []entry) {
 	if len(out) > 1 {
@@ -392,7 +434,7 @@ func appendMember(out []byte, entries []entry, name string, raw []byte) ([]byte,
 	out, _ = jsontext.AppendQuote(out, name)
 	out = append(out, ':')
 	start := len(out)
-	out = append(out, raw...)
+	out = append(out, trimSpace(raw)...)
 	return out, append(entries, entry{name: name, start: int64(start), end: int64(len(out))})
 }
 
@@ -496,17 +538,7 @@ type Object struct {
 // ParseObject opens body. It returns false for anything json.Unmarshal would
 // not decode into a non-nil map[string]json.RawMessage.
 func ParseObject(body []byte) (*Object, bool) {
-	return parseObject(body, false)
-}
-
-// ParseObjectWithFloat64Numbers indexes body and checks that every number
-// can be decoded into float64, as required by a decode into map[string]any.
-func ParseObjectWithFloat64Numbers(body []byte) (*Object, bool) {
-	return parseObject(body, true)
-}
-
-func parseObject(body []byte, float64Numbers bool) (*Object, bool) {
-	top, ok := scanTop(body, float64Numbers)
+	top, ok := ScanTop(body)
 	if !ok {
 		return nil, false
 	}
@@ -525,6 +557,15 @@ func objectFromTop(top *Top) *Object {
 	return &Object{Fields: fields, top: top, original: original}
 }
 
+// Object opens the scanned document for editing without scanning it again; nil
+// for a nil Top.
+func (t *Top) Object() *Object {
+	if t == nil {
+		return nil
+	}
+	return objectFromTop(t)
+}
+
 // Top returns the scan the object was opened from.
 func (o *Object) Top() *Top { return o.top }
 
@@ -537,10 +578,12 @@ func (o *Object) Changed() bool {
 	if o.top == nil {
 		return o.Fields != nil
 	}
-	return o.Fields == nil || len(o.edits()) > 0
+	return o.Fields == nil || len(o.Edits()) > 0
 }
 
-func (o *Object) edits() []Edit {
+// Edits lists what the changes to Fields come to, for Top.Rewrite. The object
+// must come from a scan.
+func (o *Object) Edits() []Edit {
 	var edits []Edit
 	for _, e := range o.top.entries {
 		raw, kept := o.Fields[e.name]
@@ -602,16 +645,13 @@ func (o *Object) encode(edits []Edit) []byte {
 
 var escapePrefix = []byte(`\u00`)
 
-// HasEscapedASCII reports whether data contains a \u00XX escape of a
-// printable ASCII character (  to \u007f).
+// HasEscapedASCII reports whether data contains a \u00XX escape of an ASCII
+// character that keys, type names and model names are written with.
 //
-// It makes substring pre-checks exact. A JSON string can spell a letter,
-// digit or underscore without writing it only through such an escape, so a
-// body that contains neither the text of a key (or of a value like a type
-// name) nor one of these escapes cannot contain that key or value at all.
-// Escapes of control characters (\u0000 to \u001f, common in captured
-// terminal output) and of non-ASCII characters cannot spell one and are not
-// reported.
+// It makes substring pre-checks exact: data that contains neither a word nor
+// one of these escapes cannot spell that word. Not reported, because no such
+// word contains them: control characters and the characters encoders escape
+// on their own (" & ' < > \ and DEL).
 func HasEscapedASCII(data []byte) bool {
 	for {
 		i := bytes.Index(data, escapePrefix)
@@ -619,8 +659,24 @@ func HasEscapedASCII(data []byte) bool {
 			return false
 		}
 		data = data[i+len(escapePrefix):]
-		if len(data) > 0 && data[0] >= '2' && data[0] <= '7' {
+		if len(data) > 1 && isEscapedWordByte(data[0], data[1]) {
 			return true
 		}
 	}
+}
+
+// isEscapedWordByte reports whether \u00 followed by the hex digits hi and lo
+// is an escape HasEscapedASCII looks for.
+func isEscapedWordByte(hi, lo byte) bool {
+	switch hi {
+	case '2':
+		return lo != '2' && lo != '6' && lo != '7'
+	case '3':
+		return lo|0x20 != 'c' && lo|0x20 != 'e'
+	case '5':
+		return lo|0x20 != 'c'
+	case '7':
+		return lo|0x20 != 'f'
+	}
+	return hi == '4' || hi == '6'
 }

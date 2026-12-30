@@ -11,14 +11,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mixaill76/auto_ai_router/internal/config"
-	"github.com/mixaill76/auto_ai_router/internal/httputil"
-	pricingmodels "github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/httputil"
+	pricingmodels "github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // recordClientSpans returns a context with a recording span in it, as the
@@ -265,7 +267,7 @@ func TestHandleSimulatedNonStream_RetryIsTheNextAttempt(t *testing.T) {
 	w := httptest.NewRecorder()
 
 	prx.handleSimulatedNonStream(w, req, resp, &orchestratedRequest{streaming: false}, cred, nil, "gpt-4o", "gpt-4o",
-		logCtx, nil, "http://upstream", []byte(`{"model":"gpt-4o","messages":[]}`),
+		logCtx, nil, "http://upstream", reqbody.Parse([]byte(`{"model":"gpt-4o","messages":[]}`)),
 		false, false, false, time.Now(), map[string]bool{}, map[string]bool{}, 0)
 
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
@@ -361,7 +363,7 @@ func TestHandleSimulatedNonStream_StreamErrorEventIsTheRetryReason(t *testing.T)
 	w := httptest.NewRecorder()
 
 	prx.handleSimulatedNonStream(w, req, resp, &orchestratedRequest{streaming: false}, cred, nil, "gpt-4o", "gpt-4o",
-		logCtx, nil, "http://upstream", []byte(`{"model":"gpt-4o","messages":[]}`),
+		logCtx, nil, "http://upstream", reqbody.Parse([]byte(`{"model":"gpt-4o","messages":[]}`)),
 		false, false, false, time.Now(), map[string]bool{}, map[string]bool{}, 0)
 
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
@@ -402,7 +404,7 @@ func TestHandleSimulatedNonStream_LastStreamErrorIsTheOutcome(t *testing.T) {
 	w := httptest.NewRecorder()
 
 	prx.handleSimulatedNonStream(w, req, resp, &orchestratedRequest{streaming: false}, cred, nil, "gpt-4o", "gpt-4o",
-		logCtx, nil, "http://upstream", []byte(`{"model":"gpt-4o","messages":[]}`),
+		logCtx, nil, "http://upstream", reqbody.Parse([]byte(`{"model":"gpt-4o","messages":[]}`)),
 		false, false, false, time.Now(), map[string]bool{"primary": true}, map[string]bool{"primary": true}, 0)
 
 	require.GreaterOrEqual(t, w.Code, http.StatusInternalServerError, w.Body.String())

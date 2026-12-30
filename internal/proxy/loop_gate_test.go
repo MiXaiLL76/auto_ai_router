@@ -22,6 +22,8 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/loopgate"
 	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody/bodytest"
 	"github.com/mixaill76/auto_ai_router/internal/testhelpers"
 )
 
@@ -687,26 +689,26 @@ func TestLoopGate_EnforceCutsWhenRestartFails(t *testing.T) {
 }
 
 func TestLoopGateRestartBody(t *testing.T) {
-	got, err := loopGateRestartBody([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`), 1.5, 1, 42)
+	got, err := bodytest.Bytes2(loopGateRestartBody(reqbody.Parse([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)), 1.5, 1, 42))
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"model":"m","seed":42,"presence_penalty":1.5,"messages":[{"role":"user","content":"hi"}]}`, string(got),
 		"no client seed: the random one")
 
-	got, err = loopGateRestartBody([]byte(`{"model":"m","seed":7,"presence_penalty":0.2}`), 1.5, 2, 42)
+	got, err = bodytest.Bytes2(loopGateRestartBody(reqbody.Parse([]byte(`{"model":"m","seed":7,"presence_penalty":0.2}`)), 1.5, 2, 42))
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"model":"m","seed":9,"presence_penalty":1.5}`, string(got), "client seed + restart; the gate's higher penalty")
 
-	got, err = loopGateRestartBody([]byte(`{"model":"m","seed":42,"presence_penalty":1.8}`), 1.0, 1, 5)
+	got, err = bodytest.Bytes2(loopGateRestartBody(reqbody.Parse([]byte(`{"model":"m","seed":42,"presence_penalty":1.8}`)), 1.0, 1, 5))
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"model":"m","seed":43,"presence_penalty":1.8}`, string(got), "a stronger client penalty is kept")
 
-	got, err = loopGateRestartBody([]byte(`{"model":"m","seed":null,"presence_penalty":null}`), 1.0, 1, 5)
+	got, err = bodytest.Bytes2(loopGateRestartBody(reqbody.Parse([]byte(`{"model":"m","seed":null,"presence_penalty":null}`)), 1.0, 1, 5))
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"model":"m","seed":5,"presence_penalty":1}`, string(got), "null counts as unset")
 
-	_, err = loopGateRestartBody([]byte(`[1]`), 1, 1, 1)
+	_, err = bodytest.Bytes2(loopGateRestartBody(reqbody.Parse([]byte(`[1]`)), 1, 1, 1))
 	assert.Error(t, err)
-	_, err = loopGateRestartBody([]byte(`null`), 1, 1, 1)
+	_, err = bodytest.Bytes2(loopGateRestartBody(reqbody.Parse([]byte(`null`)), 1, 1, 1))
 	assert.Error(t, err)
 }
 
@@ -943,14 +945,14 @@ func TestLoopGate_NonStreamTrimmedAttemptCarriesRunningUsage(t *testing.T) {
 }
 
 func TestLoopGateStreamBody(t *testing.T) {
-	got, err := loopGateStreamBody([]byte(`{"model":"m","stream":false,"stream_options":{"x":1},"messages":[]}`), false)
+	got, err := bodytest.Bytes2(loopGateStreamBody(reqbody.Parse([]byte(`{"model":"m","stream":false,"stream_options":{"x":1},"messages":[]}`)), false))
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"model":"m","stream":true,"stream_options":{"include_usage":true},"messages":[]}`, string(got))
-	got, err = loopGateStreamBody([]byte(`{"model":"m","messages":[]}`), true)
+	got, err = bodytest.Bytes2(loopGateStreamBody(reqbody.Parse([]byte(`{"model":"m","messages":[]}`)), true))
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"model":"m","stream":true,"stream_options":{"include_usage":true,"continuous_usage_stats":true},"messages":[]}`, string(got))
 	assert.Equal(t, 1, strings.Count(string(got), `"stream"`), "replaced, not duplicated")
-	_, err = loopGateStreamBody([]byte(`"x"`), false)
+	_, err = bodytest.Bytes2(loopGateStreamBody(reqbody.Parse([]byte(`"x"`)), false))
 	assert.Error(t, err)
 }
 

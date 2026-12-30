@@ -7,17 +7,19 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mixaill76/auto_ai_router/internal/config"
-	"github.com/mixaill76/auto_ai_router/internal/converter"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tiktoken-go/tokenizer"
+
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/converter"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 func TestEstimatePromptTokensForModel_OpenAIChatUsesTokenizer(t *testing.T) {
 	body := []byte(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hello"}]}`)
 
-	got := estimatePromptTokensForModel(body, "gpt-4o-mini")
+	got := estimatePromptTokensForModel(reqbody.Parse(body), "gpt-4o-mini")
 
 	assert.Equal(t, 8, got)
 }
@@ -27,7 +29,7 @@ func TestEstimatePromptTokensForModel_GPTReasoningFamiliesUseTokenizer(t *testin
 
 	for _, model := range []string{"gpt-5", "gpt-5-mini", "gpt-5.5", "gpt-6-astra", "openai/gpt-6-astra"} {
 		t.Run(model, func(t *testing.T) {
-			got := estimatePromptTokensForModel(body, model)
+			got := estimatePromptTokensForModel(reqbody.Parse(body), model)
 
 			assert.Equal(t, 8, got)
 		})
@@ -37,7 +39,7 @@ func TestEstimatePromptTokensForModel_GPTReasoningFamiliesUseTokenizer(t *testin
 func TestEstimatePromptTokensForModel_UnknownModelUsesDefaultTokenizer(t *testing.T) {
 	body := []byte(`{"messages":[{"role":"user","content":"hello"}]}`)
 
-	got := estimatePromptTokensForModel(body, "claude-sonnet-4")
+	got := estimatePromptTokensForModel(reqbody.Parse(body), "claude-sonnet-4")
 
 	assert.Equal(t, 8, got)
 }
@@ -45,7 +47,7 @@ func TestEstimatePromptTokensForModel_UnknownModelUsesDefaultTokenizer(t *testin
 func TestEstimatePromptTokensForModel_ResponsesAPIUsesTokenizer(t *testing.T) {
 	body := []byte(`{"model":"claude-sonnet-4","input":"hello world","instructions":"be brief"}`)
 
-	got := estimatePromptTokensForModel(body, "")
+	got := estimatePromptTokensForModel(reqbody.Parse(body), "")
 
 	expected := countTextTokensForModel("claude-sonnet-4", "hello world") +
 		countTextTokensForModel("claude-sonnet-4", "be brief")
@@ -88,7 +90,7 @@ func TestEstimatePromptTokensForModel_BedrockOpenAIFamiliesUseTokenizer(t *testi
 	body := []byte(`{"messages":[{"role":"user","content":"hello"}]}`)
 	for _, model := range []string{"global.openai.gpt-6-luna", "us.openai.gpt-5.6-sol"} {
 		t.Run(model, func(t *testing.T) {
-			assert.Equal(t, 8, estimatePromptTokensForModel(body, model))
+			assert.Equal(t, 8, estimatePromptTokensForModel(reqbody.Parse(body), model))
 		})
 	}
 }
@@ -296,10 +298,10 @@ func TestProxy_SetPromptTokensEstimate_ComputesWhenTiktokenEnabled(t *testing.T)
 	prx := NewTestProxyBuilder().Build() // tiktoken_enabled defaults to true
 
 	logCtx := &RequestLogContext{}
-	prx.setPromptTokensEstimate(logCtx, body, "gpt-4o-mini")
+	prx.setPromptTokensEstimate(logCtx, reqbody.Parse(body), "gpt-4o-mini")
 
 	assert.NotNil(t, logCtx.promptTokensEstimateFn)
-	assert.Equal(t, estimatePromptTokensForModel(body, "gpt-4o-mini"), logCtx.promptTokensEstimate())
+	assert.Equal(t, estimatePromptTokensForModel(reqbody.Parse(body), "gpt-4o-mini"), logCtx.promptTokensEstimate())
 }
 
 // On Mistral's OpenAI-compatible endpoint the history's thinking_blocks are
@@ -324,10 +326,10 @@ func TestProxy_SetPromptTokensEstimate_CountsReasoningMistralIsSent(t *testing.T
 		{config.CredentialConfig{Type: config.ProviderTypeProxy, BaseURL: "https://api.mistral.ai/openai"}, withBlocks},
 	} {
 		logCtx := &RequestLogContext{Credential: &tc.cred}
-		prx.setPromptTokensEstimate(logCtx, withBlocks, "mistral-large-4-0")
-		assert.Equal(t, estimatePromptTokensForModel(tc.want, "mistral-large-4-0"), logCtx.promptTokensEstimate(), tc.cred)
+		prx.setPromptTokensEstimate(logCtx, reqbody.Parse(withBlocks), "mistral-large-4-0")
+		assert.Equal(t, estimatePromptTokensForModel(reqbody.Parse(tc.want), "mistral-large-4-0"), logCtx.promptTokensEstimate(), tc.cred)
 	}
-	assert.Greater(t, estimatePromptTokensForModel(asChat, "mistral-large-4-0"), estimatePromptTokensForModel(withBlocks, "mistral-large-4-0"))
+	assert.Greater(t, estimatePromptTokensForModel(reqbody.Parse(asChat), "mistral-large-4-0"), estimatePromptTokensForModel(reqbody.Parse(withBlocks), "mistral-large-4-0"))
 }
 
 func TestProxy_SetPromptTokensEstimate_NoOpWhenTiktokenDisabled(t *testing.T) {
@@ -335,7 +337,7 @@ func TestProxy_SetPromptTokensEstimate_NoOpWhenTiktokenDisabled(t *testing.T) {
 	prx := NewTestProxyBuilder().WithTiktokenEnabled(false).Build()
 
 	logCtx := &RequestLogContext{}
-	prx.setPromptTokensEstimate(logCtx, body, "gpt-4o-mini")
+	prx.setPromptTokensEstimate(logCtx, reqbody.Parse(body), "gpt-4o-mini")
 
 	assert.Nil(t, logCtx.promptTokensEstimateFn, "no estimator should be armed when tiktoken_enabled=false")
 	assert.Equal(t, 0, logCtx.promptTokensEstimate())

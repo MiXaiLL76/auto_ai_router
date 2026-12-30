@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 func TestMultimodalInputFormats(t *testing.T) {
@@ -33,7 +35,7 @@ func TestMultimodalInputFormats(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
-			blocks, notes, err := inputForRequest(ctx, tc.path, []byte(tc.body))
+			blocks, notes, err := inputForRequest(ctx, tc.path, reqbody.Parse([]byte(tc.body)))
 			if tc.invalid {
 				require.Error(t, err)
 				return
@@ -62,7 +64,7 @@ func TestMultimodalInputFormats(t *testing.T) {
 // else to screen the request has no input, and Google is not called.
 func TestUnresolvableAttachmentAloneIsNoInput(t *testing.T) {
 	m, tokens := testModerator(t, func(_ http.ResponseWriter, _ *http.Request) { t.Error("Google must not receive incomplete input") })
-	result := m.Check(t.Context(), "/v1/responses", []byte(`{"input":[{"role":"user","content":[{"type":"input_image","file_id":"file-test"}]}]}`))
+	result := m.Check(t.Context(), "/v1/responses", reqbody.Parse([]byte(`{"input":[{"role":"user","content":[{"type":"input_image","file_id":"file-test"}]}]}`)))
 	require.Equal(t, "no_input", result.Outcome)
 	require.NotEmpty(t, result.SkippedAttachments)
 	require.False(t, result.Block)
@@ -77,9 +79,9 @@ func TestUnresolvableAttachmentDoesNotSkipTextScreening(t *testing.T) {
 	m, tokens := testModerator(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"answers":{"sexual_content":{"type":"noul","noul":0.99}}}`))
 	})
-	result := m.Check(t.Context(), "/v1/responses", []byte(`{"input":[{"role":"user","content":[`+
+	result := m.Check(t.Context(), "/v1/responses", reqbody.Parse([]byte(`{"input":[{"role":"user","content":[`+
 		`{"type":"input_text","text":"policy-violating text"},`+
-		`{"type":"input_file","file_id":"file-test"}]}]}`))
+		`{"type":"input_file","file_id":"file-test"}]}]}`)))
 	require.EqualValues(t, 1, tokens.Load(), "the text must still be screened")
 	require.True(t, result.Block)
 	require.NotEmpty(t, result.SkippedAttachments)
@@ -99,8 +101,8 @@ func TestAttachmentReferencesForwardedWithoutFetching(t *testing.T) {
 		{"video", "/v1/responses", `{"input":[{"role":"user","content":[{"type":"video_url","video_url":{"url":"https://example.invalid/a.mp4"}}]}]}`, InputBlock{Type: "attachment", URL: "https://example.invalid/a.mp4", MIMEType: "video/mp4"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.True(t, ContainsAttachments(tc.path, []byte(tc.body)))
-			blocks, _, err := inputForRequest(t.Context(), tc.path, []byte(tc.body))
+			require.True(t, ContainsAttachments(tc.path, reqbody.Parse([]byte(tc.body))))
+			blocks, _, err := inputForRequest(t.Context(), tc.path, reqbody.Parse([]byte(tc.body)))
 			require.NoError(t, err)
 			require.Equal(t, []InputBlock{tc.want}, blocks)
 		})
@@ -114,7 +116,7 @@ func TestSkippedAttachmentIsIdentified(t *testing.T) {
 		`{"type":"input_text","text":"check"},` +
 		`{"type":"input_image","file_id":"file-abc"},` +
 		`{"type":"input_file","filename":"a.pdf"}]}]}`)
-	blocks, notes, err := inputForRequest(t.Context(), "/v1/responses", body)
+	blocks, notes, err := inputForRequest(t.Context(), "/v1/responses", reqbody.Parse(body))
 	require.NoError(t, err)
 	require.Len(t, blocks, 1)
 	require.Len(t, notes, 2)

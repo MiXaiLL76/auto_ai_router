@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -12,9 +11,11 @@ import (
 	"time"
 
 	goccyjson "github.com/goccy/go-json"
+
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/imagepolicycache"
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/mixaill76/auto_ai_router/internal/upstreamerror"
 )
 
@@ -25,7 +26,7 @@ type imagePolicyCacheStore interface {
 	Remember(context.Context, imagepolicycache.RequestKey) error
 }
 
-func (p *Proxy) captureImagePolicyCacheKey(r *http.Request, logCtx *RequestLogContext, modelID string, body []byte, sanitized sanitizedRequestBody) {
+func (p *Proxy) captureImagePolicyCacheKey(r *http.Request, logCtx *RequestLogContext, modelID string, sanitized sanitizedRequestBody) {
 	if p.imagePolicyCache == nil || r.Method != http.MethodPost || logCtx.Token == "" || logCtx.IsProxyRequest || nativeWSRoutingFromContext(r.Context()) != nil {
 		return
 	}
@@ -37,7 +38,7 @@ func (p *Proxy) captureImagePolicyCacheKey(r *http.Request, logCtx *RequestLogCo
 			return
 		}
 		imageBytes = sanitized.multipartImage
-	} else if parts := requestImageParts(endpoint, body); len(parts) == 1 {
+	} else if parts := requestImageParts(endpoint, sanitized.Body); len(parts) == 1 {
 		imageURL, fileID := imagePolicySource(endpoint, parts[0])
 		switch {
 		case fileID != "" && imageURL == "" && strings.TrimSpace(fileID) == fileID:
@@ -118,7 +119,7 @@ func (p *Proxy) rememberImagePolicyRefusal(logCtx *RequestLogContext, statusCode
 	}
 }
 
-func requestImageParts(endpoint string, body []byte) []goccyjson.RawMessage {
+func requestImageParts(endpoint string, body *reqbody.Body) [][]byte {
 	var inputField, imageType string
 	switch endpoint {
 	case "/v1/chat/completions":
@@ -128,24 +129,10 @@ func requestImageParts(endpoint string, body []byte) []goccyjson.RawMessage {
 	case "/v1/messages":
 		inputField, imageType = "messages", "image"
 	case "/v1/images/edits":
-		var images struct {
-			Image  goccyjson.RawMessage `json:"image"`
-			Images goccyjson.RawMessage `json:"images"`
-		}
-		if goccyjson.Unmarshal(body, &images) != nil {
-			return nil
-		}
-		var parts []goccyjson.RawMessage
-		for _, raw := range []goccyjson.RawMessage{images.Image, images.Images} {
-			raw = bytes.TrimSpace(raw)
-			if len(raw) == 0 {
-				continue
-			}
-			if raw[0] == '[' {
-				var entries []goccyjson.RawMessage
-				if goccyjson.Unmarshal(raw, &entries) != nil {
-					return nil
-				}
+		var parts [][]byte
+		for _, name := range []string{"image", "images"} {
+			raw := body.Top().RawFold(name)
+			if entries, ok := jsonscan.ScanArray(raw); ok {
 				parts = append(parts, entries...)
 			} else if jsonImageEntryCount(raw) > 0 {
 				parts = append(parts, raw)
@@ -155,47 +142,26 @@ func requestImageParts(endpoint string, body []byte) []goccyjson.RawMessage {
 	default:
 		return nil
 	}
-	// Avoid decoding text-only requests. Escaped JSON names still need
-	// inspection, but a literal search for a backslash-u escape marker used
-	// to stand in for that: it fires on any escaped non-ASCII text (Cyrillic,
-	// CJK, emoji -- whatever a client's JSON encoder escaped, e.g. Python's
-	// json.dumps with its default ensure_ascii=True), not just on an escaped
-	// imageType. HasEscapedASCII only reports an escape of a printable ASCII
-	// letter or digit, the only kind imageType's own name could be spelled with.
-	if !bytes.Contains(body, []byte(`"`+imageType+`"`)) && !jsonscan.HasEscapedASCII(body) {
-		return nil
-	}
-	var fields map[string]goccyjson.RawMessage
-	if goccyjson.Unmarshal(body, &fields) != nil {
+	if !body.Contains(`"` + imageType + `"`) {
 		return nil
 	}
 	// Visit items, their content, and nested tool-result content. The image data itself stays opaque.
-	return collectImageContent(nil, fields[inputField], imageType, 2)
+	items, _ := body.Items(inputField)
+	return collectImageContent(nil, items, imageType, 2)
 }
 
-func collectImageContent(parts []goccyjson.RawMessage, raw goccyjson.RawMessage, imageType string, remainingDepth int) []goccyjson.RawMessage {
-	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 || raw[0] != '[' {
-		return parts
-	}
-	var items []goccyjson.RawMessage
-	if goccyjson.Unmarshal(raw, &items) != nil {
-		return parts
-	}
-	for _, rawItem := range items {
-		var item struct {
-			Type    string               `json:"type"`
-			Content goccyjson.RawMessage `json:"content"`
-			Output  goccyjson.RawMessage `json:"output"`
-		}
-		if goccyjson.Unmarshal(rawItem, &item) != nil {
-			continue
-		}
-		if item.Type == imageType {
-			parts = append(parts, rawItem)
+func collectImageContent(parts [][]byte, items []jsonscan.Item, imageType string, remainingDepth int) [][]byte {
+	for _, item := range items {
+		// The converters match these names in any case, and the count of images
+		// decides which refusal is remembered.
+		fields, _ := jsonscan.ScanTop(item.Raw)
+		if kind, _ := jsonscan.String(fields.RawFold("type")); kind == imageType {
+			parts = append(parts, item.Raw)
 		} else if remainingDepth > 0 {
-			parts = collectImageContent(parts, item.Content, imageType, remainingDepth-1)
-			parts = collectImageContent(parts, item.Output, imageType, remainingDepth-1)
+			for _, nested := range [][]byte{fields.RawFold("content"), fields.RawFold("output")} {
+				content, _ := jsonscan.ScanItems(nested)
+				parts = collectImageContent(parts, content, imageType, remainingDepth-1)
+			}
 		}
 	}
 	return parts

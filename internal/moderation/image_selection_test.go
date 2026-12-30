@@ -1,8 +1,11 @@
 package moderation
 
 import (
-	"github.com/stretchr/testify/require"
 	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 func TestContainsAttachments(t *testing.T) {
@@ -24,6 +27,8 @@ func TestContainsAttachments(t *testing.T) {
 		{"empty", "/v1/messages", `{}`, false},
 		{"malformed", "/v1/responses", `{`, false},
 	} {
-		t.Run(tc.name, func(t *testing.T) { require.Equal(t, tc.want, ContainsAttachments(tc.path, []byte(tc.body))) })
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, ContainsAttachments(tc.path, reqbody.Parse([]byte(tc.body))))
+		})
 	}
 }

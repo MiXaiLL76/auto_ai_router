@@ -53,7 +53,7 @@ func TestSanitizeJSONRequestBodyStripsBackgroundMode(t *testing.T) {
 			assert.Equal(t, tt.wantStream, result.Streaming)
 
 			var body map[string]json.RawMessage
-			require.NoError(t, json.Unmarshal(result.Body, &body))
+			require.NoError(t, json.Unmarshal(result.Body.Bytes(), &body))
 			assert.Equal(t, tt.wantBackground, string(body["background"]))
 			if extraRaw, exists := body["extra_body"]; exists {
 				assert.JSONEq(t, `{"keep":1}`, string(extraRaw))
@@ -71,7 +71,7 @@ func TestBackgroundModeSanitizationKeepsOtherValues(t *testing.T) {
 			result, err := sanitizeAndExtractRequestBody(body, "application/json", false)
 			require.NoError(t, err)
 			assert.False(t, result.Changed)
-			assert.Equal(t, body, result.Body)
+			assert.Equal(t, body, result.Body.Bytes())
 		})
 	}
 }
@@ -85,7 +85,7 @@ func TestSanitizeMultipartRequestBodyKeepsImageBackground(t *testing.T) {
 	result, err := sanitizeAndExtractRequestBody(body, contentType, false)
 
 	require.NoError(t, err)
-	_, parts := parseMultipartTestBody(t, result.Body, contentType)
+	_, parts := parseMultipartTestBody(t, result.Body.Bytes(), contentType)
 	require.Equal(t, []string{"model", "background"}, multipartPartNames(parts))
 	assert.Equal(t, "transparent", string(parts[1].data))
 }

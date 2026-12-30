@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	compatlitellm "github.com/mixaill76/auto_ai_router/internal/responsecompat/litellm"
 )
 
@@ -36,18 +37,17 @@ func responseCompatRequestFromContext(ctx context.Context) *responseCompatReques
 	return info
 }
 
-func clientRequestedStreamUsage(top *jsonscan.Top) bool {
-	raw, _ := top.Raw("stream_options")
-	options, _ := jsonscan.ScanTop(raw)
+func clientRequestedStreamUsage(body *reqbody.Body) bool {
+	options, _ := jsonscan.ScanTop(body.Raw("stream_options"))
 	includeUsage, _ := options.Raw("include_usage")
 	return bytes.Equal(includeUsage, []byte("true"))
 }
 
-func applyLiteLLMRequestCompatibility(path string, top *jsonscan.Top) *jsonscan.Top {
-	if path != "/v1/embeddings" || top.Has("encoding_format") {
-		return top
+func applyLiteLLMRequestCompatibility(path string, body *reqbody.Body) *reqbody.Body {
+	if path != "/v1/embeddings" || body.Has("encoding_format") {
+		return body
 	}
-	return top.RewriteTop(jsonscan.Edit{Name: "encoding_format", Raw: []byte(`"float"`)})
+	return body.Edit(jsonscan.Edit{Name: "encoding_format", Raw: []byte(`"float"`)})
 }
 
 type responseCompatibilityWriter struct {

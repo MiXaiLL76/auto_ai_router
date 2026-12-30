@@ -8,21 +8,21 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-
 	"math"
 	"net/http"
 	"os"
 	"regexp"
 	"sort"
-
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/mixaill76/auto_ai_router/internal/config"
-	"github.com/mixaill76/auto_ai_router/internal/monitoring"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
+
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/monitoring"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 const responseLimit = 1 << 20
@@ -209,7 +209,7 @@ func (m *Moderator) OversizedResult() Result {
 // That is checked before every fallback attempt: once it is set, no later
 // backend can succeed either, and trying one would misattribute the
 // cancellation to it instead of to the caller.
-func (m *Moderator) Check(ctx context.Context, path string, body []byte) Result {
+func (m *Moderator) Check(ctx context.Context, path string, body *reqbody.Body) Result {
 	result := m.check(ctx, path, body)
 	for _, fallback := range m.fallback {
 		if result.Outcome != "error" || ctx.Err() != nil {
@@ -221,7 +221,7 @@ func (m *Moderator) Check(ctx context.Context, path string, body []byte) Result 
 	return result
 }
 
-func (m *Moderator) check(ctx context.Context, path string, body []byte) (result Result) {
+func (m *Moderator) check(ctx context.Context, path string, body *reqbody.Body) (result Result) {
 	started := time.Now()
 	result = Result{Mode: m.config.Mode, Model: m.config.Model, Source: "model", Outcome: "error", Threshold: m.config.ConfidenceThreshold, QuestionsVersion: m.questionsVersion}
 	defer func() {

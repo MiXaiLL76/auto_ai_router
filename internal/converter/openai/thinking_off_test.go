@@ -6,16 +6,18 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 func TestSetThinkingDisabledPreservesRawConversation(t *testing.T) {
 	const message = `[{"content":"<keep>","id":9007199254740993,"score":1e999}]`
 	body := realEscapes(`{"messages":` + message + `,"reasoning_effort":"high","reason%u0069ng":{"eff%u006frt":"off"}}`)[0]
-	out := SetThinkingDisabled([]byte(body))
+	out := SetThinkingDisabled(reqbody.Parse([]byte(body))).Bytes()
 	assert.Equal(t, `{"messages":`+message+`,"thinking":{"type":"disabled"}}`, string(out))
 
 	body = realEscapes(`{"messages":` + message + `,"reasoning_effort":"none","think%u0069ng":null}`)[0]
-	assert.Equal(t, body, string(SetThinkingDisabled([]byte(body))))
+	assert.Equal(t, string(reqbody.Parse([]byte(body)).Bytes()), string(SetThinkingDisabled(reqbody.Parse([]byte(body))).Bytes()))
 }
 
 func TestSetThinkingDisabled(t *testing.T) {
@@ -100,7 +102,7 @@ func TestSetThinkingDisabled(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := SetThinkingDisabled([]byte(tt.body))
+			got := SetThinkingDisabled(reqbody.Parse([]byte(tt.body))).Bytes()
 			if tt.wantSame {
 				assert.Equal(t, tt.body, string(got))
 				return
@@ -126,7 +128,7 @@ func TestSetThinkingDisabled(t *testing.T) {
 // effort and the thinking config are the converter's business.
 func TestSetThinkingDisabledKeepsOtherFields(t *testing.T) {
 	body := `{"model":"m","temperature":0.5,"max_tokens":100,"stream":true,"reasoning_effort":"none","messages":[{"role":"user","content":"hi"}]}`
-	got := SetThinkingDisabled([]byte(body))
+	got := SetThinkingDisabled(reqbody.Parse([]byte(body))).Bytes()
 
 	var data map[string]any
 	require.NoError(t, json.Unmarshal(got, &data))

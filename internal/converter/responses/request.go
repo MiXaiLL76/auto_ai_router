@@ -5,13 +5,14 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
 	"github.com/mixaill76/auto_ai_router/internal/deepseeknative"
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // ResponsesMetadata holds Responses-API-only fields that are extracted from
@@ -28,18 +29,8 @@ type ResponsesMetadata struct {
 // ExtractResponsesMetadata extracts store / previous_response_id / metadata / ttl
 // and the text.format to echo from a Responses API request body without
 // modifying it.
-func ExtractResponsesMetadata(body []byte) ResponsesMetadata {
-	top, _ := jsonscan.ScanTop(body)
-	return ExtractResponsesMetadataTop(top)
-}
-
-// responsesMetadataKeys are the only top-level keys ExtractResponsesMetadata reads.
-var responsesMetadataKeys = []string{"store", "previous_response_id", "metadata", "ttl", "text"}
-
-// ExtractResponsesMetadataTop is ExtractResponsesMetadata for a body that has
-// already been scanned. Only the five small fields it reads are decoded; the
-// "input" array is never touched.
-func ExtractResponsesMetadataTop(top *jsonscan.Top) ResponsesMetadata {
+func ExtractResponsesMetadata(body *reqbody.Body) ResponsesMetadata {
+	top := body.Top()
 	if top == nil {
 		return ResponsesMetadata{}
 	}
@@ -77,6 +68,9 @@ func ExtractResponsesMetadataTop(top *jsonscan.Top) ResponsesMetadata {
 	return meta
 }
 
+// responsesMetadataKeys are the only top-level keys ExtractResponsesMetadata reads.
+var responsesMetadataKeys = []string{"store", "previous_response_id", "metadata", "ttl", "text"}
+
 // isWellFormedTextFormat reports whether format is a valid Responses
 // text.format: {type: "text"}, {type: "json_object"}, or {type: "json_schema"}
 // with a string name, an object schema and, if set, a bool strict and a string
@@ -97,68 +91,17 @@ func isWellFormedTextFormat(format map[string]interface{}) bool {
 	return false
 }
 
-// PrependOutputToInput prepends the output items from a previous response to
-// the "input" field of a Responses API request body.
-// The body is returned unmodified on any parse error.
-func PrependOutputToInput(body []byte, output []OutputItem) ([]byte, error) {
-	if len(output) == 0 {
-		return body, nil
-	}
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return body, err
-	}
-
-	// Build input items from previous output
-	prevItems, err := outputToInputJSON(output)
-	if err != nil {
-		return body, fmt.Errorf("PrependOutputToInput: %w", err)
-	}
-
-	// Ensure current input is an array
-	currentItems, err := inputRawToArray(raw["input"])
-	if err != nil {
-		return body, fmt.Errorf("PrependOutputToInput: %w", err)
-	}
-
-	combined := make([]json.RawMessage, 0, len(prevItems)+len(currentItems))
-	combined = append(combined, prevItems...)
-	combined = append(combined, currentItems...)
-	encoded, err := json.Marshal(combined)
-	if err != nil {
-		return body, err
-	}
-	raw["input"] = encoded
-	result, err := json.Marshal(raw)
-	if err != nil {
-		return body, err
-	}
-	return result, nil
-}
-
 // ExtractInputArray returns the "input" field of a Responses API request body as a
 // normalised JSON array (even if the original value was a plain string). The
 // elements are kept as the client sent them, so history items (including the
 // video_* items) are stored without being reshaped.
 // Returns nil on any parse error or if the field is absent.
-func ExtractInputArray(body []byte) json.RawMessage {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil
-	}
-	inputRaw, ok := raw["input"]
-	if !ok {
-		return nil
-	}
-	arr, err := inputRawToArray(inputRaw)
+func ExtractInputArray(body *reqbody.Body) json.RawMessage {
+	items, err := inputRawToArray(body.Raw("input"))
 	if err != nil {
 		return nil
 	}
-	result, err := json.Marshal(arr)
-	if err != nil {
-		return nil
-	}
-	return json.RawMessage(result)
+	return jsonscan.JoinArray(items)
 }
 
 // PrependHistoryToInput reconstructs the full conversation context for a multi-turn
@@ -170,105 +113,54 @@ func ExtractInputArray(body []byte) json.RawMessage {
 //	+ outputToInputItems(output)   (the previous assistant turn in input form)
 //	+ current "input" items
 //
-// The body is returned unmodified on any parse error.
-func PrependHistoryToInput(body []byte, accumulatedInput json.RawMessage, output []OutputItem) ([]byte, error) {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return body, err
-	}
-	if _, ok := raw["input"]; !ok {
+// The result is parsed anew: the stored items may have been written by an older
+// version of the router. The body is returned unmodified on any error.
+func PrependHistoryToInput(body *reqbody.Body, accumulatedInput json.RawMessage, output []OutputItem) (*reqbody.Body, error) {
+	if !body.Has("input") {
 		return body, fmt.Errorf("PrependHistoryToInput: missing input field")
 	}
-
-	var historyItems []json.RawMessage
 
 	// Previous turns' accumulated context: replayed as the stored JSON, element
 	// by element, without decoding the conversation (it can hold large audio
 	// and video history items).
-	if len(accumulatedInput) > 0 {
-		if prevItems, ok := jsonArrayElements(accumulatedInput); ok {
-			historyItems = append(historyItems, prevItems...)
-		}
-	}
+	combined, _ := jsonscan.ScanArray(accumulatedInput)
 
 	// Previous response output converted to input format.
 	outputItems, err := outputToInputJSON(output)
 	if err != nil {
 		return body, fmt.Errorf("PrependHistoryToInput: %w", err)
 	}
-	historyItems = append(historyItems, outputItems...)
-
-	if len(historyItems) == 0 {
+	for _, item := range outputItems {
+		combined = append(combined, item)
+	}
+	if len(combined) == 0 {
 		return body, nil
 	}
 
-	// Ensure current input is an array.
-	currentItems, err := inputRawToArray(raw["input"])
+	currentItems, err := inputRawToArray(body.Raw("input"))
 	if err != nil {
 		return body, fmt.Errorf("PrependHistoryToInput: %w", err)
 	}
-
-	combined := make([]json.RawMessage, 0, len(historyItems)+len(currentItems))
-	combined = append(combined, historyItems...)
-	combined = append(combined, currentItems...)
-	encoded, err := json.Marshal(combined)
-	if err != nil {
-		return body, err
-	}
-	raw["input"] = encoded
-	result, err := json.Marshal(raw)
-	if err != nil {
-		return body, err
-	}
-	return result, nil
-}
-
-// jsonArrayElements returns the raw elements of a JSON array, or ok=false when
-// raw is not an array.
-func jsonArrayElements(raw json.RawMessage) ([]json.RawMessage, bool) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '[' {
-		return nil, false
-	}
-	var elements []json.RawMessage
-	if err := json.Unmarshal(trimmed, &elements); err != nil {
-		return nil, false
-	}
-	return elements, true
+	return reqbody.Parse(body.SetItems("input", append(combined, currentItems...)).Bytes()), nil
 }
 
 // inputRawToArray coerces any valid "input" value to raw array elements: a
 // string becomes a one-element user message, an object becomes a one-element
 // array, and an array is returned element by element unmodified.
-func inputRawToArray(raw json.RawMessage) ([]json.RawMessage, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+func inputRawToArray(raw []byte) ([][]byte, error) {
+	switch {
+	case len(raw) == 0 || jsonscan.IsNull(raw):
 		return nil, fmt.Errorf("missing input field")
+	case raw[0] == '[':
+		if elements, ok := jsonscan.ScanArray(raw); ok {
+			return elements, nil
+		}
+	case raw[0] == '{':
+		return [][]byte{raw}, nil
+	case raw[0] == '"':
+		return [][]byte{slices.Concat([]byte(`{"role":"user","content":`), raw, []byte("}"))}, nil
 	}
-	switch trimmed[0] {
-	case '[':
-		elements, ok := jsonArrayElements(trimmed)
-		if !ok {
-			return nil, fmt.Errorf("unsupported input type")
-		}
-		return elements, nil
-	case '{':
-		return []json.RawMessage{trimmed}, nil
-	case '"':
-		var s string
-		if err := json.Unmarshal(trimmed, &s); err != nil {
-			return nil, fmt.Errorf("unsupported input type")
-		}
-		message, err := json.Marshal(map[string]interface{}{
-			"role": "user", "content": s,
-		})
-		if err != nil {
-			return nil, err
-		}
-		return []json.RawMessage{message}, nil
-	default:
-		return nil, fmt.Errorf("unsupported input type")
-	}
+	return nil, fmt.Errorf("unsupported input type")
 }
 
 // outputToInputJSON is outputToInputItems as raw JSON elements: items this
@@ -548,7 +440,7 @@ func outputToInputItems(output []OutputItem) []interface{} {
 // PrepareCodexPassthrough strips proxy-internal fields and normalises the
 // request body so it is accepted by OpenAI's native /v1/responses endpoint.
 //
-// Normalizations applied (in one JSON round-trip):
+// Normalizations applied:
 //  1. Strip store / metadata / ttl (handled by the proxy, not forwarded).
 //  2. Strip previous_response_id when prevEntryHandled=true (history already
 //     injected into input by PrependHistoryToInput).
@@ -564,42 +456,26 @@ func outputToInputItems(output []OutputItem) []interface{} {
 //     {audio_url: "data:<mime>;base64,<data>"} (the current Responses shape).
 //     Wrap standalone audio parts in user messages.
 //
-// The body is scanned, not decoded. Every rule above reads a small top-level
-// field or individual input items; those are decoded, changed by
-// the same code as before and written back, and everything else -- the
-// conversation -- is copied as the client sent it. prepareCodexPassthroughDecode
-// is the whole-body implementation these rules came from: it still handles a
-// body the scanner refuses and is the reference this one is tested against.
-func PrepareCodexPassthrough(body []byte, prevEntryHandled bool) []byte {
-	top, ok := jsonscan.ScanTop(body)
-	if !ok {
-		return prepareCodexPassthroughDecode(body, prevEntryHandled)
-	}
-	// A body with invalid UTF-8 in it goes the whole-body way: decoding into
-	// interface{} and encoding again replaces the invalid bytes, and that
-	// repaired text is what has always been sent on from here.
-	if !utf8.Valid(body) {
-		return prepareCodexPassthroughDecode(body, prevEntryHandled)
-	}
-	// The small fields the rules read, decoded exactly as a whole-body decode
-	// would have decoded them.
-	small, ok := top.Project("model", "instructions", "reasoning", "tools", "additional_tools")
-	if !ok {
-		return prepareCodexPassthroughDecode(body, prevEntryHandled)
+// Every rule above reads a small top-level field or individual input items;
+// everything else -- the conversation -- is copied as the client sent it.
+func PrepareCodexPassthrough(body *reqbody.Body, prevEntryHandled bool) *reqbody.Body {
+	small := make(map[string]interface{}, 5)
+	for _, name := range []string{"model", "instructions", "reasoning", "tools", "additional_tools"} {
+		var value interface{}
+		if raw := body.Raw(name); raw != nil && json.Unmarshal(raw, &value) == nil {
+			small[name] = value
+		}
 	}
 	var edits []jsonscan.Edit
 	remove := func(name string) {
-		if top.Has(name) {
+		if body.Has(name) {
 			edits = append(edits, jsonscan.Edit{Name: name})
 		}
 	}
-	replace := func(name string, value interface{}) bool {
-		encoded, err := json.Marshal(value)
-		if err != nil {
-			return false
+	replace := func(name string, value interface{}) {
+		if encoded, err := json.Marshal(value); err == nil {
+			edits = append(edits, jsonscan.Edit{Name: name, Raw: encoded})
 		}
-		edits = append(edits, jsonscan.Edit{Name: name, Raw: encoded})
-		return true
 	}
 
 	// 1 & 2. Strip proxy-internal and conditionally previous_response_id.
@@ -613,9 +489,7 @@ func PrepareCodexPassthrough(body []byte, prevEntryHandled bool) []byte {
 	// 4. Normalize instructions: array → plain string.
 	if instArr, ok := small["instructions"].([]interface{}); ok {
 		if text := ExtractInstructionsText(instArr); text != "" {
-			if !replace("instructions", text) {
-				return prepareCodexPassthroughDecode(body, prevEntryHandled)
-			}
+			replace("instructions", text)
 		} else {
 			remove("instructions")
 		}
@@ -638,29 +512,17 @@ func PrepareCodexPassthrough(body []byte, prevEntryHandled bool) []byte {
 				remove("tool_choice")
 			}
 		} else if normalized, changed := flattenFunctionTools(toolsArr); changed {
-			if !replace("tools", normalized) {
-				return prepareCodexPassthroughDecode(body, prevEntryHandled)
-			}
+			replace("tools", normalized)
 		}
 	}
 
 	// 3, 6 & 7. input: a single object becomes a one-element array; compaction
 	// and reasoning items are normalized. Only items of those two types are
 	// decoded.
-	if inputRaw, ok := top.Raw("input"); ok {
-		newInput, changed, ok := normalizeCodexInput(inputRaw)
-		if !ok {
-			return prepareCodexPassthroughDecode(body, prevEntryHandled)
-		}
-		if changed {
-			edits = append(edits, jsonscan.Edit{Name: "input", Raw: newInput})
-		}
+	if input, changed := normalizeCodexInput(body); changed {
+		edits = append(edits, jsonscan.Edit{Name: "input", Raw: input})
 	}
-
-	if len(edits) == 0 && !top.HasDuplicates() {
-		return body
-	}
-	return top.Rewrite(edits...)
+	return body.Edit(edits...)
 }
 
 // flattenFunctionTools is rule 5 for a non-empty tools array: nested Chat
@@ -696,140 +558,84 @@ func flattenFunctionTools(toolsArr []interface{}) ([]interface{}, bool) {
 	return normalized, changed
 }
 
-// normalizeCodexInput applies rules 3, 6, 7 and 8 to the raw "input" value.
-// changed=false means the value is already what the rules produce and can be
-// forwarded as it is. ok=false means "decode the body instead".
-func normalizeCodexInput(inputRaw []byte) (out []byte, changed, ok bool) {
-	if len(inputRaw) == 0 {
-		return nil, false, true
-	}
-	// One pass over the array finds the items and the "type" of each. Only
-	// items targeted by these rules are inspected further.
-	var items, types [][]byte
-	switch inputRaw[0] {
-	case '{':
-		items, types, ok = jsonscan.ScanArrayMembers(jsonscan.JoinArray([][]byte{inputRaw}), "type")
-		changed = true // rule 3
-	case '[':
-		items, types, ok = jsonscan.ScanArrayMembers(inputRaw, "type")
-	default:
-		return nil, false, true // string, null, ...: untouched by every rule
-	}
+// normalizeCodexInput applies rules 3, 6, 7 and 8 to "input". changed=false means
+// the value is already what the rules produce and can be forwarded as it is.
+func normalizeCodexInput(body *reqbody.Body) (out []byte, changed bool) {
+	items, ok := body.Items("input")
 	if !ok {
-		return nil, false, false
+		inputRaw := body.Raw("input")
+		if len(inputRaw) == 0 || inputRaw[0] != '{' {
+			return nil, false // absent, string, null, ...: untouched by every rule
+		}
+		items, _ = jsonscan.ScanItemList(inputRaw)
+		changed = true // rule 3
 	}
+	mayHoldAudio := body.Contains("input_audio")
 
 	kept := make([][]byte, 0, len(items))
-	for i, item := range items {
-		itemType, typeOK := codexItemType(types[i])
-		if !typeOK {
-			return nil, false, false
-		}
+	for _, scanned := range items {
+		item := scanned.Raw
+		itemType, _ := jsonscan.String(scanned.Type())
+		replacement := item
 		switch itemType {
 		case "compaction", "reasoning":
-			replacement, drop, touched, itemOK := normalizeCodexInputItem(item, itemType)
-			if !itemOK {
-				return nil, false, false
-			}
-			if !touched {
-				kept = append(kept, item)
-				continue
-			}
-			changed = true
-			if !drop {
-				kept = append(kept, replacement)
-			}
+			replacement = normalizeCodexInputItem(item, itemType)
 		case "input_audio":
 			// Rule 8 also covers a legacy top-level audio item
 			// ({"type":"input_audio","input_audio":{data,format}}).
-			replacement, touched, itemOK := normalizeCodexAudioItem(item)
-			if !itemOK {
-				return nil, false, false
-			}
-			if !touched {
-				kept = append(kept, item)
-				continue
-			}
-			changed = true
-			kept = append(kept, replacement)
+			replacement = normalizeCodexAudioItem(item)
 		case "message", "":
 			// Rule 8: an input_audio content part in the older flat form
 			// ({data, format}) becomes the audio_url data URL form. A message
 			// item may omit its "type" and carry only role/content.
-			replacement, touched, itemOK := normalizeCodexAudioMessageItem(item)
-			if !itemOK {
-				return nil, false, false
+			if mayHoldAudio {
+				replacement = normalizeCodexAudioMessageItem(scanned)
 			}
-			if !touched {
-				kept = append(kept, item)
-				continue
-			}
-			changed = true
-			kept = append(kept, replacement)
-		default:
-			kept = append(kept, item)
 		}
+		if replacement != nil {
+			kept = append(kept, replacement)
+		}
+		changed = changed || len(replacement) != len(item) || &replacement[0] != &item[0]
 	}
 	if !changed {
-		return nil, false, true
+		return nil, false
 	}
-	return jsonscan.JoinArray(kept), true, true
+	return jsonscan.JoinArray(kept), true
 }
 
 // normalizeCodexAudioMessageItem applies rule 8 to one input message item: its
 // content array's input_audio parts are rewritten from the older flat
 // {data, format} shape into {audio_url: "data:<mime>;base64,<data>"} when they
 // carry a data/format pair and no audio_url. The item is rewritten only when a
-// part actually changes (untouched parts keep their bytes); ok=false means the
-// item did not decode (the caller decodes the whole body instead).
-func normalizeCodexAudioMessageItem(item []byte) (replacement []byte, touched, ok bool) {
-	if !bytes.Contains(item, []byte("input_audio")) && !jsonscan.HasEscapedASCII(item) {
-		return nil, false, true
+// part actually changes (untouched parts keep their bytes).
+func normalizeCodexAudioMessageItem(item jsonscan.Item) []byte {
+	if !bytes.Contains(item.Content(), []byte("input_audio")) {
+		return item.Raw
 	}
-	top, scanned := jsonscan.ScanTop(item)
-	if !scanned {
-		return nil, false, false
-	}
-	contentRaw, has := top.Raw("content")
-	if !has || len(contentRaw) == 0 || contentRaw[0] != '[' {
-		return nil, false, true
-	}
-	parts, types, arrOK := jsonscan.ScanArrayMembers(contentRaw, "type")
-	if !arrOK {
-		return nil, false, false
+	parts, ok := jsonscan.ScanItems(item.Content())
+	if !ok {
+		return item.Raw
 	}
 	out := make([][]byte, len(parts))
 	changed := false
 	for i, part := range parts {
-		out[i] = part
-		partType, typeOK := codexItemType(types[i])
-		if !typeOK {
-			return nil, false, false
-		}
-		if partType != "input_audio" {
-			continue
-		}
-		if !bytes.Contains(part, []byte("data")) && !jsonscan.HasEscapedASCII(part) {
+		out[i] = part.Raw
+		if partType, _ := jsonscan.String(part.Type()); partType != "input_audio" {
 			continue
 		}
 		var partMap map[string]interface{}
-		if err := json.Unmarshal(part, &partMap); err != nil {
-			return nil, false, false
-		}
-		if !normalizeAudioPartMap(partMap) {
+		if json.Unmarshal(part.Raw, &partMap) != nil || !normalizeAudioPartMap(partMap) {
 			continue
 		}
-		encoded, err := json.Marshal(partMap)
-		if err != nil {
-			return nil, false, false
+		if encoded, err := json.Marshal(partMap); err == nil {
+			out[i], changed = encoded, true
 		}
-		out[i] = encoded
-		changed = true
 	}
 	if !changed {
-		return nil, false, true
+		return item.Raw
 	}
-	return top.Rewrite(jsonscan.Edit{Name: "content", Raw: jsonscan.JoinArray(out)}), true, true
+	top, _ := jsonscan.ScanTop(item.Raw)
+	return top.Rewrite(jsonscan.Edit{Name: "content", Raw: jsonscan.JoinArray(out)})
 }
 
 // normalizeAudioPartMap rewrites an input_audio content part in place from
@@ -868,8 +674,7 @@ func normalizeAudioPartMap(partMap map[string]interface{}) bool {
 	return true
 }
 
-// A standalone audio part represents a user turn. Both passthrough paths
-// must emit the same message shape without wrapping existing messages.
+// A standalone audio part represents a user turn.
 func codexAudioMessage(part map[string]interface{}) (map[string]interface{}, bool) {
 	_, hasFile := part["file_id"]
 	_, hasURL := part["audio_url"]
@@ -879,85 +684,38 @@ func codexAudioMessage(part map[string]interface{}) (map[string]interface{}, boo
 	return map[string]interface{}{"role": "user", "content": []interface{}{part}}, true
 }
 
-func normalizeCodexAudioItem(item []byte) (replacement []byte, touched, ok bool) {
+func normalizeCodexAudioItem(item []byte) []byte {
 	var partMap map[string]interface{}
-	if err := json.Unmarshal(item, &partMap); err != nil {
-		return nil, false, false
+	if json.Unmarshal(item, &partMap) != nil {
+		return item
 	}
 	message, changed := codexAudioMessage(partMap)
 	if !changed {
-		return nil, false, true
+		return item
 	}
 	encoded, err := json.Marshal(message)
 	if err != nil {
-		return nil, false, false
+		return item
 	}
-	return encoded, true, true
-}
-
-// normalizeCodexInputAudio applies rule 8 by whole-body decode: message items'
-// input_audio parts in the flat or nested form become the audio_url form, and
-// standalone audio items become user messages.
-func normalizeCodexInputAudio(raw map[string]interface{}) {
-	inputArr, ok := raw["input"].([]interface{})
-	if !ok {
-		return
-	}
-	for i, item := range inputArr {
-		itemMap, ok := item.(map[string]interface{})
-		if !ok {
-			continue
-		}
-		if itemMap["type"] == "input_audio" {
-			if message, changed := codexAudioMessage(itemMap); changed {
-				inputArr[i] = message
-			}
-			continue
-		}
-		content, ok := itemMap["content"].([]interface{})
-		if !ok {
-			continue
-		}
-		for _, part := range content {
-			if partMap, ok := part.(map[string]interface{}); ok {
-				normalizeAudioPartMap(partMap)
-			}
-		}
-	}
-}
-
-// codexItemType returns the string an item's raw "type" value decodes to, ""
-// when the item has no type or it is not a string. ok=false: the value does
-// not decode (the caller decodes the body instead).
-func codexItemType(typeRaw []byte) (itemType string, ok bool) {
-	switch {
-	case len(typeRaw) == 0 || typeRaw[0] != '"':
-		return "", true
-	case bytes.IndexByte(typeRaw, '\\') < 0:
-		return string(typeRaw[1 : len(typeRaw)-1]), true
-	}
-	if err := json.Unmarshal(typeRaw, &itemType); err != nil {
-		return "", false
-	}
-	return itemType, true
+	return encoded
 }
 
 // normalizeCodexInputItem applies rules 6 and 7 to one input item of type
-// "compaction" or "reasoning". touched=false: the item stays as it is.
-func normalizeCodexInputItem(item []byte, itemType string) (replacement []byte, drop, touched, ok bool) {
+// "compaction" or "reasoning". nil drops the item.
+func normalizeCodexInputItem(item []byte, itemType string) []byte {
 	if itemType == "reasoning" {
 		// Rule 7 leaves a reasoning item whose summary is already a list
 		// alone -- by far the common case, and such items carry the bulky
 		// encrypted content. Seeing that takes a scan, not a decode.
 		if itemTop, scanned := jsonscan.ScanTop(item); scanned {
 			if summary, has := itemTop.Raw("summary"); has && len(summary) > 0 && summary[0] == '[' {
-				return nil, false, false, true
+				return item
 			}
 		}
 	}
 	var itemMap map[string]interface{}
 	if err := json.Unmarshal(item, &itemMap); err != nil {
-		return nil, false, false, false
+		return item
 	}
 
 	var result interface{}
@@ -965,7 +723,7 @@ func normalizeCodexInputItem(item []byte, itemType string) (replacement []byte, 
 	case "compaction": // rule 6
 		ec, _ := itemMap["encrypted_content"].(string)
 		if ec == "" {
-			return nil, true, true, true
+			return nil
 		}
 		result = map[string]interface{}{
 			"type": "message",
@@ -979,7 +737,7 @@ func normalizeCodexInputItem(item []byte, itemType string) (replacement []byte, 
 		}
 	case "reasoning": // rule 7
 		if _, isList := itemMap["summary"].([]interface{}); isList {
-			return nil, false, false, true
+			return item
 		}
 		var recovered []interface{}
 		if content, ok := itemMap["content"].([]interface{}); ok {
@@ -1002,7 +760,7 @@ func normalizeCodexInputItem(item []byte, itemType string) (replacement []byte, 
 			delete(itemMap, "content")
 		default:
 			if ec, ok := itemMap["encrypted_content"].(string); !ok || ec == "" {
-				return nil, true, true, true // nothing useful: drop
+				return nil // nothing useful: drop
 			}
 			itemMap["summary"] = []interface{}{}
 		}
@@ -1010,220 +768,15 @@ func normalizeCodexInputItem(item []byte, itemType string) (replacement []byte, 
 	}
 	encoded, err := json.Marshal(result)
 	if err != nil {
-		return nil, false, false, false
+		return item
 	}
-	return encoded, false, true, true
-}
-
-// prepareCodexPassthroughDecode applies the same rules by decoding the whole
-// body and encoding it again.
-func prepareCodexPassthroughDecode(body []byte, prevEntryHandled bool) []byte {
-	var raw map[string]interface{}
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return body
-	}
-
-	// 1 & 2. Strip proxy-internal and conditionally previous_response_id.
-	delete(raw, "store")
-	delete(raw, "metadata")
-	delete(raw, "ttl")
-	if prevEntryHandled {
-		delete(raw, "previous_response_id")
-	}
-
-	// 3. Normalize input: single dict → one-element array.
-	if inputVal, ok := raw["input"]; ok {
-		if inputMap, ok := inputVal.(map[string]interface{}); ok {
-			raw["input"] = []interface{}{inputMap}
-		}
-	}
-
-	// 4. Normalize instructions: array → plain string (native API requires string).
-	if instVal, ok := raw["instructions"]; ok {
-		if instArr, ok := instVal.([]interface{}); ok {
-			if text := ExtractInstructionsText(instArr); text != "" {
-				raw["instructions"] = text
-			} else {
-				delete(raw, "instructions")
-			}
-		}
-	}
-
-	// 4.5. Drop reasoning.effort="none" for native passthrough: non-reasoning
-	// models such as gpt-4o-mini reject reasoning.effort. Models that take "none"
-	// keep it, as omitting effort there means the default effort.
-	if reasoningVal, ok := raw["reasoning"]; ok {
-		if reasoningMap, ok := reasoningVal.(map[string]interface{}); ok {
-			model, _ := raw["model"].(string)
-			if effort, ok := reasoningMap["effort"].(string); ok && effort == "none" && !openai.SupportsReasoningEffortNone(model) {
-				delete(raw, "reasoning")
-			}
-		}
-	}
-
-	// 5. Normalize tools: nested Chat Completions function format → flat Responses API format.
-	// Input:  {type:"function", function:{name:"...", description:"...", parameters:{...}}}
-	// Output: {type:"function", name:"...", description:"...", parameters:{...}}
-	// Empty tools array is removed — some providers reject tools:[].
-	if toolsVal, ok := raw["tools"]; ok {
-		if toolsArr, ok := toolsVal.([]interface{}); ok {
-			if len(toolsArr) == 0 {
-				delete(raw, "tools")
-				additionalTools, _ := raw["additional_tools"].([]interface{})
-				if len(additionalTools) == 0 {
-					delete(raw, "tool_choice")
-				}
-			} else {
-				normalized := make([]interface{}, len(toolsArr))
-				for i, t := range toolsArr {
-					toolMap, ok := t.(map[string]interface{})
-					if !ok {
-						normalized[i] = t
-						continue
-					}
-					if toolMap["type"] == "function" {
-						if funcDef, ok := toolMap["function"].(map[string]interface{}); ok {
-							flat := make(map[string]interface{}, len(toolMap)+len(funcDef))
-							for k, v := range toolMap {
-								if k != "function" {
-									flat[k] = v
-								}
-							}
-							for k, v := range funcDef {
-								flat[k] = v
-							}
-							normalized[i] = flat
-							continue
-						}
-					}
-					normalized[i] = t
-				}
-				raw["tools"] = normalized
-			}
-		}
-	}
-
-	// 6. Convert compaction items to user messages.
-	// OpenAI's native Responses API does not support type:"compaction" items.
-	// Convert them to standard user messages carrying the compacted context summary.
-	if inputVal, ok := raw["input"]; ok {
-		if inputArr, ok := inputVal.([]interface{}); ok {
-			out := make([]interface{}, 0, len(inputArr))
-			changed := false
-			for _, item := range inputArr {
-				itemMap, ok := item.(map[string]interface{})
-				if !ok || itemMap["type"] != "compaction" {
-					out = append(out, item)
-					continue
-				}
-				changed = true
-				ec, _ := itemMap["encrypted_content"].(string)
-				if ec != "" {
-					out = append(out, map[string]interface{}{
-						"type": "message",
-						"role": "user",
-						"content": []interface{}{
-							map[string]interface{}{
-								"type": "input_text",
-								"text": "[Conversation context summary]: " + ec,
-							},
-						},
-					})
-				}
-				// Skip empty compaction items
-			}
-			if changed {
-				raw["input"] = out
-			}
-		}
-	}
-
-	// 7. Normalize reasoning items so they satisfy OpenAI's native validation
-	// ("Invalid 'summary': summary is required and must be a list for reasoning").
-	// Some upstream client SDKs / synthetic replays echo reasoning items back using
-	// a non-standard {"content": [{"type": "reasoning_text", "text": "..."}]} shape
-	// instead of the documented {"summary": [{"type": "summary_text", "text": "..."}]}
-	// shape. Passthrough forwards the body mostly as-is, so without this the
-	// malformed item reaches the provider unmodified and the whole request is
-	// rejected — recover a valid summary from "content" when possible.
-	//
-	// A "summary" key that is already a list — even an empty one — already
-	// satisfies "must be a list" and is left untouched. Older stored history
-	// and client input can carry encrypted reasoning without a summary. Use an
-	// empty list when there is no text to recover. Drop items with neither a
-	// usable summary nor encrypted_content.
-	if inputVal, ok := raw["input"]; ok {
-		if inputArr, ok := inputVal.([]interface{}); ok {
-			out := make([]interface{}, 0, len(inputArr))
-			changed := false
-			for _, item := range inputArr {
-				itemMap, ok := item.(map[string]interface{})
-				if !ok || itemMap["type"] != "reasoning" {
-					out = append(out, item)
-					continue
-				}
-				if _, ok := itemMap["summary"].([]interface{}); ok {
-					out = append(out, item)
-					continue
-				}
-				var recovered []interface{}
-				if content, ok := itemMap["content"].([]interface{}); ok {
-					for _, c := range content {
-						cm, ok := c.(map[string]interface{})
-						if !ok {
-							continue
-						}
-						if text, _ := cm["text"].(string); text != "" {
-							recovered = append(recovered, map[string]interface{}{
-								"type": "summary_text",
-								"text": text,
-							})
-						}
-					}
-				}
-				if len(recovered) > 0 {
-					changed = true
-					itemMap["summary"] = recovered
-					delete(itemMap, "content")
-					out = append(out, itemMap)
-					continue
-				}
-				if ec, ok := itemMap["encrypted_content"].(string); ok && ec != "" {
-					changed = true
-					itemMap["summary"] = []interface{}{}
-					out = append(out, item)
-					continue
-				}
-				// Genuinely nothing useful — drop rather than forward broken.
-				changed = true
-			}
-			if changed {
-				raw["input"] = out
-			}
-		}
-	}
-
-	// 8. Normalize input_audio parts: older flat {data, format} → audio_url.
-	normalizeCodexInputAudio(raw)
-
-	result, err := json.Marshal(raw)
-	if err != nil {
-		return body
-	}
-	return result
+	return encoded
 }
 
 // IsResponsesAPI checks if the body is a Responses API request.
 // Returns true if body has "input" field and does NOT have "messages" field.
-func IsResponsesAPI(body []byte) bool {
-	top, _ := jsonscan.ScanTop(body)
-	return IsResponsesAPITop(top)
-}
-
-// IsResponsesAPITop is IsResponsesAPI for a body that has already been
-// scanned (nil for a body that is not a JSON object).
-func IsResponsesAPITop(top *jsonscan.Top) bool {
-	return top.Has("input") && !top.Has("messages")
+func IsResponsesAPI(body *reqbody.Body) bool {
+	return body.Has("input") && !body.Has("messages")
 }
 
 // RequestToChat converts a Responses API request body to Chat Completions format.
@@ -1267,7 +820,7 @@ func RequestToChatForModel(body []byte, allowDeepSeekNative bool) ([]byte, error
 
 	// max_output_tokens -> max_tokens (universal Chat Completions parameter).
 	// Reasoning models (o1/o3/o4/gpt-5) will have this renamed to
-	// max_completion_tokens by openai.ReplaceBodyParam applied after conversion.
+	// max_completion_tokens by openai.ClientParamRules applied after conversion.
 	if maxOut, ok := raw["max_output_tokens"]; ok {
 		raw["max_tokens"] = maxOut
 	}

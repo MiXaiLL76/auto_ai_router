@@ -1,10 +1,17 @@
 package anthropic
 
-import "encoding/json"
+import (
+	"bytes"
+	"encoding/json"
+	"slices"
+
+	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+)
 
 var cacheEphemeral = map[string]interface{}{"type": "ephemeral"}
 
-// CacheControlOutcome reports what InjectCacheControlOutcome found/did, so
+// CacheControlOutcome reports what InjectCacheControl found/did, so
 // callers can tell a client's own cache_control usage apart from the
 // router's automatic injection when logging cache-eligibility signals.
 type CacheControlOutcome string
@@ -30,115 +37,98 @@ const (
 //
 // If the body already contains any cache_control field, it is returned unchanged.
 // Non-JSON or structurally unexpected bodies are also returned unchanged.
-func InjectCacheControl(body []byte) []byte {
-	result, _ := injectCacheControl(body)
-	return result
-}
-
-// InjectCacheControlOutcome behaves exactly like InjectCacheControl, but
-// additionally reports the outcome -- distinguishing "the client already
-// sent its own cache_control" from "the router added it" from "neither" --
-// so a caller can log which signal, if any, drove this request's caching.
-func InjectCacheControlOutcome(body []byte) ([]byte, CacheControlOutcome) {
-	return injectCacheControl(body)
-}
-
-// injectCacheControlDecode is injectCacheControl by decoding the whole body
-// and encoding it again.
-func injectCacheControlDecode(body []byte) ([]byte, CacheControlOutcome) {
-	var req map[string]interface{}
-	if err := json.Unmarshal(body, &req); err != nil {
+//
+// The outcome distinguishes "the client already sent its own cache_control" from
+// "the router added it" from "neither", so a caller can log which signal, if any,
+// drove this request's caching.
+func InjectCacheControl(body *reqbody.Body) (*reqbody.Body, CacheControlOutcome) {
+	system := body.Raw("system")
+	messages, _ := body.Items("messages")
+	if len(messages) == 0 && (system == nil || jsonscan.IsNull(system)) {
 		return body, CacheControlNone
 	}
-
-	messages, _ := req["messages"].([]interface{})
-	hasSystemField := req["system"] != nil
-	if len(messages) == 0 && !hasSystemField {
-		return body, CacheControlNone
-	}
-
-	if hasAnyCacheControl(messages) || contentHasCacheControl(req["system"]) {
+	if body.Contains(cacheControlKey) && (hasMarkedBlock(system) || slices.ContainsFunc(messages, messageHasCacheControl)) {
 		return body, CacheControlClientSupplied
 	}
 
-	modified := hasSystemField && markSystemField(req)
-
-	for _, msg := range messages {
-		m, ok := msg.(map[string]interface{})
-		if !ok {
-			continue
-		}
-		role, _ := m["role"].(string)
-		if role == "system" || role == "developer" {
-			if markLastContentBlock(m) {
-				modified = true
-			}
-		}
-	}
-
-	// Collect user message indices; mark the second-to-last one (history boundary).
+	roles := make([]string, len(messages))
 	var userIdxs []int
-	for i, msg := range messages {
-		m, ok := msg.(map[string]interface{})
-		if !ok {
-			continue
-		}
-		if role, _ := m["role"].(string); role == "user" {
+	for i, message := range messages {
+		roles[i], _ = jsonscan.String(message.Role())
+		if roles[i] == "user" {
 			userIdxs = append(userIdxs, i)
 		}
 	}
+	history := -1 // the second-to-last user message
 	if len(userIdxs) >= 2 {
-		histMsg, ok := messages[userIdxs[len(userIdxs)-2]].(map[string]interface{})
-		if ok && markLastContentBlock(histMsg) {
-			modified = true
+		history = userIdxs[len(userIdxs)-2]
+	}
+	i := -1
+	marked := body.EditItems("messages", func(message jsonscan.Item) []byte {
+		i++
+		if i != history && roles[i] != "system" && roles[i] != "developer" {
+			return message.Raw
 		}
+		content, ok := markLastBlock(message.Content())
+		if !ok {
+			return message.Raw
+		}
+		top, _ := jsonscan.ScanTop(message.Raw)
+		return top.Rewrite(jsonscan.Edit{Name: "content", Raw: content})
+	})
+	if blocks, ok := markLastBlock(system); ok {
+		marked = marked.Set("system", blocks)
 	}
-
-	if !modified {
+	if marked == body {
 		return body, CacheControlNone
 	}
-
-	result, err := json.Marshal(req)
-	if err != nil {
-		return body, CacheControlNone
-	}
-	return result, CacheControlRouterInjected
+	return marked, CacheControlRouterInjected
 }
 
-// hasAnyCacheControl reports whether a message's content or a tool result
-// message already carries a cache marker.
-func hasAnyCacheControl(messages []interface{}) bool {
-	for _, msg := range messages {
-		m, ok := msg.(map[string]interface{})
-		if !ok {
-			continue
-		}
-		if m["role"] == "tool" {
-			if _, ok := asEphemeralCacheControl(m["cache_control"]); ok {
-				return true
-			}
-		}
-		if contentHasCacheControl(m["content"]) {
+// messageHasCacheControl reports whether a message already carries a cache
+// marker: a tool message itself, or any message on one of its content blocks.
+func messageHasCacheControl(message jsonscan.Item) bool {
+	if role, _ := jsonscan.String(message.Role()); role == "tool" {
+		top, _ := jsonscan.ScanTop(message.Raw)
+		if marker, _ := top.Raw(cacheControlKey); isCacheMarker(marker) {
 			return true
 		}
 	}
-	return false
+	return hasMarkedBlock(message.Content())
 }
 
-func contentHasCacheControl(content interface{}) bool {
-	blocks, ok := content.([]interface{})
-	if !ok {
+// hasMarkedBlock reports whether content is an array with a cache marker on one
+// of its blocks.
+func hasMarkedBlock(content []byte) bool {
+	if !bytes.Contains(content, cacheControlKeyBytes) {
 		return false
 	}
-	for _, block := range blocks {
-		b, ok := block.(map[string]interface{})
-		if ok {
-			if _, isMarker := asEphemeralCacheControl(b["cache_control"]); isMarker {
-				return true
-			}
-		}
+	_, markers, _ := jsonscan.ScanArrayMembers(content, cacheControlKey)
+	return slices.ContainsFunc(markers, isCacheMarker)
+}
+
+// isCacheMarker is asEphemeralCacheControl for a raw value.
+func isCacheMarker(raw []byte) bool {
+	var marker interface{}
+	if len(raw) == 0 || json.Unmarshal(raw, &marker) != nil {
+		return false
 	}
-	return false
+	_, ok := asEphemeralCacheControl(marker)
+	return ok
+}
+
+// markLastBlock is markLastBlockValue for a raw value.
+func markLastBlock(raw []byte) ([]byte, bool) {
+	var value interface{}
+	if len(raw) == 0 || json.Unmarshal(raw, &value) != nil {
+		return nil, false
+	}
+	marked, ok := markLastBlockValue(value)
+	if !ok {
+		return nil, false
+	}
+	encoded, err := json.Marshal(marked)
+	return encoded, err == nil
 }
 
 // asEphemeralCacheControl reports whether v is a well-formed Anthropic
@@ -164,27 +154,6 @@ func asEphemeralCacheControl(v interface{}) (map[string]interface{}, bool) {
 		return nil, false
 	}
 	return cc, true
-}
-
-// markLastContentBlock adds cache_control to the last block of a message's content.
-// String content is promoted to a single-element text block array so the marker
-// survives the OpenAI→Anthropic conversion.
-func markLastContentBlock(msg map[string]interface{}) bool {
-	newContent, ok := markLastBlockValue(msg["content"])
-	if ok {
-		msg["content"] = newContent
-	}
-	return ok
-}
-
-// markSystemField adds cache_control to the last block of a native Anthropic
-// Messages API request's top-level "system" field (string or content-block array).
-func markSystemField(req map[string]interface{}) bool {
-	newSystem, ok := markLastBlockValue(req["system"])
-	if ok {
-		req["system"] = newSystem
-	}
-	return ok
 }
 
 // markLastBlockValue promotes a string content/system value to a single-element

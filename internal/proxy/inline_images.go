@@ -2,9 +2,10 @@ package proxy
 
 import (
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
-func (p *Proxy) inlineImageURLs(body []byte, path string, budget *converterutil.ImageFetchBudget) ([]byte, error) {
+func (p *Proxy) inlineImageURLs(body *reqbody.Body, path string, budget *converterutil.ImageFetchBudget) (*reqbody.Body, error) {
 	var format visionBodyFormat
 	var param string
 	switch path {
@@ -16,20 +17,20 @@ func (p *Proxy) inlineImageURLs(body []byte, path string, budget *converterutil.
 		return body, nil
 	}
 	// A Qodo-flagged finding (#529): with inline downloading enabled, every
-	// request's whole body was decoded into map[string]any (decodeVisionBody)
+	// request's whole body was decoded into map[string]any (decodeVisionRequest)
 	// even when it carried no image at all - the common case for a text-only
 	// chat. analyzeInputMedia already does the cheap jsonscan-based check
 	// this needs (input_media.go's own doc comment: a decode pays for every
 	// tool schema and every turn of history even when only a part's type is
 	// ever read), so a request with no image_url/input_image/image part never
-	// reaches decodeVisionBody at all. A false positive here (a part jsonscan
+	// reaches decodeVisionRequest at all. A false positive here (a part jsonscan
 	// recognizes but collectVisionImages/isHTTPImageURL later decides is not
 	// an http(s) URL to fetch) still falls through to the unchanged slow
 	// path below - only a true negative is ever skipped.
 	if analyzeInputMedia(body, format) == nil {
 		return body, nil
 	}
-	root, err := decodeVisionBody(body)
+	root, err := decodeVisionRequest(body, format)
 	if err != nil {
 		return nil, err
 	}
@@ -59,5 +60,9 @@ func (p *Proxy) inlineImageURLs(body []byte, path string, budget *converterutil.
 	if !changed {
 		return body, nil
 	}
-	return marshalVisionJSON(root)
+	inlined, err := marshalVisionJSON(root[visionItemsKey(format)])
+	if err != nil {
+		return nil, err
+	}
+	return body.Set(visionItemsKey(format), inlined), nil
 }

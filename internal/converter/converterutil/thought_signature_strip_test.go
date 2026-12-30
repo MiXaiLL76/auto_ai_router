@@ -6,9 +6,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody/bodytest"
 )
 
-func TestStripThoughtSignaturesFromToolIDs(t *testing.T) {
+func TestStripThoughtSignatures(t *testing.T) {
 	signed := EncodeToolCallIDWithSignature("call_1", []byte("signature"))
 	body := []byte(`{
 		"messages": [
@@ -27,7 +29,7 @@ func TestStripThoughtSignaturesFromToolIDs(t *testing.T) {
 		"unrelated_id": "` + signed + `"
 	}`)
 
-	cleaned := StripThoughtSignaturesFromToolIDs(body)
+	cleaned := bodytest.OnBytes(StripThoughtSignatures)(body)
 	assert.NotContains(t, string(cleaned), `"max_tokens":9007199254740992`)
 	assert.Contains(t, string(cleaned), `9007199254740993`)
 	var got map[string]any
@@ -45,10 +47,10 @@ func TestStripThoughtSignaturesFromToolIDs(t *testing.T) {
 	assert.Equal(t, signed, got["unrelated_id"])
 }
 
-func TestStripThoughtSignaturesFromToolIDsInvalidSuffix(t *testing.T) {
+func TestStripThoughtSignaturesInvalidSuffix(t *testing.T) {
 	body := []byte(`{"messages":[{"role":"tool","tool_call_id":"call_1__thought__broken!"}]}`)
-	assert.JSONEq(t, `{"messages":[{"role":"tool","tool_call_id":"call_1"}]}`, string(StripThoughtSignaturesFromToolIDs(body)))
+	assert.JSONEq(t, `{"messages":[{"role":"tool","tool_call_id":"call_1"}]}`, string(bodytest.OnBytes(StripThoughtSignatures)(body)))
 
 	plain := []byte(`{ "messages": [], "max_tokens": 42 }`)
-	assert.Equal(t, plain, StripThoughtSignaturesFromToolIDs(plain))
+	assert.Equal(t, plain, bodytest.OnBytes(StripThoughtSignatures)(plain))
 }

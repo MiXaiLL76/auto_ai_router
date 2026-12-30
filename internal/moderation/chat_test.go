@@ -9,10 +9,12 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
+
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 func TestChatModeration(t *testing.T) {
@@ -53,7 +55,7 @@ func TestChatModeration(t *testing.T) {
 			require.NoError(t, cfg.Validate())
 			m, err := New(t.Context(), cfg)
 			require.NoError(t, err)
-			result := m.Check(t.Context(), "/v1/messages", []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"hello"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"SGk="}}]}]}`))
+			result := m.Check(t.Context(), "/v1/messages", reqbody.Parse([]byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"hello"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"SGk="}}]}]}`)))
 			require.Equal(t, tc.outcome, result.Outcome)
 			require.Empty(t, result.SkippedAttachments, "an image attachment is now readable by chat moderation")
 			if tc.outcome == "error" {
@@ -93,7 +95,7 @@ func TestChatModerationUnsupportedImageTypeKeepsTextVerdict(t *testing.T) {
 		content = body.Messages[1].Content
 		allowReply(w)
 	})
-	result := m.Check(t.Context(), "/v1/messages", []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"hello"},{"type":"image","source":{"type":"base64","media_type":"image/svg+xml","data":"SGk="}}]}]}`))
+	result := m.Check(t.Context(), "/v1/messages", reqbody.Parse([]byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"hello"},{"type":"image","source":{"type":"base64","media_type":"image/svg+xml","data":"SGk="}}]}]}`)))
 	require.Equal(t, "allow", result.Outcome)
 	require.Len(t, result.SkippedAttachments, 1)
 	require.Contains(t, result.SkippedAttachments[0], "image/svg+xml")
@@ -110,7 +112,7 @@ func TestChatModerationImageOnlyGetsTextAnchor(t *testing.T) {
 		content = body.Messages[1].Content
 		allowReply(w)
 	})
-	result := m.Check(t.Context(), "/v1/messages", []byte(`{"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"SGk="}}]}]}`))
+	result := m.Check(t.Context(), "/v1/messages", reqbody.Parse([]byte(`{"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"SGk="}}]}]}`)))
 	require.Equal(t, "allow", result.Outcome)
 	require.Empty(t, result.SkippedAttachments)
 	parts, ok := content.([]any)
@@ -134,7 +136,7 @@ func TestChatModerationRemoteImageURLNeverForwarded(t *testing.T) {
 		rawRequest = string(b)
 		allowReply(w)
 	})
-	result := m.Check(t.Context(), "/v1/chat/completions", []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"hello"},{"type":"image_url","image_url":{"url":"https://example.invalid/a.png"}}]}]}`))
+	result := m.Check(t.Context(), "/v1/chat/completions", reqbody.Parse([]byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"hello"},{"type":"image_url","image_url":{"url":"https://example.invalid/a.png"}}]}]}`)))
 	require.Equal(t, "allow", result.Outcome)
 	require.Len(t, result.SkippedAttachments, 1)
 	require.Contains(t, result.SkippedAttachments[0], "remote image")
@@ -152,10 +154,10 @@ func TestChatModerationInterleavedOrderPreserved(t *testing.T) {
 		content = body.Messages[1].Content
 		allowReply(w)
 	})
-	result := m.Check(t.Context(), "/v1/messages", []byte(`{"messages":[{"role":"user","content":[`+
+	result := m.Check(t.Context(), "/v1/messages", reqbody.Parse([]byte(`{"messages":[{"role":"user","content":[`+
 		`{"type":"text","text":"A"},`+
 		`{"type":"image","source":{"type":"base64","media_type":"image/png","data":"SGk="}},`+
-		`{"type":"text","text":"B"}]}]}`))
+		`{"type":"text","text":"B"}]}]}`)))
 	require.Equal(t, "allow", result.Outcome)
 	require.Empty(t, result.SkippedAttachments)
 	parts, ok := content.([]any)
@@ -185,7 +187,7 @@ func TestQwenGuardLabels(t *testing.T) {
 		}))
 		m, err := New(t.Context(), config.ModerationConfig{Enabled: true, Provider: config.ModerationGuard, Endpoint: srv.URL + "/custom/chat/completions", Model: "my-guard", BlockControversial: tc.strict})
 		require.NoError(t, err)
-		res := m.Check(t.Context(), "/v1/responses", []byte(`{"input":"hello"}`))
+		res := m.Check(t.Context(), "/v1/responses", reqbody.Parse([]byte(`{"input":"hello"}`)))
 		srv.Close()
 		require.Equal(t, tc.outcome, res.Outcome)
 		require.Nil(t, res.Score)
@@ -212,7 +214,7 @@ func TestModerationChatExamples(t *testing.T) {
 			// An audio attachment stays unsupported by chat moderation (only
 			// images are), so this still exercises the no_input path without
 			// a reachable endpoint.
-			result := m.Check(t.Context(), "/v1/messages", []byte(`{"messages":[{"role":"user","content":[{"type":"audio","source":{"type":"base64","media_type":"audio/wav","data":"SGk="}}]}]}`))
+			result := m.Check(t.Context(), "/v1/messages", reqbody.Parse([]byte(`{"messages":[{"role":"user","content":[{"type":"audio","source":{"type":"base64","media_type":"audio/wav","data":"SGk="}}]}]}`)))
 			require.Equal(t, "no_input", result.Outcome)
 			require.Len(t, result.SkippedAttachments, 1)
 		})

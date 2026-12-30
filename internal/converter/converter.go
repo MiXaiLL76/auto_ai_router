@@ -24,6 +24,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	openaiconv "github.com/mixaill76/auto_ai_router/internal/converter/openai"
 	"github.com/mixaill76/auto_ai_router/internal/converter/vertex"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/mixaill76/auto_ai_router/internal/stopinfo"
 )
 
@@ -270,7 +271,7 @@ func DropsReasoningBlocks(providerType config.ProviderType, baseURL string) bool
 // needs: drop the blocks where it rejects them, keep them where they are only
 // overlooked. A destination that gets no move at all leaves the body untouched,
 // so a caller need not check MovesReasoningToReasoningContent itself.
-func ReasoningToReasoningContentForDestination(providerType config.ProviderType, baseURL string, body []byte) []byte {
+func ReasoningToReasoningContentForDestination(providerType config.ProviderType, baseURL string, body *reqbody.Body) *reqbody.Body {
 	if !MovesReasoningToReasoningContent(providerType, baseURL) {
 		return body
 	}
@@ -280,9 +281,10 @@ func ReasoningToReasoningContentForDestination(providerType config.ProviderType,
 	return openaiconv.ReasoningToReasoningContentKeepBlocks(body)
 }
 
-// RequestFrom converts an OpenAI-format request body to the provider-specific format.
-// Returns the original body unchanged for OpenAI-compatible providers (passthrough).
-func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
+// RequestFrom converts an OpenAI-format request body to the provider-specific
+// format. The passthrough destinations keep what is known about it; the others
+// return a new document.
+func (c *ProviderConverter) RequestFrom(body *reqbody.Body) (*reqbody.Body, error) {
 	if c.mode.IsSystemOne {
 		// Only OpenAI-wire destinations take the request path as is; every other
 		// provider type builds its own URL and expects a chat-shaped body.
@@ -296,34 +298,34 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 		switch c.providerType {
 		case config.ProviderTypeVertexAI:
 			if vertex.IsEmbedContentModel(c.mode.ModelID) {
-				bodies, err := vertex.OpenAIEmbeddingToVertexEmbedContent(body)
+				bodies, err := vertex.OpenAIEmbeddingToVertexEmbedContent(body.Bytes())
 				if err != nil {
 					return nil, err
 				}
-				c.embedContentRequest = body
+				c.embedContentRequest = body.Bytes()
 				c.embedContentInputs = len(bodies)
 				if len(bodies) == 1 {
-					return bodies[0], nil
+					return reqbody.New(bodies[0]), nil
 				}
 				c.embedContentFanOut = bodies
-				return vertex.EmbedContentFanOutEnvelope(bodies), nil
+				return reqbody.New(vertex.EmbedContentFanOutEnvelope(bodies)), nil
 			}
-			return vertex.OpenAIEmbeddingToVertex(body)
+			return converted(vertex.OpenAIEmbeddingToVertex(body.Bytes()))
 		case config.ProviderTypeGemini:
 			if vertex.IsEmbedContentModel(c.mode.ModelID) {
-				converted, inputs, err := vertex.OpenAIEmbeddingToGeminiEmbedContent(body, c.mode.ModelID)
+				out, inputs, err := vertex.OpenAIEmbeddingToGeminiEmbedContent(body.Bytes(), c.mode.ModelID)
 				if err != nil {
 					return nil, err
 				}
-				c.embedContentRequest = body
+				c.embedContentRequest = body.Bytes()
 				c.embedContentInputs = inputs
-				return converted, nil
+				return reqbody.New(out), nil
 			}
 			// Cache input texts for token estimation in ResponseTo.
-			if texts, err := vertex.ExtractEmbeddingTexts(body); err == nil {
+			if texts, err := vertex.ExtractEmbeddingTexts(body.Bytes()); err == nil {
 				c.inputTexts = texts
 			}
-			return vertex.OpenAIEmbeddingToGemini(body, c.mode.ModelID)
+			return converted(vertex.OpenAIEmbeddingToGemini(body.Bytes(), c.mode.ModelID))
 		case config.ProviderTypeAnthropic, config.ProviderTypeCometAPI, config.ProviderTypeProMan:
 			// The client picked a model that can't do what it asked for -- its mistake,
 			// not ours; answer 4xx, not the generic 500 a plain error falls through to.
@@ -346,8 +348,8 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 
 	switch c.providerType {
 	case config.ProviderTypeVertexAI, config.ProviderTypeGemini:
-		return vertex.OpenAIToVertexForCredential(body, c.mode.IsImageGeneration, c.mode.IsImageEdit, c.mode.ModelID, c.mode.ContentType,
-			c.providerType == config.ProviderTypeVertexAI)
+		return converted(vertex.OpenAIToVertexForCredential(body.Bytes(), c.mode.IsImageGeneration, c.mode.IsImageEdit, c.mode.ModelID, c.mode.ContentType,
+			c.providerType == config.ProviderTypeVertexAI))
 	case config.ProviderTypeAnthropic, config.ProviderTypeCometAPI, config.ProviderTypeProMan:
 		// Anthropic-compatible providers do not support image generation. The client
 		// picked a model that can't do what it asked for -- its mistake, not ours;
@@ -376,7 +378,7 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 				StripStreamOptions:        true,
 			}.Apply(body), nil
 		}
-		return anthropic.OpenAIToAnthropic(body, c.mode.ModelID, c.providerType == config.ProviderTypeAnthropic, c.mode.ImageBudget)
+		return converted(anthropic.OpenAIToAnthropic(body.Bytes(), c.mode.ModelID, c.providerType == config.ProviderTypeAnthropic, c.mode.ImageBudget))
 	case config.ProviderTypeBedrock:
 		if c.mode.IsImageGeneration {
 			return nil, converterutil.NewRequestValidationError("model", "model does not support image generation")
@@ -389,7 +391,7 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 				}.Apply(body)
 				return anthropic.MessagesToBedrock(body)
 			}
-			return anthropic.OpenAIToBedrock(body, c.mode.ModelID, c.mode.ImageBudget)
+			return converted(anthropic.OpenAIToBedrock(body.Bytes(), c.mode.ModelID, c.mode.ImageBudget))
 		}
 		// No shouldStripVLLMOnlySamplingParams rule here: providerType is
 		// always ProviderTypeBedrock in this branch, never ProviderTypeOpenAI,
@@ -410,7 +412,6 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 		// the body is read once for all of them instead of once per rule. They
 		// take effect in the order listed.
 		body = openaiconv.RequestRules{
-			// ConvertWebSearchTools, then ForceWebSearchResults.
 			ChatTools:           !c.mode.IsResponsesAPI,
 			AllowDeepSeekNative: c.mode.AllowDeepSeekNative,
 
@@ -489,7 +490,7 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 		// gpt-image-1 family does not support the response_format parameter in
 		// /v1/images/generations — strip it before forwarding to avoid a 400.
 		if c.mode.IsImageGeneration && openaiconv.IsGptImage1Model(c.mode.ModelID) {
-			body = openaiconv.StripResponseFormat(body)
+			body = body.Without("response_format")
 		}
 
 		// /v1/images/edits uses multipart/form-data.  Rewrite the multipart to:
@@ -499,16 +500,24 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 		//   4. Force watermark=false for watermarking families, as for JSON above.
 		if c.mode.IsImageEdit && strings.Contains(strings.ToLower(c.mode.ContentType), "multipart/form-data") {
 			stripRF := openaiconv.IsGptImage1Model(c.mode.ModelID)
-			newBody, newCT := openaiconv.RewriteImageEditMultipart(body, c.mode.ContentType, c.mode.ModelID, stripRF)
+			newBody, newCT := openaiconv.RewriteImageEditMultipart(body.Bytes(), c.mode.ContentType, c.mode.ModelID, stripRF)
 			// Only replace when something actually changed (boundary or content differs).
 			if newCT != c.mode.ContentType {
 				c.rewrittenContentType = newCT
 			}
-			body = newBody
+			body = body.With(newBody)
 		}
 
 		return body, nil
 	}
+}
+
+// converted wraps the result of a converter that builds a new document.
+func converted(raw []byte, err error) (*reqbody.Body, error) {
+	if err != nil {
+		return nil, err
+	}
+	return reqbody.New(raw), nil
 }
 
 // ResponseTo converts a provider-specific response body to OpenAI format.

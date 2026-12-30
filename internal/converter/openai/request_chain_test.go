@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // A run of rules applied in one go must give the JSON the rules give one
@@ -51,13 +53,13 @@ func allClientParamRules() []ClientParamRules {
 func assertRuleRunsMatchOneByOne(t testing.TB, body []byte) {
 	t.Helper()
 	for _, rules := range allRequestRules() {
-		got, want := rules.Apply(body), rules.applyOneByOne(body)
+		got, want := rules.Apply(reqbody.Parse(body)).Bytes(), rules.applyOneByOne(body)
 		if !sameDecodedJSON(got, want) {
 			t.Fatalf("%+v\n got %.500q\nwant %.500q\n for %.400q", rules, got, want, body)
 		}
 	}
 	for _, rules := range allClientParamRules() {
-		got, want := rules.Apply(body), rules.applyOneByOne(body)
+		got, want := rules.Apply(reqbody.Parse(body)).Bytes(), rules.applyOneByOne(body)
 		if !sameDecodedJSON(got, want) {
 			t.Fatalf("model %s chat=%v effort=%v\n got %.500q\nwant %.500q\n for %.400q",
 				rules.ModelID, rules.Chat, rules.MapEffort != nil, got, want, body)
@@ -121,13 +123,13 @@ func TestRuleRunsMatchOneByOneOnCorpus(t *testing.T) {
 func TestRuleRunsLeaveUnaffectedBodyAlone(t *testing.T) {
 	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"line\nbreak"}],"tools":[{"type":"function","function":{"name":"f"}}],"stream":true,"stream_options":{"include_usage":true}}`)
 	everything := RequestRules{ChatTools: true, StripCacheSalt: true, StreamOptionsIncludeUsageOnly: true, StripOpenRouterOnlyFields: true, StripVLLMOnlySamplingParams: true, StripContextManagement: true}
-	if got := everything.Apply(body); len(got) != len(body) || &got[0] != &body[0] {
+	if got := everything.Apply(reqbody.Parse(body)).Bytes(); len(got) != len(body) || &got[0] != &body[0] {
 		t.Fatalf("copied or rewrote a body no rule changes: %s", got)
 	}
-	if got := (ClientParamRules{ModelID: "gpt-4o", Chat: true, MapEffort: upperEffort}).Apply(body); len(got) != len(body) || &got[0] != &body[0] {
+	if got := (ClientParamRules{ModelID: "gpt-4o", Chat: true, MapEffort: upperEffort}).Apply(reqbody.Parse(body)).Bytes(); len(got) != len(body) || &got[0] != &body[0] {
 		t.Fatalf("copied or rewrote a body no rule changes: %s", got)
 	}
-	if got := (RequestRules{}).Apply([]byte(`not json`)); string(got) != `not json` {
+	if got := (RequestRules{}).Apply(reqbody.Parse([]byte(`not json`))).Bytes(); string(got) != `not json` {
 		t.Fatalf("no rules: %s", got)
 	}
 }

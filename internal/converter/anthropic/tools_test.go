@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/mixaill76/auto_ai_router/internal/testhelpers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+	"github.com/mixaill76/auto_ai_router/internal/testhelpers"
 )
 
 // A choice is forced when the converter for the request's API sends {"type":"any"} or
@@ -45,7 +47,7 @@ func TestValidateToolChoice(t *testing.T) {
 			for _, model := range []string{"claude-sonnet-5-5", "policy/claude-sonnet-5.5", "claude-opus-5-5", "claude-fable-5-1", "claude-mythos-5-1",
 				"claude-fable-5-2", "claude-fable-5.2", "policy/claude-fable-5.2", "global.anthropic.claude-fable-5-2",
 				"claude-opus-5-6", "claude-sonnet-5-6", "claude-sonnet-5.6", "global.anthropic.claude-opus-5-6", "us.anthropic.claude-sonnet-5-6-v1:0"} {
-				err := ValidateToolChoice(body, model, tt.api)
+				err := ValidateToolChoice(reqbody.Parse(body), model, tt.api)
 				if tt.forced {
 					testhelpers.RequireValidationError(t, err, "tool_choice", "")
 				} else {
@@ -53,9 +55,9 @@ func TestValidateToolChoice(t *testing.T) {
 				}
 			}
 			for _, model := range []string{"claude-sonnet-5", "claude-opus-5", "claude-haiku-5-5", "claude-fable-5", "claude-sonnet-5-50", "claude-fable-5-20", "claude-sonnet-5-60", "claude-opus-5-60"} {
-				assert.NoError(t, ValidateToolChoice(body, model, tt.api), "%s accepts a forced tool_choice", model)
+				assert.NoError(t, ValidateToolChoice(reqbody.Parse(body), model, tt.api), "%s accepts a forced tool_choice", model)
 			}
-			assert.NoError(t, ValidateToolChoice([]byte("{"+tt.choice+"}"), "claude-sonnet-5-5", tt.api), "without tools the choice is dropped")
+			assert.NoError(t, ValidateToolChoice(reqbody.Parse([]byte("{"+tt.choice+"}")), "claude-sonnet-5-5", tt.api), "without tools the choice is dropped")
 		})
 	}
 }

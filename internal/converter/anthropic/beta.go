@@ -5,20 +5,14 @@ import (
 	"encoding/json"
 	"strings"
 
-	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // ExtractBetaHeader takes the anthropic_beta field out of a request body and
-// returns its values for the anthropic-beta header. The body is scanned for
-// the field, not decoded; a body without it is returned as it is.
-func ExtractBetaHeader(body []byte) ([]byte, []string) {
-	obj, ok := jsonscan.ParseObject(body)
-	if !ok {
-		return body, nil
-	}
-	request := obj.Fields
-	raw, ok := request["anthropic_beta"]
-	if !ok {
+// returns its values for the anthropic-beta header.
+func ExtractBetaHeader(body *reqbody.Body) (*reqbody.Body, []string) {
+	raw := body.Raw("anthropic_beta")
+	if raw == nil {
 		return body, nil
 	}
 
@@ -45,6 +39,5 @@ func ExtractBetaHeader(body []byte) ([]byte, []string) {
 		betas = append(betas, value)
 	}
 
-	delete(request, "anthropic_beta")
-	return obj.Encode(), betas
+	return body.Without("anthropic_beta"), betas
 }

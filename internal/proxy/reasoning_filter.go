@@ -1,12 +1,11 @@
 package proxy
 
 import (
-	"bytes"
 	"strconv"
 	"strings"
 
-	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 const (
@@ -32,29 +31,6 @@ func (p *Proxy) reasoningOnlyExclusions(reasoningRequested bool) map[string]bool
 	return excluded
 }
 
-func requestUsesReasoning(body []byte) bool {
-	requested, _ := requestReasoning(body)
-	return requested
-}
-
-func requestReasoning(body []byte) (bool, string) {
-	requested, source, _ := requestReasoningDetails(body)
-	return requested, source
-}
-
-func requestReasoningDetails(body []byte) (bool, string, string) {
-	// Every key read below contains "reasoning" or "thinking". A key can also
-	// be spelled with escaped ASCII characters, so their absence rules a
-	// request out only when the body has no such escape either.
-	if !bytes.Contains(body, []byte("reasoning")) &&
-		!bytes.Contains(body, []byte("thinking")) &&
-		!jsonscan.HasEscapedASCII(body) {
-		return false, "", thinkingModeUnspecified
-	}
-	top, _ := jsonscan.ScanTop(body)
-	return requestReasoningDetailsTop(top)
-}
-
 // reasoningTopLevelKeys are the only top-level keys mapReasoningSource and
 // mapThinkingMode read; everything else they look at is nested under these.
 var reasoningTopLevelKeys = []string{
@@ -63,14 +39,14 @@ var reasoningTopLevelKeys = []string{
 	"thinking_config", "thinkingConfig", "extra_body",
 }
 
-// requestReasoningDetailsTop is requestReasoningDetails for a body that has
-// already been scanned (nil for a body that is not a JSON object). Only the
-// reasoning fields are decoded, never the conversation.
-func requestReasoningDetailsTop(top *jsonscan.Top) (bool, string, string) {
-	if top == nil {
+// requestReasoningDetails reports whether the request asks the model to reason,
+// through which field, and the thinking mode it names. Only the reasoning
+// fields are decoded, never the conversation.
+func requestReasoningDetails(body *reqbody.Body) (bool, string, string) {
+	if body.Top() == nil {
 		return false, "", thinkingModeUnspecified
 	}
-	request, ok := top.Project(reasoningTopLevelKeys...)
+	request, ok := body.Top().Project(reasoningTopLevelKeys...)
 	if !ok {
 		return false, "", thinkingModeUnspecified
 	}

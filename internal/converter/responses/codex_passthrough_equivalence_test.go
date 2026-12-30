@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // PrepareCodexPassthrough no longer decodes the body. Its output must be the
@@ -36,8 +38,9 @@ func sameDecodedJSON(a, b []byte) bool {
 
 func assertCodexPassthroughMatchesDecode(t testing.TB, body []byte) {
 	t.Helper()
+	body = reqbody.Parse(body).Bytes()
 	for _, prevHandled := range []bool{false, true} {
-		got := PrepareCodexPassthrough(body, prevHandled)
+		got := PrepareCodexPassthrough(reqbody.Parse(body), prevHandled).Bytes()
 		want := prepareCodexPassthroughDecode(body, prevHandled)
 		if !sameDecodedJSON(got, want) {
 			t.Fatalf("prevEntryHandled=%v\n got %.600q\nwant %.600q\n for %.400q", prevHandled, got, want, body)
@@ -96,14 +99,14 @@ func TestPrepareCodexPassthroughMatchesDecodePath(t *testing.T) {
 
 func TestPrepareCodexPassthroughForwardsUntouchedBodyAsIs(t *testing.T) {
 	body := []byte(`{"model":"gpt-5","input":[{"type":"message","role":"user","content":"hi"},{"type":"reasoning","id":"r","summary":[],"encrypted_content":"e"}],"tools":[{"type":"function","name":"f"}],"stream":true}`)
-	got := PrepareCodexPassthrough(body, false)
+	got := PrepareCodexPassthrough(reqbody.Parse(body), false).Bytes()
 	if &got[0] != &body[0] || len(got) != len(body) {
 		t.Fatalf("a body no rule applies to must be forwarded without a copy, got %s", got)
 	}
 	// Only the changed members are rewritten; the conversation keeps its bytes.
 	body = []byte(`{"model":"gpt-5","input":[ {"type":"message","content":"a  <b>"} ],"store":false,"stream":true}`)
 	want := `{"model":"gpt-5","input":[ {"type":"message","content":"a  <b>"} ],"stream":true}`
-	if got := string(PrepareCodexPassthrough(body, false)); got != want {
+	if got := string(PrepareCodexPassthrough(reqbody.Parse(body), false).Bytes()); got != want {
 		t.Fatalf("got  %s\nwant %s", got, want)
 	}
 }

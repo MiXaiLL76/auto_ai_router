@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 func TestCountCacheMarkers_ToolsOnly(t *testing.T) {
@@ -18,7 +20,7 @@ func TestCountCacheMarkers_ToolsOnly(t *testing.T) {
 		]
 	}`)
 
-	counts := CountCacheMarkers(body)
+	counts := CountCacheMarkers(reqbody.Parse(body))
 	assert.Equal(t, CacheMarkerCounts{System: 0, Messages: 0, Tools: 1, TTL1h: 0}, counts)
 }
 
@@ -33,7 +35,7 @@ func TestCountCacheMarkers_SystemAndMessages(t *testing.T) {
 		]
 	}`)
 
-	counts := CountCacheMarkers(body)
+	counts := CountCacheMarkers(reqbody.Parse(body))
 	assert.Equal(t, CacheMarkerCounts{System: 1, Messages: 1, Tools: 0, TTL1h: 1}, counts)
 }
 
@@ -48,7 +50,7 @@ func TestCountCacheMarkers_MultipleToolsAndTTLMix(t *testing.T) {
 		]
 	}`)
 
-	counts := CountCacheMarkers(body)
+	counts := CountCacheMarkers(reqbody.Parse(body))
 	assert.Equal(t, 2, counts.Tools)
 	assert.Equal(t, 1, counts.TTL1h)
 	assert.Equal(t, 2, counts.Total())
@@ -64,18 +66,18 @@ func TestCountCacheMarkers_ResponsesAPIShape(t *testing.T) {
 		"tools": [{"type": "web_search", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]
 	}`)
 
-	counts := CountCacheMarkers(body)
+	counts := CountCacheMarkers(reqbody.Parse(body))
 	assert.Equal(t, CacheMarkerCounts{System: 1, Messages: 1, Tools: 1, TTL1h: 1}, counts)
 }
 
 func TestCountCacheMarkers_NoMarkersAtAll(t *testing.T) {
 	body := []byte(`{"model":"claude","messages":[{"role":"user","content":"hi"}]}`)
-	assert.Equal(t, CacheMarkerCounts{}, CountCacheMarkers(body))
-	assert.Equal(t, 0, CountCacheMarkers(body).Total())
+	assert.Equal(t, CacheMarkerCounts{}, CountCacheMarkers(reqbody.Parse(body)))
+	assert.Equal(t, 0, CountCacheMarkers(reqbody.Parse(body)).Total())
 }
 
 func TestCountCacheMarkers_MalformedJSON(t *testing.T) {
-	assert.Equal(t, CacheMarkerCounts{}, CountCacheMarkers([]byte("not json")))
+	assert.Equal(t, CacheMarkerCounts{}, CountCacheMarkers(reqbody.Parse([]byte("not json"))))
 }
 
 func TestCountCacheMarkers_DoesNotRecurseIntoCacheControlValueItself(t *testing.T) {
@@ -85,7 +87,7 @@ func TestCountCacheMarkers_DoesNotRecurseIntoCacheControlValueItself(t *testing.
 		"model": "claude",
 		"system": [{"type": "text", "text": "x", "cache_control": {"type": "ephemeral", "ttl": "1h", "cache_control": {"ttl": "1h"}}}]
 	}`)
-	counts := CountCacheMarkers(body)
+	counts := CountCacheMarkers(reqbody.Parse(body))
 	assert.Equal(t, 1, counts.System)
 	assert.Equal(t, 1, counts.TTL1h)
 }
@@ -107,7 +109,7 @@ func TestCountCacheMarkers_SchemaPropertyNamedCacheControlIsNotAMarker(t *testin
 			}}}
 		]
 	}`)
-	assert.Equal(t, CacheMarkerCounts{}, CountCacheMarkers(body))
+	assert.Equal(t, CacheMarkerCounts{}, CountCacheMarkers(reqbody.Parse(body)))
 }
 
 // TestCountCacheMarkers_NullCacheControlIsNotAMarker guards against the
@@ -122,5 +124,5 @@ func TestCountCacheMarkers_NullCacheControlIsNotAMarker(t *testing.T) {
 			{"type": "function", "function": {"name": "f"}, "cache_control": null}
 		]
 	}`)
-	assert.Equal(t, CacheMarkerCounts{}, CountCacheMarkers(body))
+	assert.Equal(t, CacheMarkerCounts{}, CountCacheMarkers(reqbody.Parse(body)))
 }

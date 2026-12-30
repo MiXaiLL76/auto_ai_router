@@ -17,6 +17,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter"
 	"github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	compatlitellm "github.com/mixaill76/auto_ai_router/internal/responsecompat/litellm"
 	"github.com/mixaill76/auto_ai_router/internal/scope"
 )
@@ -296,26 +297,26 @@ func TestSystemOneUsage(t *testing.T) {
 		&converter.TokenUsage{PromptTokens: 40, CompletionTokens: 2})
 	assert.Equal(t, 50, tokens, "a reported total_tokens wins")
 
-	tokens, usage = prx.systemOneUsage(t.Context(), systemOne, "c", http.StatusOK, []byte(systemOneTestBody), "m", 0, nil)
+	tokens, usage = prx.systemOneUsage(t.Context(), systemOne, "c", http.StatusOK, reqbody.Parse([]byte(systemOneTestBody)), "m", 0, nil)
 	require.NotNil(t, usage, "a reply without usage is not a free call")
 	assert.Positive(t, usage.PromptTokens)
 	assert.Equal(t, usage.PromptTokens, tokens)
 	assert.Equal(t, "estimated", systemOne.UsageSource)
 
 	armed := &RequestLogContext{IsSystemOne: true}
-	prx.setPromptTokensEstimate(armed, []byte(systemOneTestBody), "m")
+	prx.setPromptTokensEstimate(armed, reqbody.Parse([]byte(systemOneTestBody)), "m")
 	tokens, usage = prx.systemOneUsage(t.Context(), armed, "c", http.StatusOK, nil, "m", 0, nil)
 	require.NotNil(t, usage, "without a body the armed estimate is billed")
-	assert.Equal(t, estimatePromptTokensForModel([]byte(systemOneTestBody), "m"), usage.PromptTokens)
+	assert.Equal(t, estimatePromptTokensForModel(reqbody.Parse([]byte(systemOneTestBody)), "m"), usage.PromptTokens)
 	assert.Equal(t, usage.PromptTokens, tokens)
 	assert.Equal(t, "estimated", armed.UsageSource)
 
 	chat := &RequestLogContext{}
-	tokens, usage = prx.systemOneUsage(t.Context(), chat, "c", http.StatusOK, []byte(systemOneTestBody), "m", 0, nil)
+	tokens, usage = prx.systemOneUsage(t.Context(), chat, "c", http.StatusOK, reqbody.Parse([]byte(systemOneTestBody)), "m", 0, nil)
 	assert.Zero(t, tokens)
 	assert.Nil(t, usage, "other APIs keep their behavior")
 
-	tokens, usage = prx.systemOneUsage(t.Context(), &RequestLogContext{IsSystemOne: true}, "c", http.StatusBadGateway, []byte(systemOneTestBody), "m", 0, nil)
+	tokens, usage = prx.systemOneUsage(t.Context(), &RequestLogContext{IsSystemOne: true}, "c", http.StatusBadGateway, reqbody.Parse([]byte(systemOneTestBody)), "m", 0, nil)
 	assert.Zero(t, tokens)
 	assert.Nil(t, usage, "errors are not billed")
 }
@@ -331,11 +332,11 @@ func TestSystemOne_ProxyFallbackWithoutUsageBillsEstimate(t *testing.T) {
 	w := httptest.NewRecorder()
 
 	success, reason := prx.TryFallbackProxy(w, systemOneRequest("/v1/systemone", systemOneTestBody), "typesafe/jev-1.14", "primary", nil,
-		http.StatusServiceUnavailable, RetryReasonServerErr, []byte(systemOneTestBody), time.Now().UTC(), logCtx)
+		http.StatusServiceUnavailable, RetryReasonServerErr, reqbody.Parse([]byte(systemOneTestBody)), time.Now().UTC(), logCtx)
 
 	require.True(t, success, reason)
 	require.Equal(t, int32(1), fallback.calls.Load())
-	want := estimatePromptTokensForModel([]byte(systemOneTestBody), "typesafe/jev-1.14")
+	want := estimatePromptTokensForModel(reqbody.Parse([]byte(systemOneTestBody)), "typesafe/jev-1.14")
 	require.Positive(t, want)
 	require.NotNil(t, logCtx.TokenUsage, "a reply without usage is not a free call")
 	assert.Equal(t, want, logCtx.TokenUsage.PromptTokens)
@@ -355,14 +356,14 @@ func TestEstimatePromptTokens_SystemOneGrowsWithInputAndQuestions(t *testing.T) 
 	short := `"a customer writes about a refund"`
 	long := `"` + strings.Repeat("a customer writes about a refund and a late delivery ", 50) + `"`
 
-	one := estimatePromptTokens(body(short, 1))
+	one := estimatePromptTokens(reqbody.Parse(body(short, 1)))
 	assert.Greater(t, one, 20, "nested instructions and criteria are counted")
-	assert.Greater(t, estimatePromptTokens(body(short, 5)), one)
-	assert.Greater(t, estimatePromptTokens(body(long, 1)), one)
+	assert.Greater(t, estimatePromptTokens(reqbody.Parse(body(short, 5))), one)
+	assert.Greater(t, estimatePromptTokens(reqbody.Parse(body(long, 1))), one)
 
-	objectState := estimatePromptTokens(body(`{"ticket":{"subject":"refund","lines":["late","damaged"]}}`, 1))
-	arrayState := estimatePromptTokens(body(`["refund","late","damaged"]`, 1))
-	questionsOnly := estimatePromptTokens([]byte(`{"model":"m","questions":[` + question + `]}`))
+	objectState := estimatePromptTokens(reqbody.Parse(body(`{"ticket":{"subject":"refund","lines":["late","damaged"]}}`, 1)))
+	arrayState := estimatePromptTokens(reqbody.Parse(body(`["refund","late","damaged"]`, 1)))
+	questionsOnly := estimatePromptTokens(reqbody.Parse([]byte(`{"model":"m","questions":[` + question + `]}`)))
 	assert.Greater(t, objectState, questionsOnly)
 	assert.Greater(t, arrayState, questionsOnly)
 }

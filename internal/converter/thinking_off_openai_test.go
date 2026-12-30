@@ -3,9 +3,12 @@ package converter
 import (
 	"testing"
 
-	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody/bodytest"
 )
 
 // A provider that speaks the OpenAI wire protocol but fronts a Claude model
@@ -72,7 +75,7 @@ func TestRequestFrom_OpenAIWire_ClaudeThinkingOff(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := New(config.ProviderTypeOpenAI, RequestMode{ModelID: tt.model}).RequestFrom([]byte(tt.body))
+			got, err := bodytest.Bytes2(New(config.ProviderTypeOpenAI, RequestMode{ModelID: tt.model}).RequestFrom(reqbody.Parse([]byte(tt.body))))
 			require.NoError(t, err)
 			m := mustUnmarshal[map[string]any](t, got)
 			if tt.wantThinking == nil {
@@ -92,7 +95,7 @@ func TestRequestFrom_OpenAIWire_ClaudeThinkingOff(t *testing.T) {
 // already carries a thinking config is left as the client sent it.
 func TestRequestFrom_OpenAIWire_ExplicitThinkingWins(t *testing.T) {
 	body := []byte(`{"model":"policy/claude-haiku-5-5","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"none","thinking":{"type":"enabled"}}`)
-	got, err := New(config.ProviderTypeOpenAI, RequestMode{ModelID: "policy/claude-haiku-5-5"}).RequestFrom(body)
+	got, err := bodytest.Bytes2(New(config.ProviderTypeOpenAI, RequestMode{ModelID: "policy/claude-haiku-5-5"}).RequestFrom(reqbody.Parse(body)))
 	require.NoError(t, err)
 	m := mustUnmarshal[map[string]any](t, got)
 	assert.Equal(t, map[string]any{"type": "enabled"}, m["thinking"])

@@ -13,6 +13,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter/anthropic"
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
@@ -185,9 +186,9 @@ func TestInlineImageURLsOutgoingShape(t *testing.T) {
 			if tc.path == "/v1/responses" {
 				// Passthrough normally wraps a single object in an array before inlining.
 				// When the inliner receives an object directly it must preserve that shape.
-				got, err := p.inlineImageURLs([]byte(tc.body), tc.path, p.newImageFetchBudget())
+				got, err := p.inlineImageURLs(reqbody.New([]byte(tc.body)), tc.path, p.newImageFetchBudget())
 				require.NoError(t, err)
-				assert.JSONEq(t, strings.Replace(tc.body, "https://img.example/photo", "data:image/jpeg;base64,Qg==", 1), string(got))
+				assert.JSONEq(t, strings.Replace(tc.body, "https://img.example/photo", "data:image/jpeg;base64,Qg==", 1), string(got.Bytes()))
 			}
 			w := httptest.NewRecorder()
 			p.ProxyRequest(w, newRequestHeadersClientRequest(tc.path, tc.body))
@@ -220,9 +221,9 @@ func TestInlineImageURLsSkipsDecodeForTextOnlyBody(t *testing.T) {
 		{"/v1/responses", `{"model":"gpt-6-sol","input":[{"role":"user","content":[{"type":"input_text","text":"just text, no images"}]}]}`},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
-			out, err := p.inlineImageURLs([]byte(tc.body), tc.path, budget)
+			out, err := p.inlineImageURLs(reqbody.New([]byte(tc.body)), tc.path, budget)
 			require.NoError(t, err)
-			assert.Equal(t, tc.body, string(out), "a text-only body must come back byte-for-byte unchanged")
+			assert.Equal(t, tc.body, string(out.Bytes()), "a text-only body must come back byte-for-byte unchanged")
 		})
 	}
 }

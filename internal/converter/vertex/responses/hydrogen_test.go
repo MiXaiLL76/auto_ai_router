@@ -3,16 +3,18 @@ package vertexresponses
 import (
 	"bytes"
 	"encoding/json"
-	"strings"
-
 	"fmt"
-	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
-	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
+	"strings"
 	"testing"
 
-	"github.com/mixaill76/auto_ai_router/internal/converter/vertex"
-	"github.com/mixaill76/auto_ai_router/internal/testhelpers"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
+	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
+	"github.com/mixaill76/auto_ai_router/internal/converter/vertex"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody/bodytest"
+	"github.com/mixaill76/auto_ai_router/internal/testhelpers"
 )
 
 const hydrogen = "gemini-4-hydrogen"
@@ -263,7 +265,7 @@ func TestHydrogenSignedTextReplay(t *testing.T) {
 				require.NoError(t, err)
 			}
 			// Exercise previous_response_id reconstruction and explicit item replay.
-			stored, err := responses.PrependHistoryToInput([]byte(`{"input":"continue"}`), json.RawMessage(`[{"role":"user","content":"start"}]`), resp.Output)
+			stored, err := bodytest.Bytes2(responses.PrependHistoryToInput(reqbody.Parse([]byte(`{"input":"continue"}`)), json.RawMessage(`[{"role":"user","content":"start"}]`), resp.Output))
 			require.NoError(t, err)
 			request, err := ResponsesRequestToVertex(stored, hydrogen)
 			require.NoError(t, err)

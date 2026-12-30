@@ -12,11 +12,12 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
 	"github.com/mixaill76/auto_ai_router/internal/converter/publicrefusal"
-	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 const maxOpenAIToolNameLength = 64
@@ -32,27 +33,19 @@ type MessagesAdapterMetadata struct {
 // route whose profile forbids it.
 const MessagesReasoningDisabledMessage = "Reasoning is mandatory for this model and cannot be disabled."
 
-// MessagesThinkingDisabled reports whether a scanned Messages request asks to
-// disable thinking.
-func MessagesThinkingDisabled(top *jsonscan.Top) bool {
-	if top == nil {
-		return false
-	}
-	raw, ok := top.Raw("thinking")
-	if !ok {
-		return false
-	}
+// MessagesThinkingDisabled reports whether a Messages request asks to disable
+// thinking.
+func MessagesThinkingDisabled(body *reqbody.Body) bool {
 	var thinking map[string]any
-	return json.Unmarshal(raw, &thinking) == nil && thinking["type"] == "disabled"
+	return json.Unmarshal(body.Raw("thinking"), &thinking) == nil && thinking["type"] == "disabled"
 }
 
 // ValidateMessagesReasoning rejects thinking: disabled before forwarding a Messages request.
-func ValidateMessagesReasoning(body []byte, profile *config.MessagesReasoning) error {
+func ValidateMessagesReasoning(body *reqbody.Body, profile *config.MessagesReasoning) error {
 	if profile == nil || profile.AllowDisabled == nil || *profile.AllowDisabled {
 		return nil
 	}
-	top, ok := jsonscan.ScanTop(body)
-	if !ok || !MessagesThinkingDisabled(top) {
+	if !MessagesThinkingDisabled(body) {
 		return nil
 	}
 	return converterutil.NewRequestValidationError("thinking.type", MessagesReasoningDisabledMessage)
@@ -226,12 +219,11 @@ func validateMessagesMaxTokens(value any, present bool) error {
 }
 
 // NormalizeMessagesForBedrock keeps the required-field checks normally done by MessagesToChat.
-func NormalizeMessagesForBedrock(body []byte, model string) ([]byte, error) {
-	obj, ok := jsonscan.ParseObjectWithFloat64Numbers(body)
-	if !ok {
+func NormalizeMessagesForBedrock(body *reqbody.Body, model string) (*reqbody.Body, error) {
+	if !body.Top().FitsFloat64() {
 		return nil, converterutil.NewRequestValidationError("messages", "Invalid Messages request")
 	}
-	raw, present := obj.Fields["max_tokens"]
+	raw, present := body.Top().Raw("max_tokens")
 	var maxTokens any
 	if present && json.Unmarshal(raw, &maxTokens) != nil {
 		return nil, converterutil.NewInvalidTypeError("max_tokens")
@@ -239,7 +231,7 @@ func NormalizeMessagesForBedrock(body []byte, model string) ([]byte, error) {
 	if err := validateMessagesMaxTokens(maxTokens, present); err != nil {
 		return nil, err
 	}
-	messages, present := obj.Fields["messages"]
+	messages, present := body.Top().Raw("messages")
 	if !present {
 		return nil, converterutil.NewRequestValidationError("messages", "Missing required parameter")
 	}
@@ -249,7 +241,7 @@ func NormalizeMessagesForBedrock(body []byte, model string) ([]byte, error) {
 	if len(bytes.TrimSpace(messages[1:len(messages)-1])) == 0 {
 		return nil, converterutil.NewInvalidValueError("messages")
 	}
-	return normalizeMessagesObject(obj, body, model, true, nil)
+	return NormalizeMessagesForPassthrough(body, model, true, nil)
 }
 
 // NormalizeMessagesForPassthrough applies the same thinking/output_config/anthropic_beta
@@ -266,53 +258,25 @@ func NormalizeMessagesForBedrock(body []byte, model string) ([]byte, error) {
 // it has none.
 //
 // Everything this reads or writes is one of seven small top-level fields
-// (passthroughFields). The body is scanned, those fields are decoded, the
-// rules run on them unchanged (normalizePassthroughFields), and only a field
-// a rule actually changed is written back; the conversation is copied as the
-// client sent it. normalizeMessagesForPassthroughDecode is the whole-body
-// implementation, kept for bodies the scanner refuses (it produces their
-// validation error) and as the reference in tests.
-func NormalizeMessagesForPassthrough(body []byte, model string, isRealAnthropicBackend bool) ([]byte, error) {
-	return NormalizeMessagesForPassthroughWithReasoning(body, model, isRealAnthropicBackend, nil)
-}
-
-// NormalizeMessagesForPassthroughWithReasoning applies the route's adaptive default to native Messages.
-func NormalizeMessagesForPassthroughWithReasoning(body []byte, model string, isRealAnthropicBackend bool, profile *config.MessagesReasoning) ([]byte, error) {
-	obj, ok := jsonscan.ParseObjectWithFloat64Numbers(body)
-	if !ok {
-		return normalizeMessagesForPassthroughDecode(body, model, isRealAnthropicBackend, profile)
+// (passthroughFields): those are decoded, the rules run on them
+// (normalizePassthroughFields), and only a field a rule actually changed is written
+// back. profile is the route's adaptive default.
+func NormalizeMessagesForPassthrough(body *reqbody.Body, model string, isRealAnthropicBackend bool, profile *config.MessagesReasoning) (*reqbody.Body, error) {
+	if !body.Top().FitsFloat64() {
+		var request map[string]interface{}
+		return nil, converterutil.RequestJSONValidationError(json.Unmarshal(body.Bytes(), &request))
 	}
-	return normalizeMessagesObject(obj, body, model, isRealAnthropicBackend, profile)
-}
-
-func normalizeMessagesObject(obj *jsonscan.Object, body []byte, model string, isRealAnthropicBackend bool, profile *config.MessagesReasoning) ([]byte, error) {
-	// A body with invalid UTF-8 in it goes the whole-body way: decoding into
-	// interface{} and encoding again replaces the invalid bytes, and that
-	// repaired text is what has always been sent on from here.
-	if !utf8.Valid(body) {
-		return normalizeMessagesForPassthroughDecode(body, model, isRealAnthropicBackend, profile)
-	}
-	request := make(map[string]interface{}, len(passthroughFields))
-	before := make(map[string][]byte, len(passthroughFields))
-	for _, name := range passthroughFields {
-		raw, present := obj.Fields[name]
-		if !present {
-			continue
-		}
-		var value interface{}
-		if err := json.Unmarshal(raw, &value); err != nil {
-			return normalizeMessagesForPassthroughDecode(body, model, isRealAnthropicBackend, profile)
-		}
-		request[name] = value
-		// How the value encodes before any rule touches it: a field is
-		// written back only if it encodes differently afterwards.
-		if encoded, err := json.Marshal(value); err == nil {
-			before[name] = encoded
-		}
+	request, _ := body.Top().Project(passthroughFields...)
+	// How each value encodes before any rule touches it: a field is written back
+	// only if it encodes differently afterwards.
+	before := make(map[string][]byte, len(request))
+	for name, value := range request {
+		before[name], _ = json.Marshal(value)
 	}
 	if err := normalizePassthroughFields(request, model, isRealAnthropicBackend, profile); err != nil {
 		return nil, err
 	}
+	obj := body.Object()
 	for _, name := range passthroughFields {
 		value, present := request[name]
 		if !present {
@@ -327,25 +291,12 @@ func normalizeMessagesObject(obj *jsonscan.Object, body []byte, model string, is
 			obj.Fields[name] = encoded
 		}
 	}
-	return obj.Encode(), nil
+	return body.Encode(obj), nil
 }
 
 // passthroughFields are the only top-level fields
 // NormalizeMessagesForPassthrough's rules read or write.
-var passthroughFields = [...]string{"temperature", "top_p", "top_k", "thinking", "output_config", "max_tokens", "anthropic_beta"}
-
-// normalizeMessagesForPassthroughDecode applies the same rules by decoding
-// the whole body and encoding it again.
-func normalizeMessagesForPassthroughDecode(body []byte, model string, isRealAnthropicBackend bool, profile *config.MessagesReasoning) ([]byte, error) {
-	var request map[string]interface{}
-	if err := json.Unmarshal(body, &request); err != nil {
-		return nil, converterutil.RequestJSONValidationError(err)
-	}
-	if err := normalizePassthroughFields(request, model, isRealAnthropicBackend, profile); err != nil {
-		return nil, err
-	}
-	return json.Marshal(request)
-}
+var passthroughFields = []string{"temperature", "top_p", "top_k", "thinking", "output_config", "max_tokens", "anthropic_beta"}
 
 // normalizePassthroughFields is the rule set itself, on a decoded request or
 // on just its passthroughFields.

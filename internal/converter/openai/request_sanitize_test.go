@@ -1,10 +1,13 @@
 package openai
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 func TestDropEmptyTools(t *testing.T) {
@@ -64,7 +67,7 @@ func TestDropNullParams(t *testing.T) {
 	keys := []string{"max_tokens", "max_completion_tokens", "max_output_tokens"}
 
 	t.Run("null limits are removed, the rest stays", func(t *testing.T) {
-		out := decodeBody(t, DropNullParams([]byte(`{"model":"m","max_tokens":null,"max_completion_tokens":null,"max_output_tokens":null,"temperature":null}`), keys...))
+		out := decodeBody(t, DropNullParams(reqbody.Parse([]byte(`{"model":"m","max_tokens":null,"max_completion_tokens":null,"max_output_tokens":null,"temperature":null}`)), keys...).Bytes())
 		assert.NotContains(t, out, "max_tokens")
 		assert.NotContains(t, out, "max_completion_tokens")
 		assert.NotContains(t, out, "max_output_tokens")
@@ -72,8 +75,14 @@ func TestDropNullParams(t *testing.T) {
 		assert.Equal(t, "m", out["model"])
 	})
 
+	t.Run("the caller's list is left alone", func(t *testing.T) {
+		list := slices.Clone(keys)
+		DropNullParams(reqbody.Parse([]byte(`{"max_output_tokens":null}`)), list...)
+		assert.Equal(t, keys, list)
+	})
+
 	t.Run("a numeric limit is kept", func(t *testing.T) {
-		out := decodeBody(t, DropNullParams([]byte(`{"model":"m","max_tokens":128,"max_completion_tokens":null}`), keys...))
+		out := decodeBody(t, DropNullParams(reqbody.Parse([]byte(`{"model":"m","max_tokens":128,"max_completion_tokens":null}`)), keys...).Bytes())
 		assert.EqualValues(t, 128, out["max_tokens"])
 		assert.NotContains(t, out, "max_completion_tokens")
 	})
@@ -85,7 +94,7 @@ func TestDropNullParams(t *testing.T) {
 			`{"model":"m"}`,
 			`not json null`,
 		} {
-			assert.Equal(t, body, string(DropNullParams([]byte(body), keys...)), body)
+			assert.Equal(t, body, string(DropNullParams(reqbody.Parse([]byte(body)), keys...).Bytes()), body)
 		}
 	})
 }

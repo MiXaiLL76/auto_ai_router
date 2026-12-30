@@ -10,9 +10,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody/bodytest"
 )
 
-// injectCacheControl and NormalizeMessagesForPassthrough no longer decode the
+// InjectCacheControl and NormalizeMessagesForPassthrough no longer decode the
 // conversation. injectCacheControlDecode and
 // normalizeMessagesForPassthroughDecode are the previous, whole-body
 // implementations; outcome, error and resulting JSON must match them.
@@ -33,12 +35,23 @@ func sameDecodedJSON(a, b []byte) bool {
 	return reflect.DeepEqual(av, bv)
 }
 
+// decodable is false for the document null, refused at ingress, and for a body
+// with a number outside the float64 range, which the decode paths refuse outright.
+func decodable(body []byte) bool {
+	var full map[string]interface{}
+	return !json.Valid(body) || (json.Unmarshal(body, &full) == nil && full != nil)
+}
+
 func assertInjectCacheControlMatchesDecode(t testing.TB, body []byte) {
 	t.Helper()
-	got, gotOutcome := injectCacheControl(bytes.Clone(body))
+	body = reqbody.Parse(body).Bytes()
+	if !decodable(body) {
+		return
+	}
+	got, gotOutcome := InjectCacheControl(reqbody.New(bytes.Clone(body)))
 	want, wantOutcome := injectCacheControlDecode(bytes.Clone(body))
-	if gotOutcome != wantOutcome || !sameDecodedJSON(got, want) {
-		t.Fatalf("injectCacheControl: outcome %q, decode path %q\n got %.600q\nwant %.600q\n for %.400q", gotOutcome, wantOutcome, got, want, body)
+	if gotOutcome != wantOutcome || !sameDecodedJSON(got.Bytes(), want) {
+		t.Fatalf("injectCacheControl: outcome %q, decode path %q\n got %.600q\nwant %.600q\n for %.400q", gotOutcome, wantOutcome, got.Bytes(), want, body)
 	}
 }
 
@@ -48,6 +61,10 @@ var passthroughModels = []struct {
 }{
 	{"claude-sonnet-4-5", true}, {"claude-sonnet-5-5", true}, {"claude-opus-4-7", true}, {"claude-haiku-5-5", false},
 	{"claude-3-5-sonnet", true}, {"glm-4.6", false}, {"", false},
+}
+
+func normalizePassthroughBytes(body []byte, model string, real bool, profile *config.MessagesReasoning) ([]byte, error) {
+	return bodytest.Bytes2(NormalizeMessagesForPassthrough(reqbody.Parse(body), model, real, profile))
 }
 
 // normalizeOutcome runs one implementation and records a panic as an outcome:
@@ -66,9 +83,13 @@ func normalizeOutcome(fn func([]byte, string, bool, *config.MessagesReasoning) (
 
 func assertNormalizePassthroughMatchesDecode(t testing.TB, body []byte) {
 	t.Helper()
+	body = reqbody.Parse(body).Bytes()
+	if !decodable(body) {
+		return
+	}
 	for _, profile := range []*config.MessagesReasoning{nil, {AdaptiveEffort: "high"}} {
 		for _, m := range passthroughModels {
-			got, gotErr, gotPanic := normalizeOutcome(NormalizeMessagesForPassthroughWithReasoning, body, m.model, m.real, profile)
+			got, gotErr, gotPanic := normalizeOutcome(normalizePassthroughBytes, body, m.model, m.real, profile)
 			want, wantErr, wantPanic := normalizeOutcome(normalizeMessagesForPassthroughDecode, body, m.model, m.real, profile)
 			if gotPanic != wantPanic {
 				t.Fatalf("NormalizeMessagesForPassthrough(%q, real=%v): panicked=%v, decode path panicked=%v\n for %.400q", m.model, m.real, gotPanic, wantPanic, body)
@@ -169,21 +190,21 @@ func TestNormalizeMessagesForPassthroughMatchesDecodePath(t *testing.T) {
 // with comes back as the same slice.
 func TestPassthroughHelpersLeaveUnaffectedBodyAlone(t *testing.T) {
 	supplied := []byte(`{"model":"claude-3-5-sonnet","max_tokens":10,"system":[{"type":"text","text":"s","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"a"},{"role":"user","content":"b"}]}`)
-	got, outcome := injectCacheControl(supplied)
-	if outcome != CacheControlClientSupplied || &got[0] != &supplied[0] {
-		t.Fatalf("outcome %q, copied=%v", outcome, &got[0] != &supplied[0])
+	got, outcome := InjectCacheControl(reqbody.New(supplied))
+	if outcome != CacheControlClientSupplied || &got.Bytes()[0] != &supplied[0] {
+		t.Fatalf("outcome %q, copied=%v", outcome, &got.Bytes()[0] != &supplied[0])
 	}
 	plain := []byte(`{"model":"claude-3-5-sonnet","max_tokens":10,"messages":[{"role":"user","content":"a"}]}`)
-	out, err := NormalizeMessagesForPassthrough(plain, "claude-3-5-sonnet", true)
+	out, err := bodytest.Bytes2(NormalizeMessagesForPassthrough(reqbody.Parse(plain), "claude-3-5-sonnet", true, nil))
 	if err != nil || &out[0] != &plain[0] {
 		t.Fatalf("err %v, copied=%v: %s", err, &out[0] != &plain[0], out)
 	}
 	// And when a marker is injected, only the marked messages are rewritten.
 	body := []byte(`{"messages":[ {"role":"user","content":"keep  spacing <1>"} , {"role":"user","content":"mark"} , {"role":"user","content":"keep  spacing <2>"} ]}`)
-	got, outcome = injectCacheControl(body)
-	want := `{"messages":[{"role":"user","content":"keep  spacing <1>"},{"content":[{"cache_control":{"type":"ephemeral"},"text":"mark","type":"text"}],"role":"user"},{"role":"user","content":"keep  spacing <2>"}]}`
-	if outcome != CacheControlRouterInjected || string(got) != want {
-		t.Fatalf("outcome %q\n got %s\nwant %s", outcome, got, want)
+	got, outcome = InjectCacheControl(reqbody.New(body))
+	want := `{"messages":[{"role":"user","content":"keep  spacing <1>"},{"role":"user","content":[{"cache_control":{"type":"ephemeral"},"text":"mark","type":"text"}]},{"role":"user","content":"keep  spacing <2>"}]}`
+	if outcome != CacheControlRouterInjected || string(got.Bytes()) != want {
+		t.Fatalf("outcome %q\n got %s\nwant %s", outcome, got.Bytes(), want)
 	}
 }
 
@@ -222,11 +243,6 @@ func FuzzPassthroughHelpers(f *testing.F) {
 		f.Add([]byte(body))
 	}
 	f.Fuzz(func(t *testing.T, body []byte) {
-		var asRaw map[string]json.RawMessage
-		var full map[string]interface{}
-		if json.Unmarshal(body, &asRaw) == nil && json.Unmarshal(body, &full) != nil {
-			t.Skip() // a number outside float64: the decode paths refuse such a body outright
-		}
 		assertInjectCacheControlMatchesDecode(t, body)
 		assertNormalizePassthroughMatchesDecode(t, body)
 	})

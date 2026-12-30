@@ -3,6 +3,9 @@ package moonshottools
 import (
 	"encoding/json"
 	"testing"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody/bodytest"
 )
 
 func TestPlanToolsDetectsBuiltins(t *testing.T) {
@@ -59,7 +62,7 @@ func TestPlanToolsDetectsBuiltins(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			plan := PlanTools([]byte(tc.body))
+			plan := PlanTools(reqbody.Parse([]byte(tc.body)))
 			if tc.wantNil {
 				if plan != nil {
 					t.Fatalf("expected no plan, got %+v", plan)
@@ -94,10 +97,7 @@ func TestRewriteRequestReplacesBuiltinsWithFunctions(t *testing.T) {
 		]
 	}`)
 
-	rewritten, plan, err := RewriteRequest(body)
-	if err != nil {
-		t.Fatalf("RewriteRequest: %v", err)
-	}
+	rewritten, plan := bodytest.Bytes2(RewriteRequest(reqbody.Parse(body)))
 	if plan == nil || !plan.NeedsSearch || !plan.NeedsSearchPro || !plan.NeedsFetch {
 		t.Fatalf("unexpected plan: %+v", plan)
 	}
@@ -141,10 +141,7 @@ func TestRewriteRequestReplacesBuiltinsWithFunctions(t *testing.T) {
 
 func TestRewriteRequestKeepsBodyWithoutBuiltins(t *testing.T) {
 	body := []byte(`{"model":"kimi-k2","tools":[{"type":"function","function":{"name":"lookup"}}]}`)
-	rewritten, plan, err := RewriteRequest(body)
-	if err != nil {
-		t.Fatalf("RewriteRequest: %v", err)
-	}
+	rewritten, plan := bodytest.Bytes2(RewriteRequest(reqbody.Parse(body)))
 	if plan != nil {
 		t.Errorf("expected no plan, got %+v", plan)
 	}
@@ -165,10 +162,7 @@ func TestRewriteResponsesRequestReplacesBuiltinsWithFunctions(t *testing.T) {
 		]
 	}`)
 
-	rewritten, plan, err := RewriteResponsesRequest(body)
-	if err != nil {
-		t.Fatalf("RewriteResponsesRequest: %v", err)
-	}
+	rewritten, plan := bodytest.Bytes2(RewriteResponsesRequest(reqbody.Parse(body)))
 	if plan == nil || !plan.NeedsSearch || !plan.NeedsSearchPro || !plan.NeedsFetch {
 		t.Fatalf("unexpected plan: %+v", plan)
 	}

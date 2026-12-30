@@ -3,6 +3,8 @@ package anthropic
 import (
 	"strings"
 	"testing"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // Escaped spellings are written with a %u marker and turned into real
@@ -55,14 +57,14 @@ func TestEscapedTestInputsAreReallyEscaped(t *testing.T) {
 		t.Fatalf("test inputs lost their escapes: %s", escapedCacheMarkerBodies[0])
 	}
 	// A marker under an escaped key is a marker.
-	if got := CountCacheMarkers([]byte(escapedCacheMarkerBodies[0])); got.Messages != 1 {
+	if got := CountCacheMarkers(reqbody.Parse([]byte(escapedCacheMarkerBodies[0]))); got.Messages != 1 {
 		t.Fatalf("escaped cache_control key not counted: %+v", got)
 	}
-	if got := CountCacheMarkers([]byte(escapedCacheMarkerBodies[3])); got.System != 1 || got.Tools != 1 || got.TTL1h != 1 {
+	if got := CountCacheMarkers(reqbody.Parse([]byte(escapedCacheMarkerBodies[3]))); got.System != 1 || got.Tools != 1 || got.TTL1h != 1 {
 		t.Fatalf("fully escaped key not counted: %+v", got)
 	}
 	// Text that merely contains an escape is not.
-	if got := CountCacheMarkers([]byte(escapedCacheMarkerBodies[5])); got.Total() != 0 {
+	if got := CountCacheMarkers(reqbody.Parse([]byte(escapedCacheMarkerBodies[5]))); got.Total() != 0 {
 		t.Fatalf("counted a marker that is not there: %+v", got)
 	}
 }

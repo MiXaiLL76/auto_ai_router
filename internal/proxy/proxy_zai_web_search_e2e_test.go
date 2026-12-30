@@ -10,6 +10,7 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	pricing "github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -205,9 +206,9 @@ func TestWebSearchResultsStripReader(t *testing.T) {
 
 func TestWebSearchResultsHiddenFromClient(t *testing.T) {
 	body := []byte(`{"model":"glm","tools":[{"type":"web_search","web_search":{"enable":true}}]}`)
-	assert.True(t, webSearchResultsHiddenFromClient(nil, "/v1/chat/completions", body))
-	assert.True(t, webSearchResultsHiddenFromClient(nil, "/chat/completions", body))
-	assert.False(t, webSearchResultsHiddenFromClient(nil, "/v1/responses", body))
-	assert.False(t, webSearchResultsHiddenFromClient(nil, "/v1/chat/completions",
-		[]byte(`{"model":"glm","tools":[{"type":"web_search","web_search":{"enable":true,"search_result":true}}]}`)))
+	assert.True(t, webSearchResultsHiddenFromClient("/v1/chat/completions", reqbody.New(body)))
+	assert.True(t, webSearchResultsHiddenFromClient("/chat/completions", reqbody.New(body)))
+	assert.False(t, webSearchResultsHiddenFromClient("/v1/responses", reqbody.New(body)))
+	assert.False(t, webSearchResultsHiddenFromClient("/v1/chat/completions",
+		reqbody.New([]byte(`{"model":"glm","tools":[{"type":"web_search","web_search":{"enable":true,"search_result":true}}]}`))))
 }

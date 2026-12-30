@@ -3,6 +3,8 @@ package proxy
 import (
 	"strings"
 	"testing"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // Escaped spellings are written with a %u marker and turned into real
@@ -69,13 +71,13 @@ func TestEscapedTestInputsAreReallyEscaped(t *testing.T) {
 		t.Fatalf("test inputs lost their escapes: %s", escapedRequestScanBodies[0])
 	}
 	// An escaped key means what the plain one means.
-	if ok, source, _ := requestReasoningDetails([]byte(escapedRequestScanBodies[0])); !ok || source != "reasoning_effort" {
+	if ok, source, _ := requestReasoningDetails(reqbody.Parse([]byte(escapedRequestScanBodies[0]))); !ok || source != "reasoning_effort" {
 		t.Fatalf("escaped reasoning_effort key not recognised: %v %q", ok, source)
 	}
-	if ok, source, _ := requestReasoningDetails([]byte(escapedRequestScanBodies[5])); !ok || source != "reasoning_effort" {
+	if ok, source, _ := requestReasoningDetails(reqbody.Parse([]byte(escapedRequestScanBodies[5]))); !ok || source != "reasoning_effort" {
 		t.Fatalf("fully escaped key not recognised: %v %q", ok, source)
 	}
-	if ok, _ := extractWebSearchRequestUsage([]byte(escapedRequestScanBodies[7]), "application/json"); !ok {
+	if ok, _ := webSearchRequestUsage(reqbody.Parse([]byte(escapedRequestScanBodies[7])), "application/json"); !ok {
 		t.Fatal("escaped tools key not recognised")
 	}
 	got, err := sanitizeJSONRequestBody([]byte(escapedSanitizeBodies[0]), false)

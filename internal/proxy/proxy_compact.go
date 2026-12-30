@@ -12,6 +12,8 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
+	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/mixaill76/auto_ai_router/internal/requestid"
 )
 
@@ -48,19 +50,19 @@ func (p *Proxy) handleCompactResponse(w http.ResponseWriter, r *http.Request) {
 	}
 	rawToken, _ := extractClientToken(r)
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, 10<<20))
+	submitted, err := io.ReadAll(io.LimitReader(r.Body, 10<<20))
 	if err != nil {
 		WriteErrorBadRequest(w, "Failed to read request body")
 		return
 	}
 
-	var raw map[string]interface{}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	body := reqbody.Parse(submitted)
+	if body.Top() == nil {
 		WriteErrorBadRequest(w, "Invalid JSON")
 		return
 	}
 
-	model, _ := raw["model"].(string)
+	model, _ := jsonscan.String(body.Raw("model"))
 	if model == "" {
 		WriteErrorBadRequest(w, "model is required for compaction")
 		return
@@ -77,7 +79,7 @@ func (p *Proxy) handleCompactResponse(w http.ResponseWriter, r *http.Request) {
 	// Build a chat completions request that asks the model to compact the conversation.
 	chatReq := map[string]interface{}{
 		"model":    model,
-		"messages": buildCompactionMessages(raw["input"]),
+		"messages": buildCompactionMessages(decodeMember(body, "input")),
 	}
 	chatBody, err := json.Marshal(chatReq)
 	if err != nil {
@@ -85,7 +87,7 @@ func (p *Proxy) handleCompactResponse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx := context.WithValue(p.withScopedInput(r.Context(), body), moderationInputKey{}, moderationInput{
+	ctx := context.WithValue(p.withScopedInput(r.Context(), submitted), moderationInputKey{}, moderationInput{
 		checked: true, observation: logCtx.moderationObservation, eventID: logCtx.EventID,
 	})
 	internalReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://internal/v1/chat/completions", bytes.NewReader(chatBody))

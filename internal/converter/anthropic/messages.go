@@ -7,6 +7,7 @@ import (
 	converterutil "github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // SamplingRemoved reports whether the Claude model rejects the sampling parameters
@@ -633,17 +634,17 @@ func OpenAIToBedrock(openAIBody []byte, model string, budget *converterutil.Imag
 		return nil, err
 	}
 
-	return MessagesToBedrock(anthropicBody)
+	out, err := MessagesToBedrock(reqbody.New(anthropicBody))
+	return out.Bytes(), err
 }
 
 // MessagesToBedrock moves model and streaming selection to the InvokeModel URL.
 // Keep the conversation and tool definitions intact, including repeated tool IDs.
-func MessagesToBedrock(body []byte) ([]byte, error) {
-	top, ok := jsonscan.ScanTop(body)
-	if !ok {
+func MessagesToBedrock(body *reqbody.Body) (*reqbody.Body, error) {
+	if body.Top() == nil {
 		return nil, converterutil.NewRequestValidationError("messages", "Invalid Messages request")
 	}
-	return top.Rewrite(
+	return body.Edit(
 		jsonscan.Edit{Name: "model"},
 		jsonscan.Edit{Name: "stream"},
 		jsonscan.Edit{Name: "stream_options"},

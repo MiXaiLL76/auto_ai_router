@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // Moderation being off leaves p.moderation nil, and the hook runs on every
@@ -21,7 +23,7 @@ func TestRejectModeratedRequestWithModerationDisabled(t *testing.T) {
 			logCtx := testLogCtx(t)
 			logCtx.TokenInfo = nil
 			require.NotPanics(t, func() {
-				blocked := prx.rejectModeratedRequest(httptest.NewRecorder(), request, logCtx, []byte(`{"messages":[]}`), "m")
+				blocked := prx.rejectModeratedRequest(httptest.NewRecorder(), request, logCtx, reqbody.Parse([]byte(`{"messages":[]}`)), "m")
 				require.False(t, blocked)
 			})
 		})

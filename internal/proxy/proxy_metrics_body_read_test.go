@@ -10,6 +10,7 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/monitoring"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -98,7 +99,7 @@ func TestExecuteProxyRequest_BodyTooLarge_RecordsCredentialError(t *testing.T) {
 	upstreamReq.Header.Set("Authorization", "Bearer key")
 	w := httptest.NewRecorder()
 
-	proxyResp, err := prx.forwardToProxy(w, upstreamReq, "test-model", cred, []byte("body"), time.Now().UTC(), nil)
+	proxyResp, err := prx.forwardToProxy(w, upstreamReq, "test-model", cred, reqbody.New([]byte("body")), time.Now().UTC(), nil)
 
 	require.Error(t, err)
 	require.Nil(t, proxyResp)

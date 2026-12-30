@@ -3,6 +3,8 @@ package openai
 import (
 	"strings"
 	"testing"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // Escaped spellings are written with a %u marker and turned into real
@@ -52,7 +54,7 @@ func TestEscapedTestInputsAreReallyEscaped(t *testing.T) {
 		t.Fatalf("test inputs lost their escapes: %s", escapedRequestRuleBodies[0])
 	}
 	// A role spelled with an escape is still the developer role.
-	out := string(NormalizeDeveloperRole([]byte(escapedRequestRuleBodies[0])))
+	out := string(NormalizeDeveloperRole(reqbody.Parse([]byte(escapedRequestRuleBodies[0]))).Bytes())
 	if strings.Count(out, `"system"`) != 2 {
 		t.Fatalf("escaped developer roles not renamed: %s", out)
 	}

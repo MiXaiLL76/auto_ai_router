@@ -15,6 +15,8 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter/publicrefusal"
+	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 const MaxSanitizingSSELineBytes = 1 << 20
@@ -60,24 +62,18 @@ func IsProviderInternalResponseHeader(key string) bool {
 	return false
 }
 
-func UnsupportedRequest(body []byte, _ string) string {
-	if len(bytes.TrimSpace(body)) == 0 {
-		return ""
-	}
-
-	var root any
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.UseNumber()
-	if err := decoder.Decode(&root); err != nil {
-		return ""
-	}
-
-	obj, ok := root.(map[string]any)
-	if !ok {
-		return ""
-	}
-	if hasServerToolUseMessageBlock(obj) {
-		return "server_tool_use"
+func UnsupportedRequest(body *reqbody.Body, _ string) string {
+	for _, name := range []string{"messages", "input"} {
+		messages, _ := body.Items(name)
+		for _, message := range messages {
+			blocks, _ := jsonscan.ScanItems(message.Content())
+			for _, block := range blocks {
+				kind, _ := jsonscan.String(block.Type())
+				if strings.EqualFold(strings.TrimSpace(kind), "server_tool_use") {
+					return "server_tool_use"
+				}
+			}
+		}
 	}
 	return ""
 }
@@ -452,48 +448,4 @@ func splitSSELineEnding(line []byte) (content, ending []byte) {
 		return line[:len(line)-2], line[len(line)-2:]
 	}
 	return line[:len(line)-1], line[len(line)-1:]
-}
-
-func hasServerToolUseMessageBlock(obj map[string]any) bool {
-	return hasServerToolUseInMessages(obj["messages"]) ||
-		hasServerToolUseInMessages(obj["input"])
-}
-
-func hasServerToolUseInMessages(value any) bool {
-	messages, ok := value.([]any)
-	if !ok {
-		return false
-	}
-	for _, message := range messages {
-		messageObj, ok := message.(map[string]any)
-		if !ok {
-			continue
-		}
-		if hasServerToolUseContentBlock(messageObj["content"]) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasServerToolUseContentBlock(value any) bool {
-	blocks, ok := value.([]any)
-	if !ok {
-		return false
-	}
-	for _, block := range blocks {
-		blockObj, ok := block.(map[string]any)
-		if !ok {
-			continue
-		}
-		if strings.EqualFold(strings.TrimSpace(stringValue(blockObj["type"])), "server_tool_use") {
-			return true
-		}
-	}
-	return false
-}
-
-func stringValue(value any) string {
-	s, _ := value.(string)
-	return s
 }

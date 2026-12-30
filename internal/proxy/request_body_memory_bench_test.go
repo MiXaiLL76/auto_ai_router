@@ -8,6 +8,7 @@ import (
 
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // Run with -benchtime=100x to profile a full window of live reads or queued rows.
@@ -52,7 +53,7 @@ func BenchmarkRequestBodyMemory(b *testing.B) {
 			logCtx := testLogCtx(b)
 			logCtx.StreamOutcome = "completed"
 			logCtx.CompletionStartTime = logCtx.StartTime.Add(time.Second)
-			logCtx.scanBody(benchmarkReadBody(b, payload))
+			reqbody.New(benchmarkReadBody(b, payload)).Top()
 			if err := prx.logSpendToLiteLLMDB(logCtx); err != nil {
 				b.Fatal(err)
 			}

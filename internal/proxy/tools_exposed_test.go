@@ -7,6 +7,7 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/deepseektools"
 	"github.com/mixaill76/auto_ai_router/internal/moonshottools"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // TestEveryToolTheRunnerOwnsIsExposed pins the two lists together: the gate
@@ -18,7 +19,7 @@ func TestEveryToolTheRunnerOwnsIsExposed(t *testing.T) {
 	cases := []struct {
 		name   string
 		owns   func(string) bool
-		expose func([]byte) bool
+		expose func(*reqbody.Body) bool
 		names  []string
 	}{
 		{
@@ -45,7 +46,7 @@ func TestEveryToolTheRunnerOwnsIsExposed(t *testing.T) {
 					t.Fatalf("the %s runner does not own %q: the test lists a name it no longer runs", tc.name, name)
 				}
 				body := fmt.Sprintf(`{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":%q}}]}`, name)
-				if !tc.expose([]byte(body)) {
+				if !tc.expose(reqbody.Parse([]byte(body))) {
 					t.Errorf("ExposesTool does not see %q, but the runner runs it: the stream would skip the loop", name)
 				}
 			}
@@ -65,10 +66,10 @@ func TestExposesToolIgnoresAClientToolAndAnEmptyRequest(t *testing.T) {
 		"not json":        `{"messages":`,
 	}
 	for name, body := range bodies {
-		if deepseektools.ExposesTool([]byte(body)) {
+		if deepseektools.ExposesTool(reqbody.Parse([]byte(body))) {
 			t.Errorf("deepseek ExposesTool = true for %s, want false", name)
 		}
-		if moonshottools.ExposesTool([]byte(body)) {
+		if moonshottools.ExposesTool(reqbody.Parse([]byte(body))) {
 			t.Errorf("moonshot ExposesTool = true for %s, want false", name)
 		}
 	}

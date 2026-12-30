@@ -12,12 +12,15 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
 	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	"github.com/mixaill76/auto_ai_router/internal/models"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody/bodytest"
 )
 
 type nativeWSTestDB struct {
@@ -371,15 +374,15 @@ func TestNativeWebSocketHistoryBudgetEstimate(t *testing.T) {
 	setTestModelPrice(prx, "gpt-6-astra", &models.ModelPrice{InputCostPerToken: 1, OutputCostPerToken: 2})
 	body := []byte(`{"input":"new input","max_output_tokens":10}`)
 	plain := &RequestLogContext{}
-	base, ok := prx.estimateRequestCost(plain, "gpt-6-astra", "gpt-6-astra", "gpt-6-astra", body)
+	base, ok := prx.estimateRequestCost(plain, "gpt-6-astra", "gpt-6-astra", "gpt-6-astra", reqbody.Parse(body))
 	require.True(t, ok)
 	ctx := context.WithValue(context.Background(), nativeWSRoutingKey{}, &nativeWSRouting{historyTokens: 1000})
 	logCtx := &RequestLogContext{Request: httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx)}
-	got, ok := prx.estimateRequestCost(logCtx, "gpt-6-astra", "gpt-6-astra", "gpt-6-astra", body)
+	got, ok := prx.estimateRequestCost(logCtx, "gpt-6-astra", "gpt-6-astra", "gpt-6-astra", reqbody.Parse(body))
 	require.True(t, ok)
 	assert.Equal(t, base+1000, got)
-	prx.setPromptTokensEstimate(logCtx, body, "gpt-6-astra")
-	assert.Equal(t, 1000+estimatePromptTokensForModel(body, "gpt-6-astra"), logCtx.promptTokensEstimate())
+	prx.setPromptTokensEstimate(logCtx, reqbody.Parse(body), "gpt-6-astra")
+	assert.Equal(t, 1000+estimatePromptTokensForModel(reqbody.Parse(body), "gpt-6-astra"), logCtx.promptTokensEstimate())
 }
 
 func TestNativeWebSocketSteerFailureAllowsRetry(t *testing.T) {
@@ -593,7 +596,7 @@ func TestNativeWebSocketPrepareStripsHandshakeHeaders(t *testing.T) {
 		"Sec-Websocket-Extensions": {"permessage-deflate"},
 	}
 	s := &nativeWSSession{proxy: f.proxy, request: req, client: f.client}
-	turn, _, ok := s.prepare(map[string]json.RawMessage{"model": json.RawMessage(`"astra"`), "input": json.RawMessage(`"hi"`)}, 0, nil)
+	turn, _, ok := s.prepare(reqbody.Parse([]byte(`{"model":"astra","input":"hi"}`)), 0, nil)
 	require.True(t, ok)
 	t.Cleanup(func() { f.proxy.reconcileBudgetAndRateLimits(turn.log, 0) })
 	assert.False(t, websocket.IsWebSocketUpgrade(turn.log.Request))
@@ -618,7 +621,7 @@ func TestNativeWebSocketInvalidPreparedBodyReportsError(t *testing.T) {
 				defer func() { _ = conn.Close() }()
 				s := &nativeWSSession{proxy: prx, client: conn}
 				logCtx := &RequestLogContext{}
-				wire, ok := s.prepareWireBody(logCtx, []byte(body))
+				wire, ok := bodytest.Bytes2(s.prepareWireBody(logCtx, reqbody.Parse([]byte(body))))
 				assert.False(t, ok)
 				assert.Nil(t, wire)
 				reconciled <- logCtx.budgetReconciled

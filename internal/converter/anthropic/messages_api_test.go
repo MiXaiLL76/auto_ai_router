@@ -8,11 +8,14 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/mixaill76/auto_ai_router/internal/config"
-	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
-	"github.com/mixaill76/auto_ai_router/internal/testhelpers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody/bodytest"
+	"github.com/mixaill76/auto_ai_router/internal/testhelpers"
 )
 
 func TestMessagesToChat_DisabledThinkingEffort(t *testing.T) {
@@ -626,7 +629,7 @@ func roundTripFirstUserBlock(t *testing.T, messagesBody []byte) map[string]inter
 // credential (this function), for no reason other than which route happened to handle
 // it.
 func TestNormalizeMessagesForPassthrough_MalformedJSONClassifiesAs400(t *testing.T) {
-	_, err := NormalizeMessagesForPassthrough([]byte(`{not valid json`), "claude-opus-4.7", true)
+	_, err := bodytest.Bytes2(NormalizeMessagesForPassthrough(reqbody.Parse([]byte(`{not valid json`)), "claude-opus-4.7", true, nil))
 	require.Error(t, err)
 	var validationErr *converterutil.RequestValidationError
 	require.True(t, errors.As(err, &validationErr))
@@ -648,7 +651,7 @@ func TestNormalizeMessagesForPassthrough_AdaptiveThinkingBeta(t *testing.T) {
 		"anthropic_beta":["prompt-caching-2024-07-31"]
 	}`)
 
-	out, err := NormalizeMessagesForPassthrough(body, "claude-opus-4.7", true)
+	out, err := bodytest.Bytes2(NormalizeMessagesForPassthrough(reqbody.Parse(body), "claude-opus-4.7", true, nil))
 	require.NoError(t, err)
 
 	var got map[string]interface{}
@@ -668,7 +671,7 @@ func TestNormalizeMessagesForPassthrough_SamplingRemoved(t *testing.T) {
 	body := `{"model":"M","max_tokens":100,"temperature":0.3,"top_p":0.9,"top_k":40,"messages":[{"role":"user","content":"hi"}]}`
 
 	for _, m := range []string{"claude-opus-4-7", "claude-opus-4-8", "claude-opus-5", "claude-sonnet-5", "claude-fable-5"} {
-		out, err := NormalizeMessagesForPassthrough([]byte(body), m, true)
+		out, err := bodytest.Bytes2(NormalizeMessagesForPassthrough(reqbody.Parse([]byte(body)), m, true, nil))
 		require.NoError(t, err)
 		var got map[string]interface{}
 		require.NoError(t, json.Unmarshal(out, &got))
@@ -678,7 +681,7 @@ func TestNormalizeMessagesForPassthrough_SamplingRemoved(t *testing.T) {
 		}
 	}
 	for _, m := range []string{"claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"} {
-		out, err := NormalizeMessagesForPassthrough([]byte(body), m, true)
+		out, err := bodytest.Bytes2(NormalizeMessagesForPassthrough(reqbody.Parse([]byte(body)), m, true, nil))
 		require.NoError(t, err)
 		var got map[string]interface{}
 		require.NoError(t, json.Unmarshal(out, &got))
@@ -696,7 +699,7 @@ func TestNormalizeMessagesForPassthrough_ThinkingForcesTempOnKeptModel(t *testin
 		"messages":[{"role":"user","content":"hi"}],
 		"thinking":{"type":"adaptive","effort":"high"}}`)
 
-	out, err := NormalizeMessagesForPassthrough(body, "claude-sonnet-4-6", true)
+	out, err := bodytest.Bytes2(NormalizeMessagesForPassthrough(reqbody.Parse(body), "claude-sonnet-4-6", true, nil))
 	require.NoError(t, err)
 	var got map[string]interface{}
 	require.NoError(t, json.Unmarshal(out, &got))
@@ -715,7 +718,7 @@ func TestNormalizeMessagesForPassthrough_LegacyBudgetUpgradedOnAdaptiveModel(t *
 		"thinking":{"type":"enabled","budget_tokens":20000}
 	}`)
 
-	out, err := NormalizeMessagesForPassthrough(body, "claude-opus-4.7", true)
+	out, err := bodytest.Bytes2(NormalizeMessagesForPassthrough(reqbody.Parse(body), "claude-opus-4.7", true, nil))
 	require.NoError(t, err)
 
 	var got map[string]interface{}
@@ -737,7 +740,7 @@ func TestNormalizeMessagesForPassthrough_DisablesThinkingForNonAnthropicBackend(
 		"messages":[{"role":"user","content":"hi"}]
 	}`)
 
-	out, err := NormalizeMessagesForPassthrough(body, "claude-opus-4.7", false)
+	out, err := bodytest.Bytes2(NormalizeMessagesForPassthrough(reqbody.Parse(body), "claude-opus-4.7", false, nil))
 	require.NoError(t, err)
 
 	var got map[string]interface{}
@@ -755,7 +758,7 @@ func TestNormalizeMessagesForPassthrough_NoThinkingLeavesRealAnthropicBodyUntouc
 		"messages":[{"role":"user","content":"hi"}]
 	}`)
 
-	out, err := NormalizeMessagesForPassthrough(body, "claude-opus-4.7", true)
+	out, err := bodytest.Bytes2(NormalizeMessagesForPassthrough(reqbody.Parse(body), "claude-opus-4.7", true, nil))
 	require.NoError(t, err)
 
 	var got map[string]interface{}
@@ -768,7 +771,7 @@ func TestNormalizeMessagesForPassthrough_NoThinkingLeavesRealAnthropicBodyUntouc
 func normalizePassthrough(t *testing.T, model string, realBackend bool, fields string) (map[string]interface{}, error) {
 	t.Helper()
 	body := `{"model":"m","max_tokens":100,"messages":[{"role":"user","content":"hi"}]` + fields + `}`
-	out, err := NormalizeMessagesForPassthrough([]byte(body), model, realBackend)
+	out, err := bodytest.Bytes2(NormalizeMessagesForPassthrough(reqbody.Parse([]byte(body)), model, realBackend, nil))
 	if err != nil {
 		return nil, err
 	}
@@ -796,7 +799,7 @@ func TestNormalizeMessagesForPassthrough_ExplicitEffortKept(t *testing.T) {
 func TestNormalizeMessagesForPassthrough_RouteEffortAddsBeta(t *testing.T) {
 	profile := &config.MessagesReasoning{AdaptiveEffort: "high"}
 	body := `{"model":"m","max_tokens":100,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"adaptive"}}`
-	out, err := NormalizeMessagesForPassthroughWithReasoning([]byte(body), "claude-sonnet-4-6", true, profile)
+	out, err := normalizePassthroughBytes([]byte(body), "claude-sonnet-4-6", true, profile)
 	require.NoError(t, err)
 	var got map[string]interface{}
 	require.NoError(t, json.Unmarshal(out, &got))
@@ -806,14 +809,14 @@ func TestNormalizeMessagesForPassthrough_RouteEffortAddsBeta(t *testing.T) {
 
 	// The client's effort wins over the route default.
 	clientBody := `{"model":"m","max_tokens":100,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"adaptive"},"output_config":{"effort":"low"}}`
-	out, err = NormalizeMessagesForPassthroughWithReasoning([]byte(clientBody), "claude-sonnet-4-6", true, profile)
+	out, err = normalizePassthroughBytes([]byte(clientBody), "claude-sonnet-4-6", true, profile)
 	require.NoError(t, err)
 	got = nil
 	require.NoError(t, json.Unmarshal(out, &got))
 	assert.Equal(t, map[string]interface{}{"effort": "low"}, got["output_config"])
 
 	// provider_default injects no effort, so no effort beta either.
-	out, err = NormalizeMessagesForPassthroughWithReasoning([]byte(body), "claude-sonnet-4-6", true,
+	out, err = normalizePassthroughBytes([]byte(body), "claude-sonnet-4-6", true,
 		&config.MessagesReasoning{AdaptiveEffort: config.MessagesAdaptiveProviderDefault})
 	require.NoError(t, err)
 	got = nil

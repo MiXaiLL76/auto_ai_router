@@ -20,13 +20,13 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
 	"github.com/mixaill76/auto_ai_router/internal/converter/vertex"
 	"github.com/mixaill76/auto_ai_router/internal/deepseektools"
-	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/auth"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/mixaill76/auto_ai_router/internal/moonshottools"
 	"github.com/mixaill76/auto_ai_router/internal/ratelimit"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/mixaill76/auto_ai_router/internal/responsestore"
 	"github.com/mixaill76/auto_ai_router/internal/scope"
 	"github.com/mixaill76/auto_ai_router/internal/security"
@@ -42,11 +42,11 @@ type orchestratedRequest struct {
 	// sum of the per-fetch timeouts, and the router keeps downloading long
 	// after the client has gone away.
 	imageBudget          *converterutil.ImageFetchBudget
-	body                 []byte // body with realModelID substituted (for non-proxy providers)
-	proxyBody            []byte // body with original modelID alias (for proxy forwarding)
+	body                 *reqbody.Body // body with realModelID substituted (for non-proxy providers)
+	proxyBody            *reqbody.Body // body with original modelID alias (for proxy forwarding)
 	proxyPath            string
-	baseBody             []byte
-	baseProxyBody        []byte
+	baseBody             *reqbody.Body
+	baseProxyBody        *reqbody.Body
 	modelID              string // alias name (for rate limiting, credential lookup, logging)
 	realModelID          string // real model name sent to provider (equals modelID if no alias configured)
 	baseRealModelID      string
@@ -106,13 +106,13 @@ type orchestratedRequest struct {
 	imageSlot *imageGenerationSlot
 }
 
-// releaseBodies drops the prepared variants after the last possible retry.
-// Streaming handlers keep their own input when they need it for usage or tools.
+// releaseBodies frees the prepared variants after the last possible retry, for
+// every holder at once. Streaming handlers keep the bytes they need for usage or
+// tools.
 func (req *orchestratedRequest) releaseBodies() {
-	req.body = nil
-	req.proxyBody = nil
-	req.baseBody = nil
-	req.baseProxyBody = nil
+	for _, body := range []*reqbody.Body{req.body, req.proxyBody, req.baseBody, req.baseProxyBody} {
+		body.Release()
+	}
 	if req.request != nil {
 		if route := reasoningRouteFrom(req.request.Context()); route != nil {
 			route.cleanable = nil
@@ -135,8 +135,8 @@ func (req *credentialPreparedRequest) fillDeepSeekReasoningContent() {
 	}
 }
 
-func (req *credentialPreparedRequest) rewriteStreamBodies(rewrite func([]byte) []byte) {
-	if bytes.Equal(req.body, req.proxyBody) {
+func (req *credentialPreparedRequest) rewriteStreamBodies(rewrite func(*reqbody.Body) *reqbody.Body) {
+	if bytes.Equal(req.body.Bytes(), req.proxyBody.Bytes()) {
 		req.body = rewrite(req.body)
 		req.proxyBody = req.body
 		return
@@ -145,9 +145,18 @@ func (req *credentialPreparedRequest) rewriteStreamBodies(rewrite func([]byte) [
 	req.proxyBody = rewrite(req.proxyBody)
 }
 
+// prepareCodexPassthrough prepares both variants for a native /v1/responses endpoint.
+func (req *credentialPreparedRequest) prepareCodexPassthrough(body, proxyBody *reqbody.Body, prevEntryHandled bool) {
+	req.body = responses.PrepareCodexPassthrough(body, prevEntryHandled)
+	req.proxyBody = req.body
+	if proxyBody != body {
+		req.proxyBody = responses.PrepareCodexPassthrough(proxyBody, prevEntryHandled)
+	}
+}
+
 type credentialPreparedRequest struct {
-	body                       []byte
-	proxyBody                  []byte
+	body                       *reqbody.Body
+	proxyBody                  *reqbody.Body
 	proxyPath                  string
 	realModelID                string
 	effortMap                  *config.ReasoningEffortMap // the route's reasoning_effort_map, nil when it has none
@@ -240,12 +249,7 @@ func (p *Proxy) orchestrateRequest(
 
 	logCtx.RequestEndpoint = r.URL.Path
 	logCtx.IsSystemOne = isSystemOnePath(r.URL.Path)
-	// One scan of the body's top-level layout answers every question asked
-	// about it below (reasoning fields, Responses API shape, Responses
-	// metadata); the conversation itself is not decoded for any of them.
-	// nil when the body is not a JSON object (multipart, malformed).
-	bodyTop := logCtx.scanBody(body)
-	logCtx.ReasoningRequested, logCtx.ReasoningSource, logCtx.ThinkingMode = requestReasoningDetailsTop(bodyTop)
+	logCtx.ReasoningRequested, logCtx.ReasoningSource, logCtx.ThinkingMode = requestReasoningDetails(body)
 	var policyDenylist []string
 	if logCtx.OrganizationPolicy != nil {
 		policyDenylist = logCtx.OrganizationPolicy.CredentialDenylist()
@@ -324,7 +328,7 @@ func (p *Proxy) orchestrateRequest(
 		routingExclusions[name] = true
 	}
 	if r.URL.Path == "/v1/messages" {
-		thinkingDisabled := anthropicconv.MessagesThinkingDisabled(bodyTop)
+		thinkingDisabled := anthropicconv.MessagesThinkingDisabled(body)
 		msgrExcluded := p.messagesReasoningExclusions(modelID, thinkingDisabled)
 		if !p.admitMessagesReasoning(w, logCtx, modelID, thinkingDisabled, routingExclusions, msgrExcluded) {
 			return nil, false
@@ -339,7 +343,7 @@ func (p *Proxy) orchestrateRequest(
 			routingExclusions[name] = true
 			reasoningExcluded[name] = true
 		}
-		fields, err := anthropicconv.InspectMessagesTools(bodyTop)
+		fields, err := anthropicconv.InspectMessagesTools(body)
 		if err != nil {
 			logCtx.Status, logCtx.HTTPStatus, logCtx.ErrorMsg = "failure", http.StatusBadRequest, err.Error()
 			WriteErrorBadRequest(w, err.Error())
@@ -365,19 +369,19 @@ func (p *Proxy) orchestrateRequest(
 	// baseBody and baseProxyBody must always change together (drifting apart has
 	// caused bugs before), so every rewrite of the base body goes through setBaseBody.
 	baseRealModelID := realModelID
-	var baseBody, baseProxyBody []byte
-	setBaseBody := func(newBody []byte) {
+	var baseBody, baseProxyBody *reqbody.Body
+	setBaseBody := func(newBody *reqbody.Body) {
 		baseBody = newBody
 		baseProxyBody = newBody
 		if modelID != baseRealModelID {
-			baseProxyBody = openai.ReplaceModelInBody(newBody, baseRealModelID, modelID)
+			baseProxyBody = openai.ReplaceModel(newBody, baseRealModelID, modelID)
 		}
 	}
 	setBaseBody(body)
 	basePath := r.URL.Path
 
 	// Detect Responses API requests and select credential before conversion.
-	isResponsesAPI := responses.IsResponsesAPITop(bodyTop) && strings.Contains(r.URL.Path, "/responses")
+	isResponsesAPI := responses.IsResponsesAPI(body) && strings.Contains(r.URL.Path, "/responses")
 	isMessagesAPI := r.URL.Path == "/v1/messages"
 
 	var responsesMetadata *responses.ResponsesMetadata
@@ -387,7 +391,7 @@ func (p *Proxy) orchestrateRequest(
 
 	if isResponsesAPI {
 		// Extract Responses-API-only metadata before the fields are deleted.
-		meta := responses.ExtractResponsesMetadataTop(bodyTop)
+		meta := responses.ExtractResponsesMetadata(body)
 		responsesMetadata = &meta
 		if streaming {
 			logCtx.responsesStreamEcho = responsesMetadata
@@ -529,7 +533,7 @@ func (p *Proxy) orchestrateRequest(
 	if !ok {
 		return nil, false
 	}
-	if visionBody != nil {
+	if visionBody != baseBody {
 		setBaseBody(visionBody)
 	}
 
@@ -581,9 +585,7 @@ func (p *Proxy) orchestrateRequest(
 	stickyCacheEligible := logCtx.SessionID != "" || preferredCredentialName != ""
 	autoCacheControlDisabled := logCtx.OrganizationPolicy.DisablesAutoCacheControl()
 	forceStreamForTTFTDisabled := logCtx.OrganizationPolicy.DisablesForceStreamForTTFT()
-	// The base body is final here: one scan for the options that rule out a
-	// forced stream serves every attempt of the request.
-	r = withForcedStreamKeyScan(r, baseBody)
+	r = withForcedStreamBase(r, baseBody)
 	credentialReq, prepErr := p.prepareRequestForCredential(
 		r,
 		baseBody,
@@ -816,8 +818,8 @@ func excludeCredentials(base, extra map[string]bool) map[string]bool {
 // same defaults.
 func (p *Proxy) prepareRequestForCredential(
 	r *http.Request,
-	baseBody []byte,
-	baseProxyBody []byte,
+	baseBody *reqbody.Body,
+	baseProxyBody *reqbody.Body,
 	modelID string,
 	baseRealModelID string,
 	basePath string,
@@ -879,18 +881,16 @@ func (p *Proxy) prepareRequestForCredential(
 // natively): it drops an empty tools array with its tool_choice and
 // parallel_tool_calls, rewrites the reasoning effort through the model's
 // reasoning_effort_map, and then applies the reasoning model param rules
-// (openai.ReplaceBodyParam / ReplaceResponsesBodyParam). Those rules run last
+// (all of them are openai.ClientParamRules). Those rules run last
 // because whether sampling params may stay depends on the effort the upstream
 // actually receives. Proxy-like credentials are skipped: the peer router owns
 // that model's config and does the same on its side.
-func (p *Proxy) sanitizeClientParams(r *http.Request, modelID string, cred *config.CredentialConfig, req credentialPreparedRequest) []byte {
+func (p *Proxy) sanitizeClientParams(r *http.Request, modelID string, cred *config.CredentialConfig, req credentialPreparedRequest) *reqbody.Body {
 	chatShaped := strings.HasSuffix(req.path, "/chat/completions")
 	if cred.IsProxyLike() ||
 		(!chatShaped && !req.passthroughResponses && !req.nativeResponses && !req.convertedToResponses) {
 		return req.body
 	}
-	// DropEmptyTools, MapReasoningEffort and the reasoning-model parameter
-	// rules, applied as one run so the body is read once for all three.
 	rules := openai.ClientParamRules{ModelID: req.realModelID, Chat: chatShaped}
 	if req.effortMap != nil {
 		rules.MapEffort = func(v string) (string, bool) {
@@ -916,13 +916,8 @@ func (p *Proxy) sanitizeClientParams(r *http.Request, modelID string, cred *conf
 	// replacement is Moonshot's own REST APIs, which the model cannot
 	// reach. The router takes the built-in tools over the same way.
 	if p.moonshotToolsEnabled && moonshotToolsEnabledFor(modelID, cred) {
-		rewritten, plan, rewriteErr := moonshottools.RewriteRequest(body)
-		switch {
-		case rewriteErr != nil:
-			p.logger.WarnContext(r.Context(), "Could not rewrite the built-in search tools for the router-run adapter",
-				"model", modelID, "credential", cred.Name, "error", rewriteErr)
-		case plan != nil:
-			body = rewritten
+		var plan *moonshottools.ToolPlan
+		if body, plan = moonshottools.RewriteRequest(body); plan != nil {
 			p.logger.DebugContext(r.Context(), "Router will run the built-in search/fetch tools itself",
 				"model", modelID, "credential", cred.Name, "plan", describeMoonshotToolPlan(plan))
 		}
@@ -942,7 +937,7 @@ func (p *Proxy) sanitizeClientParams(r *http.Request, modelID string, cred *conf
 // tool the router runs must be diverted to the conversion path (where the
 // adapter takes the tool over), because the provider would refuse the
 // built-in tool as it is.
-func (p *Proxy) routerRunsBuiltInTools(modelID, realModelID string, cred *config.CredentialConfig, body []byte) bool {
+func (p *Proxy) routerRunsBuiltInTools(modelID, realModelID string, cred *config.CredentialConfig, body *reqbody.Body) bool {
 	if p.moonshotToolsEnabled && moonshotToolsEnabledFor(modelID, cred) &&
 		moonshottools.HasBuiltInTool(body) {
 		return true
@@ -960,26 +955,20 @@ func (p *Proxy) routerRunsBuiltInTools(modelID, realModelID string, cred *config
 // It returns the body unchanged for every other request: a model that can
 // run the tools itself, a request without them, or a credential that is not
 // DeepSeek's.
-func (p *Proxy) applyDeepSeekToolTools(r *http.Request, modelID, realModelID string, cred *config.CredentialConfig, body []byte) []byte {
+func (p *Proxy) applyDeepSeekToolTools(r *http.Request, modelID, realModelID string, cred *config.CredentialConfig, body *reqbody.Body) *reqbody.Body {
 	if !p.deepSeekToolsEnabled || !deepSeekToolsEnabledFor(modelID, realModelID, cred) {
 		return body
 	}
 	if deepSeekNativeMode(modelID, realModelID, cred, body) {
 		return body
 	}
-	plan := deepseektools.PlanTools(body)
-	if plan.Empty() {
-		return body
-	}
-	rewritten, rewrittenPlan, err := deepseektools.RewriteRequest(body)
-	if err != nil {
-		p.logger.WarnContext(r.Context(), "Could not rewrite the built-in search tools for the router-run adapter",
-			"model", modelID, "credential", cred.Name, "error", err)
+	body, plan := deepseektools.RewriteRequest(body)
+	if plan == nil {
 		return body
 	}
 	p.logger.DebugContext(r.Context(), "Router will run the built-in search/fetch tools itself",
-		"model", modelID, "credential", cred.Name, "plan", describeToolPlan(rewrittenPlan))
-	return rewritten
+		"model", modelID, "credential", cred.Name, "plan", describeToolPlan(plan))
+	return body
 }
 
 // applyAnthropicDefaultMaxTokens gives a Claude request the default max_tokens when the
@@ -987,7 +976,7 @@ func (p *Proxy) applyDeepSeekToolTools(r *http.Request, modelID, realModelID str
 // and leaves no answer. It runs after the key budget check, which keeps its own
 // estimate. Only Claude models on Anthropic-wire providers; /v1/messages bodies and
 // requests relayed to another router are left as they are.
-func (p *Proxy) applyAnthropicDefaultMaxTokens(cred *config.CredentialConfig, prepared *orchestratedRequest, realModelID string, body []byte) []byte {
+func (p *Proxy) applyAnthropicDefaultMaxTokens(cred *config.CredentialConfig, prepared *orchestratedRequest, realModelID string, body *reqbody.Body) *reqbody.Body {
 	if prepared.passthroughMessages || prepared.passthroughResponses || prepared.convertedToResponses ||
 		prepared.completionsPath || !anthropicconv.IsKnownClaudeModel(realModelID) {
 		return body
@@ -1011,8 +1000,8 @@ func (p *Proxy) applyAnthropicDefaultMaxTokens(cred *config.CredentialConfig, pr
 
 func (p *Proxy) buildCredentialRequest(
 	r *http.Request,
-	baseBody []byte,
-	baseProxyBody []byte,
+	baseBody *reqbody.Body,
+	baseProxyBody *reqbody.Body,
 	modelID string,
 	baseRealModelID string,
 	basePath string,
@@ -1132,9 +1121,8 @@ func (p *Proxy) applyForceStream(req credentialPreparedRequest, streaming bool, 
 	// stream_options.include_usage the stream carries none, the rebuilt answer
 	// has no usage and billing falls back to an estimate.
 	includeUsage := req.path == "/v1/chat/completions" || req.path == "/v1/completions"
-	req.rewriteStreamBodies(func(body []byte) []byte {
-		out, _ := forcedStreamRequestBody(body, forcedStreamOptions{includeUsage: includeUsage})
-		return out
+	req.rewriteStreamBodies(func(body *reqbody.Body) *reqbody.Body {
+		return editStreamRequest(body, streamRequestEdit{forceStream: true, includeUsage: includeUsage})
 	})
 	// Chat-shaped request forced to stream. Recorded so the converter mode can
 	// set IsStreaming=true: for Vertex/Gemini the streaming switch is the URL
@@ -1156,7 +1144,7 @@ const (
 
 // responsesRoute is shared by media admission and request preparation. A
 // native converter still translates the request into a provider-specific API.
-func (p *Proxy) responsesRoute(modelID, realModelID string, cred *config.CredentialConfig, body []byte) responsesRouteKind {
+func (p *Proxy) responsesRoute(modelID, realModelID string, cred *config.CredentialConfig, body *reqbody.Body) responsesRouteKind {
 	mm := p.modelManager
 	// Router-managed tools must run through their adapter.
 	if mm != nil && mm.IsPassthroughResponsesForProvider(modelID, cred.Name, cred.Type) &&
@@ -1179,8 +1167,8 @@ func (p *Proxy) responsesRoute(modelID, realModelID string, cred *config.Credent
 
 func (p *Proxy) buildCredentialRequestInner(
 	r *http.Request,
-	baseBody []byte,
-	baseProxyBody []byte,
+	baseBody *reqbody.Body,
+	baseProxyBody *reqbody.Body,
 	modelID string,
 	baseRealModelID string,
 	basePath string,
@@ -1209,7 +1197,7 @@ func (p *Proxy) buildCredentialRequestInner(
 				"new_real", credRealName,
 				"credential", cred.Name,
 			)
-			body = openai.ReplaceModelInBody(body, realModelID, credRealName)
+			body = openai.ReplaceModel(body, realModelID, credRealName)
 			realModelID = credRealName
 		}
 	}
@@ -1259,13 +1247,13 @@ func (p *Proxy) buildCredentialRequestInner(
 		!isResponsesAPI {
 		// isResponsesAPI excluded deliberately: body is still Responses-API-shaped
 		// here (input/instructions, no messages/system) for every nativeResponses
-		// credential, so InjectCacheControlOutcome could only ever report
+		// credential, so InjectCacheControl could only ever report
 		// CacheControlNone -- a misleading "nothing to do" that would make
 		// sendToCredential (proxy.go) skip its own, later re-check on the
 		// properly Anthropic/Bedrock-shaped requestBody. Leaving
 		// cacheControlOutcome at its zero value here means "not checked yet",
 		// which is exactly what tells that later check to run.
-		body, cacheControlOutcome = anthropicconv.InjectCacheControlOutcome(body)
+		body, cacheControlOutcome = anthropicconv.InjectCacheControl(body)
 	}
 
 	req := credentialPreparedRequest{
@@ -1318,7 +1306,7 @@ func (p *Proxy) buildCredentialRequestInner(
 			// renamed): proxy.go and handleMessagesAPIStreaming skip ChatToMessages
 			// when passthroughMessages is set; non-stream billing still reads the
 			// Chat form ResponseTo builds.
-			passthroughBody, err := anthropicconv.NormalizeMessagesForPassthroughWithReasoning(
+			passthroughBody, err := anthropicconv.NormalizeMessagesForPassthrough(
 				body, realModelID, cred.Type == config.ProviderTypeAnthropic, messagesReasoning)
 			if err != nil {
 				return req, err
@@ -1344,11 +1332,11 @@ func (p *Proxy) buildCredentialRequestInner(
 		// is vLLM: it takes the field and serves a model under any name.
 		omitThinking := effectiveType == config.ProviderTypeOpenAI && cred.Type != config.ProviderTypeVLLM &&
 			messagesReasoning == nil && req.effortMap == nil && openai.RejectsReasoningEffort(realModelID)
-		chatBody, metadata, err := anthropicconv.MessagesToChatWithReasoning(body, messagesReasoning, omitThinking)
+		chatBody, metadata, err := anthropicconv.MessagesToChatWithReasoning(body.Bytes(), messagesReasoning, omitThinking)
 		if err != nil {
 			return req, err
 		}
-		req.body = chatBody
+		req.body = reqbody.New(chatBody)
 		req.path = "/v1/chat/completions"
 		req.convertedMessages = true
 		req.messagesMetadata = metadata
@@ -1382,11 +1370,11 @@ func (p *Proxy) buildCredentialRequestInner(
 			// it actually receives.
 			// The reasoning model sampling rule is applied after conversion, by
 			// sanitizeClientParams, on the effort the Responses body ends up with.
-			responsesBody, err := responses.ChatRequestToResponses(body)
+			responsesBody, err := responses.ChatRequestToResponses(body.Bytes())
 			if err != nil {
 				return req, err
 			}
-			req.body = responsesBody
+			req.body = reqbody.New(responsesBody)
 			// req.proxyBody/req.proxyPath are deliberately left at their
 			// defaults (baseProxyBody, the alias-restored *Chat Completions*
 			// body, and basePath, "/v1/chat/completions") rather than the
@@ -1445,8 +1433,7 @@ func (p *Proxy) buildCredentialRequestInner(
 
 	switch p.responsesRoute(modelID, realModelID, cred, body) {
 	case responsesPassthrough:
-		req.body = responses.PrepareCodexPassthrough(body, prevEntryHandled)
-		req.proxyBody = responses.PrepareCodexPassthrough(proxyBody, prevEntryHandled)
+		req.prepareCodexPassthrough(body, proxyBody, prevEntryHandled)
 		req.passthroughResponses = true
 		p.logger.DebugContext(r.Context(), "Native Responses API passthrough",
 			"model", modelID, "provider", cred.Type, "streaming", streaming)
@@ -1477,43 +1464,31 @@ func (p *Proxy) buildCredentialRequestInner(
 		// conversion drops every built-in tool, so a web_search the client
 		// asked for would be gone by the time the adapter could see it.
 		if p.moonshotToolsEnabled && moonshotToolsEnabledFor(modelID, cred) {
-			rewritten, plan, rewriteErr := moonshottools.RewriteResponsesRequest(body)
-			switch {
-			case rewriteErr != nil:
-				p.logger.WarnContext(r.Context(), "Could not rewrite the built-in search tools for the router-run adapter",
-					"model", modelID, "credential", cred.Name, "error", rewriteErr)
-			case plan != nil:
-				body = rewritten
+			var plan *moonshottools.ToolPlan
+			if body, plan = moonshottools.RewriteResponsesRequest(body); plan != nil {
 				p.logger.DebugContext(r.Context(), "Router will run the built-in search/fetch tools itself",
 					"model", modelID, "credential", cred.Name, "plan", describeMoonshotToolPlan(plan))
 			}
 		}
 		if p.deepSeekToolsEnabled && deepSeekToolsEnabledFor(modelID, realModelID, cred) && !deepSeekNativeMode(modelID, realModelID, cred, body) {
-			rewritten, plan, rewriteErr := deepseektools.RewriteResponsesRequest(body)
-			switch {
-			case rewriteErr != nil:
-				p.logger.WarnContext(r.Context(), "Could not rewrite the built-in search tools for the router-run adapter",
-					"model", modelID, "credential", cred.Name, "error", rewriteErr)
-			case plan != nil:
-				// Only the request body changes: the proxy body is rebuilt from
-				// it right below, so assigning it here would be overwritten.
-				body = rewritten
+			var plan *deepseektools.ToolPlan
+			if body, plan = deepseektools.RewriteResponsesRequest(body); plan != nil {
 				p.logger.DebugContext(r.Context(), "Router will run the built-in search/fetch tools itself",
 					"model", modelID, "credential", cred.Name, "plan", describeToolPlan(plan))
 			}
 		}
-		chatBody, err := responses.RequestToChatForModel(body, deepSeekNativeCapableFor(modelID, realModelID, cred))
+		chatBody, err := responses.RequestToChatForModel(body.Bytes(), deepSeekNativeCapableFor(modelID, realModelID, cred))
 		if err != nil {
 			return req, err
 		}
-		req.body = chatBody
+		req.body = reqbody.New(chatBody)
 		// proxyBody must stay in sync with body: TryFallbackProxy forwards
 		// proxyBody, not body, to fallback credentials. Left as the original
 		// Responses-API-shaped bytes (still keyed on "input", not "messages"),
 		// a fallback to any Chat-Completions-only backend would reject the
 		// request outright ("specify prompt or messages") instead of the
 		// converted body the primary attempt used.
-		req.proxyBody = chatBody
+		req.proxyBody = req.body
 		req.convertedResp = true
 		if streaming {
 			req.rewriteStreamBodies(injectStreamOptions)
@@ -1758,23 +1733,6 @@ func (p *Proxy) authenticateCaller(
 	return true
 }
 
-// scanBody returns the top-level layout of a JSON request body, scanning it
-// only if the scan this request already holds is of a different slice. nil
-// for a body that is not a JSON object.
-func (logCtx *RequestLogContext) scanBody(body []byte) *jsonscan.Top {
-	if logCtx != nil && logCtx.bodyScan.Describes(body) {
-		return logCtx.bodyScan
-	}
-	top, ok := jsonscan.ScanTop(body)
-	if !ok {
-		return nil
-	}
-	if logCtx != nil {
-		logCtx.bodyScan = top
-	}
-	return top
-}
-
 // maxPresizedRequestBody caps how much memory readRequestBody reserves on the
 // strength of a Content-Length header alone, before any of the body has
 // arrived.
@@ -1850,9 +1808,9 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 	w http.ResponseWriter,
 	r *http.Request,
 	logCtx *RequestLogContext,
-) ([]byte, string, string, bool, bool) {
+) (*reqbody.Body, string, string, bool, bool) {
 	maxBodyBytes := int64(p.maxBodySizeMB) * 1024 * 1024
-	body, err := readRequestBody(r.Body, r.ContentLength, maxBodyBytes+1)
+	clientBody, err := readRequestBody(r.Body, r.ContentLength, maxBodyBytes+1)
 	if err != nil {
 		// Client-side transport problem while sending the body
 		p.logger.WarnContext(r.Context(), "Failed to read request body",
@@ -1867,11 +1825,11 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 	if closeErr := r.Body.Close(); closeErr != nil {
 		p.logger.WarnContext(r.Context(), "Failed to close request body", "error", closeErr)
 	}
-	if int64(len(body)) > maxBodyBytes {
+	if int64(len(clientBody)) > maxBodyBytes {
 		p.logger.WarnContext(r.Context(), "Request body exceeds max size",
 			"error_code", http.StatusRequestEntityTooLarge,
 			"max_body_size_mb", p.maxBodySizeMB,
-			"actual_size_bytes", len(body),
+			"actual_size_bytes", len(clientBody),
 		)
 		logCtx.Status = "failure"
 		logCtx.HTTPStatus = http.StatusRequestEntityTooLarge
@@ -1880,7 +1838,7 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 		return nil, "", "", false, false
 	}
 
-	sanitized, err := sanitizeAndExtractRequestBody(body, r.Header.Get("Content-Type"), r.URL.Path == "/v1/messages")
+	sanitized, err := sanitizeAndExtractRequestBody(clientBody, r.Header.Get("Content-Type"), r.URL.Path == "/v1/messages")
 	if err != nil {
 		p.logger.WarnContext(r.Context(), "Failed to sanitize request body",
 			"error_code", http.StatusBadRequest, "error", err)
@@ -1895,9 +1853,7 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 		}
 		return nil, "", "", false, false
 	}
-	originalBody := body
-	body = sanitized.Body
-	logCtx.bodyScan = sanitized.scan
+	body := sanitized.Body
 	logCtx.clientServiceTiers = sanitized.ServiceTiers
 	if p.rawBodyAllowScopedCapture {
 		p.captureScopedBody(logCtx, body)
@@ -1920,7 +1876,7 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 			// closed: if body isn't valid JSON, no redaction can be
 			// guaranteed, so nothing is captured at all rather than risk
 			// shipping raw content.
-			if redacted, ok := redactRequestBodyForLogging(body); ok {
+			if redacted, ok := redactRequestBodyForLogging(body.Bytes()); ok {
 				logCtx.RequestBodyRaw = extractErrorBodyRaw([]byte(redacted))
 			}
 		} else {
@@ -1930,17 +1886,15 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 			// access-controlled debugging session where the actual prompt
 			// is genuinely needed, at the cost of reintroducing exactly the
 			// exposure the redaction above exists to avoid.
-			logCtx.RequestBodyRaw = extractErrorBodyRaw(body)
+			logCtx.RequestBodyRaw = extractErrorBodyRaw(body.Bytes())
 		}
 	}
 	if info := responseCompatRequestFromContext(r.Context()); info != nil {
 		info.RequestedModel = sanitized.ModelID
-		info.IncludeUsage = strings.Contains(r.URL.Path, "/responses") || clientRequestedStreamUsage(sanitized.scan)
+		info.IncludeUsage = strings.Contains(r.URL.Path, "/responses") || clientRequestedStreamUsage(body)
 		info.Streaming = sanitized.Streaming
-		compatible := applyLiteLLMRequestCompatibility(r.URL.Path, sanitized.scan)
-		if compatible != sanitized.scan {
-			body = compatible.Bytes()
-			logCtx.bodyScan = compatible
+		if compatible := applyLiteLLMRequestCompatibility(r.URL.Path, body); compatible != body {
+			body = compatible
 			sanitized.Changed = true
 		}
 	}
@@ -1969,7 +1923,7 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 		}
 	}
 	if sanitized.Changed {
-		r.ContentLength = int64(len(body))
+		r.ContentLength = int64(len(body.Bytes()))
 		r.Header.Del("Content-Length")
 		dropRepresentationIntegrityHeaders(r.Header)
 		r.Header.Del("Content-Encoding")
@@ -1984,7 +1938,7 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 	// one at all) ends up serving the request. See CacheMarkersIn's doc
 	// comment on RequestLogContext for why this exists alongside
 	// CacheControlOutcome.
-	logCtx.CacheMarkersIn = anthropicconv.CountCacheMarkersScanned(body, func() *jsonscan.Top { return logCtx.scanBody(body) })
+	logCtx.CacheMarkersIn = anthropicconv.CountCacheMarkers(body)
 
 	if modelID == "" {
 		p.logger.WarnContext(r.Context(), "Model not specified in request body",
@@ -2001,7 +1955,7 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 			return nil, "", "", false, false
 		}
 		if logCtx.OrganizationPolicy.HasCustomPricing() {
-			p.captureImagePolicyCacheKey(r, logCtx, policyModelID, originalBody, sanitized)
+			p.captureImagePolicyCacheKey(r, logCtx, policyModelID, sanitized)
 			return policyBody, policyModelID, policyRealModelID, streaming, true
 		}
 	}
@@ -2061,7 +2015,7 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 		return nil, "", "", false, false
 	} else if isPublicAlias {
 		p.logger.DebugContext(r.Context(), "Resolved public model alias", "alias", modelID, "canonical", canonical)
-		body = openai.ReplaceModelInBody(body, modelID, canonical)
+		body = openai.ReplaceModel(body, modelID, canonical)
 		logCtx.PublicAliasID = modelID
 		logCtx.publicAliasTarget = canonical
 		modelID = canonical
@@ -2071,7 +2025,7 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 	// Resolve model_alias entries (changes modelID to real name; credential lookup uses real name)
 	if resolved, isAlias := p.modelManager.ResolveAlias(modelID); isAlias {
 		p.logger.DebugContext(r.Context(), "Resolved model alias", "alias", modelID, "resolved", resolved)
-		body = openai.ReplaceModelInBody(body, modelID, resolved)
+		body = openai.ReplaceModel(body, modelID, resolved)
 		modelID = resolved
 		logCtx.ModelID = modelID
 	}
@@ -2081,10 +2035,10 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 	realModelID := modelID
 	if realName, hasReal := p.modelManager.GetRealModelName(modelID); hasReal {
 		p.logger.DebugContext(r.Context(), "Resolved model real name", "alias", modelID, "real", realName)
-		body = openai.ReplaceModelInBody(body, modelID, realName)
+		body = openai.ReplaceModel(body, modelID, realName)
 		realModelID = realName
 	}
-	p.captureImagePolicyCacheKey(r, logCtx, modelID, originalBody, sanitized)
+	p.captureImagePolicyCacheKey(r, logCtx, modelID, sanitized)
 	// A realtime model has no request/response shape: it is served over a
 	// WebSocket session on /v1/realtime, and the HTTP endpoints refuse it
 	// instead of sending a request the provider cannot answer.

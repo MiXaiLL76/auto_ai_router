@@ -9,6 +9,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -18,15 +19,15 @@ func TestStripThoughtSignaturesForCredential(t *testing.T) {
 	for _, providerType := range []config.ProviderType{
 		config.ProviderTypeVertexAI, config.ProviderTypeGemini, config.ProviderTypeAIR,
 	} {
-		assert.Equal(t, body, stripThoughtSignaturesForCredential(body, providerType), providerType)
+		assert.Equal(t, body, stripThoughtSignaturesForCredential(reqbody.New(body), providerType).Bytes(), providerType)
 	}
 	for _, providerType := range []config.ProviderType{
 		config.ProviderTypeOpenAI, config.ProviderTypeVLLM, config.ProviderTypeAnthropic,
 		config.ProviderTypeBedrock, config.ProviderTypeProxy,
 	} {
-		cleaned := stripThoughtSignaturesForCredential(body, providerType)
-		assert.NotContains(t, string(cleaned), "__thought__", providerType)
-		assert.Contains(t, string(cleaned), `"tool_call_id":"call_1"`, providerType)
+		cleaned := stripThoughtSignaturesForCredential(reqbody.New(body), providerType)
+		assert.NotContains(t, string(cleaned.Bytes()), "__thought__", providerType)
+		assert.Contains(t, string(cleaned.Bytes()), `"tool_call_id":"call_1"`, providerType)
 	}
 }
 
@@ -83,7 +84,7 @@ func TestSignedToolCallIDIsNotEstimated(t *testing.T) {
 			map[string]any{"role": "tool", "tool_call_id": id, "content": "ok"},
 		}})
 		require.NoError(t, err)
-		return estimatePromptTokensForModel(body, "gemini-4-neon")
+		return estimatePromptTokensForModel(reqbody.Parse(body), "gemini-4-neon")
 	}
 	signed := converterutil.EncodeToolCallIDWithSignature("fc-1", bytes.Repeat([]byte("signature"), 50))
 	assert.Equal(t, estimate("fc-1"), estimate(signed))

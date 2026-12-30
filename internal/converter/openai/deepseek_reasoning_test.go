@@ -5,6 +5,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 func TestFillMissingReasoningContentFillsOnlyTheToolLoop(t *testing.T) {
@@ -17,7 +19,7 @@ func TestFillMissingReasoningContentFillsOnlyTheToolLoop(t *testing.T) {
 		`{"role":"assistant","content":"d","reasoning_content":null},` +
 		`{"role":"assistant","content":"e","reasoning_content":"kept"}]}`)
 
-	got := string(FillMissingReasoningContent(body))
+	got := string(FillMissingReasoningContent(reqbody.Parse(body)).Bytes())
 
 	assert.Contains(t, got, `"seed":9007199254740993`)
 	assert.Contains(t, got, `"hi \u003cb\u003e"`, "untouched messages keep their bytes")
@@ -40,7 +42,7 @@ func TestFillMissingReasoningContentLeavesBodyWithNothingToFill(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			in := []byte(body)
-			got := FillMissingReasoningContent(in)
+			got := FillMissingReasoningContent(reqbody.Parse(in)).Bytes()
 			require.Equal(t, body, string(got))
 			assert.Same(t, &in[0], &got[0], "the body itself, not a copy")
 		})
@@ -56,5 +58,5 @@ func TestFillMissingReasoningContentReadsEscapedRoles(t *testing.T) {
 	assert.JSONEq(t, `{"messages":[`+
 		`{"role":"assistant","content":"past"},`+
 		`{"role":"user","content":"hi"},`+
-		`{"role":"assistant","content":"a","reasoning_content":""}]}`, string(FillMissingReasoningContent(body)))
+		`{"role":"assistant","content":"a","reasoning_content":""}]}`, string(FillMissingReasoningContent(reqbody.Parse(body)).Bytes()))
 }

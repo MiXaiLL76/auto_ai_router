@@ -15,10 +15,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mixaill76/auto_ai_router/internal/config"
-	"github.com/mixaill76/auto_ai_router/internal/monitoring"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/monitoring"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // testCascade builds a primary google_decisions backend (with its own OAuth
@@ -86,7 +88,7 @@ func chatBlock(w http.ResponseWriter, _ *http.Request) {
 func TestFallbackUsedOnlyAfterClassifierError(t *testing.T) {
 	m, primaryCalls, fallbackCalls := testCascade(t, unavailable, chatBlock)
 	before := testutil.ToFloat64(monitoring.ModerationFallback.WithLabelValues(config.DefaultModerationModel, "fallback-model"))
-	result := m.Check(t.Context(), "/v1/chat/completions", []byte(`{"messages":[{"role":"user","content":"hello"}]}`))
+	result := m.Check(t.Context(), "/v1/chat/completions", reqbody.Parse([]byte(`{"messages":[{"role":"user","content":"hello"}]}`)))
 	require.Equal(t, "block", result.Outcome)
 	require.True(t, result.Block)
 	require.Equal(t, "fallback-model", result.Model)
@@ -112,7 +114,7 @@ func TestFallbackNotUsedWhenPrimarySucceeds(t *testing.T) {
 				}
 				_, _ = w.Write([]byte(reply))
 			}, handler)
-			result := m.Check(t.Context(), "/v1/chat/completions", []byte(`{"messages":[{"role":"user","content":"hello"}]}`))
+			result := m.Check(t.Context(), "/v1/chat/completions", reqbody.Parse([]byte(`{"messages":[{"role":"user","content":"hello"}]}`)))
 			require.Equal(t, tc.block, result.Block)
 			require.Equal(t, config.DefaultModerationModel, result.Model)
 			require.EqualValues(t, 1, primaryCalls.Load())
@@ -123,7 +125,7 @@ func TestFallbackNotUsedWhenPrimarySucceeds(t *testing.T) {
 
 func TestFallbackNotUsedOnNoInput(t *testing.T) {
 	m, primaryCalls, fallbackCalls := testCascade(t, unavailable, chatBlock)
-	result := m.Check(t.Context(), "/v1/chat/completions", []byte(`{"messages":[{"role":"user","content":" "}]}`))
+	result := m.Check(t.Context(), "/v1/chat/completions", reqbody.Parse([]byte(`{"messages":[{"role":"user","content":" "}]}`)))
 	require.Equal(t, "no_input", result.Outcome)
 	require.EqualValues(t, 0, primaryCalls.Load())
 	require.EqualValues(t, 0, fallbackCalls.Load())
@@ -131,7 +133,7 @@ func TestFallbackNotUsedOnNoInput(t *testing.T) {
 
 func TestFallbackReturnsLastErrorWhenEveryBackendFails(t *testing.T) {
 	m, primaryCalls, fallbackCalls := testCascade(t, unavailable, unavailable)
-	result := m.Check(t.Context(), "/v1/chat/completions", []byte(`{"messages":[{"role":"user","content":"hello"}]}`))
+	result := m.Check(t.Context(), "/v1/chat/completions", reqbody.Parse([]byte(`{"messages":[{"role":"user","content":"hello"}]}`)))
 	require.Equal(t, "error", result.Outcome)
 	require.Equal(t, "http", result.ErrorKind)
 	require.Equal(t, "fallback-model", result.Model)
@@ -148,7 +150,7 @@ func TestFallbackNotTriedAfterCallerCancellation(t *testing.T) {
 		cancel()
 		time.Sleep(50 * time.Millisecond)
 	}, chatBlock)
-	result := m.Check(ctx, "/v1/chat/completions", []byte(`{"messages":[{"role":"user","content":"hello"}]}`))
+	result := m.Check(ctx, "/v1/chat/completions", reqbody.Parse([]byte(`{"messages":[{"role":"user","content":"hello"}]}`)))
 	require.Equal(t, "error", result.Outcome)
 	require.Equal(t, "canceled", result.ErrorKind)
 	require.Equal(t, config.DefaultModerationModel, result.Model)

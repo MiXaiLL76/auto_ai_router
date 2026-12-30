@@ -1,10 +1,10 @@
 package openai
 
 import (
-	"bytes"
 	"encoding/json"
 
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // SetThinkingDisabled turns extended thinking off in an OpenAI-wire request
@@ -29,14 +29,9 @@ import (
 // The body is returned unchanged when it already carries an explicit
 // thinking config: the client asked for something specific, and that is
 // not the router's to override.
-func SetThinkingDisabled(body []byte) []byte {
-	if !bytes.Contains(body, []byte(`"reasoning_effort"`)) &&
-		!bytes.Contains(body, []byte(`"reasoning"`)) && !jsonscan.HasEscapedASCII(body) {
-		return body
-	}
-	top, _ := jsonscan.ScanTop(body)
+func SetThinkingDisabled(body *reqbody.Body) *reqbody.Body {
 	// The client said how it wants thinking handled; leave it alone.
-	if top.Has("thinking") {
+	if body.Has("thinking") {
 		return body
 	}
 
@@ -45,7 +40,7 @@ func SetThinkingDisabled(body []byte) []byte {
 	// over reasoning_effort -- see openAIReasoningEffort), and a request
 	// that carries both is a client's own contradiction, not something to
 	// resolve differently on this path.
-	if !isReasoningEffortOff(effectiveReasoningEffort(top)) {
+	if !isReasoningEffortOff(effectiveReasoningEffort(body)) {
 		return body
 	}
 	// Both forms go: the one that asked for off AND the other one, whatever
@@ -54,7 +49,7 @@ func SetThinkingDisabled(body []byte) []byte {
 	// "none" would keep the "high", and the provider reads the effort as
 	// the stronger signal and turns reasoning back ON (measured against
 	// Requesty).
-	return top.Rewrite(
+	return body.Edit(
 		jsonscan.Edit{Name: "reasoning_effort"},
 		jsonscan.Edit{Name: "reasoning"},
 		jsonscan.Edit{Name: "thinking", Raw: []byte(`{"type":"disabled"}`)},
@@ -68,15 +63,13 @@ func SetThinkingDisabled(body []byte) []byte {
 // Chat API flat (reasoning_effort: "none"); a request may carry both, and
 // then the nested one wins -- the same precedence the Anthropic converter
 // applies (see openAIReasoningEffort).
-func effectiveReasoningEffort(top *jsonscan.Top) string {
+func effectiveReasoningEffort(body *reqbody.Body) string {
 	var effort string
-	if raw, ok := top.Raw("reasoning"); ok {
-		reasoning, _ := jsonscan.ScanTop(raw)
-		if value, found := reasoning.Raw("effort"); found && json.Unmarshal(value, &effort) == nil && effort != "" {
-			return effort
-		}
+	reasoning, _ := jsonscan.ScanTop(body.Raw("reasoning"))
+	if value, found := reasoning.Raw("effort"); found && json.Unmarshal(value, &effort) == nil && effort != "" {
+		return effort
 	}
-	if raw, ok := top.Raw("reasoning_effort"); ok {
+	if raw := body.Raw("reasoning_effort"); raw != nil {
 		_ = json.Unmarshal(raw, &effort)
 	}
 	return effort

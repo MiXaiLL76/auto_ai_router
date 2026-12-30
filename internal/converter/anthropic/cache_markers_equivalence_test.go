@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/mixaill76/auto_ai_router/internal/reqbody"
 )
 
 // CountCacheMarkers no longer decodes the body; countCacheMarkersFullDecode
-// (the previous implementation, kept in cache_markers.go) is what it must
+// (the previous implementation) is what it must
 // keep agreeing with.
 
 var cacheMarkerEquivalenceBodies = []string{
@@ -53,9 +55,19 @@ var cacheMarkerEquivalenceBodies = []string{
 	`{"messages":[{"cache_control":{"type":"ephemeral"}}` + strings.Repeat(`,{"content":"x"}`, 50) + `]}`,
 }
 
+// countsAlike is false where the counter differs from a full decode on purpose:
+// a number outside the float64 range does not hide the markers next to it.
+func countsAlike(body []byte) bool {
+	var full map[string]interface{}
+	return !json.Valid(body) || json.Unmarshal(body, &full) == nil
+}
+
 func TestCountCacheMarkersMatchesFullDecode(t *testing.T) {
 	for _, body := range cacheMarkerEquivalenceBodies {
-		got, want := CountCacheMarkers([]byte(body)), countCacheMarkersFullDecode([]byte(body))
+		if !countsAlike(reqbody.Parse([]byte(body)).Bytes()) {
+			continue
+		}
+		got, want := CountCacheMarkers(reqbody.Parse([]byte(body))), countCacheMarkersFullDecode([]byte(body))
 		if got != want {
 			t.Errorf("CountCacheMarkers(%q) = %+v, full decode says %+v", body, got, want)
 		}
@@ -66,12 +78,19 @@ func TestCountCacheMarkersCountsSomething(t *testing.T) {
 	// Guards the equivalence test against both sides being trivially zero.
 	body := []byte(`{"system":[{"cache_control":{"type":"ephemeral"}}],"messages":[{"content":[{"cache_control":{"type":"ephemeral","ttl":"1h"}}]}],"tools":[{"cache_control":{"type":"ephemeral"}}]}`)
 	want := CacheMarkerCounts{System: 1, Messages: 1, Tools: 1, TTL1h: 1}
-	if got := CountCacheMarkers(body); got != want {
+	if got := CountCacheMarkers(reqbody.Parse(body)); got != want {
 		t.Fatalf("CountCacheMarkers = %+v, want %+v", got, want)
 	}
 }
 
-// The one deliberate difference: a number outside the float64 range in a part
+func TestCountCacheMarkersLastOfRepeatedCounts(t *testing.T) {
+	body := `{"messages":[{"cache_control":{"type":"ephemeral"},"cache_control":null}]}`
+	if got := CountCacheMarkers(reqbody.Parse([]byte(body))); got.Total() != 0 {
+		t.Fatalf("CountCacheMarkers = %+v, want the overwritten marker ignored", got)
+	}
+}
+
+// A deliberate difference: a number outside the float64 range in a part
 // of the body the counter does not look at. The full decode fails on it and
 // reports no markers at all; the walk never reads that number.
 func TestCountCacheMarkersOutOfRangeNumberElsewhere(t *testing.T) {
@@ -79,7 +98,7 @@ func TestCountCacheMarkersOutOfRangeNumberElsewhere(t *testing.T) {
 	if got := countCacheMarkersFullDecode(body); got != (CacheMarkerCounts{}) {
 		t.Fatalf("reference changed: full decode used to fail on 1e999, got %+v", got)
 	}
-	if got := CountCacheMarkers(body); got.Messages != 1 {
+	if got := CountCacheMarkers(reqbody.Parse(body)); got.Messages != 1 {
 		t.Fatalf("CountCacheMarkers = %+v, want the marker in messages counted", got)
 	}
 }
@@ -90,16 +109,11 @@ func FuzzCountCacheMarkers(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, body []byte) {
 		want := countCacheMarkersFullDecode(body)
-		got := CountCacheMarkers(body)
+		got := CountCacheMarkers(reqbody.Parse(body))
 		if got == want {
 			return
 		}
-		// Differences are allowed only where the full decode refuses a body
-		// that is nevertheless a JSON object (an out-of-range number outside
-		// the sections walked).
-		var asRaw map[string]json.RawMessage
-		var full map[string]interface{}
-		if json.Unmarshal(body, &asRaw) == nil && json.Unmarshal(body, &full) != nil && want == (CacheMarkerCounts{}) {
+		if !countsAlike(reqbody.Parse(body).Bytes()) {
 			return
 		}
 		t.Fatalf("CountCacheMarkers(%q) = %+v, full decode says %+v", body, got, want)

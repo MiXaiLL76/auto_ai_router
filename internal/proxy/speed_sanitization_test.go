@@ -64,7 +64,7 @@ func TestSanitizeJSONRequestBodyStripsSpeedMode(t *testing.T) {
 			assert.Equal(t, tt.wantStream, result.Streaming)
 
 			var body map[string]json.RawMessage
-			require.NoError(t, json.Unmarshal(result.Body, &body))
+			require.NoError(t, json.Unmarshal(result.Body.Bytes(), &body))
 			assert.Equal(t, tt.wantTopSpeed, string(body["speed"]))
 			if tt.wantExtraBody == "" {
 				assert.NotContains(t, body, "extra_body")
@@ -84,7 +84,7 @@ func TestSpeedModeSanitizationKeepsOtherValues(t *testing.T) {
 			result, err := sanitizeAndExtractRequestBody(body, "application/json", false)
 			require.NoError(t, err)
 			assert.False(t, result.Changed)
-			assert.Equal(t, body, result.Body)
+			assert.Equal(t, body, result.Body.Bytes())
 		})
 	}
 }
@@ -94,7 +94,7 @@ func TestSpeedModeSanitizationKeepsNestedSpeed(t *testing.T) {
 	result, err := sanitizeAndExtractRequestBody(body, "application/json", true)
 	require.NoError(t, err)
 	assert.False(t, result.Changed)
-	assert.Equal(t, body, result.Body)
+	assert.Equal(t, body, result.Body.Bytes())
 }
 
 func TestProxyRequestNeverForwardsSpeedMode(t *testing.T) {
