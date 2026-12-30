@@ -694,6 +694,38 @@ func TestEditorPropagatesPanic(t *testing.T) {
 	}
 }
 
+func TestTopReplacementRetainsLayout(t *testing.T) {
+	const input = ` { "m" : 0, "list" : [ 1 ], "last" : true } `
+	top := scanTopMust(t, input)
+	next, ok := top.ReplaceValue("m", []byte("  \"long\" \n"))
+	if !ok || string(next.Bytes()) != ` { "m" : "long", "list" : [ 1 ], "last" : true } ` {
+		t.Fatalf("ReplaceValue = %q", next.Bytes())
+	}
+	next, ok = next.ReplaceArray("list", [][]byte{[]byte(`{"a":1e999}`), []byte(" 3 ")})
+	if !ok || string(next.Bytes()) != ` { "m" : "long", "list" : [{"a":1e999}, 3 ], "last" : true } ` {
+		t.Fatalf("ReplaceArray = %q", next.Bytes())
+	}
+	fresh := scanTopMust(t, string(next.Bytes()))
+	if !reflect.DeepEqual(next.entries, fresh.entries) || next.FitsFloat64() || fresh.FitsFloat64() {
+		t.Fatal("replacement layout or number metadata differs from a fresh scan")
+	}
+	next, ok = next.ReplaceArray("list", nil)
+	if !ok || !next.FitsFloat64() || string(top.Bytes()) != input {
+		t.Fatal("the wide value should be gone without modifying the original")
+	}
+	for _, top := range []*Top{nil, scanTopMust(t, `{"x":1,"x":2}`), scanTopMust(t, `{"y":1}`)} {
+		if next, ok := top.ReplaceValue("x", []byte("0")); next != nil || ok {
+			t.Fatal("ReplaceValue should decline an ambiguous or missing member")
+		}
+	}
+	if _, ok := top.ReplaceValue("m", []byte("1,2")); ok {
+		t.Fatal("ReplaceValue accepted invalid JSON")
+	}
+	if _, ok := top.ReplaceArray("list", [][]byte{nil}); ok {
+		t.Fatal("ReplaceArray accepted an invalid element")
+	}
+}
+
 func TestTopObjectViewsAndEditedNumberMetadata(t *testing.T) {
 	top := scanTopMust(t, `{"wide":1e999,"keep":0,"remove":true}`)
 	if top.FitsFloat64() || (*Top)(nil).Object() != nil {
@@ -716,6 +748,25 @@ func TestTopObjectViewsAndEditedNumberMetadata(t *testing.T) {
 	}
 	if old, _ := top.Raw("wide"); string(old) != "1e999" {
 		t.Fatal("editing the view changed the original object")
+	}
+}
+
+func TestTopReplacementChecksEnclosingDepth(t *testing.T) {
+	top := scanTopMust(t, `{"x":0}`)
+	nested := func(depth int) []byte {
+		return []byte(strings.Repeat("[", depth) + "0" + strings.Repeat("]", depth))
+	}
+	if next, ok := top.ReplaceValue("x", nested(9999)); !ok || !next.FitsFloat64() {
+		t.Fatal("replacement at the depth limit should be valid")
+	}
+	if _, ok := top.ReplaceValue("x", nested(10000)); ok {
+		t.Fatal("replacement overflowed the enclosing object's depth limit")
+	}
+	if next, ok := top.ReplaceArray("x", [][]byte{nested(9998)}); !ok || !next.FitsFloat64() {
+		t.Fatal("array replacement at the depth limit should be valid")
+	}
+	if _, ok := top.ReplaceArray("x", [][]byte{nested(9999)}); ok {
+		t.Fatal("array replacement overflowed the enclosing array's depth limit")
 	}
 }
 

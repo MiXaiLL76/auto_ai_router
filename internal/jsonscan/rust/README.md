@@ -1,8 +1,9 @@
 # Rust backend for jsonscan
 
 This Cargo crate is the native backend for `internal/jsonscan`. It
-validates and indexes JSON, searches values, and decodes strings and dynamic
-values. It also decodes supported flat Go structs. Go owns the public
+validates and indexes JSON, searches values, decodes strings and dynamic
+values, and implements normalization and validated value replacement.
+It also decodes supported flat Go structs. Go owns the public
 API, manages the original byte slices, and handles `EditObjects` and its
 callbacks, `RewriteTop`, `SpliceArray`, and `JoinArray` in both builds.
 The public `Marshal` and `Unmarshal` adapters delegate unsupported inputs

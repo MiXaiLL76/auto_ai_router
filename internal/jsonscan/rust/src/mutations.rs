@@ -47,6 +47,7 @@ unsafe extern "C" fn jsonscan_decode_string(
             check_float: false,
             track_float: false,
             wide_number: false,
+            max_depth: super::MAX_DEPTH,
         };
         if scanner.string().is_none() {
             return -1;
@@ -81,6 +82,77 @@ unsafe extern "C" fn jsonscan_escaped_ascii(input: Bytes) -> isize {
     ffi_boundary(|| isize::from(escaped_ascii(unsafe { input.get() })))
 }
 
+#[unsafe(no_mangle)]
+unsafe extern "C" fn jsonscan_splice(
+    body: Bytes,
+    offset: usize,
+    end: usize,
+    packed: Bytes,
+    lengths: *const usize,
+    count: usize,
+    output: *mut u8,
+    capacity: usize,
+) -> isize {
+    ffi_boundary(|| {
+        let body = unsafe { body.get() };
+        let packed = unsafe { packed.get() };
+        let lengths = if count == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(lengths, count) }
+        };
+        let mut out = Output {
+            bytes: unsafe { slice::from_raw_parts_mut(output, capacity) },
+            at: 0,
+        };
+        out.write(&body[..offset]);
+        out.write(b"[");
+        let mut at = 0;
+        let mut flags = 0;
+        for (index, length) in lengths.iter().enumerate() {
+            if index > 0 {
+                out.write(b",");
+            }
+            let element = &packed[at..at + length];
+            let Some(element_flags) = super::fragment_flags(element, 2) else {
+                return -1;
+            };
+            flags |= element_flags;
+            out.write(element);
+            at += length;
+        }
+        out.write(b"]");
+        out.write(&body[end..]);
+        isize::from(flags)
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn jsonscan_replace(
+    body: Bytes,
+    start: usize,
+    end: usize,
+    replacement: Bytes,
+    output: *mut u8,
+    capacity: usize,
+) -> isize {
+    ffi_boundary(|| {
+        let body = unsafe { body.get() };
+        let replacement = unsafe { replacement.get() };
+        let Some(flags) = super::fragment_flags(replacement, 1) else {
+            return -1;
+        };
+        let mut out = Output {
+            bytes: unsafe { slice::from_raw_parts_mut(output, capacity) },
+            at: 0,
+        };
+        out.write(&body[..start]);
+        out.write(replacement);
+        out.write(&body[end..]);
+        isize::from(flags)
+    })
+}
+
 #[cfg(test)]
 #[test]
 fn decode_string_reports_panic_and_next_call_succeeds() {
@@ -101,9 +173,74 @@ fn decode_string_reports_panic_and_next_call_succeeds() {
     assert_eq!(&out, b"ok");
 }
 
+fn safe_ascii_escape(digits: &[u8]) -> Option<u8> {
+    if !digits.starts_with(b"00") {
+        return None;
+    }
+    let byte = super::hex_quad(digits) as u8;
+    (matches!(byte, 0x20..=0x7e) && !matches!(byte, b'"' | b'&' | b'\'' | b'<' | b'>' | b'\\'))
+        .then_some(byte)
+}
+
+// Input has already been validated. Return the required length even if
+// replacing malformed bytes grows the result beyond the caller's buffer.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn jsonscan_normalize(
+    body: Bytes,
+    output: *mut u8,
+    capacity: usize,
+    changed: *mut bool,
+) -> isize {
+    ffi_boundary(|| {
+        let body = unsafe { body.get() };
+        let output = unsafe { slice::from_raw_parts_mut(output, capacity) };
+        let mut size = 0;
+        let mut emit = |bytes: &[u8]| {
+            if let Some(dst) = output.get_mut(size..size + bytes.len()) {
+                dst.copy_from_slice(bytes);
+            }
+            size += bytes.len();
+        };
+        let mut modified = false;
+        let mut at = 0;
+        while at < body.len() {
+            let start = at;
+            while at < body.len() && body[at].is_ascii() && body[at] != b'\\' {
+                at += 1;
+            }
+            emit(&body[start..at]);
+            let Some(&byte) = body.get(at) else { break };
+            if byte == b'\\' {
+                if body[at + 1] == b'u'
+                    && let Some(decoded) = safe_ascii_escape(&body[at + 2..at + 6])
+                {
+                    emit(&[decoded]);
+                    at += 6;
+                    modified = true;
+                    continue;
+                }
+                emit(&body[at..at + 2]);
+                at += 2;
+            } else {
+                let (decoded, width) = super::utf8_char(&body[at..]);
+                if decoded.is_some() {
+                    emit(&body[at..at + width]);
+                    at += width;
+                } else {
+                    emit("\u{fffd}".as_bytes());
+                    at += 1;
+                    modified = true;
+                }
+            }
+        }
+        unsafe { *changed = modified };
+        isize::try_from(size).expect("normalized size fits ptrdiff_t")
+    })
+}
+
 mod typed {
     use super::{Bytes, ffi_boundary};
-    use crate::{Mode, Scanner, Span, scan};
+    use crate::{MAX_DEPTH, Mode, Scanner, Span, scan};
     use std::{slice, str};
 
     const STRING: u8 = 1;
@@ -177,6 +314,7 @@ mod typed {
                 check_float: false,
                 track_float: false,
                 wide_number: false,
+                max_depth: MAX_DEPTH,
             };
             let Some(count) = scan(&mut scanner, Mode::Top, &[], &mut spans) else {
                 return 0;

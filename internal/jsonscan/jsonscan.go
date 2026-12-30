@@ -404,6 +404,27 @@ func LastMember(members []Member, name string) *Member {
 	return nil
 }
 
+// Item is an array element with byte ranges for common message fields.
+// All values refer to Raw. Its bytes must be treated as read-only.
+type Item struct {
+	Raw                         []byte
+	role, kind, content, output itemSpan
+}
+
+type itemSpan struct{ start, end int }
+
+func (item *Item) Role() []byte    { return item.rawMember(item.role) }
+func (item *Item) Type() []byte    { return item.rawMember(item.kind) }
+func (item *Item) Content() []byte { return item.rawMember(item.content) }
+func (item *Item) Output() []byte  { return item.rawMember(item.output) }
+
+func (item *Item) rawMember(span itemSpan) []byte {
+	if span.end == 0 {
+		return nil
+	}
+	return item.Raw[span.start:span.end:span.end]
+}
+
 // JoinArray is the inverse of ScanArray: a JSON array of the given raw
 // elements.
 func JoinArray(elements [][]byte) []byte {

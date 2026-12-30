@@ -5,6 +5,8 @@ package jsonscan
 import (
 	"bytes"
 	"encoding/json"
+	"strconv"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -425,24 +427,135 @@ func (s *syntaxScanner) skipObjectFinding(member string) (value []byte, ok bool)
 }
 
 func validBackend(data []byte) bool {
-	return validGoValue(data, false)
+	return validGoValue(data, 0, false)
 }
 
 // FitsFloat64 reports whether raw is valid JSON and all its numbers fit float64.
 func FitsFloat64(raw []byte) bool {
-	return validGoValue(raw, true)
+	return validGoValue(raw, 0, true)
 }
 
-func validGoValue(data []byte, float64Numbers bool) bool {
+func validGoValue(data []byte, depth int, float64Numbers bool) bool {
 	scanner := syntaxScanner{b: data, float64Numbers: float64Numbers}
 	scanner.skipSpace()
-	return scanner.skipValue(0) && scanner.atEnd()
+	return scanner.skipValue(depth) && scanner.atEnd()
 }
 
 func decodeValueBackend(raw []byte) (any, bool) {
 	var value any
 	err := json.Unmarshal(raw, &value)
 	return value, err == nil
+}
+
+// ScanItems indexes role, type, content and output in every object element.
+func ScanItems(raw []byte) ([]Item, bool) {
+	elements, ok := ScanArray(raw)
+	if !ok {
+		return nil, false
+	}
+	items := make([]Item, len(elements))
+	for i, element := range elements {
+		item := &items[i]
+		item.Raw = element
+		if element[0] != '{' {
+			continue
+		}
+		top, ok := ScanTop(element)
+		if !ok {
+			return nil, false
+		}
+		for _, field := range top.entries {
+			span := itemSpan{int(field.start), int(field.end)}
+			switch field.name {
+			case "role":
+				item.role = span
+			case "type":
+				item.kind = span
+			case "content":
+				item.content = span
+			case "output":
+				item.output = span
+			}
+		}
+	}
+	return items, true
+}
+
+// Normalize repairs invalid UTF-8, expands safe printable ASCII escapes and
+// keeps the last value for each top-level name.
+func Normalize(body []byte) (*Top, bool) {
+	top, ok := ScanTop(body)
+	if !ok {
+		return nil, false
+	}
+	if top.EscapedASCII() || !utf8.Valid(body) {
+		out := make([]byte, 0, len(body))
+		for at := 0; at < len(body); {
+			switch {
+			case body[at] == '\\':
+				end := at + 2
+				if body[at+1] == 'u' {
+					end = at + 6
+					value, _ := strconv.ParseUint(string(body[at+2:end]), 16, 16)
+					if value >= 0x20 && value <= 0x7e && !strings.ContainsRune("\"&'<>\\", rune(value)) {
+						out = append(out, byte(value))
+						at = end
+						continue
+					}
+				}
+				out = append(out, body[at:end]...)
+				at = end
+			default:
+				value, width := utf8.DecodeRune(body[at:])
+				out = utf8.AppendRune(out, value)
+				at += width
+			}
+		}
+		if !bytes.Equal(out, body) {
+			top, ok = ScanTop(out)
+			if !ok {
+				return nil, false
+			}
+		}
+	}
+	if top.HasDuplicates() || top.HasEscapedNames() {
+		top = top.RewriteTop()
+	}
+	return top, true
+}
+
+// ReplaceValue replaces one existing value and retains the surrounding bytes.
+func (t *Top) ReplaceValue(name string, raw []byte) (*Top, bool) {
+	if t == nil || t.HasDuplicates() {
+		return nil, false
+	}
+	old, offset, ok := t.RawSpan(name)
+	raw = bytes.Trim(raw, " \t\r\n")
+	if !ok || !validGoValue(raw, 1, false) {
+		return nil, false
+	}
+	out := make([]byte, 0, len(t.body)-len(old)+len(raw))
+	out = append(out, t.body[:offset]...)
+	out = append(out, raw...)
+	out = append(out, t.body[offset+len(old):]...)
+	return ScanTop(out)
+}
+
+// ReplaceArray replaces one existing value with a JSON array of raw elements.
+func (t *Top) ReplaceArray(name string, elements [][]byte) (*Top, bool) {
+	if t == nil || t.HasDuplicates() {
+		return nil, false
+	}
+	old, offset, ok := t.RawSpan(name)
+	if !ok {
+		return nil, false
+	}
+	for _, element := range elements {
+		if !validGoValue(element, 2, false) {
+			return nil, false
+		}
+	}
+	return ScanTop(SpliceArray(t.body, offset, len(old), elements))
 }
 
 const nativeStructCodec = false
