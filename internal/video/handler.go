@@ -287,6 +287,10 @@ func writeDomainError(w http.ResponseWriter, r *http.Request, err error) {
 		status = http.StatusConflict
 		code = "generation_started"
 		message = "the video is already being generated and cannot be cancelled"
+	case errors.Is(err, ErrCompleted):
+		status = http.StatusConflict
+		code = "already_completed"
+		message = "the video is already completed and cannot be cancelled"
 	case errors.Is(err, ErrProviderUnavailable):
 		status = http.StatusServiceUnavailable
 		code = "provider_unavailable"

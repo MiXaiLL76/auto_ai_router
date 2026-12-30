@@ -141,6 +141,8 @@ func (s *Service) Cancel(ctx context.Context, org, id string) (*Job, error) {
 		return nil, err
 	}
 	switch job.State {
+	case StateCompleted:
+		return nil, ErrCompleted
 	case StateStoring, StateSettling:
 		return nil, ErrGenerating
 	case StateSubmitted, StateProcessing:

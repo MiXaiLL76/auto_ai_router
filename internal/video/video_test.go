@@ -862,6 +862,29 @@ func TestCancelIsAcceptedOnlyWhileTheProviderQueuesTheTask(t *testing.T) {
 	}
 }
 
+func TestCancelOfAnEndedJob(t *testing.T) {
+	for state, want := range map[State]int{StateCompleted: http.StatusConflict, StateFailed: http.StatusOK, StateCancelled: http.StatusOK} {
+		t.Run(string(state), func(t *testing.T) {
+			repo := NewMemoryStore()
+			repo.jobs["vid"] = &Job{ID: "vid", OrganizationID: "key:key", State: state, Status: publicStatus(state)}
+			service, err := NewService(ServiceConfig{Store: repo, Objects: NewMemoryObjectStore(), Billing: new(testBilling)})
+			require.NoError(t, err)
+			handler, err := NewHandler(HandlerConfig{Service: service, Resolver: testResolver{"key": {APIKeyHash: "key"}}, UploadSigningKey: bytes.Repeat([]byte("k"), 32)})
+			require.NoError(t, err)
+			request := httptest.NewRequest(http.MethodDelete, "/v1/videos/vid", nil)
+			request.Header.Set("Authorization", "Bearer key")
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			require.Equal(t, want, response.Code)
+			if state == StateCompleted {
+				require.Contains(t, response.Body.String(), "already_completed")
+			} else {
+				require.Contains(t, response.Body.String(), `"status":"`+string(state)+`"`)
+			}
+		})
+	}
+}
+
 // The task leaves the provider's queue between the accepted DELETE and the
 // worker's own check: the video is delivered and billed, not cancelled.
 func TestAcceptedCancelDoesNotStopAStartedGeneration(t *testing.T) {
@@ -889,6 +912,8 @@ func TestAcceptedCancelDoesNotStopAStartedGeneration(t *testing.T) {
 			job, err = service.Get(t.Context(), job.OrganizationID, job.ID)
 			require.NoError(t, err)
 			require.Equal(t, StatusCompleted, job.Status)
+			_, err = service.Cancel(t.Context(), job.OrganizationID, job.ID)
+			require.ErrorIs(t, err, ErrCompleted)
 			require.Equal(t, 1, billing.settled)
 			require.Empty(t, billing.failures)
 			require.Zero(t, provider.deletes)

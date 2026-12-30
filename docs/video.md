@@ -120,6 +120,7 @@ Runway retains credits for input moderation failures (`SAFETY.INPUT.*`) and for 
 A job refused before submission is reported as `failed` at once and is never submitted; the worker then writes its SpendLog row, repeating only that write if it fails or AIR restarts.
 Therefore a job can be cancelled only until Runway starts generating it.
 `DELETE /v1/videos/{id}` reads the task first: once it has left Runway's queue the answer is 409 `generation_started`, and the job goes on and is billed as usual.
+A completed job answers 409 `already_completed`; a cancelled or failed one answers 200 with its final status, so `DELETE` can be repeated.
 When the task cannot be read the answer is 503 `provider_unavailable` and nothing is cancelled.
 The worker reads the task again before sending the cancellation. If generation has started since the request was accepted, the job goes on although `DELETE` answered 200, so follow its status with `GET`.
 If the task has already failed, the worker uses its final reported charge.
