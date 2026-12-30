@@ -695,8 +695,8 @@ func (p *Proxy) isAnyModelAllowedForToken(tokenInfo *dbmodels.TokenInfo, candida
 // YandexSearchPrice reads final USD per successful call from one active profile.
 // A missing binding or incomplete publication must never create a free request.
 func (p *Proxy) YandexSearchPrice(info *dbmodels.TokenInfo, period string) (float64, string, string) {
-	policy, dangling := p.OrganizationPolicyForTokenInfo(info)
-	if dangling || policy == nil || policy.PriceProfileID == "" || p.priceProfileStore == nil {
+	policy, org, dangling := p.effectiveOrganizationPolicy(info)
+	if dangling || policy == nil || org == "" || org != info.OrganizationID || policy.PriceProfileID == "" || p.priceProfileStore == nil {
 		return 0, "", ""
 	}
 	profile, ok := p.priceProfileStore.Profile(policy.PriceProfileID)

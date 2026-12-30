@@ -1082,6 +1082,12 @@ func TestYandexSearchPriceFromOrganization(t *testing.T) {
 	p := &Proxy{priceProfileStore: profiles}
 	p.SetOrganizationPolicies(routermodels.MergeOrganizationPolicies(nil, policies))
 	info := &dbmodels.TokenInfo{TeamOrganizationID: "org"}
+	for _, org := range []string{"", "another"} {
+		info.OrganizationID = org
+		rejected, _, _ := p.YandexSearchPrice(info, "day")
+		require.Zero(t, rejected)
+	}
+	info.OrganizationID = "org"
 	usd, id, v := p.YandexSearchPrice(info, "day")
 	require.Equal(t, 0.007463529412, usd)
 	require.Equal(t, "client", id)
