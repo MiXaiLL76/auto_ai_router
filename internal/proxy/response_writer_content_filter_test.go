@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/upstreamerror"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -109,6 +110,18 @@ func TestDataInspectionFailedIsContentPolicy(t *testing.T) {
 	// And it must not be retried: every credential refuses the same content.
 	retry, _ := ShouldRetryWithFallback(http.StatusBadRequest, body2)
 	assert.False(t, retry, "a data_inspection_failed refusal must not be retried")
+}
+
+func TestAlibabaImageRefusalIsContentPolicy(t *testing.T) {
+	body := []byte(`{"error":{"message":"Green net check rejected text (input)",` +
+		`"type":"invalid_request_error","param":null,"code":"DataInspectionFailed"}}`)
+
+	classified := upstreamerror.ClassifyBadRequest(body)
+	assert.Equal(t, "content_policy_violation", classified.Code)
+	assert.Equal(t, "The prompt was blocked by the provider's content policy", classified.Message)
+
+	retry, _ := ShouldRetryWithFallback(http.StatusBadRequest, body)
+	assert.False(t, retry, "every credential refuses the same prompt")
 }
 
 // TestStatusCodeFromProviderBodyErrorSurvivesRootNumericCode pins that a
