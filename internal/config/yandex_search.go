@@ -122,6 +122,7 @@ type YandexSearchCostCatalog struct {
 // wall-clock time (in Timezone) at which the router sends the request
 // upstream.
 type YandexSearchPricing struct {
+	Source                string  `yaml:"source"`
 	ExchangeRateRUBPerUSD float64 `yaml:"exchange_rate_rub_per_usd"`
 	Markup                float64 `yaml:"rate"`
 	// EnabledOperations is the actual gate on which operations this
@@ -158,6 +159,7 @@ func (c *YandexSearchConfig) UnmarshalYAML(value *yaml.Node) error {
 		WordstatGetRegionsTree         string           `yaml:"wordstat_get_regions_tree"`
 	}
 	type rawPricing struct {
+		Source                string          `yaml:"source"`
 		ExchangeRateRUBPerUSD string          `yaml:"exchange_rate_rub_per_usd"`
 		Rate                  string          `yaml:"rate"`
 		EnabledOperations     []string        `yaml:"enabled_operations"`
@@ -218,6 +220,7 @@ func (c *YandexSearchConfig) UnmarshalYAML(value *yaml.Node) error {
 	c.ProxyURL = resolveEnvString(raw.ProxyURL)
 	c.RedisKeyPrefix = valueOrDefault(resolveEnvString(raw.RedisKeyPrefix), defaultYandexSearchRedisKeyPrefix)
 
+	c.Pricing.Source = raw.Pricing.Source
 	if c.Pricing.ExchangeRateRUBPerUSD, err = parseField(raw.Pricing.ExchangeRateRUBPerUSD, 0, func(v string) (float64, error) {
 		return strconv.ParseFloat(v, 64)
 	}, "yandex_search.pricing.exchange_rate_rub_per_usd"); err != nil {
@@ -362,10 +365,16 @@ func (c *YandexSearchConfig) Validate() error {
 // Must be called (via Validate) before CostForTime/IsOperationEnabled are
 // used.
 func (p *YandexSearchPricing) resolve() error {
-	if p.ExchangeRateRUBPerUSD <= 0 {
+	if p.Source != "" && p.Source != "db" {
+		return fmt.Errorf("unknown yandex_search.pricing.source")
+	}
+	if p.Source == "db" && p.CostPerQuery.WebSync != nil {
+		return fmt.Errorf("db pricing cannot include static web_sync rates")
+	}
+	if p.Source != "db" && p.ExchangeRateRUBPerUSD <= 0 {
 		return fmt.Errorf("yandex_search.pricing.exchange_rate_rub_per_usd must be positive")
 	}
-	if p.Markup <= 0 {
+	if p.Source != "db" && p.Markup <= 0 {
 		return fmt.Errorf("yandex_search.pricing.rate must be positive")
 	}
 	if len(p.EnabledOperations) == 0 {
@@ -395,7 +404,7 @@ func (p *YandexSearchPricing) resolve() error {
 	// web_sync is the only operation this router implements — its price
 	// is required (both day and night) whenever it's enabled, since the
 	// handler cannot bill without it.
-	if enabled[OperationWebSync] {
+	if enabled[OperationWebSync] && p.Source != "db" {
 		r := p.CostPerQuery.WebSync
 		if r == nil || r.Day <= 0 || r.Night <= 0 {
 			return fmt.Errorf("yandex_search.pricing.cost_per_query.web_sync (day and night, both positive) is required when %q is in enabled_operations", OperationWebSync)
@@ -457,18 +466,20 @@ func (p YandexSearchPricing) IsOperationEnabled(operation string) bool {
 // rather than panicking, so a config that bypassed validation fails safe
 // (over-estimates cost) instead of crashing or charging nothing.
 func (p YandexSearchPricing) CostForTime(t time.Time) (usd float64, period string) {
+	period = "day"
+	if p.location != nil {
+		local := t.In(p.location)
+		if inNightWindow(local.Hour()*60+local.Minute(), p.nightStartMin, p.nightEndMin) {
+			period = "night"
+		}
+	}
 	if p.CostPerQuery.WebSync == nil {
-		return 0, "day"
+		return 0, period
 	}
-	if p.location == nil {
-		return p.CostPerQuery.WebSync.Day, "day"
+	if period == "night" {
+		return p.CostPerQuery.WebSync.Night, period
 	}
-	local := t.In(p.location)
-	minute := local.Hour()*60 + local.Minute()
-	if inNightWindow(minute, p.nightStartMin, p.nightEndMin) {
-		return p.CostPerQuery.WebSync.Night, "night"
-	}
-	return p.CostPerQuery.WebSync.Day, "day"
+	return p.CostPerQuery.WebSync.Day, period
 }
 
 // inNightWindow reports whether minute falls in [start, end), handling a

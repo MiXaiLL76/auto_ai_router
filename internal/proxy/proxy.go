@@ -31,11 +31,13 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
 	promanutils "github.com/mixaill76/auto_ai_router/internal/converter/proman/utils"
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
+	"github.com/mixaill76/auto_ai_router/internal/converter/vertex"
 	"github.com/mixaill76/auto_ai_router/internal/deepseektools"
 	"github.com/mixaill76/auto_ai_router/internal/httputil"
 	"github.com/mixaill76/auto_ai_router/internal/imagepolicycache"
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 	"github.com/mixaill76/auto_ai_router/internal/kafkalog"
+	"github.com/mixaill76/auto_ai_router/internal/limit"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/budget"
 	"github.com/mixaill76/auto_ai_router/internal/logger"
@@ -695,6 +697,11 @@ type RequestLogContext struct {
 	// reads a snapshot once, at the end. Read it through stops(), which is safe
 	// on a nil context.
 	stopSink *stopinfo.Sink
+	// refusedBeforeOutput: Claude declined the request before any output.
+	// refusalIsError: the client's API answers that with a 400 (see
+	// answerRefusalWithError).
+	refusedBeforeOutput bool
+	refusalIsError      bool
 	// outputChars is the length of the answer text in characters, taken from the
 	// completion accumulator where its token count is read. It tells an answer
 	// the provider billed as zero output tokens apart from a request that
@@ -859,14 +866,16 @@ type Config struct {
 	// internal/models.Manager, not read here directly; it and
 	// PriceProfileStore are only kept on Proxy so HealthCheckScoped can
 	// report their current version/SHA-256 on /health.
-	PriceProfileStore         *models.PriceProfileStore
-	ModelCatalogStore         *models.ModelCatalogStore
-	RolloutStore              *models.RolloutStore
-	MaxProviderRetries        int                        // Max same-type credential retries (default: 2)
-	ImageDownload             config.ImageDownloadConfig // Limits on the images the router fetches for a client
-	MaxFallbackAttempts       int                        // Max fallback proxy hops per request chain (default: 5)
-	AnthropicDefaultMaxTokens int                        // max_tokens sent to a Claude model when the client sends none (default: 32000)
-	DeepSeekTools             config.DeepSeekToolsConfig // The router-run DeepSeek Search/Fetch adapter's settings
+	PriceProfileStore  *models.PriceProfileStore
+	ModelCatalogStore  *models.ModelCatalogStore
+	RolloutStore       *models.RolloutStore
+	MaxProviderRetries int                        // Max same-type credential retries (default: 2)
+	ImageDownload      config.ImageDownloadConfig // Limits on the images the router fetches for a client
+	// MaxConcurrentImageGenerations limits concurrent requests to large image models per pod. Zero disables it.
+	MaxConcurrentImageGenerations int
+	MaxFallbackAttempts           int                        // Max fallback proxy hops per request chain (default: 5)
+	AnthropicDefaultMaxTokens     int                        // max_tokens sent to a Claude model when the client sends none (default: 32000)
+	DeepSeekTools                 config.DeepSeekToolsConfig // The router-run DeepSeek Search/Fetch adapter's settings
 	// DeepSeekToolsRedisClient, when set, backs the adapter's per-account QPS
 	// pools so the limit is shared by the router's replicas and platforms. A
 	// nil client keeps the pools in-process.
@@ -1073,13 +1082,14 @@ type Proxy struct {
 	// realtimeCloseGrace; a test shortens it to see the shutdown paths
 	// without waiting for the whole grace.
 	realtimeCloseGrace               time.Duration
-	stickyAutoCacheCtrl              bool          // Auto-inject Anthropic cache_control when session is active
-	stickyPromptHash                 bool          // Bind cache_control requests without a session marker by prompt prefix hash
-	drainUpstreamOnAbort             bool          // Keep reading upstream after client disconnect to get real usage chunk
-	drainTimeout                     time.Duration // How long a drain may keep reading upstream after client disconnect; resolved per model/credential, StreamDrainTimeout when unset
-	forceStreamForTTFT               bool          // Force stream:true upstream for non-streaming chat requests and reassemble the response back to non-stream JSON (TTFT on every request)
-	responseCostInBody               bool          // Add usage.cost to every client response of the text endpoints
-	tiktokenEnabled                  bool          // Local tiktoken-based prompt/completion token fallback estimation
+	stickyAutoCacheCtrl              bool           // Auto-inject Anthropic cache_control when session is active
+	stickyPromptHash                 bool           // Bind cache_control requests without a session marker by prompt prefix hash
+	drainUpstreamOnAbort             bool           // Keep reading upstream after client disconnect to get real usage chunk
+	drainTimeout                     time.Duration  // How long a drain may keep reading upstream after a client disconnect; resolved per model/credential, StreamDrainTimeout when unset
+	forceStreamForTTFT               bool           // Force stream:true upstream for non-streaming chat requests and reassemble the response back to non-stream JSON (TTFT on every request)
+	imageGenerationLimit             limit.InFlight // Caps concurrent requests to a model whose profile asks for it (see Config.MaxConcurrentImageGenerations)
+	responseCostInBody               bool           // Add usage.cost to every client response of the text endpoints
+	tiktokenEnabled                  bool           // Local tiktoken-based prompt/completion token fallback estimation
 	strictAllTeamModelsACL           bool
 	strictBudgetRetryDecline         bool // legacy pre-#515-fix behavior: decline on the first retry candidate's budget failure instead of trying the rest of the pool
 	responseHeaderMode               config.ResponseHeaderMode
@@ -1100,6 +1110,102 @@ type Proxy struct {
 	version                          string
 	commit                           string
 	serviceName                      string // Config.ServiceName
+}
+
+// imageGenerationSlot is the image-generation slot one request holds across
+// its attempts (see Proxy.imageGenerationLimit). A retry may resolve the same
+// public name to a different provider model: the slot is taken for the first
+// model that limits concurrent generations, and kept while the request stays
+// on it. Every loop that sends a retry takes it through acquire before the
+// next credential is used, so a model limited to N generations never receives
+// more than N from this router.
+//
+// skipped records limited models whose slot could not be taken when the
+// request was pinned to an available unlimited route of the same alias. The
+// request was admitted without the cap being free (the unlimited route does
+// not need it), and a later retry onto the limited model must stay refused
+// rather than jump the cap that was full at admission.
+type imageGenerationSlot struct {
+	limit   *limit.InFlight
+	held    bool
+	skipped map[string]bool
+}
+
+// acquire reports whether model may be served now: true when the request
+// already holds the slot, when the model does not limit concurrent generations
+// (vertex.LimitsConcurrentImageGenerations), or when a free slot was taken;
+// false when every slot is in use.
+func (s *imageGenerationSlot) acquire(model string) bool {
+	if s == nil {
+		return true
+	}
+	if s.held || s.limit.Max == 0 || !vertex.LimitsConcurrentImageGenerations(model) {
+		return true
+	}
+	if s.skipped[model] {
+		return false
+	}
+	if !s.limit.Acquire() {
+		s.markSkipped(model)
+		return false
+	}
+	s.held = true
+	return true
+}
+
+// acquireRoute takes the slot for a route whose every credential resolves to
+// a model that limits concurrent generations. models lists those resolved
+// names: they are all marked skipped when the cap is full, so a retry cannot
+// slip onto one of them after the refusal.
+func (s *imageGenerationSlot) acquireRoute(models []string) bool {
+	if s == nil || s.held || s.limit.Max == 0 {
+		return true
+	}
+	if !s.limit.Acquire() {
+		for _, model := range models {
+			s.markSkipped(model)
+		}
+		return false
+	}
+	s.held = true
+	return true
+}
+
+func (s *imageGenerationSlot) markSkipped(model string) {
+	if s == nil || model == "" {
+		return
+	}
+	if s.skipped == nil {
+		s.skipped = make(map[string]bool)
+	}
+	s.skipped[model] = true
+}
+
+func (s *imageGenerationSlot) skippedModel(model string) bool {
+	return s != nil && s.skipped[model]
+}
+
+// release returns the slot, if one was taken. Deferred by the request handler:
+// the slot covers the whole request, every retry included.
+func (s *imageGenerationSlot) release() {
+	if s == nil {
+		return
+	}
+	if s.held {
+		s.limit.Release()
+		s.held = false
+	}
+}
+
+// writeImageSlotBusy is the client-facing refusal for a request that cannot
+// take the image-generation slot of its model: a 429 with a Retry-After, so
+// the client paces its own retries instead of hammering the model.
+func writeImageSlotBusy(w http.ResponseWriter, logCtx *RequestLogContext) {
+	logCtx.Status = "failure"
+	logCtx.HTTPStatus = http.StatusTooManyRequests
+	logCtx.ErrorMsg = "Too many concurrent image generations for this model, retry shortly"
+	w.Header().Set("Retry-After", "1")
+	WriteErrorRateLimit(w, logCtx.ErrorMsg)
 }
 
 func New(cfg *Config) *Proxy {
@@ -1232,6 +1338,7 @@ func New(cfg *Config) *Proxy {
 		stickyPromptHash:                 cfg.SessionStickyPromptHash,
 		drainUpstreamOnAbort:             cfg.DrainUpstreamOnAbort,
 		forceStreamForTTFT:               cfg.ForceStreamForTTFT,
+		imageGenerationLimit:             limit.InFlight{Max: int64(cfg.MaxConcurrentImageGenerations)},
 		responseCostInBody:               cfg.ResponseCostInBody,
 		tiktokenEnabled:                  cfg.TiktokenEnabled,
 		strictAllTeamModelsACL:           cfg.StrictAllTeamModelsACL,
@@ -2359,10 +2466,11 @@ func (p *Proxy) sendToCredential(
 		// Use realModelID for URL construction and body conversion (provider-facing name).
 		// modelID (alias) is used for credential selection and rate limiting.
 		conv = converter.New(cred.EffectiveProviderType(), converter.RequestMode{
-			ImageBudget:       prepared.imageBudget,
-			IsImageGeneration: logCtx.IsImageGeneration,
-			IsImageEdit:       isImageEdit,
-			IsEmbeddings:      isEmbeddings,
+			ImageBudget:              prepared.imageBudget,
+			IsImageGeneration:        logCtx.IsImageGeneration,
+			IsImageEdit:              isImageEdit,
+			ImageEditsViaGenerations: cred.ImageEditsViaGenerations,
+			IsEmbeddings:             isEmbeddings,
 			// forcedChatNonStream: force_stream_for_ttft forced a non-streaming
 			// chat request to stream upstream. For Vertex/Gemini the streaming
 			// switch lives in the URL, not the body, so IsStreaming must be true
@@ -2439,6 +2547,9 @@ func (p *Proxy) sendToCredential(
 	if targetURL == "" {
 		baseURL := strings.TrimSuffix(cred.BaseURL, "/")
 		urlPath := r.URL.Path
+		if conv != nil && conv.SendsImageEditAsGeneration() {
+			urlPath = "/v1/images/generations"
+		}
 
 		// Strip version prefix from urlPath if baseURL already ends with a version.
 		// This prevents double-versioning like /v4/v1/... when baseURL contains /v4
@@ -2591,6 +2702,10 @@ func (p *Proxy) sendToCredential(
 
 	// Copy headers and set auth
 	copyHeadersSkipAuth(proxyReq, r)
+	if conv != nil && conv.SendsImageEditAsGeneration() {
+		// A digest of the client's body does not match the converted one.
+		dropRepresentationIntegrityHeaders(proxyReq.Header)
+	}
 	if cred.Type == config.ProviderTypeAnthropic {
 		// Client Origin would trigger Anthropic browser CORS authentication.
 		proxyReq.Header.Del("Origin")
@@ -3046,6 +3161,24 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 	proxyBody = prepared.proxyBody
 	realModelID = prepared.realModelID
 	cred = prepared.cred
+	// A retry can resolve the same public name to a different provider model.
+	// Keep the first slot acquired until the whole request has finished. The
+	// slot was also checked before credential selection in orchestrateRequest,
+	// so a busy refusal has not consumed the credential's rate-limit slot yet;
+	// applyCredentialCompatibilityRouting may have switched the credential
+	// since, hence the re-check here.
+	imageSlot := prepared.imageSlot
+	if imageSlot == nil {
+		imageSlot = &imageGenerationSlot{limit: &p.imageGenerationLimit}
+	}
+	defer imageSlot.release()
+	if imageSlot.held && !vertex.LimitsConcurrentImageGenerations(realModelID) {
+		imageSlot.release()
+	}
+	if !imageSlot.acquire(realModelID) {
+		writeImageSlotBusy(w, logCtx)
+		return
+	}
 	if !p.enforceBudgetAndRateLimits(w, r, logCtx, modelID, realModelID, body) {
 		return
 	}
@@ -3093,7 +3226,14 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		logCtx.setBillingPrice(priorRetryPriceModelID, priorRetryPrice, priorRetryPriceWindow)
 		applyPriceSourceToLogCtx(logCtx, priorRetryPriceSource)
 	}
-	useRetryCredential := func(next *config.CredentialConfig, nextReq credentialPreparedRequest) {
+	useRetryCredential := func(next *config.CredentialConfig, nextReq credentialPreparedRequest) bool {
+		if !imageSlot.acquire(nextReq.realModelID) {
+			// The busy refusal never reached the provider: return the rate-limit
+			// slot the balancer committed for this candidate.
+			p.rateLimiter.ReleaseLease(nextReq.rpmLease)
+			writeImageSlotBusy(w, logCtx)
+			return false
+		}
 		cred = next
 		triedCreds[cred.Name] = true
 		logCtx.Credential = cred
@@ -3111,6 +3251,7 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		// soon as the candidate is selected.
 		logCtx.setBillingPrice(nextReq.billingPriceModelID, nextReq.billingPrice, nextReq.billingPriceWindow)
 		applyPriceSourceToLogCtx(logCtx, nextReq.billingPriceSource)
+		return true
 	}
 
 dispatch:
@@ -3225,7 +3366,9 @@ dispatch:
 					}
 					break
 				}
-				useRetryCredential(nextCred, nextReq)
+				if !useRetryCredential(nextCred, nextReq) {
+					return
+				}
 				if p.strictBudgetRetryDecline {
 					if !p.adjustReservationForRetry(w, r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body) {
 						return
@@ -3411,6 +3554,12 @@ dispatch:
 		// known until the stream write below has resolved it, so recording here
 		// with proxyResp.StatusCode would record the pre-remap status instead of
 		// what the client actually received.
+
+		logCtx.noteRelayedRefusal(cred, proxyResp)
+		refusedWithError := logCtx.answerRefusalWithError(w)
+		if refusedWithError {
+			saveResponseFn = nil // the client never learns this response's id
+		}
 
 		// Write response (streaming or non-streaming)
 		tokenUsageOptions := tokenUsageExtractionOptionsForResponse(modelID, realModelID, cred, proxyResp.Headers)
@@ -3647,6 +3796,9 @@ dispatch:
 			if proxyResp.StatusCode >= http.StatusOK && proxyResp.StatusCode < http.StatusMultipleChoices {
 				logCtx.stops().ObserveBody(proxyResp.Body)
 				logCtx.outputChars = outputCharsFromBody(proxyResp.Body, endpointFromLogContext(logCtx))
+			}
+			if refusedWithError {
+				proxyResp.StatusCode, proxyResp.Body = http.StatusBadRequest, []byte(refusalErrorBody)
 			}
 			p.writeProxyResponse(w, proxyResp, r, cred, modelID, logCtx, usage, tokenUsageOptions)
 			tokens, usage = p.systemOneUsage(r.Context(), logCtx, cred.Name, proxyResp.StatusCode, proxyBody, realModelID, tokens, usage)
@@ -3916,7 +4068,9 @@ dispatch:
 			resp = nil
 			responseBody = nil
 
-			useRetryCredential(nextCred, nextReq)
+			if !useRetryCredential(nextCred, nextReq) {
+				return
+			}
 			if p.strictBudgetRetryDecline {
 				if !p.adjustReservationForRetry(w, r, logCtx, nextCred, modelID, nextReq.realModelID, nextReq.body) {
 					return
@@ -4698,7 +4852,18 @@ func (p *Proxy) writeDirectStreamingResponse(
 		logCtx.TargetURL = targetURL
 		return
 	}
+	if logCtx.noteStreamRefusal(resp, cred, realModelID, p.requestTimeout) {
+		err := fmt.Errorf("upstream stream stalled before its first output for %s: %w", p.requestTimeout, context.DeadlineExceeded)
+		p.logStreamHandlerError(r.Context(), "Upstream stream stalled", err,
+			"credential", cred.Name, "model", modelID, "request_id", logCtx.RequestID)
+		markStreamFailure(logCtx, err)
+		p.writeSimulatedError(w, cred, logCtx, http.StatusGatewayTimeout, targetURL)
+		return
+	}
 	setSuccessfulSSEHeaders(w.Header(), resp.StatusCode)
+	if logCtx.answerRefusalWithError(w) {
+		saveResponseFn = nil // the client never learns this response's id
+	}
 
 	// Arms the lazy fallback estimate; the actual json-decode + tiktoken pass only
 	// runs later, inside finalizeStreamingLog, and only if the provider never sent
@@ -5094,6 +5259,11 @@ func (p *Proxy) prepareDirectBufferedResponse(
 		if changed {
 			dropRepresentationIntegrityHeaders(resp.Header)
 		}
+		logCtx.refusedBeforeOutput = messageRefusedBeforeOutput(clean)
+	}
+	refusedWithError := logCtx.answerRefusalWithError(w)
+	if refusedWithError {
+		saveResponseFn = nil // the client never learns this response's id
 	}
 	// deepSeekToolUsage carries the tool counters of the router-run
 	// search/fetch loop. They are applied to the request's own usage
@@ -5262,6 +5432,9 @@ func (p *Proxy) prepareDirectBufferedResponse(
 		}
 	}
 
+	if refusedWithError {
+		finalResponseBody = []byte(refusalErrorBody)
+	}
 	if mappedStatus, ok := statusCodeFromProviderBodyError(resp.StatusCode, finalResponseBody); ok {
 		resp.StatusCode = mappedStatus
 	}
@@ -5269,7 +5442,10 @@ func (p *Proxy) prepareDirectBufferedResponse(
 	clientBody, clientBodyChanged, clientBodyMasked := clientResponseBodyForCredential(resp.StatusCode, finalResponseBody, cred, modelID, logCtx.RequestID)
 	if clientBodyChanged {
 		finalResponseBody = clientBody
-		bodyForTokenExtraction = clientBody
+		// A refusal is billed from the provider's answer, not from the error.
+		if !refusedWithError {
+			bodyForTokenExtraction = clientBody
+		}
 	}
 	if logCtx.HideWebSearchResults && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
 		if stripped, ok := stripWebSearchResults(finalResponseBody); ok {

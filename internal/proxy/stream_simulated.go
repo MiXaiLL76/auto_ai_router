@@ -26,6 +26,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -80,6 +81,129 @@ type simulatedNonStreamAttemptResult struct {
 	// The provider error from an HTTP response or a terminal stream event.
 	httpStatus int
 	httpBody   []byte
+}
+
+// attemptSimulatedBufferedNonStream reads a retried attempt's plain JSON
+// response: applyForceStream does not stream every credential's request
+// (vertex.SkipsForceStreamForTTFT, a provider option forcedStreamBlocker
+// names, a proxy-like hop), so a retry may answer with a buffered body
+// instead of the SSE attempt 0 produced. It is converted the way the main
+// loop reads a non-streaming response, not fed to the SSE reassembler (which
+// can only report such a body as an empty stream). Closing resp.Body remains
+// the caller's responsibility.
+func (p *Proxy) attemptSimulatedBufferedNonStream(
+	resp *http.Response,
+	prepared *orchestratedRequest,
+	cred *config.CredentialConfig,
+	provResponses responses.ProviderResponses,
+	conv *converter.ProviderConverter,
+	modelID string,
+	logCtx *RequestLogContext,
+) simulatedNonStreamAttemptResult {
+	providerLabel := streamingProviderLabel(cred, prepared.convertedMessages)
+	if prepared.nativeResponses {
+		providerLabel = "native_responses"
+	} else if prepared.passthroughResponses {
+		providerLabel = "openai"
+	}
+	realModelID := prepared.realModelID
+	if realModelID == "" {
+		realModelID = logCtx.RealModelID
+	}
+	tokenUsageOptions := tokenUsageExtractionOptionsForResponse(modelID, realModelID, cred, resp.Header)
+	result := simulatedNonStreamAttemptResult{providerLabel: providerLabel}
+
+	deadline := startStreamReadDeadline(resp.Body, p.requestTimeout)
+	rawBody, readErr := p.readLimitedResponseBody(resp.Body)
+	readErr = deadline.stop(readErr)
+	if readErr != nil {
+		markStreamFailure(logCtx, readErr)
+		logCtx.markAttemptFailed(cred.Name, readErr)
+		result.streamErr = readErr
+		// A body over the response size limit is not retried: another
+		// credential would hit the same limit.
+		result.transportFailure = !errors.Is(readErr, ErrResponseBodyTooLarge)
+		return result
+	}
+
+	contentEncoding := resp.Header.Get("Content-Encoding")
+	body := []byte(decodeResponseBody(rawBody, contentEncoding))
+	if contentEncoding != "" {
+		// The body is decoded before it is converted; an upstream
+		// Content-Encoding would make the client decode it a second time, and
+		// the upstream Content-Length no longer describes the payload.
+		resp.Header.Del("Content-Encoding")
+		resp.Header.Del("Content-Length")
+	}
+	logCtx.refusedBeforeOutput = isAnthropicResponse(cred, realModelID, "") && messageRefusedBeforeOutput(body)
+
+	failConversion := func(err error) simulatedNonStreamAttemptResult {
+		markStreamFailure(logCtx, err)
+		logCtx.markAttemptFailed(cred.Name, err)
+		result.streamErr = err
+		return result
+	}
+
+	switch {
+	case prepared.nativeResponses:
+		if provResponses == nil {
+			return failConversion(errors.New("native Responses converter unavailable"))
+		}
+		nativeResp, convErr := provResponses.ResponseTo(body, modelID)
+		if convErr != nil {
+			p.logger.ErrorContext(respCtx(resp), "Failed to convert native Responses API response (simulated retry)",
+				"credential", cred.Name, "provider", string(cred.Type),
+				"model", modelID, "error", convErr, "request_id", logCtx.RequestID)
+			return failConversion(fmt.Errorf("simulated native non-stream response: %w", convErr))
+		}
+		result.captured = nativeResp
+		if raw, marshalErr := json.Marshal(nativeResp); marshalErr == nil {
+			tokenUsageOptions.AudioInputIncludesCachedAudio = false
+			result.logTokens, _ = p.mergeSimulatedBufferedUsage(raw, tokenUsageOptions, logCtx)
+		}
+		return result
+	case prepared.passthroughResponses:
+		result.responsesBody = body
+		result.logTokens, _ = p.mergeSimulatedBufferedUsage(body, tokenUsageOptions, logCtx)
+		return result
+	}
+
+	if conv == nil {
+		return failConversion(errors.New("chat converter unavailable"))
+	}
+	chatBody := body
+	if !conv.IsPassthrough() {
+		converted, convErr := conv.ResponseTo(body)
+		if convErr != nil {
+			p.logger.ErrorContext(respCtx(resp), "Failed to convert response body (simulated retry)",
+				"credential", cred.Name, "provider", string(cred.Type),
+				"model", modelID, "error", convErr, "request_id", logCtx.RequestID)
+			return failConversion(fmt.Errorf("simulated non-stream response: %w", convErr))
+		}
+		chatBody = converted
+		// ResponseTo converted the provider's body to OpenAI Chat shape: the
+		// audio usage contract is the OpenAI one (excludes cached audio).
+		tokenUsageOptions.AudioInputIncludesCachedAudio = false
+	}
+	result.finalChatBody = chatBody
+	result.conv = conv
+	result.tokenUsageOptions = tokenUsageOptions
+	result.logTokens, _ = p.mergeSimulatedBufferedUsage(chatBody, tokenUsageOptions, logCtx)
+	return result
+}
+
+// mergeSimulatedBufferedUsage records a buffered plain-JSON body's usage on
+// logCtx.TokenUsage (the provider's own report, merged as the streaming path
+// merges usage chunks) and returns the total token count for the rate limiter.
+func (p *Proxy) mergeSimulatedBufferedUsage(body []byte, opts converter.TokenUsageExtractionOptions, logCtx *RequestLogContext) (int, *converter.TokenUsage) {
+	tokens, usage := extractOpenAITokensAndUsage(body, opts)
+	if usage != nil && logCtx != nil {
+		if logCtx.TokenUsage == nil {
+			logCtx.TokenUsage = &converter.TokenUsage{}
+		}
+		logCtx.TokenUsage.MergeNonZero(usage)
+	}
+	return tokens, usage
 }
 
 // attemptSimulatedNonStream drains and reassembles one upstream SSE response
@@ -282,16 +406,42 @@ func (p *Proxy) attemptSimulatedNonStream(
 	}
 }
 
+// isBufferedSimulatedResponse reports whether an attempt answered with a
+// buffered plain-JSON body instead of the SSE this handler usually consumes.
+// Only a response with an explicit JSON content type qualifies: without one
+// the SSE reassembler stays the default, because the main loop's
+// IsStreamingResponse check also lets a content-type-less body reach this
+// handler as a stream.
+func isBufferedSimulatedResponse(resp *http.Response) bool {
+	if resp == nil || resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return false
+	}
+	if IsStreamingResponse(resp) {
+		return false
+	}
+	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
+	return strings.Contains(contentType, "json")
+}
+
 // readSimulatedResponse uses the wire format selected for the current credential.
 func (p *Proxy) readSimulatedResponse(
 	resp *http.Response,
 	prepared *orchestratedRequest,
 	cred *config.CredentialConfig,
 	provResponses responses.ProviderResponses,
+	conv *converter.ProviderConverter,
 	modelID string,
 	logCtx *RequestLogContext,
 ) simulatedNonStreamAttemptResult {
 	switch {
+	case isBufferedSimulatedResponse(resp):
+		// A retried credential can answer with a plain JSON body instead of
+		// the SSE attempt 0 forced: applyForceStream leaves the request of a
+		// model that opts out of the forced stream (Nano Banana 3,
+		// vertex.SkipsForceStreamForTTFT), of a credential whose options
+		// forceStreamBlocker names, and of a proxy-like hop exactly as the
+		// client sent it.
+		return p.attemptSimulatedBufferedNonStream(resp, prepared, cred, provResponses, conv, modelID, logCtx)
 	case prepared.nativeResponses:
 		if provResponses == nil {
 			err := errors.New("native Responses converter unavailable")
@@ -342,12 +492,24 @@ func (p *Proxy) handleSimulatedNonStream(
 	triedCreds, attemptedCreds map[string]bool,
 	firstAttempt int,
 ) {
+	// imageSlot is the image-generation slot proxyRequest holds for this
+	// request (carried on prepared). A retry onto a model that limits
+	// concurrent generations waits on it here: the main loop's slot covers
+	// only the model it selected, and this loop's own retries would otherwise
+	// reach the provider without one. Nil-safe for direct handler tests.
+	imageSlot := prepared.imageSlot
 	var embedFanOutReplies embedContentFanOutReplies
 	// rateLimitExhausted: the credential cascade ran out because every
 	// candidate was rate limited, not because there was no candidate --
 	// the outcome is a 429 with a Retry-After, not a 502.
 	var rateLimitExhausted bool
 	var result simulatedNonStreamAttemptResult
+	// conv is the converter the current attempt's credential built (chat path
+	// only; native/passthrough attempts use provResponses). Attempt 0's
+	// response is always the SSE the caller only enters the handler for, whose
+	// reassembler builds its own converter; a retry that answers with plain
+	// JSON has it converted with this attempt's converter.
+	var conv *converter.ProviderConverter
 	// lastBudgetDecline is non-nil only right after budgetCoversRetry refused
 	// a candidate and the pool was not yet known to be exhausted - see its
 	// sibling declaration in proxy.go's retry loops.
@@ -473,6 +635,15 @@ func (p *Proxy) handleSimulatedNonStream(
 			r.URL.Path = nextReq.path
 			prepared.useCredential(cred, nextReq)
 			logCtx.RealModelID = realModelID
+			// The retry may stay on a model that limits concurrent
+			// generations (or land on one): take its slot before the attempt.
+			if !imageSlot.acquire(realModelID) {
+				// The busy refusal never reached the provider: return the
+				// rate-limit slot the balancer committed for this candidate.
+				p.rateLimiter.ReleaseLease(nextReq.rpmLease)
+				p.writeSimulatedSlotBusy(w, r, logCtx, cred, modelID, targetURL)
+				return
+			}
 			// Applied only now that this candidate is actually being used -
 			// see credentialPreparedRequest's doc comment and proxy.go's
 			// identical useRetryCredential closure.
@@ -620,9 +791,11 @@ func (p *Proxy) handleSimulatedNonStream(
 			}
 			resp = sendOutcome.resp
 			provResponses = sendOutcome.provResponses
+			conv = sendOutcome.conv
 		}
 
-		result = p.readSimulatedResponse(resp, prepared, cred, provResponses, modelID, logCtx)
+		logCtx.noteStreamRefusal(resp, cred, realModelID, p.requestTimeout)
+		result = p.readSimulatedResponse(resp, prepared, cred, provResponses, conv, modelID, logCtx)
 		if closeErr := resp.Body.Close(); closeErr != nil {
 			p.logger.WarnContext(respCtx(resp), "Failed to close simulated non-stream response body", "error", closeErr)
 		}
@@ -719,6 +892,9 @@ func (p *Proxy) handleSimulatedNonStream(
 		}
 	}
 
+	if result.streamErr == nil && result.httpStatus == 0 && logCtx.answerRefusalWithError(w) {
+		result.httpStatus, result.httpBody = http.StatusBadRequest, []byte(refusalErrorBody)
+	}
 	p.finishSimulatedNonStream(w, r, resp, prepared, cred, modelID, realModelID, logCtx, saveResponseFn, targetURL, requestBody, result, rateLimitExhausted)
 }
 
@@ -1257,14 +1433,6 @@ func (p *Proxy) attemptSimulatedPassthroughNonStream(
 		if tokens := extractTokensFromPayloads(splitSSEPayloads(chunk, nil)); tokens > 0 {
 			totalTokens = tokens
 		}
-		if usage := extractTokenUsageFromPayloads(splitSSEPayloads(chunk, nil), tokenUsageOptions); usage != nil {
-			if logCtx != nil {
-				if logCtx.TokenUsage == nil {
-					logCtx.TokenUsage = &converter.TokenUsage{}
-				}
-				logCtx.TokenUsage.MergeNonZero(usage)
-			}
-		}
 		rememberLastStreamDataChunk(&lastChunk, chunk)
 		// Walk complete SSE lines for the terminal Responses event.
 		lines.Observe(chunk, func(line []byte) {
@@ -1288,6 +1456,14 @@ func (p *Proxy) attemptSimulatedPassthroughNonStream(
 			completedEvent = bytes.Clone(jsonData) // line is only valid during this call
 			completedEventParse = event.finalChunkParse(completedEvent, true, tokenUsageOptions.TrustDeepSeekNativeUsage)
 			finalBody = terminalResponseJSON(completedEvent)
+			// Read from the whole event: one network read may hold only a part of it,
+			// and the early events already report zero built-in tool calls.
+			if usage := converter.ExtractTokenUsageWithOptions(completedEvent, tokenUsageOptions); usage != nil && logCtx != nil {
+				if logCtx.TokenUsage == nil {
+					logCtx.TokenUsage = &converter.TokenUsage{}
+				}
+				logCtx.TokenUsage.MergeNonZero(usage)
+			}
 		})
 	})
 	lastReadErr = deadline.stop(lastReadErr)
@@ -1568,6 +1744,28 @@ func (p *Proxy) writeSimulatedError(w http.ResponseWriter, cred *config.Credenti
 	logCtx.Status = "failure"
 	logCtx.HTTPStatus = statusCode
 	logCtx.TargetURL = targetURL
+}
+
+// writeSimulatedSlotBusy writes the client-facing outcome of a simulated
+// non-stream request whose retry cannot run: the model it resolved to limits
+// concurrent image generations and every slot is taken. It is the same answer
+// proxyRequest gives before its first attempt -- a 429 with a Retry-After, not
+// a 502 -- and nothing was sent to the provider.
+func (p *Proxy) writeSimulatedSlotBusy(
+	w http.ResponseWriter,
+	r *http.Request,
+	logCtx *RequestLogContext,
+	cred *config.CredentialConfig,
+	modelID, targetURL string,
+) {
+	p.logger.WarnContext(r.Context(), "Too many concurrent image generations for the model of a retried simulated non-stream attempt",
+		"credential", cred.Name, "model", modelID, "request_id", logCtx.RequestID)
+	logCtx.Status = "failure"
+	logCtx.HTTPStatus = http.StatusTooManyRequests
+	logCtx.ErrorMsg = "Too many concurrent image generations for this model, retry shortly"
+	logCtx.TargetURL = targetURL
+	w.Header().Set("Retry-After", "1")
+	WriteErrorRateLimit(w, logCtx.ErrorMsg)
 }
 
 // writeSimulatedRateLimited writes the client-facing outcome of a simulated

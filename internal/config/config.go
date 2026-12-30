@@ -1183,20 +1183,23 @@ type ServerConfig struct {
 	SessionStickyTTL           int                   `yaml:"session_sticky_ttl_minutes"`        // Session binding TTL in minutes (0 = default 6)
 	SessionStickyAutoCacheCtrl bool                  `yaml:"session_sticky_auto_cache_control"` // Auto-inject Anthropic cache_control when session is active (default: true)
 	SessionStickyPromptHash    bool                  `yaml:"session_sticky_prompt_hash"`        // Bind requests with explicit cache_control and no session marker by a hash of the prompt prefix (default: true)
-	ModelPricesLink            string                `yaml:"model_prices_link,omitempty"`       // URL or file path to model prices JSON - supports os.environ/VAR_NAME
-	ModelPricesSyncInterval    time.Duration         `yaml:"model_prices_sync_interval"`        // How often model prices are re-fetched from model_prices_link (default: 5m)
-	ToolPricesPath             string                `yaml:"tool_prices_path,omitempty"`        // Path to the tool price document: the price of the tools the ROUTER runs on the model's behalf (the provider's own Search/Fetch APIs), as opposed to the model's token prices. Supports os.environ/VAR_NAME
-	ShutdownDelay              time.Duration         `yaml:"shutdown_delay"`                    // Delay between readiness=false and server.Shutdown (default: 5s)
-	ShutdownTimeout            time.Duration         `yaml:"shutdown_timeout"`                  // How long server.Shutdown waits for in-flight requests before the rest are cancelled (default: 30s)
-	DrainUpstreamOnAbort       bool                  `yaml:"drain_upstream_on_abort"`           // When true, keep reading upstream after client disconnect to capture real usage chunk (default: false — estimate from delta text)
-	ForceStreamForTTFT         bool                  `yaml:"force_stream_for_ttft"`             // Force `"stream": true` upstream for non-streaming chat-shaped requests and reassemble the response back into non-stream JSON so every request gets a measurable TTFT (default: false)
-	ResponseCostInBody         bool                  `yaml:"response_cost_in_body"`             // Add the request's billed cost as usage.cost to every client response of the text endpoints, for every key (default: false)
-	TiktokenEnabled            bool                  `yaml:"tiktoken_enabled"`                  // Enable local tiktoken-based prompt/completion token estimation as a fallback when a provider omits usage (default: true; disable if all configured providers always report usage)
-	StrictAllTeamModelsACL     bool                  `yaml:"strict_all_team_models_acl"`        // Enforce key/team/user model ACLs (default: false)
-	StrictBudgetRetryDecline   bool                  `yaml:"strict_budget_retry_decline"`       // When true, decline the whole request (402) the instant a retry candidate's extra budget reservation fails, instead of skipping that candidate and trying the next one in the pool (legacy pre-#515-fix behavior; default: false — try the rest of the pool first, decline only once it is exhausted)
-	CredentialNameAsTeamID     bool                  `yaml:"credential_name_as_team_id"`        // Use provider credential name as team_id when auth has no team_id (default: false)
-	ProxyHealthTimeout         time.Duration         `yaml:"proxy_health_timeout"`              // Timeout for fetching /health from remote proxy credentials (default: 15s)
+	DefaultPriceProfileID      string                `yaml:"default_price_profile_id,omitempty"`
+	ModelPricesLink            string                `yaml:"model_prices_link,omitempty"` // URL or file path to model prices JSON - supports os.environ/VAR_NAME
+	ModelPricesSyncInterval    time.Duration         `yaml:"model_prices_sync_interval"`  // How often model prices are re-fetched from model_prices_link (default: 5m)
+	ToolPricesPath             string                `yaml:"tool_prices_path,omitempty"`  // Path to the tool price document: the price of the tools the ROUTER runs on the model's behalf (the provider's own Search/Fetch APIs), as opposed to the model's token prices. Supports os.environ/VAR_NAME
+	ShutdownDelay              time.Duration         `yaml:"shutdown_delay"`              // Delay between readiness=false and server.Shutdown (default: 5s)
+	ShutdownTimeout            time.Duration         `yaml:"shutdown_timeout"`            // How long server.Shutdown waits for in-flight requests before the rest are cancelled (default: 30s)
+	DrainUpstreamOnAbort       bool                  `yaml:"drain_upstream_on_abort"`     // When true, keep reading upstream after client disconnect to capture real usage chunk (default: false — estimate from delta text)
+	ForceStreamForTTFT         bool                  `yaml:"force_stream_for_ttft"`       // Force `"stream": true` upstream for non-streaming chat-shaped requests and reassemble the response back into non-stream JSON so every request gets a measurable TTFT (default: false)
+	ResponseCostInBody         bool                  `yaml:"response_cost_in_body"`       // Add the request's billed cost as usage.cost to every client response of the text endpoints, for every key (default: false)
+	TiktokenEnabled            bool                  `yaml:"tiktoken_enabled"`            // Enable local tiktoken-based prompt/completion token estimation as a fallback when a provider omits usage (default: true; disable if all configured providers always report usage)
+	StrictAllTeamModelsACL     bool                  `yaml:"strict_all_team_models_acl"`  // Enforce key/team/user model ACLs (default: false)
+	StrictBudgetRetryDecline   bool                  `yaml:"strict_budget_retry_decline"` // When true, decline the whole request (402) the instant a retry candidate's extra budget reservation fails, instead of skipping that candidate and trying the next one in the pool (legacy pre-#515-fix behavior; default: false — try the rest of the pool first, decline only once it is exhausted)
+	CredentialNameAsTeamID     bool                  `yaml:"credential_name_as_team_id"`  // Use provider credential name as team_id when auth has no team_id (default: false)
+	ProxyHealthTimeout         time.Duration         `yaml:"proxy_health_timeout"`        // Timeout for fetching /health from remote proxy credentials (default: 15s)
 	ResponseHeaders            ResponseHeadersConfig `yaml:"response_headers"`
+	// MaxConcurrentImageGenerations limits large image requests per pod (default 1, 0 disables the limit).
+	MaxConcurrentImageGenerations int `yaml:"max_concurrent_image_generations"`
 	// MirrorCacheWriteTokens mirrors a cache write reported only under a
 	// provider's own naming (Anthropic-type credentials' cache_creation_tokens,
 	// Requesty's caching_tokens) into cache_write_tokens and the Alibaba-spelled
@@ -1311,6 +1314,7 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 		SessionStickyTTL           string                `yaml:"session_sticky_ttl_minutes"`
 		SessionStickyAutoCacheCtrl string                `yaml:"session_sticky_auto_cache_control"`
 		SessionStickyPromptHash    string                `yaml:"session_sticky_prompt_hash"`
+		DefaultPriceProfileID      string                `yaml:"default_price_profile_id,omitempty"`
 		ModelPricesLink            string                `yaml:"model_prices_link,omitempty"`
 		ToolPricesPath             string                `yaml:"tool_prices_path,omitempty"`
 		ModelPricesSyncInterval    string                `yaml:"model_prices_sync_interval"`
@@ -1328,6 +1332,8 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 		MirrorCacheWriteTokens     string                `yaml:"mirror_cache_write_tokens"`
 		DeepSeekTools              DeepSeekToolsConfig   `yaml:"deepseek_tools,omitempty"`
 		MoonshotTools              MoonshotToolsConfig   `yaml:"moonshot_tools,omitempty"`
+
+		MaxConcurrentImageGenerations string `yaml:"max_concurrent_image_generations"`
 	}
 
 	var temp tempConfig
@@ -1376,6 +1382,9 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if s.MaxInFlightRequests, err = parseField(temp.MaxInFlightRequests, 0, strconv.Atoi, "max_in_flight_requests"); err != nil {
+		return err
+	}
+	if s.MaxConcurrentImageGenerations, err = parseField(temp.MaxConcurrentImageGenerations, 1, strconv.Atoi, "max_concurrent_image_generations"); err != nil {
 		return err
 	}
 
@@ -1489,6 +1498,7 @@ func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
 	// String fields
 	s.LoggingLevel = resolveEnvString(temp.LoggingLevel)
 	s.MasterKey = resolveEnvString(temp.MasterKey)
+	s.DefaultPriceProfileID = strings.TrimSpace(resolveEnvString(temp.DefaultPriceProfileID))
 	s.ModelPricesLink = resolveEnvString(temp.ModelPricesLink)
 	s.ToolPricesPath = resolveEnvString(temp.ToolPricesPath)
 	s.ResponseCompatibility = strings.ToLower(strings.TrimSpace(resolveEnvString(temp.ResponseCompatibility)))
@@ -1507,6 +1517,10 @@ type CredentialConfig struct {
 	RoutingID string `yaml:"routing_id,omitempty" json:"-"`
 	// InlineImageURLs embeds remote images for OpenAI endpoints that require data URLs.
 	InlineImageURLs bool `yaml:"inline_image_urls,omitempty"`
+	// ImageEditsViaGenerations is for OpenAI-compatible endpoints that have no
+	// /v1/images/edits and edit the images given in the "image" field of
+	// /v1/images/generations: an image edit is sent there as JSON.
+	ImageEditsViaGenerations bool `yaml:"image_edits_via_generations,omitempty"`
 	// OpenAIProtocol switches a cometapi credential from CometAPI's
 	// Anthropic-compatible wire protocol (/v1/messages) to its
 	// OpenAI-compatible one (/v1/chat/completions). Only valid when
@@ -1789,6 +1803,7 @@ func (c *CredentialConfig) UnmarshalYAML(value *yaml.Node) error {
 		APIKey                string           `yaml:"api_key"`
 		BaseURL               string           `yaml:"base_url"`
 		InlineImageURLs       string           `yaml:"inline_image_urls,omitempty"`
+		ImageEditsViaGens     string           `yaml:"image_edits_via_generations,omitempty"`
 		ProxyURL              string           `yaml:"proxy_url,omitempty"`
 		AuthType              string           `yaml:"auth_type,omitempty"`
 		OpenAIProtocol        string           `yaml:"openai_proto,omitempty"`
@@ -1915,6 +1930,9 @@ func (c *CredentialConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if c.InlineImageURLs, err = parseField(temp.InlineImageURLs, false, strconv.ParseBool, "inline_image_urls for credential '"+c.Name+"'"); err != nil {
+		return err
+	}
+	if c.ImageEditsViaGenerations, err = parseField(temp.ImageEditsViaGens, false, strconv.ParseBool, "image_edits_via_generations for credential '"+c.Name+"'"); err != nil {
 		return err
 	}
 	if c.OpenAIProtocol, err = parseField(temp.OpenAIProtocol, false, strconv.ParseBool, "openai_proto for credential '"+c.Name+"'"); err != nil {
@@ -2196,6 +2214,8 @@ type KafkaConfig struct {
 	LogQueueSize     int           `yaml:"log_queue_size"`     // default: 5000
 	LogBatchSize     int           `yaml:"log_batch_size"`     // default: 100
 	LogFlushInterval time.Duration `yaml:"log_flush_interval"` // default: 5s
+	// LogQueueFullTimeout is how long a request waits for room in a full queue before its event is dropped.
+	LogQueueFullTimeout time.Duration `yaml:"log_queue_full_timeout"` // default and maximum: 5s; 0 does not wait
 	// LogWorkers is the number of goroutines concurrently draining the queue
 	// and producing to Kafka (mirrors litellm_db.log_workers).
 	LogWorkers int `yaml:"log_workers"` // default: 4
@@ -2659,20 +2679,21 @@ type tempKafkaRouterResponsesConfig struct {
 // UnmarshalYAML implements custom unmarshaling for KafkaConfig with env variable support.
 func (k *KafkaConfig) UnmarshalYAML(value *yaml.Node) error {
 	type tempConfig struct {
-		Enabled          string                   `yaml:"enabled"`
-		Brokers          []string                 `yaml:"brokers"`
-		Topic            string                   `yaml:"topic"`
-		ClientID         string                   `yaml:"client_id"`
-		LogQueueSize     string                   `yaml:"log_queue_size"`
-		LogBatchSize     string                   `yaml:"log_batch_size"`
-		LogFlushInterval string                   `yaml:"log_flush_interval"`
-		LogWorkers       string                   `yaml:"log_workers"`
-		TLSEnabled       string                   `yaml:"tls_enabled,omitempty"`
-		SASLMechanism    string                   `yaml:"sasl_mechanism,omitempty"`
-		SASLUsername     string                   `yaml:"sasl_username,omitempty"`
-		SASLPassword     string                   `yaml:"sasl_password,omitempty"`
-		TLSCACert        string                   `yaml:"tls_ca_cert,omitempty"`
-		RawBodies        tempKafkaRawBodiesConfig `yaml:"raw_bodies,omitempty"`
+		Enabled             string                   `yaml:"enabled"`
+		Brokers             []string                 `yaml:"brokers"`
+		Topic               string                   `yaml:"topic"`
+		ClientID            string                   `yaml:"client_id"`
+		LogQueueSize        string                   `yaml:"log_queue_size"`
+		LogBatchSize        string                   `yaml:"log_batch_size"`
+		LogFlushInterval    string                   `yaml:"log_flush_interval"`
+		LogQueueFullTimeout string                   `yaml:"log_queue_full_timeout"`
+		LogWorkers          string                   `yaml:"log_workers"`
+		TLSEnabled          string                   `yaml:"tls_enabled,omitempty"`
+		SASLMechanism       string                   `yaml:"sasl_mechanism,omitempty"`
+		SASLUsername        string                   `yaml:"sasl_username,omitempty"`
+		SASLPassword        string                   `yaml:"sasl_password,omitempty"`
+		TLSCACert           string                   `yaml:"tls_ca_cert,omitempty"`
+		RawBodies           tempKafkaRawBodiesConfig `yaml:"raw_bodies,omitempty"`
 
 		RouterResponses tempKafkaRouterResponsesConfig `yaml:"router_responses,omitempty"`
 	}
@@ -2712,6 +2733,9 @@ func (k *KafkaConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if k.LogFlushInterval, err = parseField(temp.LogFlushInterval, 5*time.Second, time.ParseDuration, "kafka.log_flush_interval"); err != nil {
+		return err
+	}
+	if k.LogQueueFullTimeout, err = parseField(temp.LogQueueFullTimeout, 5*time.Second, time.ParseDuration, "kafka.log_queue_full_timeout"); err != nil {
 		return err
 	}
 	if k.LogWorkers, err = parseField(temp.LogWorkers, 4, strconv.Atoi, "kafka.log_workers"); err != nil {
@@ -3001,14 +3025,15 @@ func defaultLiteLLMDBConfig() LiteLLMDBConfig {
 
 func defaultKafkaConfig() KafkaConfig {
 	return KafkaConfig{
-		Enabled:          false,
-		Brokers:          nil,
-		Topic:            "air.spend_logs",
-		ClientID:         "auto_ai_router",
-		LogQueueSize:     5000,
-		LogBatchSize:     100,
-		LogFlushInterval: 5 * time.Second,
-		LogWorkers:       4,
+		Enabled:             false,
+		Brokers:             nil,
+		Topic:               "air.spend_logs",
+		ClientID:            "auto_ai_router",
+		LogQueueSize:        5000,
+		LogBatchSize:        100,
+		LogFlushInterval:    5 * time.Second,
+		LogQueueFullTimeout: 5 * time.Second,
+		LogWorkers:          4,
 		RawBodies: KafkaRawBodiesConfig{
 			Enabled:               false,
 			Topic:                 "raw-bodies",

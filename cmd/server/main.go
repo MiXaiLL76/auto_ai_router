@@ -201,8 +201,14 @@ func main() {
 	// independently of the above (see litellm_db.sync_config): populated and
 	// consulted by syncAirConfig every sync cycle, gated by air_rollout.
 	priceProfileStore := models.NewPriceProfileStore()
-	modelCatalogStore := models.NewModelCatalogStore()
 	rolloutStore := models.NewRolloutStore()
+	if cfg.Server.DefaultPriceProfileID != "" && !cfg.LiteLLMDB.SyncConfig {
+		log.Warn("default_price_profile_id requires litellm_db.sync_config; using file pricing")
+	}
+	if cfg.Server.DefaultPriceProfileID != "" && cfg.LiteLLMDB.SyncConfig {
+		priceRegistry.BindDefaultProfile(priceProfileStore, rolloutStore, cfg.Server.DefaultPriceProfileID)
+	}
+	modelCatalogStore := models.NewModelCatalogStore()
 	orgPolicyStore := models.NewOrganizationPolicyStore()
 
 	// The tool price document: the price of the tools the ROUTER runs on
@@ -433,6 +439,7 @@ func main() {
 		ResponseHeaderMode:           cfg.Server.ResponseHeaders.Mode,
 		CredentialNameAsTeamID:       cfg.Server.CredentialNameAsTeamID,
 
+		MaxConcurrentImageGenerations:    cfg.Server.MaxConcurrentImageGenerations,
 		BudgetReserver:                   budgetReserver,
 		KeyRateLimiter:                   keyRateLimiter,
 		BudgetReservationEnabled:         cfg.LiteLLMDB.EnforceBudgetReservation,
@@ -1726,19 +1733,20 @@ func initializeKafkaLog(cfg *config.Config, log *slog.Logger, litellmDBManager l
 	log.Info("Initializing Kafka spend-log publisher...", "brokers", cfg.Kafka.Brokers, "topic", cfg.Kafka.Topic)
 
 	kafkaCfg := &kafkalog.Config{
-		Brokers:          cfg.Kafka.Brokers,
-		Topic:            cfg.Kafka.Topic,
-		ClientID:         cfg.Kafka.ClientID,
-		LogQueueSize:     cfg.Kafka.LogQueueSize,
-		LogBatchSize:     cfg.Kafka.LogBatchSize,
-		LogFlushInterval: cfg.Kafka.LogFlushInterval,
-		LogWorkers:       cfg.Kafka.LogWorkers,
-		TLSEnabled:       cfg.Kafka.TLSEnabled,
-		SASLMechanism:    cfg.Kafka.SASLMechanism,
-		SASLUsername:     cfg.Kafka.SASLUsername,
-		SASLPassword:     cfg.Kafka.SASLPassword,
-		TLSCACert:        cfg.Kafka.TLSCACert,
-		Logger:           log,
+		Brokers:             cfg.Kafka.Brokers,
+		Topic:               cfg.Kafka.Topic,
+		ClientID:            cfg.Kafka.ClientID,
+		LogQueueSize:        cfg.Kafka.LogQueueSize,
+		LogBatchSize:        cfg.Kafka.LogBatchSize,
+		LogFlushInterval:    cfg.Kafka.LogFlushInterval,
+		LogQueueFullTimeout: &cfg.Kafka.LogQueueFullTimeout,
+		LogWorkers:          cfg.Kafka.LogWorkers,
+		TLSEnabled:          cfg.Kafka.TLSEnabled,
+		SASLMechanism:       cfg.Kafka.SASLMechanism,
+		SASLUsername:        cfg.Kafka.SASLUsername,
+		SASLPassword:        cfg.Kafka.SASLPassword,
+		TLSCACert:           cfg.Kafka.TLSCACert,
+		Logger:              log,
 		// Flags a batch's underlying LiteLLM_SpendLogs rows for later re-send
 		// when the batch is dropped from the in-memory DLQ after a sustained
 		// Kafka outage (see kafkalog.Config.FallbackNotifier doc comment).
@@ -1789,19 +1797,20 @@ func initializeRawBodyLog(cfg *config.Config, log *slog.Logger) kafkalog.RawBody
 		// differs from initializeKafkaLog's kafkaCfg. Config.Validate() already
 		// guarantees RawBodies.Topic is non-empty and != Kafka.Topic whenever
 		// RawBodies.Enabled is true, so no fallback is needed here.
-		Brokers:          cfg.Kafka.Brokers,
-		Topic:            cfg.Kafka.RawBodies.Topic,
-		ClientID:         cfg.Kafka.ClientID,
-		LogQueueSize:     cfg.Kafka.LogQueueSize,
-		LogBatchSize:     cfg.Kafka.LogBatchSize,
-		LogFlushInterval: cfg.Kafka.LogFlushInterval,
-		LogWorkers:       cfg.Kafka.LogWorkers,
-		TLSEnabled:       cfg.Kafka.TLSEnabled,
-		SASLMechanism:    cfg.Kafka.SASLMechanism,
-		SASLUsername:     cfg.Kafka.SASLUsername,
-		SASLPassword:     cfg.Kafka.SASLPassword,
-		TLSCACert:        cfg.Kafka.TLSCACert,
-		Logger:           log,
+		Brokers:             cfg.Kafka.Brokers,
+		Topic:               cfg.Kafka.RawBodies.Topic,
+		ClientID:            cfg.Kafka.ClientID,
+		LogQueueSize:        cfg.Kafka.LogQueueSize,
+		LogBatchSize:        cfg.Kafka.LogBatchSize,
+		LogFlushInterval:    cfg.Kafka.LogFlushInterval,
+		LogQueueFullTimeout: &cfg.Kafka.LogQueueFullTimeout,
+		LogWorkers:          cfg.Kafka.LogWorkers,
+		TLSEnabled:          cfg.Kafka.TLSEnabled,
+		SASLMechanism:       cfg.Kafka.SASLMechanism,
+		SASLUsername:        cfg.Kafka.SASLUsername,
+		SASLPassword:        cfg.Kafka.SASLPassword,
+		TLSCACert:           cfg.Kafka.TLSCACert,
+		Logger:              log,
 		// No FallbackNotifier: there's no Postgres row for this event to flag.
 	}
 
@@ -1836,19 +1845,20 @@ func initializeRouterResponseLog(cfg *config.Config, log *slog.Logger) kafkalog.
 	// Same brokers/TLS/SASL/queue tuning as the spend-log path -- same
 	// cluster, a different topic with its own retention. Only Topic differs.
 	responseCfg := &kafkalog.Config{
-		Brokers:          cfg.Kafka.Brokers,
-		Topic:            cfg.Kafka.RouterResponses.Topic,
-		ClientID:         cfg.Kafka.ClientID,
-		LogQueueSize:     cfg.Kafka.LogQueueSize,
-		LogBatchSize:     cfg.Kafka.LogBatchSize,
-		LogFlushInterval: cfg.Kafka.LogFlushInterval,
-		LogWorkers:       cfg.Kafka.LogWorkers,
-		TLSEnabled:       cfg.Kafka.TLSEnabled,
-		SASLMechanism:    cfg.Kafka.SASLMechanism,
-		SASLUsername:     cfg.Kafka.SASLUsername,
-		SASLPassword:     cfg.Kafka.SASLPassword,
-		TLSCACert:        cfg.Kafka.TLSCACert,
-		Logger:           log,
+		Brokers:             cfg.Kafka.Brokers,
+		Topic:               cfg.Kafka.RouterResponses.Topic,
+		ClientID:            cfg.Kafka.ClientID,
+		LogQueueSize:        cfg.Kafka.LogQueueSize,
+		LogBatchSize:        cfg.Kafka.LogBatchSize,
+		LogFlushInterval:    cfg.Kafka.LogFlushInterval,
+		LogQueueFullTimeout: &cfg.Kafka.LogQueueFullTimeout,
+		LogWorkers:          cfg.Kafka.LogWorkers,
+		TLSEnabled:          cfg.Kafka.TLSEnabled,
+		SASLMechanism:       cfg.Kafka.SASLMechanism,
+		SASLUsername:        cfg.Kafka.SASLUsername,
+		SASLPassword:        cfg.Kafka.SASLPassword,
+		TLSCACert:           cfg.Kafka.TLSCACert,
+		Logger:              log,
 		// No FallbackNotifier: there's no Postgres row for this event to flag.
 	}
 

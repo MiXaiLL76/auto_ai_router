@@ -250,6 +250,9 @@ func decodeAirPriceVersion(raw json.RawMessage) (AirPriceVersion, error) {
 	if versioned.SHA256 != sha256hex {
 		return AirPriceVersion{}, fmt.Errorf("sha256 mismatch: stored %q, computed %q", versioned.SHA256, sha256hex)
 	}
+	if len(prices) == 0 {
+		return AirPriceVersion{}, fmt.Errorf("empty price profile")
+	}
 	return AirPriceVersion{SHA256: sha256hex, Prices: prices}, nil
 }
 

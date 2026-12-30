@@ -215,8 +215,7 @@ func (p *Proxy) resolveOrganizationPriceAt(
 	at := logCtx.priceInstant()
 	snapshot := p.requestBillingPrices(logCtx)
 	if policy == nil {
-		matchedKey, resolved, window := snapshot.LookupAt(at, candidates...)
-		return matchedKey, resolved, window, priceSourceInfo{Source: priceSourceFile}
+		return resolveDefaultPrice(snapshot, at, candidates...)
 	}
 	if basePrice == nil {
 		baseMatchedKey, basePrice = policy.ResolvePrice(candidates...)
@@ -259,6 +258,12 @@ func priceSourceFromLogCtx(logCtx *RequestLogContext) priceSourceInfo {
 func applyPriceSourceToLogCtx(logCtx *RequestLogContext, source priceSourceInfo) {
 	if logCtx == nil {
 		return
+	}
+	if !logCtx.OrganizationPolicy.HasCustomPricing() {
+		logCtx.BillingProfileID = ""
+		if source.Source == priceSourceDB && logCtx.billingPrices != nil {
+			logCtx.BillingProfileID = logCtx.billingPrices.ProfileID
+		}
 	}
 	logCtx.BillingPriceSource = source.Source
 	logCtx.BillingPriceLive = source.Live
@@ -318,10 +323,11 @@ const (
 // base price came from (see RequestLogContext.BillingPriceLive's doc
 // comment on why mixing the two is a bug, not a simplification).
 type priceSourceInfo struct {
-	Source  string // priceSourceFile or priceSourceDB
-	Version string // the DB price-profile version; empty for the file source
-	SHA256  string // digest of whichever side was actually billed
-	Live    bool   // true only when Source is priceSourceDB because of a live priceProfileStore lookup this call
+	DefaultProfileID string
+	Source           string // priceSourceFile or priceSourceDB
+	Version          string // the DB price-profile version; empty for the file source
+	SHA256           string // digest of whichever side was actually billed
+	Live             bool   // true only when Source is priceSourceDB because of a live priceProfileStore lookup this call
 }
 
 // effectiveOrganizationPrice decides which price actually bills this
@@ -623,9 +629,16 @@ func (p *Proxy) resolveRetryBillingPriceWithSource(
 		)
 		return matchedKey, price, window, source
 	}
-	id, price, window := p.requestBillingPrices(logCtx).LookupAt(logCtx.priceInstant(), publicModelID, modelID, realModelID)
+	return resolveDefaultPrice(p.requestBillingPrices(logCtx), logCtx.priceInstant(), publicModelID, modelID, realModelID)
+}
+
+func resolveDefaultPrice(snapshot *routermodels.BillingPrices, at time.Time, candidates ...string) (string, *routermodels.ModelPrice, string, priceSourceInfo) {
+	id, price, window := snapshot.LookupAt(at, candidates...)
 	if price == nil {
-		return modelID, nil, "", priceSourceInfo{Source: priceSourceFile}
+		return "", nil, "", priceSourceInfo{}
+	}
+	if snapshot.ProfileID != "" {
+		return id, price, window, priceSourceInfo{DefaultProfileID: snapshot.ProfileID, Source: priceSourceDB, Version: snapshot.Version, SHA256: snapshot.SHA256}
 	}
 	return id, price, window, priceSourceInfo{Source: priceSourceFile}
 }
@@ -677,4 +690,25 @@ func (p *Proxy) isAnyModelAllowedForToken(tokenInfo *dbmodels.TokenInfo, candida
 	return tokenInfo.IsModelAllowedByPolicy(candidates[0], matcher, dbmodels.ModelAccessPolicy{
 		StrictAllTeamModelsACL: true,
 	})
+}
+
+// YandexSearchPrice reads final USD per successful call from one active profile,
+// plus that profile's identity (id, version, sha256) for the caller's audit trail -
+// the same triple applyPriceSourceToLogCtx records for the LLM path's billing_profile_*
+// spend fields. A missing binding or incomplete publication must never create a free
+// request, so a zero price here always comes with an empty identity too.
+func (p *Proxy) YandexSearchPrice(info *dbmodels.TokenInfo, period string) (usd float64, profileID, version, sha256 string) {
+	policy, org, dangling := p.effectiveOrganizationPolicy(info)
+	if dangling || policy == nil || org == "" || org != info.OrganizationID || policy.PriceProfileID == "" || p.priceProfileStore == nil {
+		return 0, "", "", ""
+	}
+	profile, ok := p.priceProfileStore.Profile(policy.PriceProfileID)
+	if !ok || profile.Stale {
+		return 0, "", "", ""
+	}
+	row, ok := profile.Price("yandex-search")
+	if !ok || row == nil || !(row.ToolCostPerCall["web_sync_day"] > 0 && row.ToolCostPerCall["web_sync_night"] > 0) {
+		return 0, "", "", ""
+	}
+	return row.ToolCostPerCall["web_sync_"+period], policy.PriceProfileID, profile.Version, profile.SHA256
 }

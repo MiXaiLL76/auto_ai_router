@@ -426,6 +426,37 @@ func (r *RoundRobin) NextSpecificScoped(credentialName, modelID string, visibili
 	return cred, nil
 }
 
+// CredentialAvailable reports whether credentialName can serve modelID right
+// now: it exists, is visible under visibility, serves the model, is not banned
+// or dead, and has rate-limit headroom. It is a read-only precheck that does
+// not consume a rate-limit slot (unlike NextSpecificScoped / the selection
+// paths, which commit one on success).
+func (r *RoundRobin) CredentialAvailable(credentialName, modelID string, visibility scope.Context) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	idx, ok := r.credentialIndex[credentialName]
+	if !ok {
+		return false
+	}
+	cred := &r.credentials[idx]
+	if !cred.VisibleTo(visibility) {
+		return false
+	}
+	if modelID != "" && r.modelChecker != nil && r.modelChecker.IsEnabled() {
+		if !r.hasModel(credentialName, modelID, visibility) {
+			return false
+		}
+	}
+	if r.fail2ban.IsBanned(credentialName, modelID) {
+		return false
+	}
+	if r.health.IsDead(credentialName) {
+		return false
+	}
+	return r.canPassRateLimits(credentialName, modelID)
+}
+
 func (r *RoundRobin) nextScoped(modelID string, allowOnlyFallback, allowOnlyProxy bool, visibility scope.Context, lease *ratelimit.RPMLease) (*config.CredentialConfig, error) {
 	return r.nextExcludingScoped(modelID, allowOnlyFallback, allowOnlyProxy, "", nil, visibility, lease)
 }

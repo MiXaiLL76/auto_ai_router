@@ -243,18 +243,21 @@ func looksLikeEventStream(body []byte) bool {
 // and TransformHeaders would drop them — a client served in
 // response_compatibility: litellm never sees the cost header.
 //
-// The set is deliberately limited to the cost headers. Everything else the
+// The set is deliberately limited to the cost headers and to
+// HeaderAIRRefusalBeforeOutput, which answerRefusalWithError sets only for a
+// trusted calling AIR that needs it to answer its client. Everything else the
 // router adds late stays on the provider path: X-Credential-Name and the AIR
 // signaling headers are internal and must not be surfaced to end users, and the
 // compatibility layer dropping them is the existing, intended behaviour.
 //
-// The names are router-owned: setResponseCostHeader is the only writer and it
+// The names are router-owned: setResponseCostHeader is the only cost writer and it
 // is gated by the organization's response_cost_mode, and copyResponseHeaders
 // already refuses to copy a provider's value under either name, so preserving
 // them cannot leak an upstream header or bypass the policy.
 var preservedRouterHeaders = map[string]struct{}{
-	http.CanonicalHeaderKey(HeaderResponseCost):  {},
-	http.CanonicalHeaderKey(HeaderCostBreakdown): {},
+	http.CanonicalHeaderKey(HeaderResponseCost):           {},
+	http.CanonicalHeaderKey(HeaderCostBreakdown):          {},
+	http.CanonicalHeaderKey(HeaderAIRRefusalBeforeOutput): {},
 }
 
 func (w *responseCompatibilityWriter) splitHeaders() (http.Header, http.Header) {

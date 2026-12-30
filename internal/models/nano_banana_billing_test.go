@@ -56,7 +56,7 @@ func geminiCosts(t *testing.T, model string, imageEndpoint bool, providerBody st
 // Gemini reports, and its thinking once, at the text output rate — never as image
 // output. Every Gemini image model thinks this way, not only the profiled one.
 func TestGeminiImageEndpointBilling(t *testing.T) {
-	for _, model := range []string{"gemini-nano-banana-2.1", "gemini-3-pro-image-preview"} {
+	for _, model := range []string{"gemini-nano-banana-2.1", "gemini-nano-banana-3", "gemini-3-pro-image-preview"} {
 		t.Run(model, func(t *testing.T) {
 			body := `{
 				"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"image/png","data":"iVBORw=="}}]},"finishReason":"STOP"}],
@@ -100,6 +100,8 @@ func TestGeminiSearchBilling(t *testing.T) {
 			grounding: `,"groundingMetadata":{"imageSearchQueries":["a"]}`, queries: 1, input: 100},
 		{name: "web and image search", model: "gemini-nano-banana-2.1",
 			grounding: `,"groundingMetadata":{"webSearchQueries":["a","b"],"imageSearchQueries":["a"]}`, queries: 3, input: 100},
+		{name: "web search, nano banana 3", model: "gemini-nano-banana-3",
+			grounding: `,"groundingMetadata":{"webSearchQueries":["a"]}`, queries: 1, input: 100},
 		{name: "search on a model that bills its context", model: "gemini-2.5-flash",
 			grounding: `,"groundingMetadata":{"webSearchQueries":["a"]}`, queries: 1, input: 1000},
 		// Tool-use context without a confirmed search stays billed.

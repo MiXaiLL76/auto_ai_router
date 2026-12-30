@@ -160,6 +160,7 @@ func TestFinishReasonMappings(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
 		{"end_turn", "stop"},
 		{"max_tokens", "length"},
+		{"schema_enforcement_failed", "length"},
 		{"tool_use", "tool_calls"},
 		{"stop_sequence", "stop"},
 		{"refusal", "content_filter"},

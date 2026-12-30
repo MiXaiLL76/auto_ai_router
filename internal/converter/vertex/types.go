@@ -22,6 +22,22 @@ type VertexStreamingChunk struct {
 type VertexGenerationConfig struct {
 	*genai.GenerationConfig
 	ImageConfig *genai.ImageConfig `json:"imageConfig,omitempty"`
+	// ResponseFormat is pre-marshaled because the two Google surfaces expect
+	// different shapes for the same field: the Gemini API takes a single
+	// object ({"image":{...}}), while Vertex AI takes an array of such
+	// objects ([{"image":{...}}]). The embedded SDK field is a list, so it
+	// cannot serve both and stays empty.
+	ResponseFormat json.RawMessage `json:"responseFormat,omitempty"`
+}
+
+// VertexResponseFormat is one entry of the response format configuration.
+type VertexResponseFormat struct {
+	Image *VertexImageResponseFormat `json:"image,omitempty"`
+}
+
+// VertexImageResponseFormat uses IMAGE_PNG or IMAGE_JPEG.
+type VertexImageResponseFormat struct {
+	MimeType string `json:"mimeType,omitempty"`
 }
 
 // VertexRequest represents the Vertex AI API request format
@@ -33,10 +49,17 @@ type VertexRequest struct {
 	ToolConfig        *genai.ToolConfig       `json:"toolConfig,omitempty"`
 }
 
-// MarshalForModel applies the signature rules to the final model turns shared
+// MarshalForModel applies image and signature rules to the final turns shared
 // by Chat and Responses. Continuation requests reuse these serialized bytes.
 func (r *VertexRequest) MarshalForModel(model string) ([]byte, error) {
 	profile := lookupGeminiModelProfile(model)
+	if profile.hasImageOptions() && r.GenerationConfig != nil {
+		if cfg := r.GenerationConfig.ImageConfig; cfg != nil && cfg.Task == genai.ImageTaskUpscale {
+			if err := r.prepareUpscale(cfg); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if profile == nil || !profile.prefixBoundSignatures {
 		return json.Marshal(r)
 	}

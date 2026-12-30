@@ -234,7 +234,7 @@ func anthropicStopReasonToStatus(stopReason string) (string, *responses.Incomple
 	switch stopReason {
 	case "end_turn", "tool_use", "":
 		return "completed", nil
-	case "max_tokens":
+	case "max_tokens", "schema_enforcement_failed":
 		return "incomplete", &responses.IncompleteDetails{Reason: "max_output_tokens"}
 	case "stop_sequence":
 		return "completed", nil
