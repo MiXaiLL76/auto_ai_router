@@ -1461,8 +1461,21 @@ func (p *Proxy) buildCredentialRequestInner(
 
 	switch p.responsesRoute(modelID, realModelID, cred, body) {
 	case responsesPassthrough:
+		// body and proxyBody differ, if at all, only in the top-level "model"
+		// field set above (a non-AIR credential's own real name for body, or an
+		// AIR fallback's alias for proxyBody) -- everything else reaching here,
+		// the "input" array included, is copied from the same baseBody /
+		// baseProxyBody. PrepareCodexPassthrough is a pure function of its
+		// bytes argument, so when the two are still byte-identical (the common
+		// case: no per-credential real-model override), running it once and
+		// reusing the result is exactly equivalent to running it twice, and
+		// skips walking the same input array a second time.
 		req.body = responses.PrepareCodexPassthrough(body, prevEntryHandled)
-		req.proxyBody = responses.PrepareCodexPassthrough(proxyBody, prevEntryHandled)
+		if bytes.Equal(body, proxyBody) {
+			req.proxyBody = req.body
+		} else {
+			req.proxyBody = responses.PrepareCodexPassthrough(proxyBody, prevEntryHandled)
+		}
 		req.passthroughResponses = true
 		p.logger.DebugContext(r.Context(), "Native Responses API passthrough",
 			"model", modelID, "provider", cred.Type, "streaming", streaming)
