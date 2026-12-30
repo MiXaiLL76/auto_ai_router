@@ -1,0 +1,83 @@
+name: Image Scan
+
+# Scan of the published `latest` image plus its SBOM. Runs on schedule (new
+# CVEs keep appearing after the release) and from release.yml right after
+# every image build from main / a release tag is pushed.
+on:
+  schedule:
+    - cron: '0 9,21 * * *'  # 12:00 and 00:00 Moscow time (UTC+3)
+  workflow_call:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  image:
+    name: Scan latest image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # dependency submission API
+    steps:
+      # Pin the digest so the SBOM and the scan describe the same image even if
+      # `latest` is re-pushed in the middle of the run.
+      - name: Resolve latest digest
+        id: image
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          digest=$(docker buildx imagetools inspect "${repo}:latest" --format '{{.Manifest.Digest}}')
+          [[ "$digest" == sha256:* ]] || { echo "::error title=image::cannot resolve ${repo}:latest"; exit 1; }
+          echo "ref=${repo}@${digest}" >> "$GITHUB_OUTPUT"
+          echo "Image: \`${repo}:latest\` (\`${digest}\`)" >> "$GITHUB_STEP_SUMMARY"
+
+      # GITHUB_WORKFLOW + GITHUB_JOB identify the Dependency graph snapshot and
+      # a new one replaces the old one. They are fixed because in a called
+      # workflow GITHUB_WORKFLOW is the caller's name. The ref is fixed because
+      # the graph shows only the default branch, and releases run on a tag.
+      - name: Generate SBOM
+        env:
+          IMAGE: ${{ steps.image.outputs.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+        run: |
+          docker pull -q aquasec/trivy:latest
+          docker run --rm aquasec/trivy:latest image --no-progress \
+            --format spdx-json "$IMAGE" > sbom.spdx.json
+          # Same package list in the format of the dependency submission API
+          docker run --rm \
+            -e GITHUB_WORKFLOW="Image Scan" -e GITHUB_JOB=image \
+            -e GITHUB_REF="refs/heads/${DEFAULT_BRANCH}" -e GITHUB_SHA -e GITHUB_RUN_ID \
+            aquasec/trivy:latest image --no-progress \
+            --scanners vuln --format github "$IMAGE" > snapshot.json
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: sbom.spdx.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Submit SBOM to Dependency graph
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/dependency-graph/snapshots" \
+            --input snapshot.json
+          echo "### ✅ SBOM submitted to Dependency graph" >> "$GITHUB_STEP_SUMMARY"
+
+      # Runs even if the SBOM steps failed: they must not hide vulnerabilities.
+      - name: trivy image
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        env:
+          IMAGE: ${{ steps.image.outputs.ref }}
+        run: |
+          status=0
+          docker run --rm aquasec/trivy:latest image \
+            --no-progress --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed \
+            "$IMAGE" > trivy-image.log 2>&1 || status=$?
+          cat trivy-image.log
+          if [ "$status" -ne 0 ]; then
+            { echo "### ❌ trivy image: HIGH/CRITICAL"; echo '```'; cat trivy-image.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error title=trivy image::HIGH/CRITICAL findings in the published image (or trivy failed) — bump the base image / Go version / deps and release; see log"
+            exit 1
+          fi
+          echo "### ✅ trivy image" >> "$GITHUB_STEP_SUMMARY"
