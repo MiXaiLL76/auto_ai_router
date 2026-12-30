@@ -1428,14 +1428,6 @@ func (p *Proxy) attemptSimulatedPassthroughNonStream(
 		if tokens := extractTokensFromPayloads(splitSSEPayloads(chunk, nil)); tokens > 0 {
 			totalTokens = tokens
 		}
-		if usage := extractTokenUsageFromPayloads(splitSSEPayloads(chunk, nil), tokenUsageOptions); usage != nil {
-			if logCtx != nil {
-				if logCtx.TokenUsage == nil {
-					logCtx.TokenUsage = &converter.TokenUsage{}
-				}
-				logCtx.TokenUsage.MergeNonZero(usage)
-			}
-		}
 		rememberLastStreamDataChunk(&lastChunk, chunk)
 		// Walk complete SSE lines for the terminal Responses event.
 		lines.Observe(chunk, func(line []byte) {
@@ -1459,6 +1451,14 @@ func (p *Proxy) attemptSimulatedPassthroughNonStream(
 			completedEvent = bytes.Clone(jsonData) // line is only valid during this call
 			completedEventParse = event.finalChunkParse(completedEvent, true, tokenUsageOptions.TrustDeepSeekNativeUsage)
 			finalBody = terminalResponseJSON(completedEvent)
+			// Read from the whole event: one network read may hold only a part of it,
+			// and the early events already report zero built-in tool calls.
+			if usage := converter.ExtractTokenUsageWithOptions(completedEvent, tokenUsageOptions); usage != nil && logCtx != nil {
+				if logCtx.TokenUsage == nil {
+					logCtx.TokenUsage = &converter.TokenUsage{}
+				}
+				logCtx.TokenUsage.MergeNonZero(usage)
+			}
 		})
 	})
 	lastReadErr = deadline.stop(lastReadErr)
