@@ -111,8 +111,9 @@ type PricingTable interface {
 	CostForTime(t time.Time) (usd float64, period string)
 }
 
-// ProfilePrice resolves the final USD amount from the authenticated organization.
-type ProfilePrice func(*dbmodels.TokenInfo, string) (usd float64, profile, version string)
+// ProfilePrice resolves the final USD amount from the authenticated organization,
+// plus the profile's identity (id, version, sha256) for the spend row's audit trail.
+type ProfilePrice func(*dbmodels.TokenInfo, string) (usd float64, profile, version, sha256 string)
 
 type HandlerConfig struct {
 	ProfilePrice ProfilePrice
@@ -252,7 +253,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	sendTime := time.Now()
 	estimateUSD, period := h.pricing.CostForTime(sendTime)
-	var profile, version string
+	var profile, version, sha256 string
 	if h.profilePrice != nil {
 		// A team key can have a resolved organization even when its payer
 		// is the user. Keep cached auth immutable and preserve the payer.
@@ -261,7 +262,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			billed.OrganizationID = tokenInfo.TeamOrganizationID
 			tokenInfo = &billed
 		}
-		estimateUSD, profile, version = h.profilePrice(tokenInfo, period)
+		estimateUSD, profile, version, sha256 = h.profilePrice(tokenInfo, period)
 		if profile == "" || version == "" || estimateUSD <= 0 || math.IsNaN(estimateUSD) || math.IsInf(estimateUSD, 0) {
 			writeError(w, http.StatusServiceUnavailable, "Yandex search pricing unavailable")
 			return
@@ -303,7 +304,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res.settle(r.Context(), h.budget, estimateUSD, h.logger)
-	h.commitSpend(r.Context(), tokenInfo, start, duration, estimateUSD, period, profile, version, status, "success")
+	h.commitSpend(r.Context(), tokenInfo, start, duration, estimateUSD, period, profile, version, sha256, status, "success")
 }
 
 // handleUpstreamError classifies a failed Search call and, for a timeout
@@ -328,7 +329,7 @@ func (h *Handler) handleUpstreamError(w http.ResponseWriter, r *http.Request, to
 	// is never billed, timeout included.
 }
 
-func (h *Handler) commitSpend(ctx context.Context, tokenInfo *dbmodels.TokenInfo, start time.Time, duration time.Duration, spendUSD float64, period, profile, version string, upstreamStatus int, status string) {
+func (h *Handler) commitSpend(ctx context.Context, tokenInfo *dbmodels.TokenInfo, start time.Time, duration time.Duration, spendUSD float64, period, profile, version, sha256 string, upstreamStatus int, status string) {
 	requestID := requestIDFor(ctx)
 	meta := map[string]any{
 		"air_event_id":    requestID,
@@ -338,7 +339,10 @@ func (h *Handler) commitSpend(ctx context.Context, tokenInfo *dbmodels.TokenInfo
 		"request_count":   1,
 	}
 	if profile != "" {
-		meta["spend_logs_metadata"] = map[string]string{"billing_profile_id": profile, "billing_profile_version": version, "billing_price_source": "db"}
+		meta["spend_logs_metadata"] = map[string]string{
+			"billing_profile_id": profile, "billing_profile_version": version,
+			"billing_profile_sha256": sha256, "billing_price_source": "db",
+		}
 		meta["cost_breakdown"] = map[string]float64{"total_cost": spendUSD}
 	}
 	// Same key the LLM path writes (addRequestSpendMetadata), so a search
@@ -375,7 +379,7 @@ func (h *Handler) commitSpend(ctx context.Context, tokenInfo *dbmodels.TokenInfo
 	if _, err := h.spend.CommitSpend(ctx, entry); err != nil {
 		h.logger.ErrorContext(ctx, "Yandex search: failed to commit spend", "error", err)
 	}
-	h.publishSpendEvent(entry, upstreamStatus)
+	h.publishSpendEvent(entry, upstreamStatus, profile, version, sha256)
 }
 
 // publishSpendEvent mirrors the LLM path's dual write (proxy_log.go): the
@@ -384,7 +388,12 @@ func (h *Handler) commitSpend(ctx context.Context, tokenInfo *dbmodels.TokenInfo
 // construction — a publish failure is logged and swallowed, exactly like
 // proxy.logSpendToKafka, so neither billing nor the already-sent client
 // response is affected. No-op when Kafka is unwired (h.kafka == nil).
-func (h *Handler) publishSpendEvent(entry *dbmodels.SpendLogEntry, upstreamStatus int) {
+//
+// profile/version/sha256 identify the tariff actually charged, the same way
+// addOrganizationPolicySpendMetadata's billing_profile_* fields do for the LLM
+// path - empty for commitIndeterminateSpend's unbilled $0 row, which has no
+// tariff to attribute.
+func (h *Handler) publishSpendEvent(entry *dbmodels.SpendLogEntry, upstreamStatus int, profile, version, sha256 string) {
 	if h.kafka == nil {
 		return
 	}
@@ -411,6 +420,12 @@ func (h *Handler) publishSpendEvent(entry *dbmodels.SpendLogEntry, upstreamStatu
 		OrganizationID: entry.OrganizationID,
 		CredentialName: h.credentialName,
 		TotalCost:      entry.Spend,
+	}
+	if profile != "" {
+		event.BillingPriceSource = "db"
+		event.BillingProfileID = profile
+		event.BillingProfileVersion = version
+		event.BillingProfileSHA256 = sha256
 	}
 	if h.identity != nil {
 		event.ServerRouterID = h.identity.GetRouterID()
@@ -467,7 +482,7 @@ func (h *Handler) commitIndeterminateSpend(ctx context.Context, tokenInfo *dbmod
 	if _, err := h.spend.CommitSpend(ctx, entry); err != nil {
 		h.logger.ErrorContext(ctx, "Yandex search: failed to record indeterminate-timeout spend row", "error", err)
 	}
-	h.publishSpendEvent(entry, http.StatusGatewayTimeout)
+	h.publishSpendEvent(entry, http.StatusGatewayTimeout, "", "", "")
 }
 
 func requestIDFor(ctx context.Context) string {

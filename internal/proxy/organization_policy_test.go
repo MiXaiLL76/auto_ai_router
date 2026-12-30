@@ -1076,7 +1076,7 @@ func TestYandexSearchPriceFromOrganization(t *testing.T) {
 	rows, _, err := routermodels.DecodeStrictPriceProfile([]byte(`{"yandex-search":{"tool_cost_per_call":{"web_sync_day":0.007463529412,"web_sync_night":0.005597647059}}}`), "test")
 	require.NoError(t, err)
 	profiles := routermodels.NewPriceProfileStore()
-	profiles.Replace(map[string]routermodels.PriceProfileVersion{"client": {Version: "v5", Prices: rows}})
+	profiles.Replace(map[string]routermodels.PriceProfileVersion{"client": {Version: "v5", SHA256: "deadbeef", Prices: rows}})
 	policies := routermodels.NewOrganizationPolicyStore()
 	policies.Replace(map[string]*routermodels.OrganizationPolicy{"org": {OrganizationID: "org", PriceProfileID: "client"}})
 	p := &Proxy{priceProfileStore: profiles}
@@ -1084,22 +1084,23 @@ func TestYandexSearchPriceFromOrganization(t *testing.T) {
 	info := &dbmodels.TokenInfo{TeamOrganizationID: "org"}
 	for _, org := range []string{"", "another"} {
 		info.OrganizationID = org
-		rejected, _, _ := p.YandexSearchPrice(info, "day")
+		rejected, _, _, _ := p.YandexSearchPrice(info, "day")
 		require.Zero(t, rejected)
 	}
 	info.OrganizationID = "org"
-	usd, id, v := p.YandexSearchPrice(info, "day")
+	usd, id, v, sha := p.YandexSearchPrice(info, "day")
 	require.Equal(t, 0.007463529412, usd)
 	require.Equal(t, "client", id)
 	require.Equal(t, "v5", v)
-	usd, _, _ = p.YandexSearchPrice(info, "night")
+	require.Equal(t, "deadbeef", sha)
+	usd, _, _, _ = p.YandexSearchPrice(info, "night")
 	require.Equal(t, 0.005597647059, usd)
 	info.TeamDangling = true
-	usd, _, _ = p.YandexSearchPrice(info, "day")
+	usd, _, _, _ = p.YandexSearchPrice(info, "day")
 	require.Zero(t, usd)
 	info.TeamDangling = false
 	profiles.Replace(nil)
-	usd, _, _ = p.YandexSearchPrice(info, "day")
+	usd, _, _, _ = p.YandexSearchPrice(info, "day")
 	require.Zero(t, usd)
 }
 
