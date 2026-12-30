@@ -549,10 +549,10 @@ func TestProfilePrice(t *testing.T) {
 		spend := &fakeSpend{}
 		cfg := baseHandlerConfig(allowedAuth("k1"), fakeSearcher{status: http.StatusOK, body: []byte(`{"rawData":"abc"}`)}, spend)
 		cfg.Pricing = fakePricing{usd: 1, period: "night"}
-		cfg.ProfilePrice = func(info *dbmodels.TokenInfo, period string) (float64, string, string) {
+		cfg.ProfilePrice = func(info *dbmodels.TokenInfo, period string) (float64, string, string, string) {
 			require.Equal(t, "night", period)
 			require.Equal(t, "org-1", info.OrganizationID)
-			return usd, "client", "v5"
+			return usd, "client", "v5", "deadbeef"
 		}
 		resp := httptest.NewRecorder()
 		NewHandler(cfg).ServeHTTP(resp, newRequest(validSearchBody))
@@ -565,6 +565,7 @@ func TestProfilePrice(t *testing.T) {
 		require.Len(t, spend.calls, 1)
 		assert.Equal(t, usd, spend.calls[0].Spend)
 		assert.Contains(t, spend.calls[0].Metadata, `"billing_profile_id":"client"`)
+		assert.Contains(t, spend.calls[0].Metadata, `"billing_profile_sha256":"deadbeef"`)
 	}
 }
 
@@ -574,10 +575,10 @@ func TestProfilePriceTeamOnly(t *testing.T) {
 	auth.tokenInfo.TeamOrganizationID = "team-org"
 	spend := &fakeSpend{}
 	cfg := baseHandlerConfig(auth, fakeSearcher{status: http.StatusOK, body: []byte(`{"rawData":"abc"}`)}, spend)
-	cfg.ProfilePrice = func(info *dbmodels.TokenInfo, period string) (float64, string, string) {
+	cfg.ProfilePrice = func(info *dbmodels.TokenInfo, period string) (float64, string, string, string) {
 		require.Equal(t, "team-org", info.OrganizationID)
 		require.Equal(t, auth.tokenInfo.Payer, info.Payer)
-		return 0.01, "client", "v5"
+		return 0.01, "client", "v5", "deadbeef"
 	}
 	resp := httptest.NewRecorder()
 	NewHandler(cfg).ServeHTTP(resp, newRequest(validSearchBody))
@@ -585,4 +586,54 @@ func TestProfilePriceTeamOnly(t *testing.T) {
 	require.Len(t, spend.calls, 1)
 	require.Equal(t, "team-org", spend.calls[0].OrganizationID)
 	require.Empty(t, auth.tokenInfo.OrganizationID)
+}
+
+// TestProfilePricePublishesBillingFieldsToKafka is the regression test for the
+// gap this fix closes: commitSpend already knew profile/version/sha256 for
+// Postgres's spend_logs_metadata, but publishSpendEvent built the Kafka event
+// — the analytics projection ClickHouse's air.logs actually reads — without
+// ever setting BillingPriceSource/BillingProfileID/BillingProfileVersion/
+// BillingProfileSHA256, so every DB-priced search/yandex row in ClickHouse
+// carried the right total_cost but no record of which tariff produced it.
+func TestProfilePricePublishesBillingFieldsToKafka(t *testing.T) {
+	spend := &fakeSpend{}
+	kafka := &fakeKafka{}
+	cfg := baseHandlerConfig(allowedAuth("k1"), fakeSearcher{status: http.StatusOK, body: []byte(`{}`)}, spend)
+	cfg.Kafka = kafka
+	cfg.ProfilePrice = func(*dbmodels.TokenInfo, string) (float64, string, string, string) {
+		return 0.0074, "client", "v5", "deadbeef"
+	}
+	resp := httptest.NewRecorder()
+	NewHandler(cfg).ServeHTTP(resp, newRequest(validSearchBody))
+
+	require.Equal(t, http.StatusOK, resp.Code)
+	require.Len(t, kafka.events, 1)
+	event := kafka.events[0]
+	assert.Equal(t, "db", event.BillingPriceSource)
+	assert.Equal(t, "client", event.BillingProfileID)
+	assert.Equal(t, "v5", event.BillingProfileVersion)
+	assert.Equal(t, "deadbeef", event.BillingProfileSHA256)
+}
+
+// TestKafkaEventOmitsBillingFieldsForStaticPricing keeps
+// TestHandlerPublishesKafkaSpendEventOnSuccess's static-pricing path (no
+// ProfilePrice wired) free of an identity that does not exist for it, the
+// same way the LLM path never sets these fields for a request billed from
+// the default price list.
+func TestKafkaEventOmitsBillingFieldsForStaticPricing(t *testing.T) {
+	spend := &fakeSpend{}
+	kafka := &fakeKafka{}
+	cfg := baseHandlerConfig(allowedAuth("k1"), fakeSearcher{status: http.StatusOK, body: []byte(`{}`)}, spend)
+	cfg.Pricing = fakePricing{usd: 0.0074, period: "day"}
+	cfg.Kafka = kafka
+	resp := httptest.NewRecorder()
+	NewHandler(cfg).ServeHTTP(resp, newRequest(validSearchBody))
+
+	require.Equal(t, http.StatusOK, resp.Code)
+	require.Len(t, kafka.events, 1)
+	event := kafka.events[0]
+	assert.Empty(t, event.BillingPriceSource)
+	assert.Empty(t, event.BillingProfileID)
+	assert.Empty(t, event.BillingProfileVersion)
+	assert.Empty(t, event.BillingProfileSHA256)
 }
