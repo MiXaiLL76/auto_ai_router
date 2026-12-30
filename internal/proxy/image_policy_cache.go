@@ -108,7 +108,11 @@ func (p *Proxy) rememberImagePolicyRefusal(logCtx *RequestLogContext, statusCode
 	if statusCode != http.StatusBadRequest || logCtx == nil || logCtx.imagePolicyCacheKey == nil {
 		return
 	}
-	if !upstreamerror.IsContentPolicyBadRequest(upstreamBody) {
+	// Claude may have declined the text, which the cache key does not hold.
+	if logCtx.refusedBeforeOutput {
+		return
+	}
+	if !upstreamerror.IsContentPolicyBadRequest(upstreamBody) || refusesInputText(upstreamBody) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(logCtx.Context(), imagePolicyCacheCommandTimeout)
@@ -116,6 +120,13 @@ func (p *Proxy) rememberImagePolicyRefusal(logCtx *RequestLogContext, statusCode
 	if err := p.imagePolicyCache.Remember(ctx, *logCtx.imagePolicyCacheKey); err != nil {
 		p.metrics.RecordRedisConnectionError("image_policy_cache_store")
 	}
+}
+
+// refusesInputText reports whether Alibaba names the text as what it refused.
+// The same image may pass with another text.
+func refusesInputText(body []byte) bool {
+	return bytes.Contains(body, []byte("rejected text (input)")) ||
+		bytes.Contains(body, []byte("Input text data may contain inappropriate content"))
 }
 
 func requestImageParts(endpoint string, body []byte) []goccyjson.RawMessage {

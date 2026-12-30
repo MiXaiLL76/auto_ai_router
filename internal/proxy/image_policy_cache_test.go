@@ -365,6 +365,9 @@ func TestProxyRequest_RemembersFinalImagePolicyRefusal(t *testing.T) {
 		{name: "stream error with a provider message rule before HTTP commit", request: streamRequest, contentType: eventStream, upstreamBody: ruledErrorEvent, upstreamStatus: 200, clientStatus: 400, wantRule: true},
 		{name: "forced stream error with a provider message rule", request: imageRequest, contentType: eventStream, upstreamBody: ruledErrorEvent, upstreamStatus: 200, clientStatus: 400, forceStream: true, wantRule: true},
 		{name: "credential session block", request: imageRequest, contentType: jsonType, upstreamBody: `{"error":{"code":"session_blocked_by_cyber_policy","message":"This session is blocked by content policy"}}`, upstreamStatus: 400, clientStatus: 400},
+		{name: "Alibaba image model refuses the text", request: imageRequest, contentType: jsonType, upstreamBody: `{"error":{"message":"Green net check rejected text (input)","code":"DataInspectionFailed"}}`, upstreamStatus: 400, clientStatus: 400},
+		{name: "Alibaba image model refuses the image", request: imageRequest, contentType: jsonType, upstreamBody: `{"error":{"message":"Green net check rejected image (input)","code":"DataInspectionFailed"}}`, upstreamStatus: 400, clientStatus: 400, wantCached: true},
+		{name: "Alibaba text model refuses the text", request: imageRequest, contentType: jsonType, upstreamBody: `{"error":{"message":"Input text data may contain inappropriate content.","code":"data_inspection_failed"}}`, upstreamStatus: 400, clientStatus: 400},
 		{name: "text-only refusal", request: textRequest, contentType: jsonType, upstreamBody: refusal, upstreamStatus: 400, clientStatus: 400},
 	}
 	for _, tc := range cases {

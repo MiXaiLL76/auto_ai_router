@@ -473,6 +473,13 @@ func (s *nativeWSSession) prepare(event map[string]json.RawMessage, historyToken
 	logCtx := &RequestLogContext{RequestID: requestid.New(), EventID: requestid.New(), StartTime: time.Now(), Request: req, Status: "unknown", IsResponsesAPI: true, stopSink: stopinfo.New()}
 	recorder := newCaptureResponseWriter()
 	prepared, ok := s.proxy.orchestrateRequest(recorder, req, logCtx)
+	if prepared != nil && prepared.imageSlot != nil {
+		// The native WebSocket path does not go through proxyRequest, which is
+		// what normally owns (and defers the release of) the request's image
+		// slot. Release it here rather than leaking a slot for the lifetime of
+		// the connection.
+		prepared.imageSlot.release()
+	}
 	if ok {
 		logCtx.Request = prepared.request
 		logCtx.RealModelID = prepared.realModelID
@@ -795,7 +802,14 @@ func (s *nativeWSSession) finish(turn *nativeWSTurn, event, clientEvent []byte, 
 	// Each turn is relayed as the provider sent it, so its terminal event is
 	// what says how the answer ended.
 	turn.log.stops().ObservePayload(event)
-	s.proxy.finalizeStreamingLog(turn.log, turn.accumulator.TokenCount(), chunk, "openai", status, false)
+	// A Qodo-flagged Medium finding: this path requires an OpenAI-compatible
+	// Responses credential (see prepare's passthroughResponses/ProviderType
+	// check), which a DeepSeek-native-capable credential satisfies too -
+	// hard-coding false here (as an earlier pass on this fix did, on the
+	// mistaken assumption that this path is never DeepSeek) would count a
+	// genuine native WebSocket turn's free server-side search as paid.
+	trustDeepSeekNativeUsage := deepSeekNativeCapableFor(turn.log.ModelID, turn.log.RealModelID, turn.log.Credential)
+	s.proxy.finalizeStreamingLog(turn.log, turn.accumulator.TokenCount(), chunk, "openai", status, false, trustDeepSeekNativeUsage)
 	keyStatus := status
 	if outcome == "client_aborted" {
 		keyStatus = StatusClientClosedRequest

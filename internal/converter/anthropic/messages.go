@@ -241,6 +241,9 @@ func OpenAIToAnthropic(openAIBody []byte, model string, isRealAnthropicBackend b
 // ApplyJSONResponseFormat maps an OpenAI-style JSON response format type and schema onto req.
 func ApplyJSONResponseFormat(req *AnthropicRequest, formatType string, schema interface{}) {
 	if formatType == "json_schema" && schema != nil {
+		if nonstandardKeywordsRejected(req.Model) {
+			schema = dropNonstandardKeywords(schema, true)
+		}
 		if req.OutputConfig == nil {
 			req.OutputConfig = &AnthropicOutputConfig{}
 		}
@@ -259,6 +262,68 @@ func ApplyJSONResponseFormat(req *AnthropicRequest, formatType string, schema in
 	} else if req.System == nil {
 		req.System = strings.TrimPrefix(jsonInstruction, "\n\n")
 	}
+}
+
+// nonstandardKeywordsRejected reports whether model answers a JSON output schema
+// with a keyword outside JSON Schema (OpenAPI's "nullable", a custom "x-order")
+// with a 400: Claude models later than 5.5. Older ones accept such keywords on a
+// field and ignore them.
+func nonstandardKeywordsRejected(model string) bool {
+	_, major, minor, ok := claudeVersion(model)
+	return ok && (major > 5 || major == 5 && minor >= 6)
+}
+
+// dropNonstandardKeywords returns a copy of schema without OpenAPI and "x-"
+// keywords. "nullable": true becomes an anyOf with {"type": "null"}: a type list
+// with "null" is a 400 next to "enum". The root keeps its place for "$ref" and is
+// never nullable. Names under "properties", "$defs", "patternProperties" and
+// similar maps are the client's own, not keywords. Every container that holds
+// sub-schemas (combinators, item lists, conditional and assertion keywords) is
+// walked, so a keyword nested in one of them cannot survive to the 400.
+func dropNonstandardKeywords(schema any, root bool) any {
+	node, ok := schema.(map[string]interface{})
+	if !ok {
+		return schema
+	}
+	out := make(map[string]interface{}, len(node))
+	for k, v := range node {
+		switch k {
+		case "nullable", "example", "discriminator", "xml", "externalDocs":
+			continue
+		case "properties", "$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies":
+			if named, isMap := v.(map[string]interface{}); isMap {
+				copied := make(map[string]interface{}, len(named))
+				for name, sub := range named {
+					copied[name] = dropNonstandardKeywords(sub, false)
+				}
+				v = copied
+			}
+		case "anyOf", "allOf", "oneOf", "prefixItems", "items":
+			switch list := v.(type) {
+			case []interface{}:
+				copied := make([]interface{}, len(list))
+				for i, sub := range list {
+					copied[i] = dropNonstandardKeywords(sub, false)
+				}
+				v = copied
+			case map[string]interface{}:
+				v = dropNonstandardKeywords(list, false)
+			}
+		case "not", "if", "then", "else", "contains", "propertyNames",
+			"additionalProperties", "additionalItems",
+			"unevaluatedProperties", "unevaluatedItems", "contentSchema":
+			v = dropNonstandardKeywords(v, false)
+		default:
+			if strings.HasPrefix(k, "x-") {
+				continue
+			}
+		}
+		out[k] = v
+	}
+	if nullable, _ := node["nullable"].(bool); nullable && !root {
+		return map[string]interface{}{"anyOf": []interface{}{out, map[string]interface{}{"type": "null"}}}
+	}
+	return out
 }
 
 // normalizeSchemaForAnthropicOutput returns a deep copy of schema with three

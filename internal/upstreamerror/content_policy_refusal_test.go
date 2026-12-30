@@ -42,6 +42,17 @@ func TestIsContentPolicyRefusal(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "Alibaba's code from an image model",
+			body: `{"error":{"message":"Green net check rejected text (input)","type":"invalid_request_error","param":null,"code":"DataInspectionFailed"}}`,
+			want: true,
+		},
+		{
+			// The inspection could not fetch the file: nothing was refused.
+			name: "a download that failed during Alibaba's data inspection",
+			body: `{"error":{"code":"InvalidParameter.DataInspection","message":"Unable to download the media resource during the data inspection process."}}`,
+			want: false,
+		},
+		{
 			// CometAPI answers this for some requests to Claude models.
 			name: "CometAPI's Terms Of Service wording",
 			body: `{"error":{"type":"403","message":"The request is prohibited due to a violation of provider Terms Of Service. ({\"previous_errors\":[],\"provider_name\":null})"},"type":"error"}`,

@@ -521,7 +521,7 @@ func (p *Proxy) TryFallbackProxy(
 		jitter := time.Duration(rand.IntN(50)) * time.Millisecond
 		time.Sleep(jitter)
 		httputil.AttemptsFrom(r.Context()).Next(httputil.AttemptFallback, string(attemptReason))
-		proxyResp, fwdErr := p.forwardToProxy(w, r, modelID, fallbackCred, withoutForeignReasoning(r.Context(), fallbackCred, body, isDeepSeekModel(modelID) || (logCtx != nil && isDeepSeekModel(logCtx.RealModelID))), start, logCtx)
+		proxyResp, fwdErr := p.forwardToProxy(w, r, modelID, fallbackCred, clientBodyWithoutForeignReasoning(r.Context(), fallbackCred, body, isDeepSeekModel(modelID) || (logCtx != nil && isDeepSeekModel(logCtx.RealModelID))), start, logCtx)
 		if fwdErr != nil {
 			attemptReason = RetryReasonNetErr
 			// Mid-chain failure — the next fallback is tried; the final outcome
@@ -583,6 +583,7 @@ func (p *Proxy) writeFallbackResponse(
 	start time.Time,
 ) (bool, string) {
 	p.unwrapFallbackJSONRefusal(r.Context(), proxyResp)
+	logCtx.noteRelayedRefusal(fallbackCred, proxyResp)
 	// Validate native Messages before final status metrics and usage accounting.
 	// writeProxyResponse also guards this boundary when called directly.
 	if !proxyResp.IsStreaming && r.URL.Path == "/v1/messages" {
@@ -602,7 +603,11 @@ func (p *Proxy) writeFallbackResponse(
 	// the client below, whether the fallback chain succeeded or exhausted all
 	// attempts. Recorded exactly once here (not per fallback attempt) with
 	// genuine end-to-end duration since the original client request arrived.
-	p.metrics.RecordRequest(fallbackCred.Name, r.URL.Path, modelID, proxyResp.StatusCode, time.Since(start))
+	clientStatus := proxyResp.StatusCode
+	if logCtx.answerRefusalWithError(w) {
+		clientStatus = http.StatusBadRequest
+	}
+	p.metrics.RecordRequest(fallbackCred.Name, r.URL.Path, modelID, clientStatus, time.Since(start))
 
 	if proxyResp.StatusCode >= 400 {
 		// Final error returned to the client after the fallback chain —
@@ -621,7 +626,11 @@ func (p *Proxy) writeFallbackResponse(
 
 	// Computed once: both branches below need the same audio-usage-contract
 	// derived from the fallback upstream's response, regardless of streaming.
-	usageOptions := tokenUsageExtractionOptionsForResponse(fallbackCred, proxyResp.Headers)
+	fallbackRealModelID := modelID
+	if logCtx != nil && logCtx.RealModelID != "" {
+		fallbackRealModelID = logCtx.RealModelID
+	}
+	usageOptions := tokenUsageExtractionOptionsForResponse(modelID, fallbackRealModelID, fallbackCred, proxyResp.Headers)
 
 	// The fallback chain is exhausted and this 429 is a real upstream response
 	// being relayed as-is — unlike the self-generated "no credentials available"
@@ -705,6 +714,10 @@ func (p *Proxy) writeFallbackResponse(
 			if logCtx.IsImageGeneration && proxyResp.StatusCode < http.StatusBadRequest {
 				logCtx.observeImageResponseBody(proxyResp.Body)
 			}
+			// What ended the answer, which also decides whether a refusal is billed.
+			if proxyResp.StatusCode >= http.StatusOK && proxyResp.StatusCode < http.StatusMultipleChoices {
+				logCtx.stops().ObserveBody(proxyResp.Body)
+			}
 		}
 		if tokens > 0 {
 			p.rateLimiter.ConsumeTokens(fallbackCred.Name, tokens)
@@ -716,6 +729,10 @@ func (p *Proxy) writeFallbackResponse(
 				"model", modelID,
 				"tokens", tokens,
 			)
+		}
+		if logCtx.answerRefusalWithError(w) {
+			proxyResp.StatusCode, proxyResp.Body = http.StatusBadRequest, []byte(refusalErrorBody)
+			logCtx.Status, logCtx.HTTPStatus = "failure", http.StatusBadRequest
 		}
 	}
 

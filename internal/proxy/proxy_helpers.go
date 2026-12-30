@@ -840,16 +840,25 @@ func (logCtx *RequestLogContext) applyWebSearchUsageDefaults(usage *converter.To
 // requested name, then by the models it resolves to, so a model's margin also
 // applies to a request through its alias.
 func (logCtx *RequestLogContext) applyCostMargin(costs *converter.TokenCosts) {
+	logCtx.applyCostMarginFor(logCtx.Credential, logCtx.RealModelID, costs)
+}
+
+// applyCostMarginFor is applyCostMargin for an explicit route: the retry-time
+// budget check prices a CANDIDATE that has not been installed on logCtx yet
+// (its credential and real model are applied only once the candidate is
+// actually used), so looking at logCtx.Credential/logCtx.RealModelID there
+// would take the previous route's provider and real model for the margin.
+func (logCtx *RequestLogContext) applyCostMarginFor(cred *config.CredentialConfig, realModelID string, costs *converter.TokenCosts) {
 	var provider config.ProviderType
-	if logCtx.Credential != nil {
-		provider = logCtx.Credential.Type
+	if cred != nil {
+		provider = cred.Type
 	}
 	canonical := logCtx.CanonicalModelID
 	if logCtx.publicAliasTarget != "" {
 		canonical = logCtx.publicAliasTarget
 	}
 	candidates := modelNameCandidates(logCtx.PublicModelID, canonical, logCtx.ModelID)
-	margin, ok := logCtx.TokenInfo.CostMargin(string(provider), append(candidates, logCtx.RealModelID)...)
+	margin, ok := logCtx.TokenInfo.CostMargin(string(provider), append(candidates, realModelID)...)
 	if !ok {
 		return
 	}
@@ -898,8 +907,24 @@ func costBreakdownMap(costs *converter.TokenCosts) map[string]interface{} {
 	}
 }
 
+// addErrorInformation records a failure in the shape every SpendLogs row uses.
+func addErrorInformation(metadata map[string]interface{}, errorMsg string, httpStatus int, errorClass string) {
+	metadata["error_information"] = map[string]interface{}{
+		"error_message": errorMsg,
+		"error_code":    httpStatus,
+		"error_class":   errorClass,
+	}
+	metadata["status"] = "failure"
+}
+
+// spendStopInfo is the stop reason the spend row records next to its usage.
+type spendStopInfo struct {
+	reason, category string
+	unbilledRefusal  bool
+}
+
 // buildMetadata builds metadata JSON with user/team alias, usage, cost, and optional error info
-func buildMetadata(hashedToken string, tokenInfo *litellmdb.TokenInfo, errorMsg string, httpStatus int, usage *converter.TokenUsage, requesterIP string, costs *converter.TokenCosts, modelID string, overheadMs float64, upstreamSendDelayMs float64, kafkaFallbackReason string, errorClass string) string {
+func buildMetadata(hashedToken string, tokenInfo *litellmdb.TokenInfo, errorMsg string, httpStatus int, usage *converter.TokenUsage, requesterIP string, costs *converter.TokenCosts, modelID string, overheadMs float64, upstreamSendDelayMs float64, kafkaFallbackReason string, errorClass string, stop ...spendStopInfo) string {
 	var userID, teamID, organizationID string
 	if tokenInfo != nil {
 		userID = tokenInfo.UserID
@@ -1078,6 +1103,20 @@ func buildMetadata(hashedToken string, tokenInfo *litellmdb.TokenInfo, errorMsg 
 		}
 	}
 
+	// What ended the answer, so a row with zero output (and possibly zero
+	// spend) says why without a trip to the Kafka events.
+	if len(stop) > 0 {
+		if stop[0].reason != "" {
+			metadata["stop_reason"] = stop[0].reason
+		}
+		if stop[0].category != "" {
+			metadata["stop_category"] = stop[0].category
+		}
+		if stop[0].unbilledRefusal {
+			metadata["unbilled_reason"] = "refusal_before_output"
+		}
+	}
+
 	if tokenInfo != nil {
 		if tokenInfo.KeyAlias != "" {
 			metadata["user_api_key_alias"] = tokenInfo.KeyAlias
@@ -1096,12 +1135,7 @@ func buildMetadata(hashedToken string, tokenInfo *litellmdb.TokenInfo, errorMsg 
 		// its own error_code back through mapHTTPStatusToErrorClass returns this
 		// exact value. Deriving it here as well would let the row drift from the
 		// Kafka events describing the same request.
-		metadata["error_information"] = map[string]interface{}{
-			"error_message": errorMsg,
-			"error_code":    httpStatus,
-			"error_class":   errorClass,
-		}
-		metadata["status"] = "failure"
+		addErrorInformation(metadata, errorMsg, httpStatus, errorClass)
 	}
 
 	// kafkaFallbackReason is set by the caller when publishing this event's
@@ -1253,21 +1287,21 @@ func addOrganizationPolicySpendMetadata(metadata string, logCtx *RequestLogConte
 	if logCtx.ToolPriceWindow != "" {
 		spendMetadata["billing_tool_price_window"] = logCtx.ToolPriceWindow
 	}
+	if logCtx.OrganizationPolicy.HasCustomPricing() || logCtx.BillingProfileID != "" {
+		spendMetadata["billing_profile_id"] = logCtx.BillingProfileID
+		// billing_profile_sha256 is overwritten in organization_policy.go's
+		// applyPriceSourceToLogCtx when billing_price_source is "db": it must
+		// always be the checksum of whatever payload was actually charged,
+		// not always the organization's file-loaded profile.
+		spendMetadata["billing_profile_sha256"] = logCtx.BillingProfileSHA256
+		spendMetadata["billing_price_source"] = logCtx.BillingPriceSource
+		if logCtx.BillingProfileVersion != "" {
+			spendMetadata["billing_profile_version"] = logCtx.BillingProfileVersion
+		}
+	}
 	if logCtx.OrganizationPolicy != nil {
 		spendMetadata["public_model_name"] = logCtx.PublicModelID
 		spendMetadata["canonical_model_name"] = logCtx.CanonicalModelID
-		if logCtx.OrganizationPolicy.HasCustomPricing() {
-			spendMetadata["billing_profile_id"] = logCtx.BillingProfileID
-			// billing_profile_sha256 is overwritten in organization_policy.go's
-			// applyPriceSourceToLogCtx when billing_price_source is "db": it must
-			// always be the checksum of whatever payload was actually charged,
-			// not always the organization's file-loaded profile.
-			spendMetadata["billing_profile_sha256"] = logCtx.BillingProfileSHA256
-			spendMetadata["billing_price_source"] = logCtx.BillingPriceSource
-			if logCtx.BillingProfileVersion != "" {
-				spendMetadata["billing_profile_version"] = logCtx.BillingProfileVersion
-			}
-		}
 		spendMetadata["billing_price_model_name"] = logCtx.PriceModelID
 		spendMetadata["billing_organization_id"] = logCtx.BillingOrganizationID
 	}

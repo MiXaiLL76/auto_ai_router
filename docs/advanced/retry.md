@@ -26,7 +26,9 @@ retry:
       status_codes: [429, "5xx"]
 ```
 
-The router replays a response only if both of these hold:
+Provider message rules take precedence over status codes and markers. The built-in rule for `invalid_image_file` stops the cascade and returns HTTP 400 when the provider rejects the file before the response is committed. A local image download failure on an `inline_image_urls` credential can still fall through to a credential that accepts links.
+
+When no rule specifies whether to retry, the router replays a response only if both of these hold:
 
 1. its status code is in the **effective status code set** of the credential that returned it;
 2. its body contains none of the **non-retryable markers**. A `400` must also contain none of the **bad-request markers**.
@@ -78,7 +80,7 @@ retry:
 
 ### Built-in markers
 
-`non_retryable_markers` (any status): `content policy`, `content_policy`, `content filter`, `content_filter`, `content moderation`, `inappropriate content`, `safety violation`, `safety_violation`, `prompt_blocked`, `prompt blocked`, `blocked by content`, `content management policy`, `policy violation`, `data_inspection_failed`, `violation of provider terms of service`, `flagged as potentially violating our usage policy`.
+`non_retryable_markers` (any status): `content policy`, `content_policy`, `content filter`, `content_filter`, `content moderation`, `inappropriate content`, `safety violation`, `safety_violation`, `prompt_blocked`, `prompt blocked`, `blocked by content`, `content management policy`, `policy violation`, `data_inspection_failed`, `datainspectionfailed`, `violation of provider terms of service`, `flagged as potentially violating our usage policy`.
 
 `bad_request_markers` (400 only): `penalty is not enabled`, `thinking level is unsupported`, `thinking level minimal is not supported`, `unsupported mime type`, `required oneof field`, `but the supported range is from`.
 

@@ -81,7 +81,7 @@ Content can be a string or array of content parts:
     {"type": "input_text", "text": "What's in this image?"},
     {"type": "input_image", "image_url": "https://..."},
     {"type": "input_image", "file_id": "file-abc123"},
-    {"type": "input_audio", "data": "<base64>", "format": "wav"},
+    {"type": "input_audio", "audio_url": "data:audio/wav;base64,<base64>"},
     {"type": "input_file", "file_id": "file-abc123"}
   ]
 }

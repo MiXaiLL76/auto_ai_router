@@ -13,6 +13,12 @@ import (
 // contentPartToVertexParts converts a Responses API content part map to genai.Part(s).
 // Returns nil parts (not an error) for unknown types that should be silently skipped.
 func contentPartToVertexParts(partMap map[string]interface{}) ([]*genai.Part, error) {
+	return contentPartToVertexPartsForModel(partMap, "")
+}
+
+// contentPartToVertexPartsForModel is contentPartToVertexParts with the model
+// whose per-image capabilities (media_resolution, mask roles) apply.
+func contentPartToVertexPartsForModel(partMap map[string]interface{}, model string) ([]*genai.Part, error) {
 	partType, _ := partMap["type"].(string)
 	switch partType {
 	case "input_text", "output_text", "text":
@@ -20,10 +26,16 @@ func contentPartToVertexParts(partMap map[string]interface{}) ([]*genai.Part, er
 		return []*genai.Part{{Text: text}}, nil
 
 	case "input_image":
-		return convertInputImageParts(partMap)
+		return convertInputImagePartsForModel(partMap, model)
 
 	case "input_audio":
 		return convertInputAudioPart(partMap)
+
+	case "input_video_reference", "video_url", "input_video", "video":
+		// Vertex's native Responses converter has no video path (the file is not
+		// uploaded and no video_read tool runs); dropping the part would send the
+		// prompt without the video, so refuse instead.
+		return nil, errVideoNotSupportedOnVertex(partType)
 
 	case "input_file":
 		return convertInputFilePart(partMap)
@@ -34,12 +46,23 @@ func contentPartToVertexParts(partMap map[string]interface{}) ([]*genai.Part, er
 }
 
 func convertInputImageParts(partMap map[string]interface{}) ([]*genai.Part, error) {
+	return convertInputImagePartsForModel(partMap, "")
+}
+
+func convertInputImagePartsForModel(partMap map[string]interface{}, model string) ([]*genai.Part, error) {
 	var imgURL string
+	options := map[string]interface{}{}
 	switch v := partMap["image_url"].(type) {
 	case string:
 		imgURL = v
 	case map[string]interface{}:
 		imgURL, _ = v["url"].(string)
+		for k, val := range v {
+			options[k] = val
+		}
+	}
+	if resolution, ok := partMap["media_resolution"].(string); ok && resolution != "" {
+		options["media_resolution"] = resolution
 	}
 	if imgURL == "" {
 		if fileID, _ := partMap["file_id"].(string); fileID != "" {
@@ -54,6 +77,9 @@ func convertInputImageParts(partMap map[string]interface{}) ([]*genai.Part, erro
 		return nil, err
 	}
 	if part != nil {
+		if err := vertex.ApplyImagePartOptions(part, options, model, false, "input_image.image_url"); err != nil {
+			return nil, err
+		}
 		return []*genai.Part{part}, nil
 	}
 
@@ -68,17 +94,51 @@ func convertInputImageParts(partMap map[string]interface{}) ([]*genai.Part, erro
 	if mimeType == "" {
 		return nil, converterutil.NewRequestValidationError("input_image.image_url", "cannot determine image MIME type from URL")
 	}
-	return []*genai.Part{{
+	filePart := &genai.Part{
 		FileData: &genai.FileData{
 			MIMEType: mimeType,
 			FileURI:  imgURL,
 		},
-	}}, nil
+	}
+	if err := vertex.ApplyImagePartOptions(filePart, options, model, false, "input_image.image_url"); err != nil {
+		return nil, err
+	}
+	return []*genai.Part{filePart}, nil
+}
+
+// errVideoNotSupportedOnVertex is returned when a Responses request carrying
+// video (a content part or tool) would have to be forwarded to Vertex, whose
+// native converter has no video input path.
+func errVideoNotSupportedOnVertex(param string) error {
+	return converterutil.NewRequestValidationError(param, "video input is not supported on the Vertex AI route")
 }
 
 func convertInputAudioPart(partMap map[string]interface{}) ([]*genai.Part, error) {
+	if audioURL, _ := partMap["audio_url"].(string); audioURL != "" {
+		part, err := parseDataURLToPart(audioURL)
+		if err != nil {
+			return nil, err
+		}
+		if part == nil || part.InlineData == nil {
+			return nil, converterutil.NewRequestValidationError("input_audio.audio_url",
+				"audio_url must be a base64 data URL")
+		}
+		if !strings.HasPrefix(strings.ToLower(part.InlineData.MIMEType), "audio/") {
+			return nil, converterutil.NewRequestValidationError("input_audio.audio_url",
+				"audio_url must be a base64 data URL of an audio type")
+		}
+		return []*genai.Part{part}, nil
+	}
+	if fileID, _ := partMap["file_id"].(string); fileID != "" {
+		return nil, converterutil.NewRequestValidationError("input_audio.file_id",
+			"file_id is not supported for this route")
+	}
 	data, _ := partMap["data"].(string)
 	format, _ := partMap["format"].(string)
+	if nested, ok := partMap["input_audio"].(map[string]interface{}); ok {
+		data, _ = nested["data"].(string)
+		format, _ = nested["format"].(string)
+	}
 	if data == "" {
 		return nil, fmt.Errorf("input_audio: missing data")
 	}

@@ -52,6 +52,9 @@ var ContentPolicyMarkers = []string{
 	"content management policy",
 	"policy violation",
 	"data_inspection_failed",
+	// The same code from Alibaba's image models. Their message names no
+	// content: "Green net check rejected text (input)".
+	"datainspectionfailed",
 	// Azure's content filter. It reports the refusal under a code of its own
 	// and a message that names no content at all -- "The model was unable to
 	// complete inference due to an internal error." -- so without these

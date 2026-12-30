@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -107,6 +108,9 @@ func (r *VideoPrincipalResolver) ResolvePrincipal(w http.ResponseWriter, req *ht
 	// payload entirely (see organization_policy.go's applyPriceSourceToLogCtx,
 	// the same fix for text/vision requests).
 	principal.PriceSource = source.Source
+	if source.DefaultProfileID != "" {
+		principal.PriceProfileID = source.DefaultProfileID
+	}
 	if source.Source == priceSourceDB {
 		principal.PriceProfileSHA256 = source.SHA256
 		principal.PriceProfileVersion = source.Version
@@ -148,7 +152,10 @@ func (r *VideoPrincipalResolver) videoPrice(ctx context.Context, w http.Response
 		// custom-priced organization's video jobs are covered by shadow
 		// comparison and the DB source during canary/full too, not just its
 		// chat traffic.
-		resolved, window, source := r.proxy.resolveOrganizationPriceAt(ctx, logCtx, policy, keyHashForPricing(info), resolution.PriceModelID, resolution.ModelPrice)
+		_, resolved, window, source := r.proxy.resolveOrganizationPriceAt(
+			ctx, logCtx, policy, keyHashForPricing(info),
+			resolution.PublicModelID, resolution.MatchedPriceKey, resolution.ModelPrice, resolution.PriceCandidates,
+		)
 		return resolved, source, window, nil
 	}
 	if !r.proxy.modelManager.IsClientModelIDRoutable(model) {
@@ -159,7 +166,7 @@ func (r *VideoPrincipalResolver) videoPrice(ctx context.Context, w http.Response
 		WriteErrorForbidden(w, "Model not allowed")
 		return nil, priceSourceInfo{Source: priceSourceFile}, "", errors.New("video model not allowed")
 	}
-	resolved, window, source := r.proxy.resolveOrganizationPriceAt(ctx, logCtx, nil, "", model, nil, model)
+	_, resolved, window, source := r.proxy.resolveOrganizationPriceAt(ctx, logCtx, nil, "", model, "", nil, []string{model})
 	return resolved, source, window, nil
 }
 
@@ -374,14 +381,62 @@ func videoBudgetExceeded(levels []budgetLevel, holds videoHolds, amount float64)
 }
 
 func (b *VideoBilling) Settle(ctx context.Context, job *video.Job, _ string) error {
+	return b.commitSpend(ctx, job, true, "success", nil)
+}
+
+// Release logs a job that ends without a result. When the provider
+// charged for it, the client is charged the quoted amount, and the provider's
+// charge is in provider_reported_cost; otherwise the spend is zero.
+func (b *VideoBilling) Release(ctx context.Context, job *video.Job, _ string) error {
+	if job == nil {
+		return video.ErrInvalid
+	}
+	status, message := videoError(job)
+	extra := map[string]any{}
+	addErrorInformation(extra, message, status, mapHTTPStatusToErrorClass(status))
+	if job.ProviderCost != "" {
+		cost, err := strconv.ParseFloat(job.ProviderCost, 64)
+		if err != nil || cost < 0 {
+			return video.ErrInvalid
+		}
+		extra["provider_reported_cost"] = cost
+	}
+	return b.commitSpend(ctx, job, job.ProviderCost != "", "failure", extra)
+}
+
+// videoError is the HTTP status and message a text request would log for the
+// same failure: a video job fails in the background and has no status of its
+// own. It knows only provider-neutral codes; see video.Job.FailureCode.
+func videoError(job *video.Job) (int, string) {
+	switch job.FailureCode() {
+	case "cancelled":
+		return StatusClientClosedRequest, "Cancelled by the client"
+	case "insufficient_quota":
+		return http.StatusPaymentRequired, "Budget exceeded"
+	case "internal_error":
+		return http.StatusInternalServerError, "Request failed"
+	case video.CodeResultDownload:
+		return http.StatusInternalServerError, "The generated video could not be downloaded or stored"
+	case video.CodeContentPolicy:
+		return http.StatusBadRequest, "The prompt was blocked by the provider's content policy"
+	case video.CodeInvalidImage:
+		return http.StatusBadRequest, "Invalid image data"
+	}
+	return http.StatusBadGateway, "Request failed"
+}
+
+func (b *VideoBilling) commitSpend(ctx context.Context, job *video.Job, charge bool, status string, extra map[string]any) error {
 	if job == nil || b == nil || b.committer == nil {
 		return video.ErrInvalid
 	}
-	spend, err := strconv.ParseFloat(job.QuotedAmount, 64)
-	if err != nil || spend < 0 {
-		return video.ErrInvalid
+	var spend float64
+	if charge {
+		var err error
+		if spend, err = strconv.ParseFloat(job.QuotedAmount, 64); err != nil || spend < 0 {
+			return video.ErrInvalid
+		}
 	}
-	metadataFields := map[string]any{
+	fields := map[string]any{
 		"air_event_id":                       job.ID,
 		"requested_model":                    job.Request.Model,
 		"video_duration_seconds":             job.Request.DurationSeconds,
@@ -394,9 +449,10 @@ func (b *VideoBilling) Settle(ctx context.Context, job *video.Job, _ string) err
 		"margin_fixed_amount":                job.Principal.MarginFixedAmount,
 	}
 	if job.Principal.PriceWindow != "" {
-		metadataFields["billing_price_window"] = job.Principal.PriceWindow
+		fields["billing_price_window"] = job.Principal.PriceWindow
 	}
-	metadata, err := json.Marshal(metadataFields)
+	maps.Copy(fields, extra)
+	metadata, err := json.Marshal(fields)
 	if err != nil {
 		return err
 	}
@@ -424,11 +480,7 @@ func (b *VideoBilling) Settle(ctx context.Context, job *video.Job, _ string) err
 		BillingTeamID:     job.Principal.BillingTeamID,
 		OrganizationID:    job.Principal.OrganizationID,
 		Payer:             dbmodels.Payer(job.Principal.Payer),
-		Status:            "success",
+		Status:            status,
 	})
 	return err
-}
-
-func (b *VideoBilling) Release(context.Context, *video.Job, string) error {
-	return nil
 }

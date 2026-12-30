@@ -79,7 +79,7 @@ func TestTokenUsageExtractionOptionsForResponse(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := tokenUsageExtractionOptionsForResponse(tt.cred, tt.headers)
+			got := tokenUsageExtractionOptionsForResponse("", "", tt.cred, tt.headers)
 			if got.AudioInputIncludesCachedAudio != tt.includes {
 				t.Fatalf("unexpected usage semantics: got %v, want %v", got.AudioInputIncludesCachedAudio, tt.includes)
 			}
@@ -142,7 +142,7 @@ func TestProxyUsageContractCachedAudioMatrix(t *testing.T) {
 				fmt.Sprintf("%d", tt.audio) + `}}}`)
 			usage := converter.ExtractTokenUsageWithOptions(
 				body,
-				tokenUsageExtractionOptionsForResponse(&tt.cred, tt.headers),
+				tokenUsageExtractionOptionsForResponse("", "", &tt.cred, tt.headers),
 			)
 			if usage == nil || usage.AudioInputTokens != tt.wantAudio {
 				t.Fatalf("unexpected usage: %+v; want audio=%d", usage, tt.wantAudio)

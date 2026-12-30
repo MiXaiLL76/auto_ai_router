@@ -85,12 +85,14 @@ func (p *Proxy) billingPriceResolver(logCtx *RequestLogContext) models.PriceReso
 		priceSource := "default"
 		switch {
 		case logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing() && logCtx.BillingPriceSource == priceSourceDB && logCtx.BillingPriceLive && p.priceProfileStore != nil:
-			price, _ = p.priceProfileStore.Price(logCtx.OrganizationPolicy.PriceProfileID, modelID)
-			price, window = snapshot.ApplyAt(at, modelID, price)
+			var matchedKey string
+			matchedKey, price = p.priceProfileStore.ResolvePrice(logCtx.OrganizationPolicy.PriceProfileID, modelID)
+			price, window = snapshot.ApplyAt(at, matchedKey, price)
 			priceSource = logCtx.OrganizationPolicy.PriceProfileID + "@" + logCtx.BillingProfileVersion
 		case logCtx != nil && logCtx.OrganizationPolicy.HasCustomPricing():
-			price, _ = logCtx.OrganizationPolicy.Price(modelID)
-			price, window = snapshot.ApplyAt(at, modelID, price)
+			var matchedKey string
+			matchedKey, price = logCtx.OrganizationPolicy.ResolvePrice(modelID)
+			price, window = snapshot.ApplyAt(at, matchedKey, price)
 			priceSource = logCtx.OrganizationPolicy.CacheKey()
 		case p.priceRegistry != nil:
 			_, price, window = snapshot.LookupAt(at, modelID)
@@ -129,10 +131,11 @@ func (p *Proxy) billingModelPrice(logCtx *RequestLogContext) (string, *models.Mo
 // registry — which could otherwise straddle a concurrent registry reload and
 // bill the reservation and the final spend log against different prices.
 func (p *Proxy) resolveBillingPrice(logCtx *RequestLogContext, publicModelID, modelID, realModelID string) (string, *models.ModelPrice) {
-	if logCtx.billingPriceResolved {
+	if logCtx != nil && logCtx.billingPriceResolved {
 		return logCtx.billingPriceModelID, logCtx.billingPrice
 	}
-	priceModelID, modelPrice, window := p.requestBillingPrices(logCtx).LookupAt(logCtx.priceInstant(), publicModelID, modelID, realModelID)
+	priceModelID, modelPrice, window, source := p.resolveRetryBillingPriceWithSource(logCtx, publicModelID, modelID, realModelID)
+	applyPriceSourceToLogCtx(logCtx, source)
 	if modelPrice == nil {
 		priceModelID = modelID
 	}

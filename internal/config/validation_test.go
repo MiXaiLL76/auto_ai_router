@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
 func TestConfigValidateFirstErrorAndDefaults(t *testing.T) {
@@ -69,4 +70,13 @@ func TestConfigValidateFail2BanDuplicateErrorCodes(t *testing.T) {
 func TestInlineImageURLsRequiresOpenAI(t *testing.T) {
 	cred := CredentialConfig{Name: "wrong", Type: ProviderTypeVLLM, InlineImageURLs: true}
 	require.ErrorContains(t, cred.validate(0), "inline_image_urls")
+}
+
+func TestImageEditsViaGenerationsRequiresOpenAI(t *testing.T) {
+	var cred CredentialConfig
+	require.NoError(t, yaml.Unmarshal([]byte("{name: images, type: openai, api_key: k, base_url: 'https://images.example', rpm: 1, image_edits_via_generations: true}"), &cred))
+	require.True(t, cred.ImageEditsViaGenerations)
+	require.NoError(t, cred.validate(0))
+	cred.Type = ProviderTypeVLLM
+	require.ErrorContains(t, cred.validate(0), "image_edits_via_generations")
 }

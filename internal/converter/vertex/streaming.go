@@ -2,10 +2,10 @@ package vertex
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"log/slog"
-	"strings"
 
 	// goccy/go-json instead of encoding/json: every json.* call in this file is
 	// on the per-SSE-chunk hot path (VertexStreamingChunk unmarshal, outgoing
@@ -62,10 +62,10 @@ func TransformVertexStreamToOpenAIStops(stops *stopinfo.Sink, vertexStream io.Re
 	vertexLineCount := 0
 	vertexChunkCount := 0
 	for scanner.Scan() {
-		line := scanner.Text()
+		line := scanner.Bytes()
 		vertexLineCount++
 
-		if line == ContinuationStreamBoundary {
+		if string(line) == ContinuationStreamBoundary {
 			usage.CloseRequest(&toolUse, model)
 			webSearch.CloseResponse()
 			finished = false
@@ -73,13 +73,11 @@ func TransformVertexStreamToOpenAIStops(stops *stopinfo.Sink, vertexStream io.Re
 		}
 
 		// Skip empty lines and non-data lines
-		if !strings.HasPrefix(line, "data: ") {
+		jsonData, ok := bytes.CutPrefix(line, []byte("data: "))
+		if !ok {
 			continue
 		}
-
-		// Extract JSON data
-		jsonData := strings.TrimPrefix(line, "data: ")
-		if jsonData == "[DONE]" {
+		if string(jsonData) == "[DONE]" {
 			slog.Debug("[vertex/streaming] received [DONE]", "lines_read", vertexLineCount, "chunks_processed", vertexChunkCount)
 			sawDone = true
 			break
@@ -87,9 +85,9 @@ func TransformVertexStreamToOpenAIStops(stops *stopinfo.Sink, vertexStream io.Re
 
 		// Parse Vertex AI chunk
 		var vertexChunk VertexStreamingChunk
-		if err := json.Unmarshal([]byte(jsonData), &vertexChunk); err != nil {
+		if err := json.Unmarshal(jsonData, &vertexChunk); err != nil {
 			slog.Debug("[vertex/streaming] failed to parse Vertex chunk",
-				"error", err, "json_prefix", jsonData[:min(len(jsonData), 200)])
+				"error", err, "json_prefix", string(jsonData[:min(len(jsonData), 200)]))
 			continue // Skip malformed chunks
 		}
 		// A prompt-level refusal: Vertex/Gemini answer HTTP 200 with only

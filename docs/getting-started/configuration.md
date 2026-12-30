@@ -138,7 +138,7 @@ When `credential_name_as_team_id` is enabled, spend logs use the selected provid
 
 `response_cost_in_body` adds the cost of each request, priced like its `spend`, to the client response as `usage.cost`, streams included. See [Model Pricing](../litellm-integration/pricing.md#request-cost-in-the-response) for where the field goes in each format.
 
-`image_policy_cache_enabled` (default `false`) opts into caching image content-policy refusals in Redis. When enabled, a provider's 400 content-policy refusal for an image request is remembered for `image_policy_cache_ttl` (default `5m`, measured from the first write, not extended by hits) and the same identity, model and image are answered locally with `400 content_policy_violation` without contacting the provider. The cache key includes the API-key hash, model, image bytes (or image URL/file ID plus endpoint) and endpoint as applicable; it does not include the prompt text. A plain 400 without a content-policy refusal, a text-only request, or an unsupported/multi-image request is never cached. Cache hits are not sent upstream and therefore do not consume upstream rate limits or spend; lookups are counted in `auto_ai_router_image_policy_cache_lookups_total`. When Redis is unavailable the router fails open and sends the request upstream.
+`image_policy_cache_enabled` (default `false`) opts into caching image content-policy refusals in Redis. When enabled, a provider's 400 content-policy refusal for an image request is remembered for `image_policy_cache_ttl` (default `5m`, measured from the first write, not extended by hits) and the same identity, model and image are answered locally with `400 content_policy_violation` without contacting the provider. The cache key includes the API-key hash, model, image bytes (or image URL/file ID plus endpoint) and endpoint as applicable; it does not include the prompt text. A plain 400 without a content-policy refusal, a refusal in which Alibaba names the text, a text-only request, or an unsupported/multi-image request is never cached. Cache hits are not sent upstream and therefore do not consume upstream rate limits or spend; lookups are counted in `auto_ai_router_image_policy_cache_lookups_total`. When Redis is unavailable the router fails open and sends the request upstream.
 
 `model_prices_sync_interval` controls how often the price source is re-read after the initial startup load. It accepts any Go duration string (`30s`, `15m`, `1h`) and is ignored when `model_prices_link` is empty. A failed refresh keeps the previously loaded prices and is retried on the next tick; a missing or non-positive value falls back to `5m`. See [Model Pricing](../litellm-integration/pricing.md#refresh-interval) for guidance on picking a value.
 
@@ -200,7 +200,7 @@ Bedrock deployment serves Claude.
 `fallback` is an ordered list of additional classifiers, each accepting the
 same fields as the moderation section itself (`provider`, `model`, `endpoint`,
 `credentials_file` or `api_key`, `questions_file`, `confidence_threshold`,
-`timeout`). The Router tries the next one only once the one before it (the
+`timeout`, `proxy_url`). The Router tries the next one only once the one before it (the
 fields above, then each prior fallback entry) returns a classifier failure --
 timeout, auth, transport, HTTP or response error -- never after a real allow,
 block or no_input verdict, so a healthy classifier's own answer is always
@@ -233,6 +233,30 @@ short and the earlier timeouts tight.
 
 `auto_ai_router_moderation_fallback_total{from,to}` counts fallback hops by
 the model that failed and the one tried next.
+
+### Proxy for the classifier call
+
+`moderation.proxy_url` routes the classifier's HTTP call (and, for
+`google_decisions`, its OAuth token fetch) through the given HTTP, HTTPS,
+SOCKS5 or SOCKS5H proxy. Without it the client follows `HTTPS_PROXY` and
+`NO_PROXY` like the rest of the Router's outbound calls. Set it when the
+classifier endpoint refuses connections from the Router's own network (for
+example a geo-restricted API while the rest of the process must keep talking
+to internal services directly). A fallback entry takes its own `proxy_url`,
+so each classifier can use a different exit.
+
+```yaml
+moderation:
+  enabled: true
+  mode: enforce
+  provider: openai_compatible
+  endpoint: https://generativelanguage.googleapis.com/v1beta/openai/chat/completions
+  model: gemini-3.1-flash-lite
+  # api_key: os.environ/MODERATION_API_KEY
+  proxy_url: http://egress:3128
+  questions_file: /app/moderation-questions.json
+  confidence_threshold: 90
+```
 
 ### Qwen3Guard-Gen and OpenAI-compatible chat models
 
@@ -466,29 +490,30 @@ Each credential defines a connection to an LLM provider. See [Providers](../prov
 
 Common fields for all credentials:
 
-| Field                     | Type     | Description                                                                                                                                                                                                                          |
-| ------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `name`                    | string   | Unique credential identifier                                                                                                                                                                                                         |
-| `type`                    | string   | Provider type: `openai`, `anthropic`, `cometapi`, `vertex-ai`, `gemini`, `bedrock`, `vllm`, `proxy`                                                                                                                                  |
-| `proxy_url`               | string   | Optional outbound proxy URL for this credential (HTTP, HTTPS, SOCKS5)                                                                                                                                                                |
-| `request_headers`         | map      | Optional fixed headers for upstream requests of direct providers ([details](#fixed-upstream-request-headers))                                                                                                                        |
-| `response_headers`        | map      | Optional public headers returned to the caller ([details](#fixed-response-headers))                                                                                                                                                  |
-| `response_header_timeout` | duration | Optional cap on waiting for this provider's response headers on one streaming attempt ([details](#response-header-timeout)); fractional values such as `2.5s` are accepted; must not exceed `request_timeout`                        |
-| `attempt_timeout_ban`     | duration | Optional ban duration after a `response_header_timeout` miss (default `30s`; `-1s` disables the **local** ban -- with external ban decisions the health worker still decides on its own rules) ([details](#response-header-timeout)) |
-| `first_token_timeout`     | duration | Optional cap on time-to-first-token for streaming attempts ([details](#first-token-timeout)); `0` inherits, `-1s` opts out, must not exceed `request_timeout`                                                                        |
-| `commit_deadline`         | duration | Optional end-to-end budget from request arrival to the commit point, summed across every attempt ([details](#latency-deadline-commit)); `0` inherits, `-1s` opts out, must not exceed `request_timeout`                              |
-| `attempt_reserve`         | duration | Optional minimum `commit_deadline` that must remain before another retry attempt is started ([details](#latency-deadline-commit)); only meaningful with `commit_deadline`                                                            |
-| `rpm`                     | int      | Requests per minute limit (-1 = unlimited); a Vertex AI embeddings request counts each of its upstream calls                                                                                                                         |
-| `tpm`                     | int      | Tokens per minute limit (-1 = unlimited)                                                                                                                                                                                             |
-| `is_fallback`             | bool     | Use as fallback when primary credentials are exhausted                                                                                                                                                                               |
-| `reasoning_only`          | bool     | Route only requests that explicitly enable reasoning/thinking                                                                                                                                                                        |
-| `system_one`              | bool     | Serve only the native System One API, `POST /v1/systemone` ([details](#system-one-credentials))                                                                                                                                      |
-| `scopes`                  | list     | Optional client scopes allowed to use and see this credential                                                                                                                                                                        |
-| `denied_scopes`           | list     | Optional client scopes that must not use or see this credential                                                                                                                                                                      |
-| `forbidden_scopes`        | list     | Alias for `denied_scopes`                                                                                                                                                                                                            |
-| `inline_image_urls`       | bool     | For `openai` (default false), inline HTTP(S) images across Chat and Responses history. Attempts share `image_download` limits. On failure the next credential receives the original URLs.                                            |
-| `openai_proto`            | bool     | `cometapi` only: use CometAPI's OpenAI-compatible wire protocol ([details](../providers/cometapi.md#openai-protocol-mode))                                                                                                           |
-| `google_proto`            | bool     | `cometapi` only: use CometAPI's Google GenAI-compatible wire protocol ([details](../providers/cometapi.md#google-protocol-mode))                                                                                                     |
+| Field                         | Type     | Description                                                                                                                                                                                                                          |
+| ----------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `name`                        | string   | Unique credential identifier                                                                                                                                                                                                         |
+| `type`                        | string   | Provider type: `openai`, `anthropic`, `cometapi`, `vertex-ai`, `gemini`, `bedrock`, `vllm`, `proxy`                                                                                                                                  |
+| `proxy_url`                   | string   | Optional outbound proxy URL for this credential (HTTP, HTTPS, SOCKS5)                                                                                                                                                                |
+| `request_headers`             | map      | Optional fixed headers for upstream requests of direct providers ([details](#fixed-upstream-request-headers))                                                                                                                        |
+| `response_headers`            | map      | Optional public headers returned to the caller ([details](#fixed-response-headers))                                                                                                                                                  |
+| `response_header_timeout`     | duration | Optional cap on waiting for this provider's response headers on one streaming attempt ([details](#response-header-timeout)); fractional values such as `2.5s` are accepted; must not exceed `request_timeout`                        |
+| `attempt_timeout_ban`         | duration | Optional ban duration after a `response_header_timeout` miss (default `30s`; `-1s` disables the **local** ban -- with external ban decisions the health worker still decides on its own rules) ([details](#response-header-timeout)) |
+| `first_token_timeout`         | duration | Optional cap on time-to-first-token for streaming attempts ([details](#first-token-timeout)); `0` inherits, `-1s` opts out, must not exceed `request_timeout`                                                                        |
+| `commit_deadline`             | duration | Optional end-to-end budget from request arrival to the commit point, summed across every attempt ([details](#latency-deadline-commit)); `0` inherits, `-1s` opts out, must not exceed `request_timeout`                              |
+| `attempt_reserve`             | duration | Optional minimum `commit_deadline` that must remain before another retry attempt is started ([details](#latency-deadline-commit)); only meaningful with `commit_deadline`                                                            |
+| `rpm`                         | int      | Requests per minute limit (-1 = unlimited); a Vertex AI embeddings request counts each of its upstream calls                                                                                                                         |
+| `tpm`                         | int      | Tokens per minute limit (-1 = unlimited)                                                                                                                                                                                             |
+| `is_fallback`                 | bool     | Use as fallback when primary credentials are exhausted                                                                                                                                                                               |
+| `reasoning_only`              | bool     | Route only requests that explicitly enable reasoning/thinking                                                                                                                                                                        |
+| `system_one`                  | bool     | Serve only the native System One API, `POST /v1/systemone` ([details](#system-one-credentials))                                                                                                                                      |
+| `scopes`                      | list     | Optional client scopes allowed to use and see this credential                                                                                                                                                                        |
+| `denied_scopes`               | list     | Optional client scopes that must not use or see this credential                                                                                                                                                                      |
+| `forbidden_scopes`            | list     | Alias for `denied_scopes`                                                                                                                                                                                                            |
+| `inline_image_urls`           | bool     | For `openai` (default false), inline HTTP(S) images across Chat and Responses history. Attempts share `image_download` limits. On failure the next credential receives the original URLs.                                            |
+| `image_edits_via_generations` | bool     | For `openai` (default false), send image edits to `/v1/images/generations` ([details](#image-edits-through-imagesgenerations))                                                                                                       |
+| `openai_proto`                | bool     | `cometapi` only: use CometAPI's OpenAI-compatible wire protocol ([details](../providers/cometapi.md#openai-protocol-mode))                                                                                                           |
+| `google_proto`                | bool     | `cometapi` only: use CometAPI's Google GenAI-compatible wire protocol ([details](../providers/cometapi.md#google-protocol-mode))                                                                                                     |
 
 ### Outbound proxy per credential
 
@@ -581,6 +606,34 @@ AIR resolves `os.environ/VAR` when loading the configuration. If the variable is
 under the same name, including in allowlist and LiteLLM compatibility modes.
 Use public values because callers can read them. AIR validates names and values
 and reserves transport, body framing and router-managed headers.
+
+### Image edits through `/images/generations`
+
+Some OpenAI-compatible providers have no `/v1/images/edits`: they edit the images given in the `image` field of
+`/v1/images/generations`. A client that calls `images.edit` gets `404` from them. Set `image_edits_via_generations: true`
+on such a credential, and the router sends the edit there as JSON:
+
+```yaml
+credentials:
+  - name: "alibaba"
+    type: "openai"
+    api_key: "os.environ/ALIBABA_API_KEY"
+    base_url: "https://<workspace-id>.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
+    image_edits_via_generations: true
+```
+
+- Uploaded files become data URLs. Links are taken from a JSON edit (`images: [{"image_url": …}]`).
+- Other fields keep their names. Form values that are valid JSON (numbers, booleans, objects, arrays) are sent as such.
+  To set the type yourself, send the edit as JSON.
+- The edit is still logged and priced as an edit. The answer is the provider's own: some return a link unless the client
+  asks for `response_format=b64_json`.
+
+An edit with a mask, `stream: true`, an image given by `file_id`, a link in a form, a file in another form field, a
+repeated field, a field with brackets such as `options[max_images]` or `image[0]`, or no source image cannot be sent
+there. It goes to another credential of the model, without using this credential's limits. If there is none, the client
+gets `400` and no provider is called. Send a nested option as a JSON string instead: `options={"max_images": 3}`.
+
+The setting covers the whole credential. If only some models of an endpoint need it, use two credentials.
 
 ### Response header timeout
 
@@ -977,6 +1030,77 @@ vision_fallback:
   mode: describe            # reject | strip | describe
   describe_model: qwen-vl
 ```
+
+### Media capabilities: audio input and video
+
+Three optional flags on a model entry restrict media routing per (model, credential) pair, the same
+way `weight` and `priority` are per pair: the flags are not folded onto the model name, so one
+credential of an alias can accept audio or video while another does not.
+
+| Field                   | Effect when `false`                                                                                                                                                                                                                                      |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `supports_audio_input`  | The credential never receives requests with an `input_audio` content part (Chat or Responses shape).                                                                                                                                                     |
+| `supports_video_client` | The credential never receives client-mode video: a `video_read` / `input_video_reference` with `execution: client` (or no `execution`), a `video_url` / `input_video` part, a Messages `video` content block, or `video_*` history items in client mode. |
+| `supports_video_server` | The credential never receives server-mode video (`execution: server`).                                                                                                                                                                                   |
+
+An omitted flag means "not declared": the credential is routed as before. The router detects the
+media on the body after `previous_response_id` history is prepended, so audio and video replayed
+from history count too. Credentials declaring `false` for a needed capability are excluded before
+selection and stay excluded on retries; the session binding is held (not rebound) for that turn.
+When no permitted credential of the model accepts the media, the request is refused with `400` and
+a message such as `Model gpt-6.3-astra: no credential accepts audio input` without calling any
+provider. Server-mode video (Files API `file_id`) is always refused with `400`, because the router
+does not provide `/v1/files`.
+
+For `/v1/responses`, the router also checks whether the selected converter can carry the media,
+even if the flags are unset. Client video and media in function results require Responses
+passthrough. Vertex and Gemini converters can handle ordinary audio input. The Anthropic
+converter cannot. Requests without audio or video keep their usual routing.
+
+```yaml
+models:
+  - name: "gpt-6.3-astra"
+    credential: openai_main
+    supports_audio_input: true
+    supports_video_client: true
+    supports_video_server: true
+  - name: "gpt-6.3-astra"
+    credential: azure_eu
+    supports_audio_input: false
+    supports_video_client: false
+    supports_video_server: false
+```
+
+From the database catalog the same flags arrive as `air_supports_audio_input`,
+`air_supports_video_client` and `air_supports_video_server` in `litellm_params`; see
+[LiteLLM DB integration](../litellm-integration/litellm_db.md).
+
+## Realtime sessions
+
+A realtime model (live speech translation) is served over a long-lived WebSocket session, not over the HTTP endpoints. The client opens `GET /v1/realtime?model=<name>` (alias `/realtime`) with its router key in the `Authorization` header; the router relays the frames verbatim in the provider's own protocol and only fixes the handshake, the model name and the usage.
+
+```yaml
+models:
+  - name: "live-translate"
+    credential: alibaba
+    realtime: qwen-livetranslate   # qwen-livetranslate | gemini-live
+    max_session_duration: 15m      # Optional: cap on one session (default 15m)
+
+credentials:
+  - name: "alibaba"
+    type: "openai"
+    api_key: "..."
+    realtime_base_url: "wss://dashscope-ws.cn-beijing.aliyuncs.com/api-ws/v1/realtime"
+    realtime_session_limit: 10
+```
+
+`realtime` names the provider's native protocol: `qwen-livetranslate` for Alibaba Model Studio and `gemini-live` for Google's Live API (Gemini API and Vertex AI). `realtime_base_url` overrides the provider's WebSocket endpoint, and `realtime_session_limit` caps how many realtime sessions one credential admits at the same time (unlimited by default).
+
+HTTP endpoints reject realtime models with 400. A client over its own RPM or TPM limit receives 429 before provider selection.
+
+Before opening a provider connection, the router checks the credential's session limit and reserves the first minute at the applicable rate when budget reservations are enabled. A busy or unaffordable credential is skipped without using a provider retry. If no eligible route remains, a rejected reservation takes precedence (402) over a full session pool (429).
+
+A failed provider handshake releases the slot and reservation. The router can try another credential up to the configured `max_provider_retries`. Each attempt resolves the deployment price using the original request time and preserves any organization tariff. Once connected, the session stays on the selected credential and records spend per usage report.
 
 ## YAML Anchors for Models
 

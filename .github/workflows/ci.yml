@@ -11,6 +11,7 @@ on:
       - '**.md'
       - 'docs/**'
   # Two PRs that are green on their own can still break main together.
+  # Fork PR Agent reviews follow this run, including documentation changes.
   push:
     branches: [ main, develop ]
     paths-ignore:

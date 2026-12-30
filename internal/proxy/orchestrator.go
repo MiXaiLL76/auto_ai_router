@@ -18,12 +18,15 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/converter/converterutil"
 	"github.com/mixaill76/auto_ai_router/internal/converter/openai"
 	"github.com/mixaill76/auto_ai_router/internal/converter/responses"
+	"github.com/mixaill76/auto_ai_router/internal/converter/vertex"
 	"github.com/mixaill76/auto_ai_router/internal/deepseektools"
 	"github.com/mixaill76/auto_ai_router/internal/jsonscan"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/auth"
 	"github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
+	routermodels "github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/mixaill76/auto_ai_router/internal/moonshottools"
+	"github.com/mixaill76/auto_ai_router/internal/ratelimit"
 	"github.com/mixaill76/auto_ai_router/internal/responsestore"
 	"github.com/mixaill76/auto_ai_router/internal/scope"
 	"github.com/mixaill76/auto_ai_router/internal/security"
@@ -96,6 +99,11 @@ type orchestratedRequest struct {
 	// cacheControlOutcome mirrors credentialPreparedRequest.cacheControlOutcome
 	// for the credential actually used; see that field's doc comment.
 	cacheControlOutcome string
+	// imageSlot is the concurrent-image-generation slot taken for this request
+	// (see Proxy.imageGenerationLimit). proxyRequest defers its release and
+	// every retry path acquires through it. nil when the request never touched
+	// a limited model (or in tests calling the handlers directly).
+	imageSlot *imageGenerationSlot
 }
 
 // releaseBodies drops the prepared variants after the last possible retry.
@@ -105,6 +113,11 @@ func (req *orchestratedRequest) releaseBodies() {
 	req.proxyBody = nil
 	req.baseBody = nil
 	req.baseProxyBody = nil
+	if req.request != nil {
+		if route := reasoningRouteFrom(req.request.Context()); route != nil {
+			route.cleanable = nil
+		}
+	}
 }
 
 // fillDeepSeekReasoningContent fills every chat body of the request, whichever account ends up receiving it.
@@ -150,6 +163,29 @@ type credentialPreparedRequest struct {
 	forcedChatNonStream        bool // see orchestratedRequest.forcedChatNonStream
 	completionsPath            bool // see orchestratedRequest.completionsPath
 	messagesMetadata           anthropicconv.MessagesAdapterMetadata
+	// billingPriceModelID / billingPrice / billingPriceWindow are this retry
+	// candidate's resolved billing price, carried alongside it rather than
+	// written into logCtx the moment the balancer selects the candidate: a
+	// later check (budgetCoversRetry) can still reject it before any request
+	// is sent, and a third-party review found that writing the price early
+	// let a rejected candidate's price stick for a fanned-out embeddings
+	// request's already-kept replies from an earlier, different provider if
+	// the pool then ran out and billed them. The caller applies these via
+	// setBillingPrice only once the candidate is actually used (useRetryCredential).
+	billingPriceModelID string
+	billingPrice        *routermodels.ModelPrice
+	billingPriceWindow  string
+	// billingPriceSource records which price source (file/DB profile version)
+	// produced billingPrice so the retry path can apply it together with the
+	// price once this candidate is actually used.
+	billingPriceSource priceSourceInfo
+	// rpmLease identifies the RPM records the balancer made when it selected
+	// this candidate (see ratelimit.RPMLease). It travels with the candidate
+	// so a caller that rejects it before dispatch (budgetCoversRetry) can
+	// release exactly these records - never another request's record in the
+	// same sliding window, which a "newest entry" release could hit under
+	// concurrent requests on the same key.
+	rpmLease ratelimit.RPMLease
 	// cacheControlOutcome is anthropicconv.CacheControlOutcome ("none",
 	// "client_supplied", "router_injected"), or "" when this call site never
 	// ran InjectCacheControl at all (body wasn't Chat/Messages-shaped yet --
@@ -176,6 +212,8 @@ func (p *Proxy) orchestrateRequest(
 	markerPresent := credentialDenylistState(r.Context()).markerPresent
 	masterKeyAuthenticated := p.isMasterKey(logCtx.Token)
 	logCtx.IsProxyRequest = markerPresent && masterKeyAuthenticated
+	// Read here: r.URL.Path becomes the upstream's path below.
+	logCtx.refusalIsError = refusalIsErrorOnPath(r.URL.Path)
 	logCtx.costInBody = p.responseCostInBody && !logCtx.IsProxyRequest && isCostInBodyPath(r.URL.Path)
 	if markerPresent && !masterKeyAuthenticated {
 		p.logger.WarnContext(r.Context(), "Ignoring untrusted AIR proxy marker",
@@ -286,6 +324,20 @@ func (p *Proxy) orchestrateRequest(
 			routingExclusions = make(map[string]bool)
 		}
 		routingExclusions[name] = true
+	}
+	imageEditExcluded, ok := p.admitImageEdit(w, r, logCtx, modelID, body, routingExclusions)
+	if !ok {
+		return nil, false
+	}
+	for _, name := range imageEditExcluded {
+		if routingExclusions == nil {
+			routingExclusions = make(map[string]bool)
+		}
+		if reasoningExcluded == nil {
+			reasoningExcluded = make(map[string]bool)
+		}
+		routingExclusions[name] = true
+		reasoningExcluded[name] = true
 	}
 	if r.URL.Path == "/v1/messages" {
 		thinkingDisabled := anthropicconv.MessagesThinkingDisabled(bodyTop)
@@ -432,6 +484,41 @@ func (p *Proxy) orchestrateRequest(
 		return nil, false
 	}
 
+	// Media capabilities (audio input, client/server-mode video): a request
+	// that carries such media must not reach a credential of the model that
+	// declared the capability false. Excluded credentials are added to the
+	// routing exclusions and to the request-only sticky exclusions (like
+	// reasoning-only ones): they stay out on retries, and a session bound to
+	// one of them is held rather than rebound. When no permitted credential
+	// accepts the media, or the request needs server-mode video (the router
+	// has no /v1/files), the request is refused with 400 here, before any
+	// provider is called and before a rate-limit slot is taken.
+	mediaExcluded, ok := p.applyMediaRouting(w, logCtx, mediaRoutingRequest{
+		modelID:             modelID,
+		realModelID:         baseRealModelID,
+		needs:               detectMediaNeeds(baseBody),
+		permanentExclusions: routingExclusions,
+		isResponsesAPI:      isResponsesAPI,
+		body:                baseBody,
+	})
+	if !ok {
+		return nil, false
+	}
+	for name := range mediaExcluded {
+		if routingExclusions == nil {
+			routingExclusions = make(map[string]bool)
+		}
+		if reasoningExcluded == nil {
+			reasoningExcluded = make(map[string]bool)
+		}
+		routingExclusions[name] = true
+		reasoningExcluded[name] = true
+		triedCreds[name] = true
+	}
+	if len(mediaExcluded) > 0 {
+		r = r.WithContext(SetTried(r.Context(), triedCreds))
+	}
+
 	// Images sent to a model configured with supports_vision: false are handled once
 	// per request on the base body, before a credential is picked, so a rejected
 	// request never takes a rate-limit slot and no slot is held while images are
@@ -464,14 +551,40 @@ func (p *Proxy) orchestrateRequest(
 
 	logCtx.stickyExclude = routingExclusions
 	logCtx.stickyRequestExcluded = reasoningExcluded
-	cred, ok := p.selectCredentialForModel(w, modelID, p.stickySessionKey(logCtx), preferredCredentialName, routingExclusions, logCtx)
+	// The concurrent-image-generation slot is checked before selection, not
+	// after: selectCredentialForModel commits a rate-limit slot (TryAllowAll)
+	// as soon as it picks a credential, and a request refused as busy must not
+	// burn its RPM/TPM. The slot is taken here for the route; if the selected
+	// credential turns out to serve an unlimited model, the slot is returned
+	// right after preparation (see below) so a shared alias never blocks a
+	// model that has no cap.
+	imageSlot := &imageGenerationSlot{limit: &p.imageGenerationLimit}
+	keepImageSlot := false
+	defer func() {
+		if !keepImageSlot {
+			imageSlot.release()
+		}
+	}()
+	selectionExclude := routingExclusions
+	if routeImages := p.resolveModelRouteImages(modelID, realModelID); routeImages.hasLimited() && !imageSlot.acquireRoute(routeImages.limitedModels) {
+		if !routeImages.allLimited && p.hasAvailableUnlimitedModelRoute(modelID, routeImages, routingExclusions, logCtx.Scope) {
+			// A sibling route of the same alias has no concurrent-generation
+			// cap and can serve now: steer selection to it instead of
+			// refusing the request. The limited models stayed marked skipped
+			// in the slot, so a later retry onto one of them still answers
+			// busy rather than jumping the full cap.
+			selectionExclude = excludeCredentials(routingExclusions, routeImages.limitedCredentials)
+		} else {
+			writeImageSlotBusy(w, logCtx)
+			return nil, false
+		}
+	}
+	cred, ok := p.selectCredentialForModel(w, modelID, p.stickySessionKey(logCtx), preferredCredentialName, selectionExclude, logCtx)
 	if !ok {
 		return nil, false
 	}
 	logCtx.mark(markRouted)
-	if isResponsesAPI {
-		r = withReasoningRoute(r, conversationOwner(preferredCredentialName, logCtx, cred.Name))
-	}
+	r = withReasoningRoute(r, conversationOwner(preferredCredentialName, logCtx, cred.Name), isResponsesAPI)
 
 	p.logger.DebugContext(r.Context(), "Responses API detection",
 		"is_responses_api", isResponsesAPI,
@@ -539,6 +652,22 @@ func (p *Proxy) orchestrateRequest(
 	r.URL.Path = credentialReq.path
 	logCtx.mark(markRequestPrepared)
 
+	// The alias can resolve to a different real model per credential: the
+	// slot taken before selection belongs to the route that was actually
+	// picked. Return it when the picked route has no cap, and take it when the
+	// picked route is capped (the mixed-route pre-check above did not hold it).
+	if imageSlot.held {
+		if !vertex.LimitsConcurrentImageGenerations(realModelID) {
+			imageSlot.release()
+		}
+	} else if vertex.LimitsConcurrentImageGenerations(realModelID) || imageSlot.skippedModel(realModelID) {
+		if !imageSlot.acquire(realModelID) {
+			writeImageSlotBusy(w, logCtx)
+			return nil, false
+		}
+	}
+	keepImageSlot = true
+
 	logCtx.Credential = cred
 	r = markCredentialAsTried(r, cred.Name)
 
@@ -575,7 +704,124 @@ func (p *Proxy) orchestrateRequest(
 		autoCacheControlDisabled:   autoCacheControlDisabled,
 		forceStreamForTTFTDisabled: forceStreamForTTFTDisabled,
 		cacheControlOutcome:        credentialReq.cacheControlOutcome,
+		imageSlot:                  imageSlot,
 	}, true
+}
+
+// modelRouteImages describes how the credentials serving a public model alias
+// resolve to provider-facing names for the concurrent-image-generation cap.
+type modelRouteImages struct {
+	// allLimited is true when every credential serving the alias resolves to
+	// a model that limits concurrent image generations.
+	allLimited bool
+	// limitedModels is the distinct limited real model names reachable
+	// through the alias.
+	limitedModels []string
+	// limitedCredentials is the set of credential names whose resolved real
+	// model limits concurrent generations.
+	limitedCredentials map[string]bool
+}
+
+func (r modelRouteImages) hasLimited() bool {
+	return len(r.limitedModels) > 0
+}
+
+// resolveModelRouteImages maps modelID to the real provider model each
+// credential serving it sends the request to, mirroring
+// buildCredentialRequestInner's per-credential alias resolution (a proxy-like
+// credential keeps the base name). A public alias can resolve to different
+// real models per credential, so the limited-model decision must look at
+// every route, not just the global alias.
+func (p *Proxy) resolveModelRouteImages(modelID, baseRealModelID string) modelRouteImages {
+	var route modelRouteImages
+	base := baseRealModelID
+	if base == "" {
+		base = modelID
+	}
+	addLimited := func(credName, realModel string) {
+		if credName != "" {
+			if route.limitedCredentials == nil {
+				route.limitedCredentials = make(map[string]bool)
+			}
+			route.limitedCredentials[credName] = true
+		}
+		for _, existing := range route.limitedModels {
+			if existing == realModel {
+				return
+			}
+		}
+		route.limitedModels = append(route.limitedModels, realModel)
+	}
+	if p.modelManager != nil && p.modelManager.IsEnabled() {
+		creds := p.modelManager.GetCredentialsForModel(modelID)
+		if len(creds) == 0 {
+			// Unknown model: selectCredentialForModel refuses it with 404, no
+			// image slot to take.
+			return route
+		}
+		for _, credName := range creds {
+			realModel := base
+			if cred := p.balancer.CredentialByName(credName); cred == nil || !cred.IsProxyLike() {
+				if perCred, ok := p.modelManager.GetRealModelNameForCredential(modelID, credName); ok {
+					realModel = perCred
+				}
+			}
+			if realModel == "" {
+				realModel = modelID
+			}
+			if vertex.LimitsConcurrentImageGenerations(realModel) {
+				addLimited(credName, realModel)
+			}
+		}
+		route.allLimited = len(route.limitedCredentials) == len(creds)
+		return route
+	}
+	if vertex.LimitsConcurrentImageGenerations(modelID) || vertex.LimitsConcurrentImageGenerations(base) {
+		realModel := base
+		if !vertex.LimitsConcurrentImageGenerations(realModel) {
+			realModel = modelID
+		}
+		addLimited("", realModel)
+		route.allLimited = true
+	}
+	return route
+}
+
+// hasAvailableUnlimitedModelRoute reports whether a credential that does NOT
+// resolve to a concurrent-generation-limited model can serve modelID right now
+// (not excluded, visible, not banned/dead, with rate-limit headroom). It only
+// checks preconditions without committing a rate-limit slot.
+func (p *Proxy) hasAvailableUnlimitedModelRoute(modelID string, route modelRouteImages, exclude map[string]bool, visibility scope.Context) bool {
+	if p.modelManager == nil {
+		return false
+	}
+	for _, credName := range p.modelManager.GetCredentialsForModel(modelID) {
+		if route.limitedCredentials[credName] {
+			continue
+		}
+		if exclude != nil && exclude[credName] {
+			continue
+		}
+		if p.balancer.CredentialAvailable(credName, modelID, visibility) {
+			return true
+		}
+	}
+	return false
+}
+
+// excludeCredentials returns a copy of base with every name in extra marked
+// excluded. The caller's map is never mutated: routing exclusions also feed
+// the tried-credential set, and a credential skipped for the first selection
+// must stay reachable by a retry.
+func excludeCredentials(base, extra map[string]bool) map[string]bool {
+	out := maps.Clone(base)
+	if out == nil {
+		out = make(map[string]bool)
+	}
+	for name := range extra {
+		out[name] = true
+	}
+	return out
 }
 
 // prepareRequestForCredential builds the outbound request for a credential, cleans
@@ -604,7 +850,7 @@ func (p *Proxy) prepareRequestForCredential(
 	if err != nil {
 		return req, err
 	}
-	req.dropForeignReasoning(r.Context(), cred, isDeepSeekModel(req.realModelID) || isDeepSeekModel(modelID))
+	req.cleanForeignHistory(r.Context(), cred, isDeepSeekModel(req.realModelID) || isDeepSeekModel(modelID))
 	req.body = p.sanitizeClientParams(r, modelID, cred, req)
 	// Ingress strips client-supplied tiers. Use the outgoing path: a Messages
 	// request can become Chat Completions. Leave retry and proxy bodies untouched.
@@ -853,6 +1099,13 @@ func (p *Proxy) applyForceStream(req credentialPreparedRequest, streaming bool, 
 		// stream:true would hand a non-streaming client raw SSE.
 		return req
 	}
+	if vertex.SkipsForceStreamForTTFT(req.realModelID) {
+		// Nano Banana 3 can return an 8K image inline; the request already works
+		// non-streamed, and forcing a stream here would add the simulated-
+		// non-stream reassembly's extra in-memory copies on top of an already
+		// large body.
+		return req
+	}
 	if blocker := forcedStreamBlockerForAttempt(r.Context(), req.body, nil); blocker != "" {
 		// The provider refuses this option with stream:true (or silently does
 		// not stream): the request worked non-streamed, so it goes as the
@@ -907,6 +1160,37 @@ func (p *Proxy) applyForceStream(req credentialPreparedRequest, streaming bool, 
 	p.logger.DebugContext(r.Context(), "Forced streaming upstream for non-streaming request",
 		"credential", cred.Name, "path", req.path, "model", req.realModelID)
 	return req
+}
+
+type responsesRouteKind uint8
+
+const (
+	responsesViaChat responsesRouteKind = iota
+	responsesPassthrough
+	responsesNativeConverter
+)
+
+// responsesRoute is shared by media admission and request preparation. A
+// native converter still translates the request into a provider-specific API.
+func (p *Proxy) responsesRoute(modelID, realModelID string, cred *config.CredentialConfig, body []byte) responsesRouteKind {
+	mm := p.modelManager
+	// Router-managed tools must run through their adapter.
+	if mm != nil && mm.IsPassthroughResponsesForProvider(modelID, cred.Name, cred.Type) &&
+		!p.routerRunsBuiltInTools(modelID, realModelID, cred, body) {
+		return responsesPassthrough
+	}
+	effectiveType := cred.EffectiveProviderType()
+	if responses.HasNativeResponsesForModel(effectiveType, realModelID) &&
+		(mm == nil || !mm.HasPassthroughResponsesOverride(modelID, cred.Name)) {
+		return responsesNativeConverter
+	}
+	// Only direct OpenAI-wire providers (including vLLM) honor the Responses
+	// URL for responses_only. Other providers build their own URLs and bodies.
+	if !cred.IsProxyLike() && effectiveType == config.ProviderTypeOpenAI &&
+		mm != nil && mm.IsResponsesOnlyForCredential(modelID, cred.Name) {
+		return responsesPassthrough
+	}
+	return responsesViaChat
 }
 
 func (p *Proxy) buildCredentialRequestInner(
@@ -1175,60 +1459,17 @@ func (p *Proxy) buildCredentialRequestInner(
 		return req, nil
 	}
 
-	switch {
-	case p.modelManager != nil && p.modelManager.IsPassthroughResponsesForProvider(modelID, cred.Name, cred.Type) &&
-		!p.routerRunsBuiltInTools(modelID, realModelID, cred, body):
-		// A request that asks for one of the router's own tools must not be
-		// forwarded as it is: the provider refuses a built-in search it does
-		// not have, and the adapter has to run the tool instead. Such a
-		// request falls through to the default branch below, where the
-		// adapter takes the tool over and the request is converted.
-		//
-		// Every other /v1/responses request keeps the passthrough path.
+	switch p.responsesRoute(modelID, realModelID, cred, body) {
+	case responsesPassthrough:
 		req.body = responses.PrepareCodexPassthrough(body, prevEntryHandled)
 		req.proxyBody = responses.PrepareCodexPassthrough(proxyBody, prevEntryHandled)
 		req.passthroughResponses = true
 		p.logger.DebugContext(r.Context(), "Native Responses API passthrough",
 			"model", modelID, "provider", cred.Type, "streaming", streaming)
-	case responses.HasNativeResponsesForModel(effectiveType, realModelID) &&
-		(p.modelManager == nil || !p.modelManager.HasPassthroughResponsesOverride(modelID, cred.Name)):
+	case responsesNativeConverter:
 		req.nativeResponses = true
 		p.logger.DebugContext(r.Context(), "Native Responses converter path",
 			"model", modelID, "provider", cred.Type, "streaming", streaming)
-	case !cred.IsProxyLike() && cred.EffectiveProviderType() == config.ProviderTypeOpenAI &&
-		p.modelManager != nil && p.modelManager.IsResponsesOnlyForCredential(modelID, cred.Name):
-		// The client already called /v1/responses, and this model's upstream
-		// only accepts /v1/responses (config.ModelRPMConfig.ResponsesOnly) --
-		// nothing to convert, forward the client's own Responses-shaped body
-		// as-is instead of falling into the default RequestToChat branch
-		// below, which would send it to /v1/chat/completions and get
-		// rejected by the very upstream this flag exists to route around.
-		//
-		// EffectiveProviderType() == ProviderTypeOpenAI gate: same reasoning as the
-		// Chat Completions branch above (see its comment) -- a responses_only model
-		// (typically a DB model_info.mode:"responses" entry, since that's the one
-		// source of the flag a config typo can't easily catch ahead of time) bound to
-		// a non-OpenAI/vLLM credential must NOT take this passthrough branch. Without
-		// this check, req.passthroughResponses=true below skips conversion entirely,
-		// so the client's raw Responses-shaped body (input/max_output_tokens, no
-		// messages) would be forwarded verbatim to e.g. Anthropic's /v1/messages,
-		// which doesn't understand it -- worse than before this feature existed,
-		// when such a request fell through to RequestToChat and worked normally.
-		// Same prep as the IsPassthroughResponsesForProvider case above --
-		// this is structurally the same situation (a Responses-shaped body
-		// going straight to a provider's native /v1/responses): strip
-		// proxy-internal store/metadata/ttl, drop previous_response_id when
-		// AIR already resolved and inlined that history itself
-		// (prevEntryHandled) so the upstream doesn't see it twice or 404 on
-		// an ID it never stored, and normalize input/instructions shape.
-		// Without this, previous_response_id survived even when
-		// prevEntryHandled was true, and ttl/metadata leaked to the
-		// provider unstripped.
-		req.body = responses.PrepareCodexPassthrough(body, prevEntryHandled)
-		req.proxyBody = responses.PrepareCodexPassthrough(proxyBody, prevEntryHandled)
-		req.passthroughResponses = true
-		p.logger.DebugContext(r.Context(), "Responses API request for responses_only model forwarded as passthrough",
-			"model", modelID, "streaming", streaming)
 	default:
 		if !cred.IsProxyLike() && cred.EffectiveProviderType() != config.ProviderTypeOpenAI &&
 			p.modelManager != nil && p.modelManager.IsResponsesOnlyForCredential(modelID, cred.Name) {
@@ -1860,6 +2101,22 @@ func (p *Proxy) readRequestBodyAndSelectModel(
 		realModelID = realName
 	}
 	p.captureImagePolicyCacheKey(r, logCtx, modelID, originalBody, sanitized)
+	// A realtime model has no request/response shape: it is served over a
+	// WebSocket session on /v1/realtime, and the HTTP endpoints refuse it
+	// instead of sending a request the provider cannot answer.
+	if p.modelManager != nil && p.modelManager.IsRealtime(modelID) {
+		p.logger.WarnContext(r.Context(), "Realtime model requested on an HTTP endpoint",
+			"error_code", http.StatusBadRequest,
+			"model", modelID,
+			"path", r.URL.Path,
+		)
+		logCtx.Status = "failure"
+		logCtx.HTTPStatus = http.StatusBadRequest
+		logCtx.ErrorMsg = "Model " + modelID + " is only available on /v1/realtime"
+		logCtx.Logged = true
+		WriteErrorBadRequest(w, logCtx.ErrorMsg)
+		return nil, "", "", false, false
+	}
 	return body, modelID, realModelID, streaming, true
 }
 

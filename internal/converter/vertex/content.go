@@ -12,6 +12,37 @@ import (
 	"google.golang.org/genai"
 )
 
+// partMediaResolutionLevels maps image_url.media_resolution's OpenAI-style
+// values to genai's per-part enum. detail is deliberately never consulted for
+// this — see openai.OpenAIRequest.MediaResolution's doc comment.
+var partMediaResolutionLevels = map[string]genai.PartMediaResolutionLevel{
+	"low":        genai.PartMediaResolutionLevelMediaResolutionLow,
+	"medium":     genai.PartMediaResolutionLevelMediaResolutionMedium,
+	"high":       genai.PartMediaResolutionLevelMediaResolutionHigh,
+	"ultra_high": genai.PartMediaResolutionLevelMediaResolutionUltraHigh,
+}
+
+// ApplyImagePartOptions applies the per-image capabilities shared by every image
+// surface (Chat image_url, Images edits, Responses input_image): the mask/base
+// reference role and the per-image media_resolution override. imageEdit is true
+// only for an Images edit request, where reference_type applies. paramPrefix is
+// the client field path the errors point at ("image_url", "input_image.image_url").
+func ApplyImagePartOptions(part *genai.Part, options map[string]interface{}, model string, imageEdit bool, paramPrefix string) error {
+	if referenceType, _ := options["reference_type"].(string); imageEdit && referenceType != "" {
+		if err := applyImageReferenceType(part, referenceType, model); err != nil {
+			return err
+		}
+	}
+	if resolution, _ := options["media_resolution"].(string); resolution != "" && SupportsPartMediaResolution(model) {
+		level, ok := partMediaResolutionLevels[mediaResolutionKey(resolution)]
+		if !ok {
+			return converterutil.NewInvalidValueError(paramPrefix + ".media_resolution")
+		}
+		part.MediaResolution = &genai.PartMediaResolution{Level: level}
+	}
+	return nil
+}
+
 // extractTextContent extracts the first text block from OpenAI message content
 func extractTextContent(content interface{}) string {
 	parts := converterutil.ExtractTextBlocks(content)
@@ -21,11 +52,8 @@ func extractTextContent(content interface{}) string {
 	return parts[0]
 }
 
-// convertContentToParts converts OpenAI content format to genai.Part slice.
-// A block the router cannot forward as sent (an oversized or invalid inline
-// payload, a refused URL, a document without a usable source) is an error;
-// other unusable or unrecognized blocks are skipped silently.
-func convertContentToParts(content interface{}) ([]*genai.Part, error) {
+// Invalid inline data and refused URLs are errors. Unknown block types are ignored.
+func convertContentParts(content interface{}, model string, imageEdit bool) ([]*genai.Part, error) {
 	switch c := content.(type) {
 	case string:
 		return []*genai.Part{{Text: c}}, nil
@@ -61,6 +89,13 @@ func convertContentToParts(content interface{}) ([]*genai.Part, error) {
 					if err != nil {
 						return nil, err
 					}
+				}
+				if part == nil {
+					return nil, nil
+				}
+				// Only the Images edit adapter supplies these roles.
+				if err := ApplyImagePartOptions(part, imageURL, model, imageEdit, "image_url"); err != nil {
+					return nil, err
 				}
 				return part, nil
 			},

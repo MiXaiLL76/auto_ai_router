@@ -228,6 +228,9 @@ func (s *ServerConfig) validate() error {
 	if s.MaxInFlightRequests < 0 {
 		return fmt.Errorf("invalid max_in_flight_requests: %d (must be >= 0, 0 = no cap)", s.MaxInFlightRequests)
 	}
+	if s.MaxConcurrentImageGenerations < 0 {
+		return fmt.Errorf("invalid max_concurrent_image_generations: %d (must be >= 0, 0 = no cap)", s.MaxConcurrentImageGenerations)
+	}
 	if s.SessionStickyTTL < 0 {
 		return fmt.Errorf("invalid session_sticky_ttl_minutes: %d (must be >= 0)", s.SessionStickyTTL)
 	}
@@ -343,6 +346,9 @@ func (cred *CredentialConfig) validate(i int) error {
 	}
 	if cred.InlineImageURLs && cred.Type != ProviderTypeOpenAI {
 		return fmt.Errorf("credential %s: inline_image_urls is only supported for 'openai' type, got: %s", cred.Name, cred.Type)
+	}
+	if cred.ImageEditsViaGenerations && cred.Type != ProviderTypeOpenAI {
+		return fmt.Errorf("credential %s: image_edits_via_generations is only supported for 'openai' type, got: %s", cred.Name, cred.Type)
 	}
 	if cred.OpenAIProtocol && cred.Type != ProviderTypeCometAPI {
 		return fmt.Errorf("credential %s: openai_proto is only supported for 'cometapi' type, got: %s", cred.Name, cred.Type)
@@ -715,6 +721,11 @@ func (c *LiteLLMDBConfig) validate() error {
 }
 
 func (c *KafkaConfig) validate() error {
+	// Checked with kafka.enabled=false too: account_events queues with these settings on its own.
+	// A longer wait could outlast the stop of the router, and the request would then miss its Postgres spend row.
+	if c.LogQueueFullTimeout < 0 || c.LogQueueFullTimeout > 5*time.Second {
+		return fmt.Errorf("kafka.log_queue_full_timeout must be between 0 and 5s, got: %s", c.LogQueueFullTimeout)
+	}
 	if !c.Enabled {
 		return nil
 	}

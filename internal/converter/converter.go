@@ -31,9 +31,12 @@ import (
 type RequestMode struct {
 	IsImageGeneration bool // true for /images/generations requests
 	IsImageEdit       bool // true for /images/edits requests
-	IsEmbeddings      bool // true for /embeddings requests
-	IsStreaming       bool // true for streaming (stream: true) requests
-	IsResponsesAPI    bool // true when the outbound request uses /v1/responses
+	// ImageEditsViaGenerations sends an image edit to /images/generations (see
+	// config.CredentialConfig.ImageEditsViaGenerations).
+	ImageEditsViaGenerations bool
+	IsEmbeddings             bool // true for /embeddings requests
+	IsStreaming              bool // true for streaming (stream: true) requests
+	IsResponsesAPI           bool // true when the outbound request uses /v1/responses
 	// IsSystemOne is true for /v1/systemone requests (the native System One
 	// API). The body goes upstream as is (the orchestrator has already put the
 	// provider's model id in it) and the reply comes back unconverted: no
@@ -346,7 +349,8 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 
 	switch c.providerType {
 	case config.ProviderTypeVertexAI, config.ProviderTypeGemini:
-		return vertex.OpenAIToVertex(body, c.mode.IsImageGeneration, c.mode.IsImageEdit, c.mode.ModelID, c.mode.ContentType)
+		return vertex.OpenAIToVertexForCredential(body, c.mode.IsImageGeneration, c.mode.IsImageEdit, c.mode.ModelID, c.mode.ContentType,
+			c.providerType == config.ProviderTypeVertexAI)
 	case config.ProviderTypeAnthropic, config.ProviderTypeCometAPI, config.ProviderTypeProMan:
 		// Anthropic-compatible providers do not support image generation. The client
 		// picked a model that can't do what it asked for -- its mistake, not ours;
@@ -400,6 +404,15 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 		}.Apply(body)
 		return openaiconv.ConvertDocumentParts(body)
 	default:
+		if c.SendsImageEditAsGeneration() {
+			var err error
+			body, err = openaiconv.ImageEditToGeneration(body, c.mode.ContentType, c.mode.ModelID)
+			if err != nil {
+				return nil, err
+			}
+			c.rewrittenContentType = "application/json"
+		}
+
 		// ProviderTypeOpenAI, ProviderTypeProxy, ProviderTypeAIR, and others:
 		// Chat Completions and Responses have different built-in tool contracts.
 		// Native Responses requests must pass through unchanged, while Chat
@@ -496,7 +509,7 @@ func (c *ProviderConverter) RequestFrom(body []byte) ([]byte, error) {
 		//   2. Fix image parts sent as application/octet-stream (detect real MIME from magic bytes).
 		//   3. Strip the response_format field for gpt-image-1 (JSON stripping won't work on multipart).
 		//   4. Force watermark=false for watermarking families, as for JSON above.
-		if c.mode.IsImageEdit && strings.Contains(strings.ToLower(c.mode.ContentType), "multipart/form-data") {
+		if c.mode.IsImageEdit && !c.SendsImageEditAsGeneration() && strings.Contains(strings.ToLower(c.mode.ContentType), "multipart/form-data") {
 			stripRF := openaiconv.IsGptImage1Model(c.mode.ModelID)
 			newBody, newCT := openaiconv.RewriteImageEditMultipart(body, c.mode.ContentType, c.mode.ModelID, stripRF)
 			// Only replace when something actually changed (boundary or content differs).
@@ -674,6 +687,12 @@ func (c *ProviderConverter) EmbeddingUsageEstimated() bool {
 	return c.embeddingUsageEstimated
 }
 
+// SendsImageEditAsGeneration reports whether this attempt sends an image edit to the
+// provider's /images/generations.
+func (c *ProviderConverter) SendsImageEditAsGeneration() bool {
+	return c.mode.IsImageEdit && c.mode.ImageEditsViaGenerations
+}
+
 // RewrittenContentType returns the new Content-Type header value when RequestFrom rewrote
 // a multipart body (e.g. for image edits with fixed MIME types or stripped fields).
 // Returns an empty string when the original Content-Type is still valid.
@@ -694,6 +713,12 @@ func (c *ProviderConverter) IsPassthrough() bool {
 
 // UsageFromResponse extracts token usage from an OpenAI-format response body.
 // Should be called after ResponseTo() so the body is always in OpenAI format.
+//
+// Unused in production as of this writing (tests only) - always extracts
+// with TrustDeepSeekNativeUsage false. A future production caller feeding it
+// a DeepSeek-native-capable credential's response would need
+// ExtractTokenUsageWithOptions directly, with that trust decision threaded
+// in (see deepSeekNativeCapableFor), not this method as it stands.
 func (c *ProviderConverter) UsageFromResponse(body []byte) *TokenUsage {
 	if c.IsPassthrough() {
 		return ExtractTokenUsage(body)
@@ -713,6 +738,14 @@ type TokenUsageExtractionOptions struct {
 	// didn't already supply a 5m/1h split.
 	CacheWriteTTLHeader5mTokens int
 	CacheWriteTTLHeader1hTokens int
+	// TrustDeepSeekNativeUsage gates whether a response shaped like DeepSeek's
+	// native server-tool usage (deepseek_web_search / deepseek_read_url) is
+	// trusted to zero out the paid web_search_requests fallback. Callers set
+	// this only for a credential confirmed DeepSeek-native-capable
+	// (deepSeekNativeCapableFor) - otherwise any upstream/proxy response that
+	// merely has the same shape could free-ride on a route that never ran
+	// DeepSeek's native tools, zeroing out real paid searches.
+	TrustDeepSeekNativeUsage bool
 }
 
 // ExtractTokenUsage parses token usage from an OpenAI-format JSON response body.
@@ -1044,13 +1077,20 @@ func tokenUsageFromShape(resp *tokenUsageResponseShape, opts TokenUsageExtractio
 	// read their counters and mark the usage as DeepSeek-tool reported. When
 	// those tools ran, the provider's citations (url_citation) must not be
 	// counted as a paid web_search_requests by the fallback: they are the
-	// native tools' citations, free.
-	deepSeekSearch, deepSeekFetch, deepSeekImageSearch, deepSeekReported := resp.Usage.deepSeekNativeToolUsage()
-	if !deepSeekReported && nested != nil {
-		deepSeekSearch, deepSeekFetch, deepSeekImageSearch, deepSeekReported = nested.deepSeekNativeToolUsage()
+	// native tools' citations, free. Trusted only for a credential confirmed
+	// DeepSeek-native-capable (opts.TrustDeepSeekNativeUsage) - otherwise a
+	// response merely shaped like DeepSeek's native-tool usage would zero out
+	// real paid web_search_requests on a route that never ran those tools.
+	var deepSeekSearch, deepSeekFetch, deepSeekImageSearch int
+	var deepSeekReported, deepSeekNativePresent bool
+	if opts.TrustDeepSeekNativeUsage {
+		deepSeekSearch, deepSeekFetch, deepSeekImageSearch, deepSeekReported = resp.Usage.deepSeekNativeToolUsage()
+		if !deepSeekReported && nested != nil {
+			deepSeekSearch, deepSeekFetch, deepSeekImageSearch, deepSeekReported = nested.deepSeekNativeToolUsage()
+		}
+		deepSeekNativePresent = deepSeekReported ||
+			hasDeepSeekServerToolCalls(resp.Choices, resp.Output, resp.Response.Output)
 	}
-	deepSeekNativePresent := deepSeekReported ||
-		hasDeepSeekServerToolCalls(resp.Choices, resp.Output, resp.Response.Output)
 	webSearchRequests := webSearchRequestsFromExtractedResponseWithNative(
 		usageRequests, nestedUsageRequests,
 		resp.Choices, resp.Output, resp.Response.Output, resp.WebSearch,

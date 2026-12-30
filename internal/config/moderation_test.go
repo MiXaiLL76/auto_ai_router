@@ -37,6 +37,33 @@ func TestModerationConfig(t *testing.T) {
 	require.False(t, disabled.AppliesTo("/v1/messages"))
 }
 
+// An image generation is screened like any other request that carries its text
+// in `prompt`; an image edit is not, because its multipart body is not parsed
+// into moderation input. Both are stated here so neither changes by accident.
+func TestModerationAppliesToImagePaths(t *testing.T) {
+	cfg := ModerationConfig{Enabled: true, ProjectID: "moderation-test", CredentialsFile: "account.json", QuestionsFile: "questions.json"}
+	require.NoError(t, cfg.validate())
+	require.True(t, cfg.AppliesTo("/v1/images/generations"))
+	require.False(t, cfg.AppliesTo("/v1/images/edits"))
+
+	// `paths` still only narrows the supported set, and an unsupported path is
+	// refused rather than silently ignored.
+	narrowed := cfg
+	narrowed.Paths = []string{"/v1/chat/completions"}
+	require.NoError(t, narrowed.validate())
+	require.False(t, narrowed.AppliesTo("/v1/images/generations"))
+
+	images := cfg
+	images.Paths = []string{"/v1/images/generations"}
+	require.NoError(t, images.validate())
+	require.True(t, images.AppliesTo("/v1/images/generations"))
+	require.False(t, images.AppliesTo("/v1/chat/completions"))
+
+	edits := cfg
+	edits.Paths = []string{"/v1/images/edits"}
+	require.Error(t, edits.validate())
+}
+
 func TestModerationConfigProviders(t *testing.T) {
 	valid := ModerationConfig{Enabled: true, ProjectID: "moderation-test", CredentialsFile: "account.json", QuestionsFile: "questions.json"}
 
@@ -69,7 +96,8 @@ func TestModerationConfigMatchesProvider(t *testing.T) {
 
 func TestChatModerationConfig(t *testing.T) {
 	t.Setenv("EMPTY_MOD_KEY", "")
-	cfg := ModerationConfig{Enabled: true, Provider: ModerationGuard, Endpoint: "http://vllm:8000", Model: "my-model"}
+	t.Setenv("MOD_PROXY", "http://proxy:3128")
+	cfg := ModerationConfig{Enabled: true, Provider: ModerationGuard, Endpoint: "http://vllm:8000", Model: "my-model", ProxyURL: "os.environ/MOD_PROXY"}
 	for _, change := range []func(*ModerationConfig){
 		func(c *ModerationConfig) { c.Provider = "invalid" },
 		func(c *ModerationConfig) { c.Provider = ModerationChat },
@@ -78,6 +106,7 @@ func TestChatModerationConfig(t *testing.T) {
 		func(c *ModerationConfig) { c.APIKey = "os.environ/EMPTY_MOD_KEY" },
 		func(c *ModerationConfig) { c.ConfidenceThreshold = 90 },
 		func(c *ModerationConfig) { c.QuestionsFile = "questions.json" },
+		func(c *ModerationConfig) { c.ProxyURL = "ftp://proxy:3128" },
 	} {
 		bad := cfg
 		change(&bad)
@@ -85,4 +114,17 @@ func TestChatModerationConfig(t *testing.T) {
 	}
 	require.NoError(t, cfg.Validate())
 	require.Equal(t, "http://vllm:8000/v1/chat/completions", cfg.Endpoint)
+	require.Equal(t, "http://proxy:3128", cfg.ProxyURL)
+}
+
+func TestModerationFallbackProxyURLValidation(t *testing.T) {
+	valid := ModerationConfig{Enabled: true, ProjectID: "moderation-test", CredentialsFile: "account.json", QuestionsFile: "questions.json"}
+	cfg := valid
+	cfg.Fallback = []ModerationBackendConfig{{Provider: ModerationChat, Endpoint: "http://vllm:8000", Model: "m", QuestionsFile: "questions.json", ProxyURL: "http://egress:3128"}}
+	require.NoError(t, cfg.Validate())
+	require.Equal(t, "http://egress:3128", cfg.Fallback[0].ProxyURL)
+
+	cfg = valid
+	cfg.Fallback = []ModerationBackendConfig{{Provider: ModerationChat, Endpoint: "http://vllm:8000", Model: "m", QuestionsFile: "questions.json", ProxyURL: "egress:3128"}}
+	require.ErrorContains(t, cfg.Validate(), "moderation.fallback[0]: moderation.proxy_url")
 }

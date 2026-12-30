@@ -9,7 +9,21 @@ import (
 	"io"
 )
 
+// Unknown explains a refusal that carries no category at all (a null category).
 const Unknown = "The model declined this request; no public reason was provided."
+
+// Unrecognized explains a refusal whose category this package does not publish.
+// It differs from Unknown so that a router behind another AIR can still tell a
+// null category (which Anthropic does not bill before output) from one it
+// cannot name (which may be billed).
+const Unrecognized = "The model declined this request for a reason this router does not publish."
+
+// UnrecognizedCategory stands for any unpublished category once it has crossed
+// an AIR adapter; the provider's own value is never forwarded.
+const UnrecognizedCategory = "unrecognized"
+
+// categories are the published ones, in the order CategoryFromMessage tries them.
+var categories = []string{"reasoning_extraction", "frontier_llm", "cyber", "bio", "general_harms", "cryptanalysis"}
 
 // Explanation is intentionally an allowlist, not a scrubber for arbitrary text.
 // A provider can echo credentials, URLs or customer input in explanation or even
@@ -26,14 +40,24 @@ func Explanation(category string) string {
 		return "The safety classifier identified a potential biological harm."
 	case "general_harms":
 		return "The safety classifier identified a potential usage-policy violation."
-	default:
+	case "cryptanalysis":
+		return "The safety classifier identified a request related to breaking widely used cryptography."
+	case "":
 		return Unknown
+	default:
+		return Unrecognized
 	}
+}
+
+// published reports whether category is one this package names to clients.
+func published(category string) bool {
+	explanation := Explanation(category)
+	return explanation != Unknown && explanation != Unrecognized
 }
 
 func Message(category string) string {
 	message := Explanation(category)
-	if message != Unknown {
+	if published(category) {
 		message += " (category: " + category + ")"
 	}
 	return message
@@ -42,17 +66,30 @@ func Message(category string) string {
 // CategoryFromMessage restores the public category across AIR's Chat adapter.
 // Unknown text and unknown categories never become native refusal details.
 func CategoryFromMessage(message string) string {
-	for _, category := range []string{"reasoning_extraction", "frontier_llm", "cyber", "bio", "general_harms"} {
+	for _, category := range categories {
 		if message == Message(category) {
 			return category
 		}
 	}
+	if message == Unrecognized {
+		return UnrecognizedCategory
+	}
 	return ""
+}
+
+// CategoryFromDetails is the category public refusal details stand for:
+// UnrecognizedCategory when they carry no category but the Unrecognized
+// explanation, which only Details writes.
+func CategoryFromDetails(category, explanation string) string {
+	if category == "" && explanation == Unrecognized {
+		return UnrecognizedCategory
+	}
+	return category
 }
 
 func Details(category string) map[string]any {
 	var publicCategory any
-	if Explanation(category) != Unknown {
+	if published(category) {
 		publicCategory = category
 	}
 	return map[string]any{"type": "refusal", "category": publicCategory, "explanation": Explanation(category)}
@@ -65,7 +102,10 @@ func SanitizeEnvelope(obj map[string]any) bool {
 	if reason, _ := obj["stop_reason"].(string); reason == "refusal" {
 		details, _ := obj["stop_details"].(map[string]any)
 		category, _ := details["category"].(string)
-		public := Details(category)
+		explanation, _ := details["explanation"].(string)
+		// Already-public details stay as they are: an Unrecognized refusal must
+		// not turn into a null one on the next AIR.
+		public := Details(CategoryFromDetails(category, explanation))
 		if len(details) != len(public) || details["type"] != public["type"] ||
 			details["category"] != public["category"] || details["explanation"] != public["explanation"] {
 			obj["stop_details"] = public

@@ -255,6 +255,15 @@ func PrintConfig(logger *slog.Logger, cfg *Config) {
 			if model.SupportsVision != nil {
 				modelArgs = append(modelArgs, "supports_vision", *model.SupportsVision)
 			}
+			if model.SupportsAudioInput != nil {
+				modelArgs = append(modelArgs, "supports_audio_input", *model.SupportsAudioInput)
+			}
+			if model.SupportsVideoClient != nil {
+				modelArgs = append(modelArgs, "supports_video_client", *model.SupportsVideoClient)
+			}
+			if model.SupportsVideoServer != nil {
+				modelArgs = append(modelArgs, "supports_video_server", *model.SupportsVideoServer)
+			}
 			logger.Info(fmt.Sprintf("  [%d] model", i), modelArgs...)
 		}
 	}
@@ -373,6 +382,7 @@ func PrintConfig(logger *slog.Logger, cfg *Config) {
 			"log_queue_size", cfg.Kafka.LogQueueSize,
 			"log_batch_size", cfg.Kafka.LogBatchSize,
 			"log_flush_interval", cfg.Kafka.LogFlushInterval.String(),
+			"log_queue_full_timeout", cfg.Kafka.LogQueueFullTimeout.String(),
 			"log_workers", cfg.Kafka.LogWorkers,
 			"tls_enabled", cfg.Kafka.TLSEnabled,
 			"tls_ca_cert", cfg.Kafka.TLSCACert,

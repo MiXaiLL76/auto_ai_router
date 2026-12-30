@@ -484,6 +484,7 @@ func TestCanonicalPublicPath(t *testing.T) {
 		{"/responses", "/v1/responses"},
 		{"/responses/resp_123", "/v1/responses/resp_123"},
 		{"/responses/resp_123/", "/v1/responses/resp_123/"},
+		{"/realtime", "/v1/realtime"},
 		{"/systemone", "/v1/systemone"},
 		{"/v1/chat/completions", "/v1/chat/completions"},
 		{"/health", "/health"},
@@ -1070,6 +1071,22 @@ func TestServeHTTPRejectsUnsupportedMethodsBeforeAuth(t *testing.T) {
 	assert.Equal(t, http.StatusMethodNotAllowed, messagesResult.Code)
 	assert.Equal(t, http.MethodPost, messagesResult.Header().Get("Allow"))
 	assert.Empty(t, messagesResult.Header().Get("Access-Control-Allow-Origin"))
+}
+
+func TestServeHTTPRealtimeAllowsOnlyGet(t *testing.T) {
+	router := New(nil, nil, testhelpers.NewTestMonitoringConfig("/health", false, ""), testhelpers.NewTestLogger(), nil)
+
+	postReq := httptest.NewRequest(http.MethodPost, "/v1/realtime", nil)
+	post := httptest.NewRecorder()
+	router.ServeHTTP(post, postReq)
+	assert.Equal(t, http.StatusMethodNotAllowed, post.Code)
+	assert.Equal(t, http.MethodGet, post.Header().Get("Allow"))
+
+	// The legacy alias points at the same endpoint.
+	aliasReq := httptest.NewRequest(http.MethodPost, "/realtime", nil)
+	alias := httptest.NewRecorder()
+	router.ServeHTTP(alias, aliasReq)
+	assert.Equal(t, http.StatusMethodNotAllowed, alias.Code)
 }
 
 func TestServeHTTPV1ModelsWithNilProxyFailsClosed(t *testing.T) {

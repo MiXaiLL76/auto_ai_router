@@ -361,6 +361,10 @@ func buildAIRModels(
 			logger.Warn("Ignoring air_inline_image_urls on non-OpenAI credential", "credential", cfg.Name, "provider", cfg.Type)
 			cfg.InlineImageURLs = false
 		}
+		if cfg.ImageEditsViaGenerations && cfg.Type != config.ProviderTypeOpenAI {
+			logger.Warn("Ignoring air_image_edits_via_generations on non-OpenAI credential", "credential", cfg.Name, "provider", cfg.Type)
+			cfg.ImageEditsViaGenerations = false
+		}
 		if credByName[*cred.CredentialName] {
 			logger.Warn("Duplicate credential name in DB, skipping",
 				"credential", *cred.CredentialName,
@@ -851,6 +855,9 @@ func applyAirCredentialInfo(cfg *config.CredentialConfig, info *queries.Credenti
 	if info.AirInlineImageURLs != nil {
 		cfg.InlineImageURLs = *info.AirInlineImageURLs
 	}
+	if info.AirImageEditsViaGen != nil {
+		cfg.ImageEditsViaGenerations = *info.AirImageEditsViaGen
+	}
 	if info.AirOpenAIProto != nil {
 		cfg.OpenAIProtocol = *info.AirOpenAIProto
 	}
@@ -926,6 +933,15 @@ func applyAirModelParams(cfg *config.ModelRPMConfig, params *queries.GenericLite
 	}
 	if params.AirSupportsVision != nil {
 		cfg.SupportsVision = params.AirSupportsVision
+	}
+	if params.AirSupportsAudioInput != nil {
+		cfg.SupportsAudioInput = params.AirSupportsAudioInput
+	}
+	if params.AirSupportsVideoClient != nil {
+		cfg.SupportsVideoClient = params.AirSupportsVideoClient
+	}
+	if params.AirSupportsVideoServer != nil {
+		cfg.SupportsVideoServer = params.AirSupportsVideoServer
 	}
 	if params.AirDrainOnAbort != nil {
 		cfg.DrainUpstreamOnAbort = *params.AirDrainOnAbort

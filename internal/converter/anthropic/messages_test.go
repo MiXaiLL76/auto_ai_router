@@ -368,6 +368,129 @@ func TestOpenAIToAnthropic_ResponseFormatJSONSchemaDropsTypeUnionAlongsideEnum(t
 	assert.Equal(t, "string", title["type"])
 }
 
+// TestApplyJSONResponseFormat_NonstandardKeywords covers a live-reproduced 400 of
+// Claude 5.6: "property 'nullable' ... is not supported, because it is not a JSON
+// Schema keyword". Claude 5.5 and older take the same schema.
+func TestApplyJSONResponseFormat_NonstandardKeywords(t *testing.T) {
+	const schema = `{
+		"type":"object","nullable":false,"x-order":1,
+		"properties":{
+			"color":{"type":"string","enum":["red","blue"],"nullable":true},
+			"owner":{"$ref":"#/$defs/Owner","nullable":true},
+			"tags":{"type":"array","items":{"type":"string","nullable":true,"example":"x"}},
+			"nullable":{"type":"boolean","nullable":false},
+			"x-order":{"type":"string"}
+		},
+		"$defs":{"Owner":{"type":"object","properties":{"name":{"type":"string","x-order":1}}}}
+	}`
+	const converted = `{
+		"type":"object","additionalProperties":false,
+		"properties":{
+			"color":{"anyOf":[{"type":"string","enum":["red","blue"]},{"type":"null"}]},
+			"owner":{"anyOf":[{"$ref":"#/$defs/Owner"},{"type":"null"}]},
+			"tags":{"type":"array","items":{"anyOf":[{"type":"string"},{"type":"null"}]}},
+			"nullable":{"type":"boolean"},
+			"x-order":{"type":"string"}
+		},
+		"$defs":{"Owner":{
+			"type":"object","additionalProperties":false,
+			"properties":{"name":{"type":"string"}}
+		}}
+	}`
+	for _, tc := range []struct {
+		model string
+		drops bool
+	}{
+		{"claude-opus-5-6", true},
+		{"policy/claude-sonnet-5.6", true},
+		{"claude-opus-5-5", false},
+		{"claude-haiku-4-5", false},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			var in interface{}
+			require.NoError(t, json.Unmarshal([]byte(schema), &in))
+			req := &AnthropicRequest{Model: tc.model}
+			ApplyJSONResponseFormat(req, "json_schema", in)
+			got, err := json.Marshal(req.OutputConfig.Format.Schema)
+			require.NoError(t, err)
+			if tc.drops {
+				assert.JSONEq(t, converted, string(got))
+			} else {
+				assert.Contains(t, string(got), `"nullable":true`)
+				assert.Contains(t, string(got), `"x-order":1`)
+			}
+			after, err := json.Marshal(in)
+			require.NoError(t, err)
+			assert.JSONEq(t, schema, string(after), "the client's schema must not be changed in place")
+		})
+	}
+}
+
+// TestApplyJSONResponseFormat_NonstandardKeywordsNestedContainers covers a
+// PR-Agent finding on #578: nonstandard keywords must also be removed from
+// every container that holds sub-schemas (oneOf, tuple items, conditional and
+// assertion keywords, schema maps), or Claude 5.6 rejects the schema with a 400
+// for a keyword nested in one of them.
+func TestApplyJSONResponseFormat_NonstandardKeywordsNestedContainers(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		schema  string
+		dropsTo string
+	}{
+		{
+			name:    "oneOf",
+			schema:  `{"type":"object","properties":{"a":{"oneOf":[{"type":"string","nullable":true},{"type":"number"}]}}}`,
+			dropsTo: `{"type":"object","additionalProperties":false,"properties":{"a":{"oneOf":[{"anyOf":[{"type":"string"},{"type":"null"}]},{"type":"number"}]}}}`,
+		},
+		{
+			name:    "tuple items and prefixItems",
+			schema:  `{"type":"array","items":[{"type":"string","nullable":true,"x-a":1},{"type":"number"}],"additionalItems":{"type":"boolean","nullable":true},"prefixItems":[{"type":"string","nullable":true,"example":"x"}]}`,
+			dropsTo: `{"type":"array","items":[{"anyOf":[{"type":"string"},{"type":"null"}]},{"type":"number"}],"additionalItems":{"anyOf":[{"type":"boolean"},{"type":"null"}]},"prefixItems":[{"anyOf":[{"type":"string"},{"type":"null"}]}]}`,
+		},
+		{
+			name:    "not if then else contains propertyNames",
+			schema:  `{"not":{"type":"string","nullable":true,"x-n":1},"if":{"type":"string","nullable":true},"then":{"type":"string","nullable":true},"else":{"type":"string","nullable":true},"contains":{"type":"string","nullable":true},"propertyNames":{"type":"string","nullable":true,"example":"p"}}`,
+			dropsTo: `{"not":{"anyOf":[{"type":"string"},{"type":"null"}]},"if":{"anyOf":[{"type":"string"},{"type":"null"}]},"then":{"anyOf":[{"type":"string"},{"type":"null"}]},"else":{"anyOf":[{"type":"string"},{"type":"null"}]},"contains":{"anyOf":[{"type":"string"},{"type":"null"}]},"propertyNames":{"anyOf":[{"type":"string"},{"type":"null"}]}}`,
+		},
+		{
+			name:    "patternProperties dependentSchemas dependencies",
+			schema:  `{"type":"object","patternProperties":{"^s_":{"type":"string","nullable":true,"x-order":1}},"dependentSchemas":{"a":{"type":"string","nullable":true}},"dependencies":{"b":{"type":"string","nullable":true},"c":["d"]}}`,
+			dropsTo: `{"type":"object","additionalProperties":false,"patternProperties":{"^s_":{"anyOf":[{"type":"string"},{"type":"null"}]}},"dependentSchemas":{"a":{"anyOf":[{"type":"string"},{"type":"null"}]}},"dependencies":{"b":{"anyOf":[{"type":"string"},{"type":"null"}]},"c":["d"]}}`,
+		},
+		{
+			name:    "additionalProperties and unevaluatedProperties",
+			schema:  `{"type":"object","additionalProperties":{"type":"string","nullable":true,"example":"e"},"unevaluatedProperties":{"type":"string","nullable":true}}`,
+			dropsTo: `{"type":"object","additionalProperties":{"anyOf":[{"type":"string"},{"type":"null"}]},"unevaluatedProperties":{"anyOf":[{"type":"string"},{"type":"null"}]}}`,
+		},
+		{
+			name:    "literal data is not a schema",
+			schema:  `{"type":"object","properties":{"cfg":{"type":"object","default":{"nullable":true,"x-note":"keep"}}}}`,
+			dropsTo: `{"type":"object","additionalProperties":false,"properties":{"cfg":{"type":"object","additionalProperties":false,"default":{"nullable":true,"x-note":"keep"}}}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var in interface{}
+			require.NoError(t, json.Unmarshal([]byte(tc.schema), &in))
+			req := &AnthropicRequest{Model: "claude-opus-5-6"}
+			ApplyJSONResponseFormat(req, "json_schema", in)
+			got, err := json.Marshal(req.OutputConfig.Format.Schema)
+			require.NoError(t, err)
+			assert.JSONEq(t, tc.dropsTo, string(got))
+			after, err := json.Marshal(in)
+			require.NoError(t, err)
+			assert.JSONEq(t, tc.schema, string(after), "the client's schema must not be changed in place")
+
+			var older interface{}
+			require.NoError(t, json.Unmarshal([]byte(tc.schema), &older))
+			oldReq := &AnthropicRequest{Model: "claude-opus-5-5"}
+			ApplyJSONResponseFormat(oldReq, "json_schema", older)
+			oldOut, err := json.Marshal(oldReq.OutputConfig.Format.Schema)
+			require.NoError(t, err)
+			assert.Contains(t, string(oldOut), `"nullable":true`, "older models keep the schema")
+		})
+	}
+}
+
 // TestOpenAIToAnthropic_ResponseFormatJSONSchemaDropsNumberMinMax covers the
 // third layer of the same live-reproduced incident: Anthropic's Structured
 // Outputs schema support doesn't include "minimum"/"maximum" on numeric

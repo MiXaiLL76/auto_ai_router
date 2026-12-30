@@ -47,11 +47,11 @@ organization_policies:
 
 The section is disabled when omitted. When present, it requires `litellm_db.enabled: true`, `litellm_db.is_required: true`, and `litellm_db.disable_spend_logs_write: false`.
 
-Organization profile lookup is exact and case-sensitive. AIR prices mapped requests by the raw public model ID from the client request. It does not fall back to the default registry, database prices, canonical IDs, routed IDs, real provider IDs, or normalized names.
+Organization profile lookup uses the same two-pass matching as the default price registry: an exact key match first, then the normalized model name (trimmed, lowercased, with any `provider/` prefix stripped). AIR tries the request's public, canonical, routed, and real model IDs in that order, followed by every credential-specific real model name configured for the routed model, so a profile keyed by bare model names prices provider-prefixed public names (for example `glm-5.3-flash` prices `z-ai/glm-5.3-flash`) and a tariff keyed by a deployment-only real name prices the model regardless of which credential serves it. The actual matched row key is recorded as `billing_price_model_name`, used as the `$overrides` key, and re-resolved the same way after a retry switches credentials or when a DB price profile wins the rollout decision. It never falls back to the default registry or database prices; only the organization's own profile is consulted.
 
 The organization tariff JSON is strict. Duplicate exact keys, unknown row fields, `null` rows, and empty price objects fail startup. An explicit free model must still include at least one recognized price field with a zero value.
 
-When `model_allowlist` is omitted, the organization sees the global callable surface plus organization mapping keys, subject to exact profile prices in `/v1/models`. A callable request without an exact profile row returns `503` before provider selection. When `model_allowlist` is present and empty, the organization surface is empty. When present and non-empty, every listed ID must be routable and have an exact profile row at startup.
+When `model_allowlist` is omitted, the organization sees the global callable surface plus organization mapping keys, subject to matching profile prices in `/v1/models`. A callable request without a matching profile row returns `503` before provider selection. When `model_allowlist` is present and empty, the organization surface is empty. When present and non-empty, every listed ID must be routable and have a matching profile row at startup.
 
 ### Provider credential exclusion
 
@@ -67,7 +67,7 @@ organization_policies:
 
 This policy uses the standard model aliases, price lookup, and price refresh schedule. Key and team access restrictions still apply. SpendLogs retain the organization identity without a custom billing profile ID or digest.
 
-The two tariff fields must be supplied together or omitted together. `model_allowlist` and nonempty `model_mappings` require a tariff profile. Policies with a tariff profile retain exact public model price matching.
+The two tariff fields must be supplied together or omitted together. `model_allowlist` and nonempty `model_mappings` require a tariff profile. Policies with a tariff profile price requests only from that profile, using the normalized lookup described above.
 
 Credential exclusions apply during request routing. The model catalog is unchanged. A request fails if every eligible provider credential is excluded.
 
@@ -230,7 +230,9 @@ For reference:
 | `explicit_cache_read_input_token_cost_above_256k_tokens`      | Full-session explicit cache read rate when prompt exceeds 256k tokens                                                                                                                    |
 | `output_cost_per_cached_token`                                | Cached output tokens (falls back to `output_cost_per_token`)                                                                                                                             |
 | `output_cost_per_prediction_token`                            | Accepted predicted-output tokens. Set it to bill predictions apart; without it the prediction counters are already covered by `completion_tokens` and add nothing                        |
-| `output_cost_per_image`                                       | Cost per generated image (takes priority over `output_cost_per_image_token`)                                                                                                             |
+| `output_cost_per_image`                                       | Cost per generated image, for responses that report no image output tokens                                                                                                               |
+| `output_cost_per_image_tiers`                                 | Cost per generated image by `max_pixels`, operation or request parameters; `output_cost_per_image` applies when no tier matches. See [Per-image billing](#per-image-billing)             |
+| `input_cost_per_image`                                        | Cost per source image beyond `input_images_free_per_request`, when the request produced an image. See [Per-image billing](#per-image-billing)                                            |
 | `search_context_cost_per_query`                               | Web Search cost per request/call, keyed by `search_context_size_*`                                                                                                                       |
 | `web_search_billing_unit`                                     | `per_query` or `per_prompt` Web Search charging mode                                                                                                                                     |
 | `tool_cost_per_call`                                          | Price per successful call: `code_execution`, `attachment_search`, `collections_search`, `web_fetch` (aliases `code_interpreter`, `document_search`, `file_search`, `fetch`)              |
@@ -290,6 +292,14 @@ zero. This matters for providers whose counters are speculative-decoding statist
 token class — Baseten reports counters that overlap `reasoning_tokens` and can exceed `completion_tokens`
 altogether. The counters are still logged in `air.logs` and returned to the client; only the charge ignores
 them.
+
+### Per-image billing
+
+The size and number of images come from the provider's response: `data[].size`, `usage.generated_images` and `usage.input_images`. In JSON responses, not in streams, AIR also reads the names Qwen-Image 3.0 uses, when the ones above are absent or invalid:
+
+- `usage.output_width` × `usage.output_height`: the size of every image that has none of its own.
+- `usage.input_image_count`: the number of source images.
+- `usage.output_image_count`: the number of delivered images. It can lower the number the request asked for, never raise it.
 
 ### Web Search billing
 

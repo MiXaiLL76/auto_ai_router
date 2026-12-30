@@ -88,14 +88,18 @@ type Job struct {
 	ReservationHandle string        `json:"-"`
 	QuotedAmount      string        `json:"-"`
 	Currency          string        `json:"-"`
-	ErrorCode         string        `json:"error_code,omitempty"`
-	ErrorMessage      string        `json:"error_message,omitempty"`
-	LeaseOwner        string        `json:"-"`
-	LeaseExpiresAt    *time.Time    `json:"-"`
-	NextRunAt         time.Time     `json:"-"`
-	Attempts          int           `json:"-"`
-	CreatedAt         time.Time     `json:"created_at"`
-	UpdatedAt         time.Time     `json:"updated_at"`
+
+	ProviderCost       string `json:"-"`
+	ProviderCostReason string `json:"-"`
+
+	ErrorCode      string     `json:"error_code,omitempty"`
+	ErrorMessage   string     `json:"error_message,omitempty"`
+	LeaseOwner     string     `json:"-"`
+	LeaseExpiresAt *time.Time `json:"-"`
+	NextRunAt      time.Time  `json:"-"`
+	Attempts       int        `json:"-"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
 }
 
 type UploadRequest struct {
@@ -128,7 +132,11 @@ const (
 
 var digestPattern = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
 
-func (r CreateRequest) normalized() (CreateRequest, error) {
+// defaultModels maps public model names to Runway models when no mapping is configured.
+var defaultModels = map[string]string{"runway/gen4.5": "gen4.5", "runway/gen4_turbo": "gen4_turbo"}
+
+// normalized validates the request; models maps public model names to provider models.
+func (r CreateRequest) normalized(models map[string]string) (CreateRequest, error) {
 	r.Model = strings.TrimSpace(r.Model)
 	r.Prompt = strings.TrimSpace(r.Prompt)
 	r.InputImageID = strings.TrimSpace(r.InputImageID)
@@ -164,10 +172,11 @@ func (r CreateRequest) normalized() (CreateRequest, error) {
 		r.DurationSeconds = 5
 	}
 	r.Seconds = ""
-	if r.Model != "runway/gen4.5" && r.Model != "runway/gen4_turbo" {
+	providerModel := models[r.Model]
+	if providerModel == "" {
 		return r, ErrUnsupportedModel
 	}
-	if r.Model == "runway/gen4_turbo" && r.InputImageID == "" && r.InputImageURL == "" {
+	if providerModel == "gen4_turbo" && r.InputImageID == "" && r.InputImageURL == "" {
 		return r, ErrInvalid
 	}
 	if r.Prompt == "" {
@@ -208,18 +217,21 @@ func (r CreateRequest) normalized() (CreateRequest, error) {
 	if !validVideoRatio(hasImage, ratio) {
 		return r, ErrInvalid
 	}
-	provider, _, _ := strings.Cut(r.Model, "/")
-	supports := providerSupports[provider]
-	if supports == nil {
-		return r, ErrInvalid
-	}
-	return r, supports(r)
+	return r, runwaySupports(r)
 }
 
-// providerSupports returns an ErrInvalid-wrapped reason when a provider cannot honour a value of an
-// accepted request, so values it would silently drop are rejected before billing. Keyed by the model prefix.
-var providerSupports = map[string]func(CreateRequest) error{
-	"runway": runwaySupports,
+// Provider-neutral failure codes.
+const (
+	// The provider refused the job because of its content.
+	CodeContentPolicy = "content_policy_violation"
+	CodeInvalidImage  = "invalid_image"
+	// The provider made the video, but it could not be copied to owned storage.
+	CodeResultDownload = "result_download_failed"
+)
+
+// FailureCode is the provider-neutral reason the job failed.
+func (j *Job) FailureCode() string {
+	return first(runwayFailureCode(j.ProviderCostReason), j.ErrorCode)
 }
 
 func validVideoRatio(hasImage bool, ratio string) bool {
@@ -264,6 +276,8 @@ func (r UploadRequest) validate() error {
 type Store interface {
 	CreateJob(context.Context, Principal, string, CreateRequest, string) (*Job, bool, error)
 	ActivateJob(context.Context, *Job, Reservation) (*Job, error)
+	// RejectJob fails a reserving job for the client and leaves it releasing, so
+	// the worker records the failure even after a restart.
 	RejectJob(context.Context, *Job, string, string) (*Job, error)
 	GetJob(context.Context, string, string) (*Job, error)
 	RequestCancel(context.Context, string, string) (*Job, error)
@@ -286,6 +300,10 @@ type JobUpdate struct {
 	ReservationHandle *string
 	QuotedAmount      *string
 	Currency          *string
+
+	ProviderCost       *string
+	ProviderCostReason *string
+
 	ErrorCode         *string
 	ErrorMessage      *string
 	NextRunAt         *time.Time
@@ -294,11 +312,13 @@ type JobUpdate struct {
 }
 
 type ProviderResult struct {
-	ID           string
-	Status       Status
-	ResultURL    string
-	ErrorCode    string
-	ErrorMessage string
+	ID                string
+	Status            Status
+	ResultURL         string
+	ProviderCost      string
+	ProviderErrorCode string
+	ErrorCode         string
+	ErrorMessage      string
 }
 
 type Provider interface {
@@ -313,6 +333,8 @@ type Billing interface {
 	// Every method must be idempotent for operationKey across process crashes.
 	Reserve(context.Context, *Job, string) (Reservation, error)
 	Settle(context.Context, *Job, string) error
+	// Release records a job that ends without a result, and charges the client
+	// for it only when the job has a ProviderCost.
 	Release(context.Context, *Job, string) error
 }
 

@@ -33,9 +33,13 @@ func buildGenerationConfig(req *openai.OpenAIRequest, model string) *VertexGener
 	cfg := &VertexGenerationConfig{GenerationConfig: &genai.GenerationConfig{}}
 
 	applyChatGenerationParams(cfg.GenerationConfig, req, model)
+	if lookupGeminiModelProfile(model).hasMediaResolution() {
+		if level, ok := mediaResolutionLevels[mediaResolutionKey(resolveMediaResolution(req))]; ok {
+			cfg.MediaResolution = level
+		}
+	}
 	cfg.ImageConfig = resolveChatImageConfig(cfg.GenerationConfig, req, model)
 	cfg.ResponseModalities = uniqueModalities(cfg.ResponseModalities)
-	applyChatResponseFormat(cfg.GenerationConfig, req.ResponseFormat)
 	cfg.ThinkingConfig = resolveChatThinkingConfig(req, model)
 	capDynamicThinkingBudget(cfg.GenerationConfig, model)
 	if audio, ok := req.ExtraBody["audio"]; ok {
@@ -53,7 +57,52 @@ func hasGenerationParams(req *openai.OpenAIRequest) bool {
 		req.Logprobs != nil || req.TopLogprobs != nil ||
 		req.Thinking != nil || req.ThinkingBudget != nil || req.ThinkingLevel != "" || req.ThinkingLevelCamel != "" ||
 		req.ThinkingConfig != nil || req.ThinkingConfigCamel != nil ||
+		req.MediaResolution != "" ||
 		hasTopLevelImageConfig(req)
+}
+
+// Both the short form (high) and the Google enum (MEDIA_RESOLUTION_HIGH) are accepted.
+func mediaResolutionKey(value string) string {
+	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(value)), "media_resolution_")
+}
+
+// Ultra high is valid only on individual inputs.
+var mediaResolutionLevels = map[string]genai.MediaResolution{
+	"low":    genai.MediaResolutionLow,
+	"medium": genai.MediaResolutionMedium,
+	"high":   genai.MediaResolutionHigh,
+}
+
+// SetRequestMediaResolution applies a request-level media_resolution to cfg for a
+// model whose profile supports it. An empty value is a no-op; an unknown value is
+// refused the same way Chat and Images refuse it.
+func SetRequestMediaResolution(cfg *genai.GenerationConfig, model, value string) error {
+	if cfg == nil || value == "" || !lookupGeminiModelProfile(model).hasMediaResolution() {
+		return nil
+	}
+	level, ok := mediaResolutionLevels[mediaResolutionKey(value)]
+	if !ok {
+		return unsupportedImageConfigError("media_resolution", value, []string{"low", "medium", "high"})
+	}
+	cfg.MediaResolution = level
+	return nil
+}
+
+// resolveMediaResolution reads media_resolution from req's top level or
+// extra_body.generation_config, "" when absent from both. An unrecognized
+// value is returned as-is and left for the caller to reject.
+func resolveMediaResolution(req *openai.OpenAIRequest) string {
+	if req.MediaResolution != "" {
+		return req.MediaResolution
+	}
+	gcMap, _ := req.ExtraBody["generation_config"].(map[string]interface{})
+	if value, ok := gcMap["media_resolution"].(string); ok {
+		return value
+	}
+	if value, ok := gcMap["mediaResolution"].(string); ok {
+		return value
+	}
+	return ""
 }
 
 func applyChatGenerationParams(cfg *genai.GenerationConfig, req *openai.OpenAIRequest, model string) {
@@ -118,7 +167,7 @@ func applyChatGenerationParams(cfg *genai.GenerationConfig, req *openai.OpenAIRe
 
 func resolveChatImageConfig(cfg *genai.GenerationConfig, req *openai.OpenAIRequest, model string) *genai.ImageConfig {
 	image := applyExtraBodyToConfig(cfg, req.ExtraBody, model)
-	top := parseTopLevelImageConfig(req)
+	top := parseTopLevelImageConfig(req, model)
 	if image == nil {
 		return top
 	}
@@ -127,6 +176,8 @@ func resolveChatImageConfig(cfg *genai.GenerationConfig, req *openai.OpenAIReque
 		// an image size specified under extra_body.generation_config.
 		image.AspectRatio = cmp.Or(top.AspectRatio, image.AspectRatio)
 		image.ImageSize = cmp.Or(top.ImageSize, image.ImageSize)
+		image.Background = cmp.Or(top.Background, image.Background)
+		image.Task = cmp.Or(top.Task, image.Task)
 	}
 	return image
 }
@@ -146,7 +197,7 @@ func uniqueModalities(modalities []genai.Modality) []genai.Modality {
 	return unique
 }
 
-func applyChatResponseFormat(cfg *genai.GenerationConfig, format interface{}) {
+func applyChatResponseFormat(cfg *genai.GenerationConfig, format interface{}) error {
 	fields, _ := format.(map[string]any)
 	switch fields["type"] {
 	case "json_object":
@@ -156,10 +207,15 @@ func applyChatResponseFormat(cfg *genai.GenerationConfig, format interface{}) {
 		wrapper, _ := fields["json_schema"].(map[string]any)
 		if HasNumericEnum(wrapper["schema"]) {
 			cfg.ResponseJsonSchema = wrapper["schema"]
-			return
+			return nil
 		}
-		cfg.ResponseSchema = convertOpenAIResponseFormatToGenaiSchema(format)
+		schema, err := convertOpenAIResponseFormatToGenaiSchema(format)
+		if err != nil {
+			return schemaValidationError("response_format.json_schema", err)
+		}
+		cfg.ResponseSchema = schema
 	}
+	return nil
 }
 
 // Resolve the first usable source: native config, Gemini shorthands,
@@ -242,7 +298,7 @@ func applyExtraBodyToConfig(cfg *genai.GenerationConfig, extraBody map[string]in
 		if modalities, ok := gcMap["response_modalities"].([]interface{}); ok {
 			for _, m := range modalities {
 				if mod, ok := m.(string); ok {
-					cfg.ResponseModalities = append(cfg.ResponseModalities, genai.Modality(mod))
+					cfg.ResponseModalities = append(cfg.ResponseModalities, genai.Modality(strings.ToUpper(mod)))
 				}
 			}
 		}
@@ -258,9 +314,9 @@ func applyExtraBodyToConfig(cfg *genai.GenerationConfig, extraBody map[string]in
 			v := float32(temp)
 			cfg.Temperature = &v
 		}
-		imageConfig = parseImageConfig(gcMap["image_config"])
+		imageConfig = parseImageConfig(gcMap["image_config"], model)
 		if imageConfig == nil {
-			imageConfig = parseImageConfig(gcMap["imageConfig"])
+			imageConfig = parseImageConfig(gcMap["imageConfig"], model)
 		}
 	}
 
@@ -276,7 +332,13 @@ func applyExtraBodyToConfig(cfg *genai.GenerationConfig, extraBody map[string]in
 	return imageConfig
 }
 
-func parseImageConfig(value interface{}) *genai.ImageConfig {
+// parseImageConfig builds a genai.ImageConfig from an image_config-shaped map:
+// aspectRatio/imageSize for every model, background/task too for a model whose
+// profile says it supports them (model may be "" when the caller has none to
+// give; such a config just never gets the extra two fields). An unsupported
+// background/task value is validated and normalized later, in
+// validateGeminiImageConfig, the same place aspectRatio/imageSize are.
+func parseImageConfig(value interface{}, model string) *genai.ImageConfig {
 	params, ok := value.(map[string]interface{})
 	if !ok {
 		return nil
@@ -290,13 +352,20 @@ func parseImageConfig(value interface{}) *genai.ImageConfig {
 	if imageSize == "" {
 		imageSize, _ = params["image_size"].(string)
 	}
-	if aspectRatio == "" && imageSize == "" {
+	var background, task string
+	if lookupGeminiModelProfile(model).hasImageOptions() {
+		background, _ = params["background"].(string)
+		task, _ = params["task"].(string)
+	}
+	if aspectRatio == "" && imageSize == "" && background == "" && task == "" {
 		return nil
 	}
 
 	return &genai.ImageConfig{
 		AspectRatio: aspectRatio,
 		ImageSize:   imageSize,
+		Background:  genai.Background(background),
+		Task:        genai.ImageTask(task),
 	}
 }
 
@@ -306,7 +375,7 @@ func hasTopLevelImageConfig(req *openai.OpenAIRequest) bool {
 		req.ImageSize != "" || req.ImageSizeSnake != ""
 }
 
-func parseTopLevelImageConfig(req *openai.OpenAIRequest) *genai.ImageConfig {
+func parseTopLevelImageConfig(req *openai.OpenAIRequest, model string) *genai.ImageConfig {
 	if !hasTopLevelImageConfig(req) {
 		return nil
 	}
@@ -333,7 +402,7 @@ func parseTopLevelImageConfig(req *openai.OpenAIRequest) *genai.ImageConfig {
 		params["imageSize"] = req.ImageSizeSnake
 		delete(params, "image_size")
 	}
-	return parseImageConfig(params)
+	return parseImageConfig(params, model)
 }
 
 // mapAudioParam converts OpenAI audio param to genai.SpeechConfig (Phase 4).

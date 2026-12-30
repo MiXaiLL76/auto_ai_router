@@ -22,6 +22,10 @@ const (
 	// credential-level guess about whether audio_tokens includes cached audio.
 	HeaderAIRUsageAudioTokens = "Air-Usage-Audio-Tokens" //nolint:gosec // G101: HTTP header name, not a credential
 
+	// HeaderAIRRefusalBeforeOutput marks, for a calling AIR only, a 200 answer
+	// that is a Claude refusal before any output (see answerRefusalWithError).
+	HeaderAIRRefusalBeforeOutput = "Air-Refusal-Before-Output"
+
 	airUsageAudioTokensExcludeCached = "exclude-cached"
 	airUsageAudioTokensIncludeCached = "include-cached"
 
@@ -67,13 +71,16 @@ func audioUsageContractFromHeaders(headers http.Header) audioUsageContract {
 	return audioUsageContractUnknown
 }
 
-func tokenUsageExtractionOptionsForCredential(cred *config.CredentialConfig) converter.TokenUsageExtractionOptions {
+func tokenUsageExtractionOptionsForCredential(modelID, realModelID string, cred *config.CredentialConfig) converter.TokenUsageExtractionOptions {
 	includesCachedAudio := cred == nil || cred.Type != config.ProviderTypeAIR
-	return converter.TokenUsageExtractionOptions{AudioInputIncludesCachedAudio: includesCachedAudio}
+	return converter.TokenUsageExtractionOptions{
+		AudioInputIncludesCachedAudio: includesCachedAudio,
+		TrustDeepSeekNativeUsage:      deepSeekNativeCapableFor(modelID, realModelID, cred),
+	}
 }
 
-func tokenUsageExtractionOptionsForResponse(cred *config.CredentialConfig, headers http.Header) converter.TokenUsageExtractionOptions {
-	opts := tokenUsageExtractionOptionsForCredential(cred)
+func tokenUsageExtractionOptionsForResponse(modelID, realModelID string, cred *config.CredentialConfig, headers http.Header) converter.TokenUsageExtractionOptions {
+	opts := tokenUsageExtractionOptionsForCredential(modelID, realModelID, cred)
 	if cred != nil && cred.IsProxyLike() {
 		switch audioUsageContractFromHeaders(headers) {
 		case audioUsageContractExcludesCached:

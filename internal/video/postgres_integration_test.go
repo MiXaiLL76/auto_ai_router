@@ -84,4 +84,33 @@ func TestPostgresStoreIdempotencyIsolationAndLeaseFencing(t *testing.T) {
 	require.ErrorIs(t, err, ErrNotFound)
 	_, err = store.Transition(t.Context(), job, StateSubmitting, JobUpdate{})
 	require.ErrorIs(t, err, ErrStateChanged)
+
+	cost, reason := "0.24", "SAFETY.INPUT.PUBLIC_FIGURE"
+	failed, err := store.Transition(t.Context(), claimed, StateFailed, JobUpdate{ProviderCost: &cost, ProviderCostReason: &reason})
+	require.NoError(t, err)
+	require.Equal(t, cost, failed.ProviderCost)
+	require.Equal(t, reason, failed.ProviderCostReason)
+
+	// A rejected job is failed for the client and claimable at once, although
+	// the worker that rejected it held a lease.
+	_, _, err = store.CreateJob(t.Context(), Principal{OrganizationID: org, RatePerSecond: "0.07", Currency: "USD"}, "refused", CreateRequest{Model: "runway/gen4.5", DurationSeconds: 5}, "refused-hash")
+	require.NoError(t, err)
+	refused, err := store.ClaimJob(t.Context(), "worker-a", time.Now().UTC().Add(time.Minute), 5*time.Minute)
+	require.NoError(t, err)
+	refused, err = store.RejectJob(t.Context(), refused, "insufficient_quota", "refused")
+	require.NoError(t, err)
+	require.Equal(t, StateReleasing, refused.State)
+	require.Equal(t, StatusFailed, refused.Status)
+	_, err = store.RejectJob(t.Context(), refused, "insufficient_quota", "refused")
+	require.ErrorIs(t, err, ErrStateChanged)
+
+	reclaimed, err := store.ClaimJob(t.Context(), "worker-b", time.Now().UTC().Add(time.Second), 5*time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, refused.ID, reclaimed.ID)
+	retried, err := store.Transition(t.Context(), reclaimed, StateReleasing, JobUpdate{IncrementAttempts: true})
+	require.NoError(t, err)
+	require.Equal(t, StatusFailed, retried.Status)
+	done, err := store.Transition(t.Context(), retried, StateFailed, JobUpdate{})
+	require.NoError(t, err)
+	require.Equal(t, StatusFailed, done.Status)
 }
