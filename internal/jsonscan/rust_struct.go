@@ -11,10 +11,6 @@ typedef struct { size_t start, end; uint64_t bits; } typed_value;
 #cgo noescape jsonscan_struct_decode
 #cgo nocallback jsonscan_struct_decode
 ptrdiff_t jsonscan_struct_decode(jsonscan_bytes, jsonscan_bytes, const typed_field *, size_t, typed_value *);
-#cgo noescape jsonscan_struct_encode
-#cgo nocallback jsonscan_struct_encode
-ptrdiff_t jsonscan_struct_encode(jsonscan_bytes, jsonscan_bytes, const typed_field *,
-	const typed_value *, size_t, uint32_t, uint8_t *, size_t);
 */
 import "C"
 
@@ -41,11 +37,9 @@ const (
 const maxStructFields = 32
 
 type structPlan struct {
-	names     []byte
-	fields    []C.typed_field
-	indices   []int
-	omitEmpty uint32
-	canEncode bool
+	names   []byte
+	fields  []C.typed_field
+	indices []int
 }
 
 var structPlans sync.Map // reflect.Type -> *structPlan; a nil plan selects encoding/json.
@@ -93,7 +87,7 @@ func makeStructPlan(typ reflect.Type) *structPlan {
 	if typ.Kind() != reflect.Struct || typ.NumField() > maxStructFields || hasCodecMethods(typ) {
 		return nil
 	}
-	plan := &structPlan{canEncode: true}
+	plan := &structPlan{}
 	for i := 0; i < typ.NumField(); i++ {
 		field := typ.Field(i)
 		if field.Anonymous {
@@ -118,16 +112,12 @@ func makeStructPlan(typ reflect.Type) *structPlan {
 		if kind == 0 {
 			return nil
 		}
-		if options == "omitempty" {
-			plan.omitEmpty |= 1 << len(plan.fields)
-		}
 		start := len(plan.names)
 		plan.names = append(plan.names, name...)
 		plan.fields = append(plan.fields, C.typed_field{
 			start: C.size_t(start), end: C.size_t(len(plan.names)), kind: kind,
 		})
 		plan.indices = append(plan.indices, i)
-		plan.canEncode = plan.canEncode && kind <= structUnsigned
 	}
 	if len(plan.fields) == 0 {
 		return nil
@@ -209,70 +199,4 @@ func unmarshalRustStruct(data []byte, dst any) bool {
 		}
 	}
 	return true
-}
-
-func marshalRustStruct(input any) ([]byte, bool) {
-	value := reflect.ValueOf(input)
-	if value.Kind() == reflect.Pointer && !value.IsNil() {
-		value = value.Elem()
-	}
-	if value.Kind() != reflect.Struct {
-		return nil, false
-	}
-	plan := structPlanFor(value.Type())
-	if plan == nil || !plan.canEncode {
-		return nil, false
-	}
-	var local [maxStructFields]C.typed_value
-	values := local[:len(plan.fields)]
-	var small [512]byte
-	packed := small[:0]
-	var omit uint32
-	size := 2 + len(plan.names) + 4*len(values)
-	for i, kind := range plan.fields {
-		field := value.Field(plan.indices[i])
-		if bit := uint32(1) << i; plan.omitEmpty&bit != 0 && field.IsZero() {
-			omit |= bit
-			continue
-		}
-		switch kind.kind {
-		case structString:
-			text := field.String()
-			if len(text) > 64*1024 {
-				return nil, false
-			}
-			start := len(packed)
-			packed = append(packed, text...)
-			values[i].start, values[i].end = C.size_t(start), C.size_t(len(packed))
-			size += 6*len(text) + 2
-		case structBool:
-			if field.Bool() {
-				values[i].bits = 1
-			}
-			size += len("false")
-		case structSigned:
-			values[i].bits = C.uint64_t(field.Int())
-			size += 20
-		case structUnsigned:
-			values[i].bits = C.uint64_t(field.Uint())
-			size += 20
-		}
-	}
-	var output [2048]byte
-	if size <= len(output) {
-		n := rustEncodeStruct(plan, packed, values, omit, output[:])
-		return bytes.Clone(output[:n]), true
-	}
-	out := make([]byte, size)
-	n := rustEncodeStruct(plan, packed, values, omit, out)
-	return out[:n], true
-}
-
-func rustEncodeStruct(plan *structPlan, packed []byte, values []C.typed_value, omit uint32, out []byte) int {
-	status := C.jsonscan_struct_encode(
-		nativeBytes(plan.names), nativeBytes(packed), unsafe.SliceData(plan.fields),
-		unsafe.SliceData(values), C.size_t(len(values)), C.uint32_t(omit),
-		(*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(out))), C.size_t(len(out)),
-	)
-	return checkedRustResult("struct_encode", int(status))
 }

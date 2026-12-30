@@ -404,27 +404,6 @@ func LastMember(members []Member, name string) *Member {
 	return nil
 }
 
-// Item is an array element with byte ranges for common message fields.
-// All values refer to Raw. Its bytes must be treated as read-only.
-type Item struct {
-	Raw                         []byte
-	role, kind, content, output itemSpan
-}
-
-type itemSpan struct{ start, end int }
-
-func (item *Item) Role() []byte    { return item.rawMember(item.role) }
-func (item *Item) Type() []byte    { return item.rawMember(item.kind) }
-func (item *Item) Content() []byte { return item.rawMember(item.content) }
-func (item *Item) Output() []byte  { return item.rawMember(item.output) }
-
-func (item *Item) rawMember(span itemSpan) []byte {
-	if span.end == 0 {
-		return nil
-	}
-	return item.Raw[span.start:span.end:span.end]
-}
-
 // JoinArray is the inverse of ScanArray: a JSON array of the given raw
 // elements.
 func JoinArray(elements [][]byte) []byte {
@@ -611,14 +590,10 @@ func Unmarshal(data []byte, dst any) error {
 }
 
 // Marshal encodes JSON. For ObjectView it preserves the layout of untouched
-// fields. The Rust encoder handles flat structs with strings, booleans and
-// integers. Other values use the standard Go encoder.
+// fields. Other values use the standard Go encoder.
 func Marshal(value any) ([]byte, error) {
 	if view, ok := value.(*ObjectView); ok && view != nil {
 		return view.MarshalJSON()
-	}
-	if data, ok := marshalRustStruct(value); ok {
-		return data, nil
 	}
 	return json.Marshal(value)
 }

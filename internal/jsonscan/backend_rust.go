@@ -33,7 +33,6 @@ const (
 	rustFind
 	rustValidate
 	rustDecode
-	rustItems
 )
 
 const (
@@ -104,40 +103,6 @@ func scanArrayBackend(raw []byte) ([][]byte, bool) {
 // name from the caller's own code).
 func ScanArrayMembers(raw []byte, member string) (elements, values [][]byte, ok bool) {
 	return rustArraySpans(raw, member, rustArrayMembers)
-}
-
-// ScanItems indexes role, type, content and output in every object element.
-// It retains the last occurrence of a member, including escaped spellings.
-func ScanItems(raw []byte) ([]Item, bool) {
-	const spansPerItem = 5
-	var local [16 * spansPerItem]C.scan_span
-	spans := local[:]
-	count, _ := rustScan(raw, "", rustItems, false, spans)
-	if count < 0 {
-		return nil, false
-	}
-	if count > len(spans) {
-		spans = make([]C.scan_span, count)
-		if filled, _ := rustScan(raw, "", rustItems, false, spans); filled != count {
-			return nil, false
-		}
-	}
-	items := make([]Item, count/spansPerItem)
-	for i := range items {
-		group := spans[i*spansPerItem:][:spansPerItem]
-		element := group[0]
-		field := func(span C.scan_span) itemSpan {
-			if span.end == 0 {
-				return itemSpan{}
-			}
-			return itemSpan{int(span.start - element.start), int(span.end - element.start)}
-		}
-		items[i] = Item{
-			Raw:  raw[element.start:element.end:element.end],
-			role: field(group[1]), kind: field(group[2]), content: field(group[3]), output: field(group[4]),
-		}
-	}
-	return items, true
 }
 
 // FindKey walks a JSON value and returns the raw value of every object

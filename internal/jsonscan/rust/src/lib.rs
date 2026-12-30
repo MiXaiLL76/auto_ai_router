@@ -81,7 +81,6 @@ enum Mode {
     Find,
     Validate,
     Decode,
-    Items,
 }
 
 struct Frame {
@@ -100,7 +99,6 @@ struct Scanner<'a> {
     check_float: bool,
     track_float: bool,
     wide_number: bool,
-    max_depth: usize,
 }
 
 impl Scanner<'_> {
@@ -329,8 +327,6 @@ fn scalar_token(input: &[u8], start: usize, end: usize) -> Option<Span> {
     Some(decode_token(kind, start, end))
 }
 
-const ITEM_NAMES: [&[u8]; 4] = [b"role", b"type", b"content", b"output"];
-
 fn scan(scanner: &mut Scanner<'_>, mode: Mode, key: &[u8], output: &mut [Span]) -> Option<usize> {
     let mut count = 0;
     let mut emit = |span| {
@@ -343,11 +339,10 @@ fn scan(scanner: &mut Scanner<'_>, mode: Mode, key: &[u8], output: &mut [Span]) 
     let mut names: Vec<&[u8]> = Vec::new();
     let mut member = Span::default();
     let mut matched = Span::default();
-    let mut item_fields = [Span::default(); ITEM_NAMES.len()];
     scanner.space();
     match mode {
         Mode::Top if scanner.peek() != b'{' => return None,
-        Mode::Array | Mode::ArrayMembers | Mode::Items if scanner.peek() != b'[' => return None,
+        Mode::Array | Mode::ArrayMembers if scanner.peek() != b'[' => return None,
         _ => {}
     }
     let mut search = mode == Mode::Find;
@@ -355,7 +350,7 @@ fn scan(scanner: &mut Scanner<'_>, mode: Mode, key: &[u8], output: &mut [Span]) 
     let mut start = scanner.at;
     'value: loop {
         if matches!(scanner.peek(), b'{' | b'[') {
-            if frames.len() == scanner.max_depth {
+            if frames.len() == MAX_DEPTH {
                 return None;
             }
             let close = if scanner.peek() == b'{' { b'}' } else { b']' };
@@ -409,12 +404,6 @@ fn scan(scanner: &mut Scanner<'_>, mode: Mode, key: &[u8], output: &mut [Span]) 
                     ..span
                 });
             }
-            if mode == Mode::Items && depth == 1 {
-                emit(span);
-                for field in &mut item_fields {
-                    emit(std::mem::take(field));
-                }
-            }
             let Some(frame) = frames.last_mut() else {
                 scanner.space();
                 return (scanner.at == scanner.input.len()).then_some(count);
@@ -429,15 +418,6 @@ fn scan(scanner: &mut Scanner<'_>, mode: Mode, key: &[u8], output: &mut [Span]) 
                 )
             {
                 frame.matched = span;
-            }
-            if mode == Mode::Items && depth == 2 && frame.close == b'}' {
-                let name = &scanner.input[member.name_start + 1..member.name_end - 1];
-                for (field, key) in item_fields.iter_mut().zip(ITEM_NAMES) {
-                    if matches_name(name, member.escaped, key) {
-                        *field = span;
-                        break;
-                    }
-                }
             }
             scanner.space();
             if scanner.take(b',') {
@@ -470,20 +450,6 @@ fn scan(scanner: &mut Scanner<'_>, mode: Mode, key: &[u8], output: &mut [Span]) 
                 });
         }
     }
-}
-
-fn fragment_flags(input: &[u8], enclosing_depth: usize) -> Option<u8> {
-    let mut scanner = Scanner {
-        input,
-        at: 0,
-        escaped_ascii: false,
-        check_float: false,
-        track_float: true,
-        wide_number: false,
-        max_depth: MAX_DEPTH - enclosing_depth,
-    };
-    scan(&mut scanner, Mode::Validate, &[], &mut [])?;
-    Some(scanner.flags())
 }
 
 fn next_value<'a>(
@@ -554,7 +520,6 @@ unsafe extern "C" fn jsonscan_scan(
             3 => Mode::Find,
             4 => Mode::Validate,
             5 => Mode::Decode,
-            6 => Mode::Items,
             _ => return -1,
         };
         let mut scanner = Scanner {
@@ -564,13 +529,10 @@ unsafe extern "C" fn jsonscan_scan(
             check_float,
             track_float: mode == Mode::Top,
             wide_number: false,
-            max_depth: MAX_DEPTH,
         };
         match scan(&mut scanner, mode, key, output) {
             Some(count) => {
-                unsafe {
-                    *flags = u8::from(scanner.escaped_ascii) | (u8::from(scanner.wide_number) << 1)
-                };
+                unsafe { *flags = scanner.flags() };
                 count as isize
             }
             None => -1,
