@@ -34,8 +34,9 @@ make docker-build
 
 The standard build uses cgo to link the Rust archive into a static Linux
 executable with Go DNS and user lookups. The Docker build compiles the
-archive in a Rust stage for the image architecture. Docker and release
-binaries include the same Rust backend.
+archive in a Rust stage for the image architecture. The Linux amd64 release
+uses the Rust backend. The Linux arm64 release selects the Go backend with
+`CGO_ENABLED=0`.
 
 For direct `go` commands, first build the archive:
 

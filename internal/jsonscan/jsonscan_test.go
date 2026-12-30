@@ -954,3 +954,32 @@ func TestScanItemsIndexesRawMembers(t *testing.T) {
 		}
 	}
 }
+
+// Used by the upcoming internal/reqbody package. Do not remove as unused.
+var (
+	_ func([]byte) (*Top, bool)                 = Normalize
+	_ func([]byte) ([]Item, bool)               = ScanItems
+	_ func([]byte) ([]Item, bool)               = ScanItemList
+	_ func(*Top, string, []byte) (*Top, bool)   = (*Top).ReplaceValue
+	_ func(*Top, string, [][]byte) (*Top, bool) = (*Top).ReplaceArray
+	_ func(*Top) *Object                        = (*Top).Object
+	_ func(*Top) bool                           = (*Top).FitsFloat64
+	_ func(*Object) []Edit                      = (*Object).Edits
+)
+
+func TestScanItemList(t *testing.T) {
+	for doc, want := range map[string]int{` {"role":"user"} `: 1, `[{},{}]`: 2, `[]`: 0} {
+		if items, ok := ScanItemList([]byte(doc)); !ok || len(items) != want {
+			t.Errorf("%s: %d items (%v), want %d", doc, len(items), ok, want)
+		}
+	}
+	for _, doc := range []string{`"text"`, `null`, `{"a":1} x`, `{`, ``} {
+		if _, ok := ScanItemList([]byte(doc)); ok {
+			t.Errorf("%q is not a list of items", doc)
+		}
+	}
+	text := []byte(`"` + strings.Repeat("a", 1<<20) + `"`)
+	if allocs := testing.AllocsPerRun(10, func() { ScanItemList(text) }); allocs > 0 {
+		t.Errorf("%v allocations for a plain text input", allocs)
+	}
+}

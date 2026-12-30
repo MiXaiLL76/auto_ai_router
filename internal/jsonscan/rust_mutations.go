@@ -60,12 +60,19 @@ func spliceArray(body []byte, offset, n int, elements [][]byte) ([]byte, int) {
 	if len(elements) > len(smallLengths) {
 		lengths = make([]C.size_t, 0, len(elements))
 	}
-	packed := smallPacked[:0]
+	total := 0
 	for _, element := range elements {
 		lengths = append(lengths, C.size_t(len(element)))
+		total += len(element)
+	}
+	packed := smallPacked[:0]
+	if total > len(smallPacked) {
+		packed = make([]byte, 0, total)
+	}
+	for _, element := range elements {
 		packed = append(packed, element...)
 	}
-	size := len(body) - n + 2 + len(packed) + max(0, len(elements)-1)
+	size := len(body) - n + 2 + total + max(0, len(elements)-1)
 	out := make([]byte, size)
 	flags := C.jsonscan_splice(
 		nativeBytes(body), C.size_t(offset), C.size_t(offset+n), nativeBytes(packed),

@@ -464,19 +464,7 @@ func ScanItems(raw []byte) ([]Item, bool) {
 		if !ok {
 			return nil, false
 		}
-		for _, field := range top.entries {
-			span := itemSpan{int(field.start), int(field.end)}
-			switch field.name {
-			case "role":
-				item.role = span
-			case "type":
-				item.kind = span
-			case "content":
-				item.content = span
-			case "output":
-				item.output = span
-			}
-		}
+		*item = itemFromTop(top)
 	}
 	return items, true
 }

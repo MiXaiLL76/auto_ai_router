@@ -425,6 +425,38 @@ func (item *Item) rawMember(span itemSpan) []byte {
 	return item.Raw[span.start:span.end:span.end]
 }
 
+// ScanItemList is ScanItems that also takes a single object, as a list of one.
+func ScanItemList(raw []byte) ([]Item, bool) {
+	element := bytes.Trim(raw, " \t\r\n")
+	if len(element) == 0 || element[0] != '{' {
+		return ScanItems(raw)
+	}
+	top, ok := ScanTop(element)
+	if !ok {
+		return nil, false
+	}
+	return []Item{itemFromTop(top)}, true
+}
+
+func itemFromTop(top *Top) Item {
+	element := top.body
+	item := Item{Raw: element[:len(element):len(element)]}
+	for _, field := range top.entries {
+		span := itemSpan{int(field.start), int(field.end)}
+		switch field.name {
+		case "role":
+			item.role = span
+		case "type":
+			item.kind = span
+		case "content":
+			item.content = span
+		case "output":
+			item.output = span
+		}
+	}
+	return item
+}
+
 // JoinArray is the inverse of ScanArray: a JSON array of the given raw
 // elements.
 func JoinArray(elements [][]byte) []byte {
