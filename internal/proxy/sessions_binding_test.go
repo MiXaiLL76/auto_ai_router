@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
+	"github.com/mixaill76/auto_ai_router/internal/httputil"
+	dbmodels "github.com/mixaill76/auto_ai_router/internal/litellmdb/models"
 	"github.com/mixaill76/auto_ai_router/internal/ratelimit"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -259,10 +261,74 @@ func TestStickyBinding_KeptWhenClientCancels(t *testing.T) {
 	assert.Equal(t, bound.Name, boundTo(t, prx, "sess-7"), "client cancellation must not clear the session binding")
 }
 
+// A request the router refuses itself says nothing about the credential: the
+// binding stays and the next turn goes to the same credential.
+func TestStickyBinding_KeptWhenRouterRejectsRequest(t *testing.T) {
+	const model = "claude-sonnet-5-6"
+	var boundCalls, otherCalls atomic.Int32
+	boundSrv, otherSrv := okProvider(t, &boundCalls), okProvider(t, &otherCalls)
+	defer boundSrv.Close()
+	defer otherSrv.Close()
+
+	bound := testProxyCredential("bound-node", boundSrv.URL, false)
+	other := testProxyCredential("other-node", otherSrv.URL, false)
+	prx := stickyProxy(t, bound, other)
+	for _, c := range []config.CredentialConfig{bound, other} {
+		registerTestModel(prx, c.Name, model)
+	}
+	prx.sessionStore.Set("sess-8", model, bound.Name)
+
+	send := func(extra string) int {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+			`{"model":"`+model+`","messages":[{"role":"user","content":"hi"}],"user":"sess-8"`+extra+`}`))
+		req.Header.Set("Authorization", "Bearer master-key")
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		prx.ProxyRequest(w, req)
+		return w.Code
+	}
+
+	const forcedTool = `,"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],"tool_choice":"required"`
+	for range 4 {
+		require.Equal(t, http.StatusBadRequest, send(forcedTool))
+		require.Equal(t, http.StatusOK, send(""))
+	}
+	assert.EqualValues(t, 4, boundCalls.Load())
+	assert.Zero(t, otherCalls.Load(), "a router-side 400 must not move the session")
+}
+
+func TestStickyBinding_KeptWhenBudgetExceeded(t *testing.T) {
+	var calls atomic.Int32
+	srv := okProvider(t, &calls)
+	defer srv.Close()
+
+	bound := directDenylistCredential("bound-provider", srv.URL)
+	db := &organizationPolicyTestDB{tokens: map[string]*dbmodels.TokenInfo{
+		"client-key": {Token: "client-hash", MaxBudget: pointerTo(1.0)},
+	}}
+	prx := newKeyDenylistProxy(t, []config.CredentialConfig{bound}, db)
+	prx.sessionStore = NewSessionStore(time.Minute)
+	prx.budgetReserver = newFakeReservation(0)
+	prx.budgetReservationEnabled = true
+	key := prx.stickySessionKey(&RequestLogContext{Token: "client-key", SessionID: "sess-9"})
+	prx.sessionStore.Set(key, "route-a", bound.Name)
+
+	req := stickyRouteRequest(context.Background(), "sess-9")
+	req.Header.Set("Authorization", "Bearer client-key")
+	w := httptest.NewRecorder()
+	prx.ProxyRequest(w, req)
+
+	require.Equal(t, http.StatusPaymentRequired, w.Code, w.Body.String())
+	assert.Zero(t, calls.Load())
+	assert.Equal(t, bound.Name, boundTo(t, prx, key))
+}
+
 func TestShouldClearSessionBindingOnFailure(t *testing.T) {
-	canceled, cancel := context.WithCancel(context.Background())
+	attempted := httputil.WithAttempts(context.Background())
+	httputil.AttemptsFrom(attempted).Begin("bound")
+	canceled, cancel := context.WithCancel(attempted)
 	cancel()
-	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	expired, cancelExpired := context.WithDeadline(attempted, time.Now().Add(-time.Second))
 	defer cancelExpired()
 
 	cases := []struct {
@@ -271,13 +337,14 @@ func TestShouldClearSessionBindingOnFailure(t *testing.T) {
 		logCtx RequestLogContext
 		clear  bool
 	}{
-		{"upstream error", context.Background(), RequestLogContext{HTTPStatus: http.StatusBadGateway}, true},
-		{"client closed request", context.Background(), RequestLogContext{HTTPStatus: StatusClientClosedRequest}, false},
-		{"client canceled origin", context.Background(), RequestLogContext{ErrorOrigin: ErrorOriginClientCanceled}, false},
-		{"stream aborted by client mid-way", context.Background(), RequestLogContext{StreamOutcome: "client_aborted"}, false},
+		{"upstream error", attempted, RequestLogContext{HTTPStatus: http.StatusBadGateway}, true},
+		{"refused before any attempt", httputil.WithAttempts(context.Background()), RequestLogContext{HTTPStatus: http.StatusBadRequest}, false},
+		{"client closed request", attempted, RequestLogContext{HTTPStatus: StatusClientClosedRequest}, false},
+		{"client canceled origin", attempted, RequestLogContext{ErrorOrigin: ErrorOriginClientCanceled}, false},
+		{"stream aborted by client mid-way", attempted, RequestLogContext{StreamOutcome: "client_aborted"}, false},
 		{"request context canceled", canceled, RequestLogContext{}, false},
 		{"deadline is not a client cancel", expired, RequestLogContext{HTTPStatus: http.StatusGatewayTimeout}, true},
-		{"binding held while busy", context.Background(), RequestLogContext{StickyHeldCredential: "busy"}, false},
+		{"binding held while busy", attempted, RequestLogContext{StickyHeldCredential: "busy"}, false},
 	}
 	for i := range cases {
 		tc := &cases[i]

@@ -83,10 +83,10 @@ When Claude declines a request **before any output**, `/v1/chat/completions` and
 or not: the same error as a prompt blocked by Azure OpenAI or Gemini.
 `/v1/messages` keeps Anthropic's own HTTP 200 with `stop_reason: "refusal"`.
 
-| Block | `/v1/chat/completions`, `/v1/responses` | `/v1/messages` |
-| --- | --- | --- |
-| Before any output | 400 `content_policy_violation` | 200, `stop_reason: "refusal"` |
-| After some output | 200, `content_filter` | 200, `stop_reason: "refusal"` |
+| Block             | `/v1/chat/completions`, `/v1/responses` | `/v1/messages`                |
+| ----------------- | --------------------------------------- | ----------------------------- |
+| Before any output | 400 `content_policy_violation`          | 200, `stop_reason: "refusal"` |
+| After some output | 200, `content_filter`                   | 200, `stop_reason: "refusal"` |
 
 The spend log records such a 400 as a `failure` with the tokens the provider
 reported. It has a cost only in the categories Anthropic bills before any output
