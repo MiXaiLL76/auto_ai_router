@@ -229,15 +229,22 @@ func TestBufferedRefusalThroughLiteLLMModeAIR(t *testing.T) {
 			second.responseCompat = compatlitellm.New()
 			secondAnswer := httptest.NewRecorder()
 			const request = `{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`
-			second.ProxyRequest(secondAnswer, costInBodyRequest("/v1/chat/completions", request))
+			relayed := costInBodyRequest("/v1/chat/completions", request)
+			relayed.Header.Set(HeaderAIRProxyClient, "1")
+			second.ProxyRequest(secondAnswer, relayed)
 			require.Equal(t, http.StatusOK, secondAnswer.Code, secondAnswer.Body.String())
 			require.Contains(t, secondAnswer.Body.String(), "provider_specific_fields")
 
-			relay := costInBodyUpstream(t, "application/json", secondAnswer.Body.String())
+			relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set(HeaderAIRRefusalBeforeOutput, secondAnswer.Header().Get(HeaderAIRRefusalBeforeOutput))
+				_, _ = w.Write(secondAnswer.Body.Bytes())
+			}))
+			t.Cleanup(relay.Close)
 			first, firstDB := costInBodyProxy(config.ProviderTypeAIR, relay.URL, false)
 			w := httptest.NewRecorder()
 			first.ProxyRequest(w, costInBodyRequest("/v1/chat/completions", request))
-			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 
 			require.Len(t, secondDB.loggedEntries, 1)
 			require.Len(t, firstDB.loggedEntries, 1)
