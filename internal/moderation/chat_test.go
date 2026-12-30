@@ -20,11 +20,27 @@ func TestChatModeration(t *testing.T) {
 	for _, tc := range []struct{ answer, finish, outcome string }{
 		{`{"spam":0.58}`, "stop", "block"},
 		{`{"spam":0.1}`, "stop", "allow"},
+		{`{"spam":0.95,"notes":"review","extra":{"foo":true}}`, "stop", "block"},
+		{`{"spam":"0.95"}`, "stop", "error"},
+		{`Scores in [0,1]: {"spam":0.95}`, "stop", "block"},
+		{`{"spam":0.1} [done]`, "stop", "allow"},
+		{`Result: [1, {"spam":0.1}]`, "stop", "error"},
+		{`[{"spam":0.1}]`, "stop", "error"},
+		{`{"spam":0.1} or {"spam":0.99}`, "stop", "error"},
 		{`{"spam":null}`, "stop", "error"},
 		{`{"spam":1.1}`, "stop", "error"},
 		{`{"other":1}`, "stop", "error"},
 		{`{"spam":1}`, "length", "error"},
 		{"no verdict", "stop", "error"},
+		// A chat model routinely fences the object or writes a sentence around
+		// it. Both used to fail the unmarshal, and a classifier failure fails
+		// open -- the verdict is taken from the object either way now.
+		{"```json\n{\"spam\":0.58}\n```", "stop", "block"},
+		{"```\n{\"spam\":0.1}\n```", "stop", "allow"},
+		{"Here is the result: {\"spam\":0.58}", "stop", "block"},
+		// A key the classifier invented on top of the policy's own is ignored:
+		// the verdict reads the questions by name.
+		{`{"spam":0.1,"notes":0.9}`, "stop", "allow"},
 	} {
 		t.Run(tc.answer+tc.finish, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -215,6 +231,92 @@ func TestModerationChatExamples(t *testing.T) {
 			result := m.Check(t.Context(), "/v1/messages", []byte(`{"messages":[{"role":"user","content":[{"type":"audio","source":{"type":"base64","media_type":"audio/wav","data":"SGk="}}]}]}`))
 			require.Equal(t, "no_input", result.Outcome)
 			require.Len(t, result.SkippedAttachments, 1)
+		})
+	}
+}
+
+// A classifier reply is only useful if its object survives whatever the model
+// wrapped it in: a fenced block, a sentence, or nothing at all. What is not a
+// single balanced object must stay as it is, so a malformed reply still fails.
+func TestJSONObjectExtraction(t *testing.T) {
+	for _, tc := range []struct{ name, content, want string }{
+		{"bare", `{"spam":0.1}`, `{"spam":0.1}`},
+		{"padded", "  {\"spam\":0.1}\n", `{"spam":0.1}`},
+		{"fenced json", "```json\n{\"spam\":0.1}\n```", `{"spam":0.1}`},
+		{"fenced plain", "```\n{\"spam\":0.1}\n```", `{"spam":0.1}`},
+		{"prose before", `Sure. {"spam":0.1}`, `{"spam":0.1}`},
+		{"prose both sides", `Result: {"spam":0.1} -- done`, `{"spam":0.1}`},
+		{"nested object", `{"a":{"b":0.1}}`, `{"a":{"b":0.1}}`},
+		{"no object", "no verdict", "no verdict"},
+		{"only opening brace", "{ oops", "{ oops"},
+		{"empty", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, jsonObject(tc.content))
+		})
+	}
+}
+
+func TestGeminiScoreSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "questions.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"spam":{"instructions":"Spam?"},"ads":{"instructions":"Ads?"}}`), 0600))
+	const google = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+	for _, tc := range []struct {
+		endpoint, provider string
+		schema             bool
+	}{
+		{google, config.ModerationChat, true},
+		{google, config.ModerationGuard, false},
+		{"https://example.org/v1/chat/completions", config.ModerationChat, false},
+	} {
+		m, err := newBackend(config.ModerationConfig{Provider: tc.provider, Endpoint: tc.endpoint, QuestionsFile: path})
+		require.NoError(t, err)
+		payload, _, err := m.adapter.Encode("gemini-3.1-flash-lite", []InputBlock{{Text: "hello"}}, m.questions)
+		require.NoError(t, err)
+		var body map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(payload, &body))
+		if !tc.schema {
+			require.NotContains(t, body, "response_format")
+			continue
+		}
+		require.JSONEq(t, `{"type":"json_schema","json_schema":{"name":"moderation_scores","schema":{
+ "type":"object","required":["ads","spam"],"additionalProperties":false,
+ "properties":{"ads":{"type":"number","minimum":0,"maximum":1},"spam":{"type":"number","minimum":0,"maximum":1}}
+ }}}`, string(body["response_format"]))
+	}
+}
+
+func TestGeminiSchemaRetry(t *testing.T) {
+	for _, status := range []int{400, 422, 429, 503} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var requests []map[string]json.RawMessage
+			m := newChatModerator(t, func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]json.RawMessage
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+				requests = append(requests, body)
+				if len(requests) == 1 {
+					w.WriteHeader(status)
+					return
+				}
+				allowReply(w)
+			})
+			chat := m.adapter.(chatAdapter)
+			schema, err := json.Marshal(scoreResponseFormat(m.questions))
+			require.NoError(t, err)
+			chat.responseFormat = schema
+			m.adapter = chat
+			result := m.Check(t.Context(), "/v1/chat/completions", []byte(`{"messages":[{"role":"user","content":"hello"}]}`))
+			if status == 429 || status == 503 {
+				require.Len(t, requests, 1)
+				require.Equal(t, "error", result.Outcome)
+				return
+			}
+			require.Equal(t, "allow", result.Outcome)
+			require.Len(t, requests, 2)
+			require.Contains(t, requests[0], "response_format")
+			delete(requests[0], "response_format")
+			require.Equal(t, requests[0], requests[1])
+			require.NotEmpty(t, m.adapter.(chatAdapter).responseFormat)
 		})
 	}
 }
