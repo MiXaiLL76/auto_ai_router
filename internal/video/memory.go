@@ -187,6 +187,9 @@ func (s *MemoryStore) Transition(_ context.Context, claimed *Job, to State, u Jo
 	if to == StateSubmitted && j.CancelRequested {
 		actualTo = StateCancelRequested
 	}
+	if j.State == StateCancelling && to == StateProcessing { // the cancellation was refused
+		j.CancelRequested = false
+	}
 	if u.IncrementAttempts {
 		j.Attempts++
 	} else if j.State != actualTo {

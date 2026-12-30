@@ -191,6 +191,7 @@ func (s *PostgresStore) Transition(ctx context.Context, job *Job, to State, u Jo
 		resultSize = *u.ResultSize
 	}
 	tag, err := s.db.Exec(ctx, `UPDATE air_video_jobs SET state=CASE WHEN $1='submitted' AND cancel_requested THEN 'cancel_requested' ELSE $1 END,public_status=$2,version=version+1,
+      cancel_requested=cancel_requested AND NOT (state='cancelling' AND $1='processing'),
       provider_job_id=$3,result_url=$4,result_content_type=$5,result_size=$6,result_etag=$7,
       reservation_id=$8,reservation_handle=$9,quoted_amount=$10,currency=$11,error_code=$12,error_message=$13,provider_cost=$22,provider_cost_reason=$23,
 	  next_run_at=$14,attempts=CASE WHEN $20 THEN attempts+1 WHEN state<>$1 THEN 0 ELSE attempts END,

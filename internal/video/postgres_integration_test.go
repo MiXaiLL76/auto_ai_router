@@ -113,4 +113,19 @@ func TestPostgresStoreIdempotencyIsolationAndLeaseFencing(t *testing.T) {
 	done, err := store.Transition(t.Context(), retried, StateFailed, JobUpdate{})
 	require.NoError(t, err)
 	require.Equal(t, StatusFailed, done.Status)
+
+	// Refusing a cancellation puts the job back to processing and forgets the request.
+	_, _, err = store.CreateJob(t.Context(), Principal{OrganizationID: org, RatePerSecond: "0.07", Currency: "USD"}, "cancelled", CreateRequest{Model: "runway/gen4.5", DurationSeconds: 5}, "cancelled-hash")
+	require.NoError(t, err)
+	running, err := store.ClaimJob(t.Context(), "worker-a", time.Now().UTC().Add(time.Minute), 5*time.Minute)
+	require.NoError(t, err)
+	_, err = store.RequestCancel(t.Context(), org, running.ID)
+	require.NoError(t, err)
+	kept := ""
+	for _, to := range []State{StateCancelRequested, StateCancelling, StateProcessing} {
+		running, err = store.Transition(t.Context(), running, to, JobUpdate{ErrorCode: &kept, RetainLease: true})
+		require.NoError(t, err)
+		require.Equal(t, to != StateProcessing, running.CancelRequested)
+	}
+	require.Equal(t, StateProcessing, running.State)
 }

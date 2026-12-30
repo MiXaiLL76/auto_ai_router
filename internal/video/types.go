@@ -18,6 +18,8 @@ var (
 	ErrNotReady            = errors.New("not_ready")
 	ErrStateChanged        = errors.New("state_changed")
 	ErrUnsupportedModel    = errors.New("unsupported_model")
+	ErrGenerating          = errors.New("generation_started")
+	ErrCompleted           = errors.New("already_completed")
 	ErrQuota               = errors.New("insufficient_quota")
 	ErrAuthentication      = errors.New("authentication_failed")
 	ErrProviderUnavailable = errors.New("provider_unavailable")

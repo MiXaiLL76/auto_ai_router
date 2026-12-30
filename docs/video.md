@@ -116,10 +116,14 @@ Later price changes do not alter an active job.
 
 For completed jobs, the worker writes SpendLogs after copying the result to owned storage.
 For unfinished jobs, the worker saves any confirmed Runway charge and retries writing the SpendLog before releasing the hold.
-Runway retains credits for input moderation failures (`SAFETY.INPUT.*`) and for tasks it cancels while running.
 A job refused before submission is reported as `failed` at once and is never submitted; the worker then writes its SpendLog row, repeating only that write if it fails or AIR restarts.
-For a cancellation request, the worker reads the task, retrying transient read failures before sending the cancellation.
-If the task has already finished, the worker uses its final reported charge.
+Runway retains credits for input moderation failures (`SAFETY.INPUT.*`) and for tasks it cancels while running.
+Therefore a job can be cancelled only until Runway starts generating it.
+`DELETE /v1/videos/{id}` reads the task first: once it has left Runway's queue the answer is 409 `generation_started`, and the job goes on and is billed as usual.
+A completed job answers 409 `already_completed`; a cancelled or failed one answers 200 with its final status, so `DELETE` can be repeated.
+When the task cannot be read the answer is 503 `provider_unavailable` and nothing is cancelled.
+The worker reads the task again before sending the cancellation. If generation has started since the request was accepted, the job goes on although `DELETE` answered 200, so follow its status with `GET`.
+If the task has already failed, the worker uses its final reported charge.
 Runway determines the refund at cancellation time and its DELETE response contains no charge.
 When the final charge cannot be confirmed, the job is cancelled with a status message and the client is not charged.
 An unfinished job with a confirmed charge is billed at its quote and any other failed or cancelled job has zero spend. Both are recorded in one SpendLog row with status `failure`.
