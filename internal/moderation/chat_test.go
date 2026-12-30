@@ -20,6 +20,10 @@ func TestChatModeration(t *testing.T) {
 	for _, tc := range []struct{ answer, finish, outcome string }{
 		{`{"spam":0.58}`, "stop", "block"},
 		{`{"spam":0.1}`, "stop", "allow"},
+		{`{"spam":0.95,"notes":"review","extra":{"foo":true}}`, "stop", "block"},
+		{`{"spam":"0.95"}`, "stop", "error"},
+		{`[{"spam":0.1}]`, "stop", "error"},
+		{`{"spam":0.1} or {"spam":0.99}`, "stop", "error"},
 		{`{"spam":null}`, "stop", "error"},
 		{`{"spam":1.1}`, "stop", "error"},
 		{`{"other":1}`, "stop", "error"},
@@ -249,6 +253,7 @@ func TestJSONObjectExtraction(t *testing.T) {
 		})
 	}
 }
+
 func TestGeminiScoreSchema(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "questions.json")
 	require.NoError(t, os.WriteFile(path, []byte(`{"spam":{"instructions":"Spam?"},"ads":{"instructions":"Ads?"}}`), 0600))
