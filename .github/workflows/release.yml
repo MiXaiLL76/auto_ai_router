@@ -194,6 +194,13 @@ jobs:
         env:
           IMAGE: ${{ needs.build-docker.outputs.image }}
 
+  # 4. SBOM опубликованного образа. Только main и теги: другие ветки не обновляют latest
+  sbom:
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+    needs: publish-docker
+    name: SBOM
+    uses: ./.github/workflows/image-scan.yml
+
   upload-assets:
     if: startsWith(github.ref, 'refs/tags/')
     needs: [build-binaries, security-check, scan-image, publish-docker]
