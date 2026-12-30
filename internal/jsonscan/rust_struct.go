@@ -1,3 +1,5 @@
+//go:build cgo && !jsonscan_go
+
 package jsonscan
 
 /*

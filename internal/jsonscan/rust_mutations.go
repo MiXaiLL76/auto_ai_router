@@ -1,3 +1,5 @@
+//go:build cgo && !jsonscan_go
+
 package jsonscan
 
 /*
@@ -48,14 +50,7 @@ func pinNativeBytes(pins *runtime.Pinner, data []byte) C.jsonscan_bytes {
 	return nativeBytes(data)
 }
 
-// SpliceArray returns body with body[offset:offset+n] replaced by a JSON array
-// of elements, in a single allocation.
-func SpliceArray(body []byte, offset, n int, elements [][]byte) []byte {
-	out, _ := spliceArray(body, offset, n, elements, false)
-	return out
-}
-
-func spliceArray(body []byte, offset, n int, elements [][]byte, checked bool) ([]byte, int) {
+func spliceArray(body []byte, offset, n int, elements [][]byte) ([]byte, int) {
 	// Keep Go's slice-bound checks before passing indices to native code.
 	_ = body[:offset]
 	_ = body[offset+n:]
@@ -75,7 +70,7 @@ func spliceArray(body []byte, offset, n int, elements [][]byte, checked bool) ([
 	flags := C.jsonscan_splice(
 		nativeBytes(body), C.size_t(offset), C.size_t(offset+n), nativeBytes(packed),
 		unsafe.SliceData(lengths), C.size_t(len(lengths)),
-		(*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(out))), C.size_t(size), C.bool(checked),
+		(*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(out))), C.size_t(size), C.bool(true),
 	)
 	return out, int(flags)
 }
@@ -162,7 +157,7 @@ func (t *Top) ReplaceValue(name string, raw []byte) (*Top, bool) {
 // ReplaceArray replaces one existing value with a JSON array of raw elements.
 func (t *Top) ReplaceArray(name string, elements [][]byte) (*Top, bool) {
 	return t.replace(name, func(old entry) ([]byte, int) {
-		return spliceArray(t.body, int(old.start), int(old.end-old.start), elements, true)
+		return spliceArray(t.body, int(old.start), int(old.end-old.start), elements)
 	})
 }
 

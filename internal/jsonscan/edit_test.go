@@ -643,6 +643,22 @@ func TestSpliceArrayReplacesOneValue(t *testing.T) {
 	}))
 }
 
+func TestJoinLargeArrayAllocatesOnce(t *testing.T) {
+	element := []byte(`{"content":"` + strings.Repeat("x", 1024) + `"}`)
+	elements := make([][]byte, 200)
+	for i := range elements {
+		elements[i] = element
+	}
+	out := JoinArray(elements)
+	got, ok := ScanArray(out)
+	if !ok || !reflect.DeepEqual(got, elements) {
+		t.Fatal("joined array did not preserve the raw elements")
+	}
+	if allocs := testing.AllocsPerRun(10, func() { JoinArray(elements) }); allocs != 1 {
+		t.Fatalf("JoinArray allocated %g times, want 1", allocs)
+	}
+}
+
 func TestStringDecodesOnlyStrings(t *testing.T) {
 	for raw, want := range map[string]string{`"user"`: "user", `"\u0075ser"`: "user", `"a\"b"`: `a"b`, `""`: ""} {
 		got, ok := String([]byte(raw))
@@ -755,6 +771,9 @@ func TestTopReplacementChecksEnclosingDepth(t *testing.T) {
 }
 
 func TestRustStructDecodeMatchesStdlib(t *testing.T) {
+	if !nativeStructCodec {
+		t.Skip("Rust codec is unavailable")
+	}
 	type envelope struct {
 		Name  string          `json:"name"`
 		Flag  bool            `json:"flag"`
@@ -802,6 +821,9 @@ func TestRustStructDecodeMatchesStdlib(t *testing.T) {
 }
 
 func TestRustStructEncodeMatchesStdlib(t *testing.T) {
+	if !nativeStructCodec {
+		t.Skip("Rust codec is unavailable")
+	}
 	type envelope struct {
 		Text    string `json:"text"`
 		Count   int64  `json:"count"`
@@ -898,6 +920,9 @@ func BenchmarkTypedEventDecode(b *testing.B) {
 				}
 			})
 			b.Run("rust", func(b *testing.B) {
+				if !nativeStructCodec {
+					b.Skip("Rust codec is unavailable")
+				}
 				b.ReportAllocs()
 				for b.Loop() {
 					var dst event
@@ -939,6 +964,9 @@ func BenchmarkTypedEventEncode(b *testing.B) {
 		}
 	})
 	b.Run("rust", func(b *testing.B) {
+		if !nativeStructCodec {
+			b.Skip("Rust codec is unavailable")
+		}
 		b.ReportAllocs()
 		for b.Loop() {
 			if _, native := marshalRustStruct(value); !native {

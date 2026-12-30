@@ -1,3 +1,5 @@
+//go:build cgo && !jsonscan_go
+
 package jsonscan
 
 /*
@@ -17,43 +19,6 @@ import (
 	"runtime/cgo"
 	"unsafe"
 )
-
-// Member is one member of an object EditObjects is visiting. Name and Value are
-// the document's own bytes, before any edit; Name is decoded and unquoted.
-type Member struct {
-	Name  []byte
-	Value []byte
-
-	prevEnd, start     int // end of the previous member, start of this name
-	valueStart, end    int
-	patchFrom, patchTo int // patches made inside the value
-	replacement        []byte
-	edit               memberEdit
-}
-
-type memberEdit uint8
-
-const (
-	memberKept memberEdit = iota
-	memberReplaced
-	memberRemoved
-)
-
-// Replace gives the member the value raw.
-func (m *Member) Replace(raw []byte) { m.replacement, m.edit = raw, memberReplaced }
-
-// Remove drops the member.
-func (m *Member) Remove() { m.edit = memberRemoved }
-
-// LastMember returns the last member called name, the one encoding/json keeps, or nil.
-func LastMember(members []Member, name string) *Member {
-	for i := len(members) - 1; i >= 0; i-- {
-		if string(members[i].Name) == name {
-			return &members[i]
-		}
-	}
-	return nil
-}
 
 type nativeEditor struct {
 	body         []byte

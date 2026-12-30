@@ -107,6 +107,26 @@ func TestScanTopRefusesWhatEncodingJSONRefuses(t *testing.T) {
 	}
 }
 
+func TestScanTopStringBoundaries(t *testing.T) {
+	for lane := 0; lane < 8; lane++ {
+		prefix := `{"s":"` + strings.Repeat("x", 16+lane)
+		for _, tail := range []string{
+			`"}`,
+			`\n\u0061"}`,
+			"\x00" + `"}`,
+			"\xff" + `"}`,
+			`\q"}`,
+			`"more"}`,
+		} {
+			raw := []byte(prefix + tail)
+			_, ok := ScanTop(raw)
+			if want := json.Valid(raw); ok != want {
+				t.Errorf("ScanTop(%q) = %v, want %v", raw, ok, want)
+			}
+		}
+	}
+}
+
 func TestScanTopDoesNotModifyOrCopyBody(t *testing.T) {
 	body := []byte(`{"model":"m","input":[{"role":"user","content":"hi"}]}`)
 	before := string(body)

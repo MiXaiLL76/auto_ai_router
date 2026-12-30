@@ -1,3 +1,5 @@
+//go:build cgo && !jsonscan_go
+
 package jsonscan
 
 /*
@@ -99,27 +101,6 @@ func scanArrayBackend(raw []byte) ([][]byte, bool) {
 // name from the caller's own code).
 func ScanArrayMembers(raw []byte, member string) (elements, values [][]byte, ok bool) {
 	return rustArraySpans(raw, member, rustArrayMembers)
-}
-
-// Item is an array element with byte ranges for common message fields.
-// All values refer to Raw. Its bytes must be treated as read-only.
-type Item struct {
-	Raw                         []byte
-	role, kind, content, output itemSpan
-}
-
-type itemSpan struct{ start, end int }
-
-func (item *Item) Role() []byte    { return item.rawMember(item.role) }
-func (item *Item) Type() []byte    { return item.rawMember(item.kind) }
-func (item *Item) Content() []byte { return item.rawMember(item.content) }
-func (item *Item) Output() []byte  { return item.rawMember(item.output) }
-
-func (item *Item) rawMember(span itemSpan) []byte {
-	if span.end == 0 {
-		return nil
-	}
-	return item.Raw[span.start:span.end:span.end]
 }
 
 // ScanItems indexes role, type, content and output in every object element.
@@ -276,3 +257,5 @@ func decodeTape(raw []byte, tape []C.scan_span, at *int) any {
 		return nil
 	}
 }
+
+const nativeStructCodec = true

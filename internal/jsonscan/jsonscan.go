@@ -347,6 +347,84 @@ func ScanArray(raw []byte) ([][]byte, bool) {
 	return scanArrayBackend(raw)
 }
 
+// SpliceArray returns body with body[offset:offset+n] replaced by a JSON array
+// of elements, in a single allocation.
+func SpliceArray(body []byte, offset, n int, elements [][]byte) []byte {
+	size := len(body) - n + 2 + max(0, len(elements)-1)
+	for _, e := range elements {
+		size += len(e)
+	}
+	out := make([]byte, 0, size)
+	out = append(out, body[:offset]...)
+	out = append(out, '[')
+	for i, e := range elements {
+		if i > 0 {
+			out = append(out, ',')
+		}
+		out = append(out, e...)
+	}
+	out = append(out, ']')
+	return append(out, body[offset+n:]...)
+}
+
+// Member is one member of an object EditObjects is visiting. Name and Value are
+// the document's own bytes, before any edit; Name is decoded and unquoted.
+type Member struct {
+	Name  []byte
+	Value []byte
+
+	prevEnd, start     int // end of the previous member, start of this name
+	valueStart, end    int
+	patchFrom, patchTo int // patches made inside the value
+	replacement        []byte
+	edit               memberEdit
+}
+
+type memberEdit uint8
+
+const (
+	memberKept memberEdit = iota
+	memberReplaced
+	memberRemoved
+)
+
+// Replace gives the member the value raw.
+func (m *Member) Replace(raw []byte) { m.replacement, m.edit = raw, memberReplaced }
+
+// Remove drops the member.
+func (m *Member) Remove() { m.edit = memberRemoved }
+
+// LastMember returns the last member called name, the one encoding/json keeps, or nil.
+func LastMember(members []Member, name string) *Member {
+	for i := len(members) - 1; i >= 0; i-- {
+		if string(members[i].Name) == name {
+			return &members[i]
+		}
+	}
+	return nil
+}
+
+// Item is an array element with byte ranges for common message fields.
+// All values refer to Raw. Its bytes must be treated as read-only.
+type Item struct {
+	Raw                         []byte
+	role, kind, content, output itemSpan
+}
+
+type itemSpan struct{ start, end int }
+
+func (item *Item) Role() []byte    { return item.rawMember(item.role) }
+func (item *Item) Type() []byte    { return item.rawMember(item.kind) }
+func (item *Item) Content() []byte { return item.rawMember(item.content) }
+func (item *Item) Output() []byte  { return item.rawMember(item.output) }
+
+func (item *Item) rawMember(span itemSpan) []byte {
+	if span.end == 0 {
+		return nil
+	}
+	return item.Raw[span.start:span.end:span.end]
+}
+
 // JoinArray is the inverse of ScanArray: a JSON array of the given raw
 // elements.
 func JoinArray(elements [][]byte) []byte {

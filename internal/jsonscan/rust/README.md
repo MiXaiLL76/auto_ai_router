@@ -43,6 +43,10 @@ CGO_ENABLED=1 go test -a -run '^$' \
 Use Go's `-a` after rebuilding the archive because Go's build cache
 does not track changes to the archive contents. The Make build and test targets already pass it.
 
+For a pure Go build, use `CGO_ENABLED=0 go build ./cmd/server`.
+The `jsonscan_go` build tag selects the Go backend when cgo is enabled.
+Run its package tests with `go test -tags jsonscan_go ./internal/jsonscan`.
+
 To compare complete router workloads, follow the dataset replay setup in
 `issue_jsonscan_router_profile.md` and run each build with the same
 config, dataset, and replay flags. For total CPU time, measure the router
