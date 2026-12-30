@@ -6038,10 +6038,12 @@ func (p *Proxy) reportHealthStatus(ctx context.Context, attempt int, cred *confi
 // blocked) is NOT a refusal -- a different credential answers the same request
 // fine -- so it keeps the provider's status and stays bannable.
 func statusForHealthWorker(statusCode int, body []byte) (int, bool) {
-	if len(body) == 0 {
+	// The body of a successful answer is the model's output: words about a
+	// content policy in it are not a refusal.
+	if len(body) == 0 || statusCode < http.StatusBadRequest {
 		return 0, false
 	}
-	// Any status may carry a refusal: the provider's own status is not
+	// Any error status may carry a refusal: the provider's own status is not
 	// evidence either way -- Azure answers content_filter with a 403, an
 	// aggregator forwards the upstream provider's numeric code verbatim, and a
 	// provider that states the failure in its own message may answer 500. The

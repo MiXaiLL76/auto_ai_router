@@ -125,6 +125,20 @@ func TestStatusForHealthWorker(t *testing.T) {
 			wantOK:     true,
 		},
 		{
+			name:       "a successful answer that mentions a content policy is a success",
+			statusCode: http.StatusOK,
+			body:       `{"choices":[{"message":{"role":"assistant","content":"Our content policy says: be kind."}}]}`,
+			want:       0,
+			wantOK:     false,
+		},
+		{
+			name:       "a batch with one refused image is a success",
+			statusCode: http.StatusOK,
+			body:       `{"data":[{"url":"https://img.example/1.png"},{"code":"DataInspectionFailed","message":"x"}]}`,
+			want:       0,
+			wantOK:     false,
+		},
+		{
 			name:       "a refusal behind a 422 is still a refusal",
 			statusCode: http.StatusUnprocessableEntity,
 			body:       `{"error":{"message":"request blocked by content policy","code":"content_policy_violation"}}`,
