@@ -17,6 +17,7 @@ kafka:
   log_queue_size: 5000
   log_batch_size: 100
   log_flush_interval: 5s
+  log_queue_full_timeout: 5s           # wait for room in a full queue before dropping the event: 0 (do not wait) to 5s
 
   tls_enabled: false
   sasl_mechanism: ""                   # "" | "PLAIN" | "SCRAM-SHA-256" | "SCRAM-SHA-512"
@@ -61,7 +62,14 @@ litellm_db:
 | true            | true                       | Kafka only; Postgres receives auth traffic only                        |
 | false           | true                       | Invalid — rejected at config validation (spend would be lost entirely) |
 
-Kafka availability is not treated as critical for production traffic: there is no `is_required`-style flag, and an unreachable Kafka cluster does not block startup or request handling. Producer health is reflected via the manager's `IsHealthy()` state (surfaced in health/metrics), while the manager retries delivery in the background.
+Kafka availability is not treated as critical for production traffic: there is no `is_required`-style flag, and an unreachable Kafka cluster does not block startup. Requests are not held either while the producer queue has room. Producer health is reflected via the manager's `IsHealthy()` state (surfaced in health/metrics), while the manager retries delivery in the background.
+
+When Kafka stays unavailable long enough to fill the queue (`log_queue_size` events per instance), each new event holds its request for up to `log_queue_full_timeout` (5s by default) and is dropped if no room appears. Lower it to hold the client less, down to `0`, which does not wait at all. It cannot be raised above 5s: a stopping router gives requests limited time, and a request that spends it here misses its PostgreSQL row. The setting applies to every Kafka stream of the router: spend events, raw bodies, router responses and `account_events`. Each stream has its own queue, so with several of them full the waits add up. Before setting `0`, note what a dropped event means:
+
+- With spend logs also written to PostgreSQL, the spend is still sent there, through a separate queue with its own `litellm_db.log_queue_full_timeout`. If that write succeeds, the row of a model request carries the `kafka_fallback` flag with the reason `queue_full`.
+- Without them (`litellm_db.enabled: false` or `litellm_db.disable_spend_logs_write: true`) the event is the only record of the spend, and it is lost.
+- Raw bodies and router responses have no other copy; `auto_ai_router_kafka_raw_body_logger_dropped_total` and `auto_ai_router_kafka_router_response_logger_dropped_total` count these.
+- With `account_events` the health worker does not see the outcome; `auto_ai_router_account_events_dropped_total` counts these.
 
 ## Event schema
 

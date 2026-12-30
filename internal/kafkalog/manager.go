@@ -31,7 +31,7 @@ type Manager interface {
 	IsEnabled() bool
 
 	// IsHealthy reports current broker connectivity. Kafka being unhealthy
-	// never blocks request processing — it only affects this flag and metrics.
+	// does not hold requests by itself; a full queue does, see Logger.Log.
 	IsHealthy() bool
 
 	// Stats returns producer statistics for observability.

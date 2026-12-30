@@ -718,6 +718,11 @@ func (c *LiteLLMDBConfig) validate() error {
 }
 
 func (c *KafkaConfig) validate() error {
+	// Checked with kafka.enabled=false too: account_events queues with these settings on its own.
+	// A longer wait could outlast the stop of the router, and the request would then miss its Postgres spend row.
+	if c.LogQueueFullTimeout < 0 || c.LogQueueFullTimeout > 5*time.Second {
+		return fmt.Errorf("kafka.log_queue_full_timeout must be between 0 and 5s, got: %s", c.LogQueueFullTimeout)
+	}
 	if !c.Enabled {
 		return nil
 	}
