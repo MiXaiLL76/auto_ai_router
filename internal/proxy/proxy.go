@@ -1835,8 +1835,9 @@ func (p *Proxy) bindSessionAfterSuccess(logCtx *RequestLogContext, modelID, cred
 
 // shouldClearSessionBindingOnFailure decides whether an incomplete request may
 // drop the session binding. A client that hung up (499) says nothing about the
-// bound credential, and a binding held while its credential was busy must
-// survive the failure of the substitute.
+// bound credential, neither does a request the router refused before sending it
+// upstream, and a binding held while its credential was busy must survive the
+// failure of the substitute.
 func shouldClearSessionBindingOnFailure(ctx context.Context, logCtx *RequestLogContext) bool {
 	if logCtx.StickyHeldCredential != "" || logCtx.ErrorOrigin == ErrorOriginImagePolicyCache {
 		return false
@@ -1845,7 +1846,10 @@ func shouldClearSessionBindingOnFailure(ctx context.Context, logCtx *RequestLogC
 		logCtx.StreamOutcome == "client_aborted" {
 		return false
 	}
-	return ctx == nil || !errors.Is(ctx.Err(), context.Canceled)
+	if ctx == nil {
+		return true
+	}
+	return httputil.AttemptsFrom(ctx).Count() > 0 && !errors.Is(ctx.Err(), context.Canceled)
 }
 
 // GetMasterKey returns the proxy master key.
