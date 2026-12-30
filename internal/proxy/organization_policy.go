@@ -691,3 +691,21 @@ func (p *Proxy) isAnyModelAllowedForToken(tokenInfo *dbmodels.TokenInfo, candida
 		StrictAllTeamModelsACL: true,
 	})
 }
+
+// YandexSearchPrice reads final USD per successful call from one active profile.
+// A missing binding or incomplete publication must never create a free request.
+func (p *Proxy) YandexSearchPrice(info *dbmodels.TokenInfo, period string) (float64, string, string) {
+	policy, org, dangling := p.effectiveOrganizationPolicy(info)
+	if dangling || policy == nil || org == "" || org != info.OrganizationID || policy.PriceProfileID == "" || p.priceProfileStore == nil {
+		return 0, "", ""
+	}
+	profile, ok := p.priceProfileStore.Profile(policy.PriceProfileID)
+	if !ok || profile.Stale {
+		return 0, "", ""
+	}
+	row, ok := profile.Price("yandex-search")
+	if !ok || row == nil || !(row.ToolCostPerCall["web_sync_day"] > 0 && row.ToolCostPerCall["web_sync_night"] > 0) {
+		return 0, "", ""
+	}
+	return row.ToolCostPerCall["web_sync_"+period], policy.PriceProfileID, profile.Version
+}

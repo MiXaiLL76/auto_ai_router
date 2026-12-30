@@ -424,3 +424,27 @@ pricing:
 	require.NoError(t, cfg.Validate())
 	assert.Empty(t, cfg.CredentialName, "an unset variable must not leak the literal reference into the spend rows")
 }
+
+func TestYandexDBClock(t *testing.T) {
+	var c YandexSearchConfig
+	require.NoError(t, yaml.Unmarshal([]byte(`
+enabled: true
+api_key: test
+folder_id: folder
+rpm: 60
+pricing:
+  source: db
+  enabled_operations: [web_sync]
+  pricing_timezone: Europe/Moscow
+  night_start: "00:00"
+  night_end: "08:00"
+`), &c))
+	require.NoError(t, c.Validate())
+	require.Equal(t, "db", c.Pricing.Source)
+	for h, want := range map[int]string{20: "day", 21: "night", 4: "night", 5: "day"} {
+		_, period := c.Pricing.CostForTime(time.Date(2026, 12, 30, h, 0, 0, 0, time.UTC))
+		assert.Equal(t, want, period)
+	}
+	c.Pricing.CostPerQuery.WebSync = &DayNightRate{Day: 1, Night: 2}
+	require.Error(t, c.Validate())
+}

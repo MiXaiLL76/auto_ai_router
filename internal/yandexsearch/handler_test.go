@@ -543,3 +543,46 @@ func TestHandlerOmitsCredentialNameWhenUnset(t *testing.T) {
 	require.Len(t, kafka.events, 1)
 	assert.Empty(t, kafka.events[0].CredentialName)
 }
+
+func TestProfilePrice(t *testing.T) {
+	for _, usd := range []float64{0, -1, 0.005597647059} {
+		spend := &fakeSpend{}
+		cfg := baseHandlerConfig(allowedAuth("k1"), fakeSearcher{status: http.StatusOK, body: []byte(`{"rawData":"abc"}`)}, spend)
+		cfg.Pricing = fakePricing{usd: 1, period: "night"}
+		cfg.ProfilePrice = func(info *dbmodels.TokenInfo, period string) (float64, string, string) {
+			require.Equal(t, "night", period)
+			require.Equal(t, "org-1", info.OrganizationID)
+			return usd, "client", "v5"
+		}
+		resp := httptest.NewRecorder()
+		NewHandler(cfg).ServeHTTP(resp, newRequest(validSearchBody))
+		if usd <= 0 {
+			require.Equal(t, 503, resp.Code)
+			require.Empty(t, spend.calls)
+			continue
+		}
+		require.Equal(t, 200, resp.Code)
+		require.Len(t, spend.calls, 1)
+		assert.Equal(t, usd, spend.calls[0].Spend)
+		assert.Contains(t, spend.calls[0].Metadata, `"billing_profile_id":"client"`)
+	}
+}
+
+func TestProfilePriceTeamOnly(t *testing.T) {
+	auth := allowedAuth("k1")
+	auth.tokenInfo.OrganizationID = ""
+	auth.tokenInfo.TeamOrganizationID = "team-org"
+	spend := &fakeSpend{}
+	cfg := baseHandlerConfig(auth, fakeSearcher{status: http.StatusOK, body: []byte(`{"rawData":"abc"}`)}, spend)
+	cfg.ProfilePrice = func(info *dbmodels.TokenInfo, period string) (float64, string, string) {
+		require.Equal(t, "team-org", info.OrganizationID)
+		require.Equal(t, auth.tokenInfo.Payer, info.Payer)
+		return 0.01, "client", "v5"
+	}
+	resp := httptest.NewRecorder()
+	NewHandler(cfg).ServeHTTP(resp, newRequest(validSearchBody))
+	require.Equal(t, 200, resp.Code)
+	require.Len(t, spend.calls, 1)
+	require.Equal(t, "team-org", spend.calls[0].OrganizationID)
+	require.Empty(t, auth.tokenInfo.OrganizationID)
+}
