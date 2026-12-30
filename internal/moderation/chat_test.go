@@ -22,6 +22,9 @@ func TestChatModeration(t *testing.T) {
 		{`{"spam":0.1}`, "stop", "allow"},
 		{`{"spam":0.95,"notes":"review","extra":{"foo":true}}`, "stop", "block"},
 		{`{"spam":"0.95"}`, "stop", "error"},
+		{`Scores in [0,1]: {"spam":0.95}`, "stop", "block"},
+		{`{"spam":0.1} [done]`, "stop", "allow"},
+		{`Result: [1, {"spam":0.1}]`, "stop", "error"},
 		{`[{"spam":0.1}]`, "stop", "error"},
 		{`{"spam":0.1} or {"spam":0.99}`, "stop", "error"},
 		{`{"spam":null}`, "stop", "error"},
@@ -280,5 +283,40 @@ func TestGeminiScoreSchema(t *testing.T) {
  "type":"object","required":["ads","spam"],"additionalProperties":false,
  "properties":{"ads":{"type":"number","minimum":0,"maximum":1},"spam":{"type":"number","minimum":0,"maximum":1}}
  }}}`, string(body["response_format"]))
+	}
+}
+
+func TestGeminiSchemaRetry(t *testing.T) {
+	for _, status := range []int{400, 422, 429, 503} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var requests []map[string]json.RawMessage
+			m := newChatModerator(t, func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]json.RawMessage
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+				requests = append(requests, body)
+				if len(requests) == 1 {
+					w.WriteHeader(status)
+					return
+				}
+				allowReply(w)
+			})
+			chat := m.adapter.(chatAdapter)
+			schema, err := json.Marshal(scoreResponseFormat(m.questions))
+			require.NoError(t, err)
+			chat.responseFormat = schema
+			m.adapter = chat
+			result := m.Check(t.Context(), "/v1/chat/completions", []byte(`{"messages":[{"role":"user","content":"hello"}]}`))
+			if status == 429 || status == 503 {
+				require.Len(t, requests, 1)
+				require.Equal(t, "error", result.Outcome)
+				return
+			}
+			require.Equal(t, "allow", result.Outcome)
+			require.Len(t, requests, 2)
+			require.Contains(t, requests[0], "response_format")
+			delete(requests[0], "response_format")
+			require.Equal(t, requests[0], requests[1])
+			require.NotEmpty(t, m.adapter.(chatAdapter).responseFormat)
+		})
 	}
 }
