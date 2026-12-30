@@ -567,3 +567,22 @@ func TestProfilePrice(t *testing.T) {
 		assert.Contains(t, spend.calls[0].Metadata, `"billing_profile_id":"client"`)
 	}
 }
+
+func TestProfilePriceTeamOnly(t *testing.T) {
+	auth := allowedAuth("k1")
+	auth.tokenInfo.OrganizationID = ""
+	auth.tokenInfo.TeamOrganizationID = "team-org"
+	spend := &fakeSpend{}
+	cfg := baseHandlerConfig(auth, fakeSearcher{status: http.StatusOK, body: []byte(`{"rawData":"abc"}`)}, spend)
+	cfg.ProfilePrice = func(info *dbmodels.TokenInfo, period string) (float64, string, string) {
+		require.Equal(t, "team-org", info.OrganizationID)
+		require.Equal(t, auth.tokenInfo.Payer, info.Payer)
+		return 0.01, "client", "v5"
+	}
+	resp := httptest.NewRecorder()
+	NewHandler(cfg).ServeHTTP(resp, newRequest(validSearchBody))
+	require.Equal(t, 200, resp.Code)
+	require.Len(t, spend.calls, 1)
+	require.Equal(t, "team-org", spend.calls[0].OrganizationID)
+	require.Empty(t, auth.tokenInfo.OrganizationID)
+}

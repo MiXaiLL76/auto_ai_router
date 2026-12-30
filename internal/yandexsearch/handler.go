@@ -254,6 +254,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	estimateUSD, period := h.pricing.CostForTime(sendTime)
 	var profile, version string
 	if h.profilePrice != nil {
+		// A team key can have a resolved organization even when its payer
+		// is the user. Keep cached auth immutable and preserve the payer.
+		if tokenInfo.OrganizationID == "" && tokenInfo.DirectOrganizationID == "" && tokenInfo.TeamOrganizationID != "" && !tokenInfo.TeamDangling && !tokenInfo.TeamOrganizationDangling {
+			billed := *tokenInfo
+			billed.OrganizationID = tokenInfo.TeamOrganizationID
+			tokenInfo = &billed
+		}
 		estimateUSD, profile, version = h.profilePrice(tokenInfo, period)
 		if profile == "" || version == "" || estimateUSD <= 0 || math.IsNaN(estimateUSD) || math.IsInf(estimateUSD, 0) {
 			writeError(w, http.StatusServiceUnavailable, "Yandex search pricing unavailable")
