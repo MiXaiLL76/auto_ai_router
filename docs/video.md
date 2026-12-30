@@ -116,8 +116,8 @@ Later price changes do not alter an active job.
 
 For completed jobs, the worker writes SpendLogs after copying the result to owned storage.
 For unfinished jobs, the worker saves any confirmed Runway charge and retries writing the SpendLog before releasing the hold.
-Runway retains credits for input moderation failures (`SAFETY.INPUT.*`) and for tasks it cancels while running.
 A job refused before submission is reported as `failed` at once and is never submitted; the worker then writes its SpendLog row, repeating only that write if it fails or AIR restarts.
+Runway retains credits for input moderation failures (`SAFETY.INPUT.*`) and for tasks it cancels while running.
 Therefore a job can be cancelled only until Runway starts generating it.
 `DELETE /v1/videos/{id}` reads the task first: once it has left Runway's queue the answer is 409 `generation_started`, and the job goes on and is billed as usual.
 A completed job answers 409 `already_completed`; a cancelled or failed one answers 200 with its final status, so `DELETE` can be repeated.
