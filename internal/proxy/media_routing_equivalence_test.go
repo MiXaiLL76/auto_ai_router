@@ -7,14 +7,24 @@ import (
 	"testing"
 )
 
-// TestAnalyzeRequestMedia_MatchesDetectMediaNeeds builds many random Chat and
-// Responses bodies -- audio, client/server video, images, tool definitions,
-// nested tool-result content, in random combinations -- and checks that
-// analyzeRequestMedia's mediaNeeds (the single-walk, format-aware entry point
-// orchestrator.go now uses) agrees with detectMediaNeeds (the original,
-// format-agnostic two-key scan, still exercised directly by
-// TestDetectMediaNeeds) on every one of them. Same validation virrius's own
-// prototype used (200,000 random bodies against detectMediaNeeds).
+// TestAnalyzeRequestMedia_MatchesDetectMediaNeeds builds many random
+// single-key Chat and Responses bodies -- audio, client/server video,
+// images, tool definitions, nested tool-result content, in random
+// combinations -- and checks that analyzeRequestMedia's mediaNeeds (the
+// single-walk, format-aware entry point orchestrator.go now uses) agrees
+// with detectMediaNeeds (the original, format-agnostic two-key scan, still
+// exercised directly by TestDetectMediaNeeds) on every one of them. Same
+// validation virrius's own prototype used (200,000 random bodies against
+// detectMediaNeeds).
+//
+// "Single-key": every generated body carries exactly the one items key its
+// format names (messages for Chat, input for Responses), like a real
+// request -- never both. detectMediaNeeds scans both keys unconditionally
+// where analyzeRequestMedia only reads the format's own key (visionItemsKey),
+// so the two deliberately diverge on a body that carries media under the
+// other key; TestAnalyzeRequestMedia_IgnoresForeignKeyMedia below pins that
+// down on its own, instead of this generator producing bodies that would
+// make the fatal-on-mismatch loop below meaningless for the dual-key case.
 func TestAnalyzeRequestMedia_MatchesDetectMediaNeeds(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
 	const n = 20000
@@ -26,6 +36,64 @@ func TestAnalyzeRequestMedia_MatchesDetectMediaNeeds(t *testing.T) {
 		if got != want {
 			t.Fatalf("case %d (chat=%v): analyzeRequestMedia=%+v detectMediaNeeds=%+v\nbody: %s", i, chat, got, want, body)
 		}
+	}
+}
+
+// TestAnalyzeRequestMedia_IgnoresForeignKeyMedia documents and locks in the
+// divergence TestAnalyzeRequestMedia_MatchesDetectMediaNeeds's doc comment
+// flags: a body carrying media under the key its own format does NOT read
+// (e.g. an input array with a video_read_call item on a /v1/chat/completions
+// body, which only reads messages) must not change analyzeRequestMedia's
+// result -- that media can never reach the request's own converter (it reads
+// one key, by the same visionItemsKey rule analyzeInputMedia already used
+// before this change), so it is never actually forwarded, and
+// analyzeRequestMedia correctly leaves it undetected. detectMediaNeeds, being
+// format-agnostic, picks it up regardless (checked here too, so the
+// assertion documents the real difference rather than hiding it).
+func TestAnalyzeRequestMedia_IgnoresForeignKeyMedia(t *testing.T) {
+	rng := rand.New(rand.NewSource(2))
+	const n = 5000
+	divergedOnce := false
+	for i := 0; i < n; i++ {
+		chat := i%2 == 0
+		ownBody, format := randomMediaBody(rng, chat)
+		foreignBody, _ := randomMediaBody(rng, !chat)
+
+		var own, foreign map[string]any
+		if err := json.Unmarshal(ownBody, &own); err != nil {
+			t.Fatalf("unmarshal own body: %v", err)
+		}
+		if err := json.Unmarshal(foreignBody, &foreign); err != nil {
+			t.Fatalf("unmarshal foreign body: %v", err)
+		}
+		foreignKey := "input"
+		if !chat {
+			foreignKey = "messages"
+		}
+		own[foreignKey] = foreign[foreignKey]
+		combined, err := json.Marshal(own)
+		if err != nil {
+			t.Fatalf("marshal combined body: %v", err)
+		}
+
+		wantOwnOnly := detectMediaNeeds(ownBody)
+		_, gotCombined := analyzeRequestMedia(combined, format)
+		if gotCombined != wantOwnOnly {
+			t.Fatalf("case %d (chat=%v): analyzeRequestMedia leaked foreign-key media: combined=%+v own-key-only=%+v\nbody: %s",
+				i, chat, gotCombined, wantOwnOnly, combined)
+		}
+
+		// detectMediaNeeds is format-agnostic: it reads the foreign key too,
+		// so on a case where the foreign body actually carried media,
+		// detectMediaNeeds(combined) picks up strictly more than
+		// wantOwnOnly -- recorded below to confirm this test exercised a
+		// genuine divergence at least once, not just vacuously-equal bodies.
+		if detectMediaNeeds(combined) != wantOwnOnly {
+			divergedOnce = true
+		}
+	}
+	if !divergedOnce {
+		t.Fatal("no case in this run actually carried media under the foreign key -- the random bodies never diverged, so this test proved nothing")
 	}
 }
 
