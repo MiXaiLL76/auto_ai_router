@@ -25,6 +25,15 @@ func TestChatModeration(t *testing.T) {
 		{`{"other":1}`, "stop", "error"},
 		{`{"spam":1}`, "length", "error"},
 		{"no verdict", "stop", "error"},
+		// A chat model routinely fences the object or writes a sentence around
+		// it. Both used to fail the unmarshal, and a classifier failure fails
+		// open -- the verdict is taken from the object either way now.
+		{"```json\n{\"spam\":0.58}\n```", "stop", "block"},
+		{"```\n{\"spam\":0.1}\n```", "stop", "allow"},
+		{"Here is the result: {\"spam\":0.58}", "stop", "block"},
+		// A key the classifier invented on top of the policy's own is ignored:
+		// the verdict reads the questions by name.
+		{`{"spam":0.1,"notes":0.9}`, "stop", "allow"},
 	} {
 		t.Run(tc.answer+tc.finish, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -215,6 +224,28 @@ func TestModerationChatExamples(t *testing.T) {
 			result := m.Check(t.Context(), "/v1/messages", []byte(`{"messages":[{"role":"user","content":[{"type":"audio","source":{"type":"base64","media_type":"audio/wav","data":"SGk="}}]}]}`))
 			require.Equal(t, "no_input", result.Outcome)
 			require.Len(t, result.SkippedAttachments, 1)
+		})
+	}
+}
+
+// A classifier reply is only useful if its object survives whatever the model
+// wrapped it in: a fenced block, a sentence, or nothing at all. What is not a
+// single balanced object must stay as it is, so a malformed reply still fails.
+func TestJSONObjectExtraction(t *testing.T) {
+	for _, tc := range []struct{ name, content, want string }{
+		{"bare", `{"spam":0.1}`, `{"spam":0.1}`},
+		{"padded", "  {\"spam\":0.1}\n", `{"spam":0.1}`},
+		{"fenced json", "```json\n{\"spam\":0.1}\n```", `{"spam":0.1}`},
+		{"fenced plain", "```\n{\"spam\":0.1}\n```", `{"spam":0.1}`},
+		{"prose before", `Sure. {"spam":0.1}`, `{"spam":0.1}`},
+		{"prose both sides", `Result: {"spam":0.1} -- done`, `{"spam":0.1}`},
+		{"nested object", `{"a":{"b":0.1}}`, `{"a":{"b":0.1}}`},
+		{"no object", "no verdict", "no verdict"},
+		{"only opening brace", "{ oops", "{ oops"},
+		{"empty", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, jsonObject(tc.content))
 		})
 	}
 }

@@ -37,6 +37,33 @@ func TestModerationConfig(t *testing.T) {
 	require.False(t, disabled.AppliesTo("/v1/messages"))
 }
 
+// An image generation is screened like any other request that carries its text
+// in `prompt`; an image edit is not, because its multipart body is not parsed
+// into moderation input. Both are stated here so neither changes by accident.
+func TestModerationAppliesToImagePaths(t *testing.T) {
+	cfg := ModerationConfig{Enabled: true, ProjectID: "moderation-test", CredentialsFile: "account.json", QuestionsFile: "questions.json"}
+	require.NoError(t, cfg.validate())
+	require.True(t, cfg.AppliesTo("/v1/images/generations"))
+	require.False(t, cfg.AppliesTo("/v1/images/edits"))
+
+	// `paths` still only narrows the supported set, and an unsupported path is
+	// refused rather than silently ignored.
+	narrowed := cfg
+	narrowed.Paths = []string{"/v1/chat/completions"}
+	require.NoError(t, narrowed.validate())
+	require.False(t, narrowed.AppliesTo("/v1/images/generations"))
+
+	images := cfg
+	images.Paths = []string{"/v1/images/generations"}
+	require.NoError(t, images.validate())
+	require.True(t, images.AppliesTo("/v1/images/generations"))
+	require.False(t, images.AppliesTo("/v1/chat/completions"))
+
+	edits := cfg
+	edits.Paths = []string{"/v1/images/edits"}
+	require.Error(t, edits.validate())
+}
+
 func TestModerationConfigProviders(t *testing.T) {
 	valid := ModerationConfig{Enabled: true, ProjectID: "moderation-test", CredentialsFile: "account.json", QuestionsFile: "questions.json"}
 
