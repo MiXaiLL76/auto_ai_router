@@ -433,27 +433,86 @@ unsafe extern "C" fn jsonscan_apply_patches(
     replacement_count: usize,
     output: *mut u8,
     output_len: usize,
-) {
+) -> isize {
     let body = unsafe { body.get() };
-    let patches = unsafe { slice::from_raw_parts(patches, count) };
+    let patches = if count == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(patches, count) }
+    };
     let replacements = if replacement_count == 0 {
         &[]
     } else {
         unsafe { slice::from_raw_parts(replacements, replacement_count) }
     };
-    let mut out = Output {
-        bytes: unsafe { slice::from_raw_parts_mut(output, output_len) },
-        at: 0,
+    let mut output = if output.is_null() {
+        None
+    } else {
+        Some(unsafe { slice::from_raw_parts_mut(output, output_len) })
     };
-    let mut at = 0;
-    for patch in patches {
-        out.write(&body[at..patch.start]);
-        if patch.replacement != REMOVE {
-            out.write(unsafe { replacements[patch.replacement].get() });
+    let mut size = 0usize;
+    let mut emit = |data: &[u8]| {
+        let end = size.checked_add(data.len())?;
+        if let Some(output) = output.as_deref_mut() {
+            output.get_mut(size..end)?.copy_from_slice(data);
         }
-        at = patch.end;
-    }
-    out.write(&body[at..]);
+        size = end;
+        Some(())
+    };
+    let applied = (|| {
+        let mut at = 0;
+        for patch in patches {
+            if patch.start > patch.end || patch.end > body.len() {
+                return None;
+            }
+            emit(body.get(at..patch.start)?)?;
+            if patch.replacement != REMOVE {
+                emit(unsafe { replacements.get(patch.replacement)?.get() })?;
+            }
+            at = patch.end;
+        }
+        emit(body.get(at..)?)
+    })();
+    applied
+        .and_then(|()| isize::try_from(size).ok())
+        .unwrap_or(-1)
+}
+
+#[cfg(test)]
+#[test]
+fn apply_patches_rejects_invalid_indices_and_capacity() {
+    let apply = |patches: &[Patch], output: &mut [u8]| unsafe {
+        jsonscan_apply_patches(
+            Bytes {
+                data: b"abc".as_ptr(),
+                len: 3,
+            },
+            patches.as_ptr(),
+            patches.len(),
+            std::ptr::null(),
+            0,
+            output.as_mut_ptr(),
+            output.len(),
+        )
+    };
+    let remove = |start, end| Patch {
+        start,
+        end,
+        replacement: REMOVE,
+    };
+    let mut output = [0; 3];
+    assert_eq!(apply(&[remove(1, 2)], &mut output), 2);
+    assert_eq!(&output[..2], b"ac");
+    assert_eq!(apply(&[remove(1, 2)], &mut output[..1]), -1);
+    assert_eq!(apply(&[remove(2, 1)], &mut output), -1);
+    assert_eq!(apply(&[remove(1, 4)], &mut output), -1);
+    assert_eq!(apply(&[remove(0, 2), remove(1, 3)], &mut output), -1);
+    let invalid_replacement = Patch {
+        start: 1,
+        end: 2,
+        replacement: 0,
+    };
+    assert_eq!(apply(&[invalid_replacement], &mut output), -1);
 }
 
 #[unsafe(no_mangle)]

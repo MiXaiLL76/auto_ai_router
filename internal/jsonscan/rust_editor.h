@@ -16,7 +16,8 @@ typedef int (*editor_visit)(uintptr_t, size_t, editor_member *, size_t, size_t);
 typedef void (*editor_finish)(uintptr_t, editor_patch *, size_t);
 
 bool jsonscan_edit_objects(jsonscan_bytes, uintptr_t, editor_opaque, editor_visit, editor_finish);
-void jsonscan_apply_patches(jsonscan_bytes, const editor_patch *, size_t,
+/* NULL output measures the result. Returns -1 on invalid patches or capacity. */
+ptrdiff_t jsonscan_apply_patches(jsonscan_bytes, const editor_patch *, size_t,
 	const jsonscan_bytes *, size_t, uint8_t *, size_t);
 
 #endif

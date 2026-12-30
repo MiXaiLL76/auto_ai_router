@@ -173,37 +173,25 @@ func jsonscanGoFinish(handle C.uintptr_t, data *C.editor_patch, count C.size_t) 
 			editor.panicValue = value
 		}
 	}()
-	size := len(editor.body)
-	patches := unsafe.Slice(data, int(count))
 	var pins runtime.Pinner
 	defer pins.Unpin()
 	views := make([]C.jsonscan_bytes, len(editor.replacements))
-	var at C.size_t
-	for _, patch := range patches {
-		// Defer malformed callback edits to a recoverable Go bounds panic.
-		_ = editor.body[at:patch.start]
-		_ = editor.body[patch.start:patch.end]
-		at = patch.end
-		size -= int(patch.end - patch.start)
-		if patch.replacement != noNativeIndex {
-			raw := editor.replacements[patch.replacement]
-			size += len(raw)
-			if views[patch.replacement].data == nil {
-				views[patch.replacement] = pinNativeBytes(&pins, raw)
-			}
-		}
+	for i, raw := range editor.replacements {
+		views[i] = pinNativeBytes(&pins, raw)
 	}
-	out := make([]byte, size)
-	// A replacement may make the document empty. Supply a non-null empty
-	// buffer to the native slice constructor in that case.
-	var empty C.uint8_t
-	destination := &empty
-	if len(out) != 0 {
-		destination = (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(out)))
+	body := nativeBytes(editor.body)
+	replacements := unsafe.SliceData(views)
+	replacementCount := C.size_t(len(views))
+	size := C.jsonscan_apply_patches(body, data, count, replacements, replacementCount, nil, 0)
+	if size < 0 {
+		panic("jsonscan: invalid editor patches")
 	}
-	C.jsonscan_apply_patches(
-		nativeBytes(editor.body), data, count,
-		unsafe.SliceData(views), C.size_t(len(views)), destination, C.size_t(len(out)),
-	)
+	out := make([]byte, int(size))
+	if size != 0 && C.jsonscan_apply_patches(
+		body, data, count, replacements, replacementCount,
+		(*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(out))), C.size_t(len(out)),
+	) != size {
+		panic("jsonscan: invalid editor patches")
+	}
 	editor.result = out
 }
