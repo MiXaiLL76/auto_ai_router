@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"time"
@@ -110,13 +111,16 @@ type PricingTable interface {
 	CostForTime(t time.Time) (usd float64, period string)
 }
 
-// HandlerConfig configures a Handler.
+// ProfilePrice resolves the final USD amount from the authenticated organization.
+type ProfilePrice func(*dbmodels.TokenInfo, string) (usd float64, profile, version string)
+
 type HandlerConfig struct {
-	Client  Searcher
-	Auth    Authenticator
-	Spend   SpendRecorder
-	Quota   QuotaChecker
-	Pricing PricingTable
+	ProfilePrice ProfilePrice
+	Client       Searcher
+	Auth         Authenticator
+	Spend        SpendRecorder
+	Quota        QuotaChecker
+	Pricing      PricingTable
 	// Kafka publishes the expanded analytics copy of each spend entry to the
 	// air.spend_logs topic ClickHouse ingests; nil disables it (no-op). Unlike
 	// Postgres billing it is best-effort by construction — a publish failure is
@@ -143,6 +147,7 @@ type HandlerConfig struct {
 
 // Handler serves POST /v1/search/yandex.
 type Handler struct {
+	profilePrice   ProfilePrice
 	client         Searcher
 	auth           Authenticator
 	spend          SpendRecorder
@@ -176,6 +181,7 @@ func NewHandler(cfg HandlerConfig) *Handler {
 		logger = slog.Default()
 	}
 	return &Handler{
+		profilePrice:   cfg.ProfilePrice,
 		client:         cfg.Client,
 		auth:           cfg.Auth,
 		spend:          cfg.Spend,
@@ -246,6 +252,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	sendTime := time.Now()
 	estimateUSD, period := h.pricing.CostForTime(sendTime)
+	var profile, version string
+	if h.profilePrice != nil {
+		estimateUSD, profile, version = h.profilePrice(tokenInfo, period)
+		if profile == "" || version == "" || estimateUSD <= 0 || math.IsNaN(estimateUSD) || math.IsInf(estimateUSD, 0) {
+			writeError(w, http.StatusServiceUnavailable, "Yandex search pricing unavailable")
+			return
+		}
+	}
 
 	res, err := budgetReserve(r.Context(), h.budget, tokenInfo, estimateUSD, h.logger)
 	if err != nil {
@@ -282,7 +296,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res.settle(r.Context(), h.budget, estimateUSD, h.logger)
-	h.commitSpend(r.Context(), tokenInfo, start, duration, estimateUSD, period, status, "success")
+	h.commitSpend(r.Context(), tokenInfo, start, duration, estimateUSD, period, profile, version, status, "success")
 }
 
 // handleUpstreamError classifies a failed Search call and, for a timeout
@@ -307,7 +321,7 @@ func (h *Handler) handleUpstreamError(w http.ResponseWriter, r *http.Request, to
 	// is never billed, timeout included.
 }
 
-func (h *Handler) commitSpend(ctx context.Context, tokenInfo *dbmodels.TokenInfo, start time.Time, duration time.Duration, spendUSD float64, period string, upstreamStatus int, status string) {
+func (h *Handler) commitSpend(ctx context.Context, tokenInfo *dbmodels.TokenInfo, start time.Time, duration time.Duration, spendUSD float64, period, profile, version string, upstreamStatus int, status string) {
 	requestID := requestIDFor(ctx)
 	meta := map[string]any{
 		"air_event_id":    requestID,
@@ -315,6 +329,10 @@ func (h *Handler) commitSpend(ctx context.Context, tokenInfo *dbmodels.TokenInfo
 		"pricing_period":  period,
 		"upstream_status": upstreamStatus,
 		"request_count":   1,
+	}
+	if profile != "" {
+		meta["spend_logs_metadata"] = map[string]string{"billing_profile_id": profile, "billing_profile_version": version, "billing_price_source": "db"}
+		meta["cost_breakdown"] = map[string]float64{"total_cost": spendUSD}
 	}
 	// Same key the LLM path writes (addRequestSpendMetadata), so a search
 	// row joins the credential-based Grants/provider views like a model row.

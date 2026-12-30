@@ -1071,3 +1071,39 @@ func TestBillingPriceResolver_DBOnlyOrgBaselineStaysOnTheSnapshot(t *testing.T) 
 	assert.Equal(t, float64(5), resolved.OutputCostPerImage,
 		"a non-live db baseline must resolve the reference from the policy's own snapshot (5), not a live priceProfileStore lookup (50)")
 }
+
+func TestYandexSearchPriceFromOrganization(t *testing.T) {
+	rows, _, err := routermodels.DecodeStrictPriceProfile([]byte(`{"yandex-search":{"tool_cost_per_call":{"web_sync_day":0.007463529412,"web_sync_night":0.005597647059}}}`), "test")
+	require.NoError(t, err)
+	profiles := routermodels.NewPriceProfileStore()
+	profiles.Replace(map[string]routermodels.PriceProfileVersion{"client": {Version: "v5", Prices: rows}})
+	policies := routermodels.NewOrganizationPolicyStore()
+	policies.Replace(map[string]*routermodels.OrganizationPolicy{"org": {OrganizationID: "org", PriceProfileID: "client"}})
+	p := &Proxy{priceProfileStore: profiles}
+	p.SetOrganizationPolicies(routermodels.MergeOrganizationPolicies(nil, policies))
+	info := &dbmodels.TokenInfo{TeamOrganizationID: "org"}
+	usd, id, v := p.YandexSearchPrice(info, "day")
+	require.Equal(t, 0.007463529412, usd)
+	require.Equal(t, "client", id)
+	require.Equal(t, "v5", v)
+	usd, _, _ = p.YandexSearchPrice(info, "night")
+	require.Equal(t, 0.005597647059, usd)
+	info.TeamDangling = true
+	usd, _, _ = p.YandexSearchPrice(info, "day")
+	require.Zero(t, usd)
+	info.TeamDangling = false
+	profiles.Replace(nil)
+	usd, _, _ = p.YandexSearchPrice(info, "day")
+	require.Zero(t, usd)
+}
+
+func TestYandexSearchStrictPrice(t *testing.T) {
+	for _, raw := range []string{
+		`{"yandex-search":{"tool_cost_per_call":{"web_sync_day":1}}}`,
+		`{"yandex-search":{"tool_cost_per_call":{"web_sync_day":1,"web_sync_night":0}}}`,
+		`{"chat":{"tool_cost_per_call":{"web_sync_day":1,"web_sync_night":1}}}`,
+	} {
+		_, _, err := routermodels.DecodeStrictPriceProfile([]byte(raw), "test")
+		require.Error(t, err)
+	}
+}

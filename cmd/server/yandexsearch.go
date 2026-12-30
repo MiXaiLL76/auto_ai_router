@@ -91,7 +91,12 @@ func initializeYandexSearchOrExit(cfg *config.Config, prx *proxy.Proxy, db litel
 	quota := yandexsearch.NewFolderQuota(redisBackend.Client(), cfg.YandexSearch.RedisKeyPrefix,
 		cfg.YandexSearch.RPS, cfg.YandexSearch.HourlyLimit)
 
+	var profilePrice yandexsearch.ProfilePrice
+	if cfg.YandexSearch.Pricing.Source == "db" {
+		profilePrice = prx.YandexSearchPrice
+	}
 	return yandexsearch.NewHandler(yandexsearch.HandlerConfig{
+		ProfilePrice:   profilePrice,
 		Client:         client,
 		Auth:           prx, // *proxy.Proxy satisfies yandexsearch.Authenticator structurally
 		Spend:          committer,

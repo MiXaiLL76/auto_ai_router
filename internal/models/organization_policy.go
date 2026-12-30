@@ -853,7 +853,14 @@ func decodeStrictPriceRow(label, modelID string, row json.RawMessage) (*ModelPri
 	if err := validateStrictImagePricing(fields, &price); err != nil {
 		return nil, fmt.Errorf("%s %q: %w", label, modelID, err)
 	}
-	if err := validateStrictToolAndModePricing(&price); err != nil {
+	// This endpoint has no token or model charges. Both final USD prices
+	// must be present in one row, and cannot be used on generative models.
+	if modelID == "yandex-search" {
+		rates := price.ToolCostPerCall
+		if len(fields) != 1 || len(rates) != 2 || rates["web_sync_day"] <= 0 || rates["web_sync_night"] <= 0 {
+			return nil, fmt.Errorf("%s %q: expected only positive web_sync_day and web_sync_night in tool_cost_per_call", label, modelID)
+		}
+	} else if err := validateStrictToolAndModePricing(&price); err != nil {
 		return nil, fmt.Errorf("%s %q: %w", label, modelID, err)
 	}
 	// A profile row need not repeat the provider: most rows (in a DB profile
