@@ -203,6 +203,7 @@ jobs:
     permissions:  # не меньше, чем просит image-scan.yml, иначе весь workflow не запустится
       contents: write
       issues: write
+      actions: write
 
   upload-assets:
     if: startsWith(github.ref, 'refs/tags/')

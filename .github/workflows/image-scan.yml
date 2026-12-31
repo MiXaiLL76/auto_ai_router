@@ -18,6 +18,7 @@ jobs:
     permissions:
       contents: write  # dependency submission API
       issues: write  # report of the scheduled scan
+      actions: write  # start image-fix.yml
     steps:
       # Pin the digest so the SBOM and the scan describe the same image even if
       # `latest` is re-pushed in the middle of the run.
@@ -132,7 +133,9 @@ jobs:
           if [ -z "$number" ]; then
             gh label create "$LABEL" --color B60205 --description "Findings of the scheduled image scan" --force
             gh issue create --title "Vulnerabilities in the published image" --label "$LABEL" --body-file issue.md
+            gh workflow run image-fix.yml --ref main
           elif [ "$(gh issue view "$number" --json body --jq .body | tr -d '\r')" != "$(cat issue.md)" ]; then
             gh issue edit "$number" --body-file issue.md
             gh issue comment "$number" --body "The list of findings has changed: ${RUN_URL}"
+            gh workflow run image-fix.yml --ref main
           fi
