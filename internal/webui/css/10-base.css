@@ -1,0 +1,117 @@
+/* Bare elements. A page built from plain HTML already looks right; classes
+   are for the exceptions. */
+*,
+*::before,
+*::after { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: var(--text-md)/1.5 var(--mono);
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection { background: color-mix(in srgb, var(--link) 30%, transparent); }
+
+a { color: var(--link); text-decoration: none; text-underline-offset: 3px; }
+a:hover { text-decoration: underline; }
+
+h1 { margin: 0; font-size: var(--text-xl); line-height: 1.3; font-weight: 700; color: var(--strong); }
+h2 { margin: 36px 0 12px; font-size: var(--text-lg); font-weight: 700; color: var(--strong); }
+h3 { margin: 0; font-size: var(--text-md); font-weight: 700; color: var(--strong); }
+p { margin: 0 0 var(--gap); }
+strong { color: var(--strong); font-weight: 700; }
+small { font-size: var(--text-xs); color: var(--muted); }
+code,
+kbd { font: inherit; color: var(--strong); background: var(--weaker); border-radius: var(--radius); padding: 1px 5px; }
+kbd { font-size: var(--text-xs); margin-left: 4px; }
+dl,
+dd { margin: 0; }
+ul { margin: 0; padding: 0; list-style: none; }
+
+/* Tables */
+table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  font-size: var(--text-sm);
+}
+th,
+td { text-align: left; padding: 8px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
+thead th { font-weight: 400; font-size: var(--text-xs); color: var(--muted); background: var(--weak); white-space: nowrap; }
+thead th:first-child { border-top-left-radius: var(--radius-lg); }
+thead th:last-child { border-top-right-radius: var(--radius-lg); }
+tbody tr:last-child > * { border-bottom: 0; }
+tbody tr:hover > td { background: var(--weak); }
+.number { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* Forms */
+label { display: flex; flex-direction: column; gap: 5px; font-size: var(--text-xs); color: var(--muted); }
+input,
+select,
+textarea {
+  font: var(--text-sm)/1.5 var(--mono);
+  color: var(--strong);
+  background: var(--raised);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  padding: 6px 10px;
+  min-width: 0;
+}
+::placeholder { color: var(--faint); opacity: 1; }
+input:focus,
+select:focus,
+textarea:focus {
+  outline: 0;
+  border-color: var(--link);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--link) 30%, transparent);
+}
+:is(button, a, summary):focus-visible,
+label:has(input:focus-visible) > span { outline: 2px solid var(--link); outline-offset: 2px; }
+
+button {
+  font: var(--text-sm)/1.5 var(--mono);
+  cursor: pointer;
+  color: var(--strong);
+  background: var(--weaker);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 6px 14px;
+  white-space: nowrap;
+  transition: background-color 0.12s, border-color 0.12s;
+}
+button:hover { background: var(--line); border-color: var(--line-strong); }
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+button.link { border: 0; background: none; padding: 0; color: var(--link); }
+button.link:hover { background: none; text-decoration: underline; }
+
+fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
+legend { padding: 0 0 5px; font-size: var(--text-xs); color: var(--muted); }
+
+/* Bars. A <progress> rather than a styled <div>: its fill comes from the
+   value attribute, so no inline style is needed. */
+progress {
+  appearance: none;
+  -webkit-appearance: none;
+  display: block;
+  width: 100%;
+  height: 4px;
+  border: 0;
+  border-radius: 2px;
+  overflow: hidden;
+  background: var(--weaker);
+  color: var(--muted);
+}
+progress::-webkit-progress-bar { background: var(--weaker); }
+progress::-webkit-progress-value { background: currentColor; }
+progress::-moz-progress-bar { background: currentColor; }
+
+details > summary { cursor: pointer; }
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}

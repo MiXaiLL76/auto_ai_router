@@ -1,0 +1,46 @@
+/* The page frame: a sidebar and the page next to it. See templates/layout.html. */
+body { display: flex; min-height: 100vh; }
+
+.sidebar {
+  width: 236px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  padding: 20px 12px 16px;
+  border-right: 1px solid var(--line);
+  /* Stays in view on a long page. */
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow-y: auto;
+}
+
+.brand { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 0 10px 20px; color: var(--strong); font-weight: 700; }
+.brand:hover { text-decoration: none; }
+.brand-mark { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
+.brand-version { flex-basis: 100%; font-size: var(--text-xs); font-weight: 400; color: var(--faint); overflow-wrap: anywhere; }
+
+.sidebar nav { display: flex; flex-direction: column; gap: 2px; flex: 1; }
+.sidebar nav a { padding: 6px 10px; border-radius: var(--radius); color: var(--text); }
+.sidebar nav a:hover { background: var(--weak); color: var(--strong); text-decoration: none; }
+.sidebar nav a.active { background: var(--weaker); color: var(--strong); }
+.nav-label { padding: 0 10px 6px; color: var(--faint); font-size: var(--text-xs); }
+
+.sidebar-foot { display: flex; flex-direction: column; gap: 12px; padding: 14px 10px 0; border-top: 1px solid var(--line); font-size: var(--text-xs); }
+.sidebar-foot form { display: flex; flex-direction: column; gap: 8px; }
+.sidebar-foot .actions { display: flex; gap: 6px; }
+.sidebar-foot .actions button { flex: 1; padding: 3px 8px; font-size: var(--text-xs); }
+.sidebar-foot button.link { align-self: flex-start; font-size: var(--text-xs); }
+
+main { flex: 1; min-width: 0; max-width: 1680px; padding: 32px 40px 64px; }
+
+.page-head { margin-bottom: 24px; }
+.page-head .sub { margin: 6px 0 0; color: var(--muted); font-size: var(--text-sm); max-width: 110ch; }
+
+@media (max-width: 860px) {
+  body { flex-direction: column; }
+  .sidebar { position: static; width: auto; height: auto; border-right: 0; border-bottom: 1px solid var(--line); }
+  .sidebar nav { flex-direction: row; flex-wrap: wrap; margin-bottom: 12px; }
+  .nav-label { display: none; }
+  main { padding: 20px 16px 40px; }
+}

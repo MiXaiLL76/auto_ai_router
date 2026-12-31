@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -610,32 +609,6 @@ func TestHealthCheck_IncludesModelManagerOnlyWeights(t *testing.T) {
 	assert.Empty(t, rl.GetAllModelPairs(), "health visibility should not require registering an unlimited model limiter")
 }
 
-func TestVisualHealthCheck_Success(t *testing.T) {
-	prx := createHealthTestProxy(2)
-
-	req := httptest.NewRequest("GET", "/health/visual", nil)
-	w := httptest.NewRecorder()
-
-	prx.VisualHealthCheck(w, req)
-
-	assert.Equal(t, http.StatusOK, w.Code)
-	assert.Equal(t, "text/html; charset=utf-8", w.Header().Get("Content-Type"))
-	assert.Contains(t, w.Body.String(), "healthy")
-}
-
-func TestVisualHealthCheck_ServesHTML(t *testing.T) {
-	prx := createHealthTestProxy(1)
-
-	req := httptest.NewRequest("GET", "/vhealth", nil)
-	w := httptest.NewRecorder()
-
-	prx.VisualHealthCheck(w, req)
-
-	assert.Equal(t, http.StatusOK, w.Code)
-	assert.Equal(t, "text/html; charset=utf-8", w.Header().Get("Content-Type"))
-	assert.Contains(t, w.Body.String(), "System health")
-}
-
 func TestHealthCheck_MultipleModelsPerCredential(t *testing.T) {
 	logger := testhelpers.NewTestLogger()
 	f2b := fail2ban.New(3, 0, []int{401, 403, 500})
@@ -784,40 +757,6 @@ func TestHealthCheck_CredentialsWithoutSpecificModels(t *testing.T) {
 
 	// Should have model info even without specific model configuration for credential
 	assert.NotNil(t, status.Models)
-}
-
-func TestVisualHealthCheck_ContainsCredentialInfo(t *testing.T) {
-	logger := testhelpers.NewTestLogger()
-	f2b := fail2ban.New(3, 0, []int{401, 403, 500})
-	rl := ratelimit.New()
-
-	cred := config.CredentialConfig{
-		Name:    "openai_cred",
-		Type:    config.ProviderTypeOpenAI,
-		APIKey:  "sk-test",
-		BaseURL: "http://test.com",
-		RPM:     100,
-		TPM:     2000,
-	}
-
-	rl.AddCredentialWithTPM(cred.Name, cred.RPM, cred.TPM)
-
-	bal := balancer.New([]config.CredentialConfig{cred}, f2b, rl)
-	metrics := monitoring.New(false)
-	tm := auth.NewVertexTokenManager(logger)
-	mm := models.New(logger, 50, []config.ModelRPMConfig{})
-
-	prx := createProxyWithParams(bal, logger, 10, 30*time.Second, metrics, "test-key", rl, tm, mm, "test-version", "test-commit")
-
-	req := httptest.NewRequest("GET", "/health/visual", nil)
-	w := httptest.NewRecorder()
-
-	prx.VisualHealthCheck(w, req)
-
-	assert.Equal(t, http.StatusOK, w.Code)
-	body := w.Body.String()
-	// Should contain credential info
-	assert.NotEmpty(t, body)
 }
 
 func TestHealthCheck_ProxyCredentialLimitsFromRateLimiter(t *testing.T) {

@@ -1,0 +1,128 @@
+{{define "content"}}
+<header class="page-head">
+  <h1>{{.Title}}</h1>
+  <p class="sub">Credentials, their limits, and which credentials serve each model. Refreshes every {{.RefreshSeconds}}s.</p>
+</header>
+
+<form id="filters" class="toolbar" data-live hx-get="{{.Path}}" hx-target="#view" hx-sync="this:replace"
+  hx-trigger="load, submit, input delay:250ms, every {{.RefreshSeconds}}s">
+  <label class="grow">
+    filter models
+    <input type="search" name="q" value="{{.Data.Q}}" placeholder="claude, gpt, gemini…" autocomplete="off">
+  </label>
+  <fieldset class="segmented">
+    <legend>order models</legend>
+    <label><input type="radio" name="sort" value="name" {{if eq .Data.Sort "name"}}checked{{end}}><span>by name</span></label>
+    <label><input type="radio" name="sort" value="traffic" {{if eq .Data.Sort "traffic"}}checked{{end}}><span>busiest first</span></label>
+  </fieldset>
+  <button type="submit">refresh <kbd>R</kbd></button>
+  <span class="live" aria-hidden="true"></span>
+</form>
+
+<div id="view">{{template "loading" "Loading health…"}}</div>
+{{end}}
+
+{{define "view"}}
+<p class="view-status">
+  {{template "badge" (badge .StatusClass .Status)}}
+  <span class="muted">{{template "updated" .UpdatedAt}}</span>
+</p>
+
+<div class="stats">
+  <div class="stat">
+    <div class="value">{{pad2 .Total}}</div>credentials
+  </div>
+  <div class="stat">
+    <div class="value">{{pad2 .Available}}</div>available{{if .Total}} · {{.AvailablePct}}% up{{end}}
+  </div>
+  <div class="stat">
+    <div class="value">{{pad2 .Banned}}</div>banned{{if .AdminBanned}} · {{.AdminBanned}} by admin{{end}}
+  </div>
+  <div class="stat">
+    <div class="value">{{.ModelTotal}}</div>active models
+  </div>
+</div>
+
+<h2>credentials <span class="count">{{len .Credentials}}</span></h2>
+{{if .Credentials}}
+<div class="grid compact">
+  {{range .Credentials}}
+  <article class="card credential{{if .IsBanned}}{{if .Ban.Admin}} is-warn{{else}} is-bad{{end}}{{end}}" id="{{.ID}}">
+    <strong class="wrap">{{.Name}}</strong>
+    <div class="badges">
+      {{template "badge" (badge .TypeClass .Type)}}
+      <span class="badge quiet">weight {{count .Weight}}</span>
+      {{if .IsFallback}}<span class="badge quiet">fallback</span>{{end}}
+      {{if .IsBanned}}{{if .Ban.Admin}}<span class="badge warn">banned · admin</span>{{else}}<span class="badge bad">banned</span>{{end}}{{end}}
+    </div>
+    {{if .IsBanned}}
+    <p class="ban-note{{if .Ban.Admin}} warn{{else}} bad{{end}}">
+      {{if .Ban.Reason}}{{.Ban.Reason}} · {{end}}{{template "ban-until" .Ban}}{{if .Errors}}<br>{{.Errors}}{{end}}
+    </p>
+    {{end}}
+    <dl class="meters">
+      <dt>RPM</dt>
+      <dd>{{template "meter" .RPM}}</dd>
+      <dt>TPM</dt>
+      <dd>{{template "meter" .TPM}}</dd>
+    </dl>
+  </article>
+  {{end}}
+</div>
+{{else}}
+<p class="empty">No credentials are visible with this API key.</p>
+{{end}}
+
+<h2>models by priority <span class="count">{{if eq (len .Models) .ModelTotal}}{{.ModelTotal}}{{else}}{{len .Models}} of {{.ModelTotal}}{{end}}</span></h2>
+<p class="hint">
+  One card per model. The router tries the tiers top to bottom and moves to the next one only when a whole tier is
+  banned or at its limit; fallback credentials come last. RPM and TPM are a share of the limit — hover for the count.
+</p>
+{{if .Models}}
+<div class="grid wide">
+  {{range .Models}}
+  <article class="card flush model" id="{{.ID}}">
+    <header>
+      <strong class="wrap">{{.Model}}</strong>
+      <span class="badge info">{{count .RPM}} rpm</span>
+    </header>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>credential</th>
+            <th>router</th>
+            <th class="number">weight</th>
+            <th class="number">RPM</th>
+            <th class="number">TPM</th>
+            <th>status</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Groups}}
+          <tr class="tier{{if .IsServing}} serving{{end}}{{if .IsFallback}} fallback{{end}}">
+            <td colspan="6">{{.Label}} · {{.State}}</td>
+          </tr>
+          {{range .Rows}}
+          <tr>
+            <td class="clip" title="{{.Credential}}">{{.Credential}}</td>
+            <td class="clip muted" title="{{.Router}}">{{.Router}}</td>
+            <td class="number muted">{{count .Weight}}</td>
+            <td class="number">{{template "usage" .RPM}}</td>
+            <td class="number">{{template "usage" .TPM}}</td>
+            <td>{{template "badge" .Status}}</td>
+          </tr>
+          {{end}}
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </article>
+  {{end}}
+</div>
+{{else if .ModelTotal}}
+<p class="empty">No model matches “{{.Query.Q}}”.</p>
+{{else}}
+<p class="empty">No active models.</p>
+{{end}}
+{{end}}

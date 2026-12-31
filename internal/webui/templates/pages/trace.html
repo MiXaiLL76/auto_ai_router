@@ -1,0 +1,241 @@
+{{define "content"}}
+<header class="page-head">
+  <h1>{{.Title}}</h1>
+  <p class="sub">Where this router sends traffic, and what the routers behind it do with it. Refreshes every {{.RefreshSeconds}}s.</p>
+</header>
+
+<form id="filters" class="toolbar" data-live hx-get="{{.Path}}" hx-target="#view" hx-sync="this:replace"
+  hx-trigger="load, submit, input delay:250ms, every {{.RefreshSeconds}}s">
+  <label class="grow">
+    filter routes
+    <input type="search" name="q" value="{{.Data.Q}}" placeholder="credential, provider or model…" autocomplete="off">
+  </label>
+  <label>
+    show
+    <select name="mode">
+      <option value="all" {{if eq .Data.Mode "all"}}selected{{end}}>all routes</option>
+      <option value="primary" {{if eq .Data.Mode "primary"}}selected{{end}}>primary only</option>
+      <option value="fallback" {{if eq .Data.Mode "fallback"}}selected{{end}}>fallback only</option>
+      <option value="problems" {{if eq .Data.Mode "problems"}}selected{{end}}>limits &amp; errors</option>
+    </select>
+  </label>
+  <button type="submit">refresh <kbd>R</kbd></button>
+  <span class="live" aria-hidden="true"></span>
+</form>
+
+<div id="view">
+  {{template "state" .Data}}
+  {{template "loading" "Tracing the router chain…"}}
+</div>
+{{end}}
+
+{{/*
+  state: the part of the filter state that the view itself changes — the
+  router in focus and the provider filter. It lives inside the view, tied to
+  the form by the form attribute, so every refresh carries it. A tab or chip
+  is a submit button of the same form with the same name: its value is sent
+  after the hidden one and wins (see lastValue in format.go).
+*/}}
+{{define "state"}}
+<input type="hidden" form="filters" id="state-focus" name="focus" value="{{.Focus}}">
+<input type="hidden" form="filters" id="state-providers" name="providers" value="{{.ProvidersValue}}">
+{{end}}
+
+{{define "view"}}
+{{template "state" .Query}}
+<p class="view-status">
+  {{template "badge" (badge .StatusClass .Status)}}
+  <span class="muted">
+    {{.RouterCount}} routers · {{.CredentialCount}} credentials · {{.ModelRouteCount}} model routes ·
+    {{template "updated" .UpdatedAt}}
+  </span>
+</p>
+
+{{if not .Tabs}}
+<p class="empty">The router returned no trace.</p>
+{{else}}
+
+<h2>routes</h2>
+<div class="tabs">
+  {{range .Tabs}}
+  <button type="submit" form="filters" name="focus" value="{{.Path}}" class="tab{{if .Active}} active{{end}}"
+    aria-pressed="{{.Active}}">
+    <span class="dot {{.StatusClass}}"></span>{{.Label}} <small>{{.Routes}} routes</small>
+  </button>
+  {{end}}
+</div>
+
+<div class="chips">
+  <span class="label">providers</span>
+  <button type="submit" form="filters" name="providers" value="" class="chip{{if .AllProviders}} active{{end}}"
+    aria-pressed="{{.AllProviders}}">all</button>
+  {{range .Providers}}
+  <button type="submit" form="filters" name="providers" value="{{.Value}}" class="chip{{if .Active}} active{{end}}"
+    aria-pressed="{{.Active}}">{{.Name}}</button>
+  {{end}}
+</div>
+
+{{with .Focus}}
+<section class="route-root {{.StatusClass}}">
+  <div>
+    <span class="label">router in focus</span>
+    <strong class="wrap">{{.RouterID}}</strong>
+  </div>
+  <dl class="metrics">
+    <div><dt>status</dt><dd>{{.Status}}</dd></div>
+    <div><dt>routes shown</dt><dd>{{.Visible}} / {{.Routes}}</dd></div>
+    <div><dt>fallback</dt><dd>{{.FallbackCount}}</dd></div>
+    <div><dt>with problems</dt><dd>{{.Problems}}</dd></div>
+    <div><dt>models shown</dt><dd>{{.VisibleModels}}</dd></div>
+  </dl>
+</section>
+
+{{if not .Visible}}
+<p class="empty">No route matches the current filters.</p>
+{{end}}
+
+{{if .Primary}}
+<section class="lane primary">
+  <header>
+    <h3>Primary routes</h3>
+    <p>Traffic starts here.</p>
+  </header>
+  <div class="grid routes">{{range .Primary}}{{template "route-card" .}}{{end}}</div>
+</section>
+{{end}}
+
+{{if and .Primary .Fallback}}
+<p class="fallback-rule">falls back on <b>429</b> <b>5xx</b> <b>ban</b> <b>limit</b></p>
+{{end}}
+
+{{if .Fallback}}
+<section class="lane fallback">
+  <header>
+    <h3>Fallback routes</h3>
+    <p>Used only when every primary route is banned, failing or at its limit.</p>
+  </header>
+  <div class="grid routes">{{range .Fallback}}{{template "route-card" .}}{{end}}</div>
+</section>
+{{end}}
+{{end}}
+
+<h2>chain topology</h2>
+<p class="hint">Every router reachable from this one, with its own provider credentials. A branch is a proxy credential.</p>
+<ul class="tree">{{template "topology" .Topology}}</ul>
+
+<h2>router &amp; credential data</h2>
+{{range .Routers}}
+<details class="card flush router" id="{{.ID}}" {{if .Open}}open{{end}}>
+  <summary>
+    <strong class="wrap">{{.RouterID}}</strong>
+    {{template "badge" (badge .StatusClass .Status)}}
+    {{if .Via}}<span class="muted">via {{.Via}}</span>{{end}}
+    <span class="muted push">{{.Visible}} / {{.Total}} credentials</span>
+  </summary>
+  <div class="scroll">
+    <table>
+      <thead>
+        <tr>
+          <th>credential</th>
+          <th>source</th>
+          <th>line</th>
+          <th>model provider</th>
+          <th>status</th>
+          <th>url</th>
+          <th class="number">RPM</th>
+          <th class="number">TPM</th>
+          <th class="number">models</th>
+          <th>examples</th>
+          <th>errors</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .Rows}}
+        <tr>
+          <td>{{.Name}}</td>
+          <td class="muted" title="api: {{.APIType}}">{{.Source}}</td>
+          <td>{{template "badge" (badge .RoleClass .Role)}}</td>
+          <td class="muted">{{.Families}}</td>
+          <td>{{template "badge" .Status}}</td>
+          <td class="muted" title="{{.URLTitle}}">{{.URLText}}</td>
+          <td class="number muted">{{.RPM}}</td>
+          <td class="number muted">{{.TPM}}</td>
+          <td class="number muted">{{.Models}}</td>
+          <td class="muted" title="{{.ExamplesTT}}">{{.Examples}}</td>
+          <td class="bad-text">{{.Errors}}</td>
+        </tr>
+        {{else}}
+        <tr>
+          <td colspan="11" class="muted">No credential matches the current filters.</td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+</details>
+{{end}}
+
+{{end}}
+{{end}}
+
+{{define "route-card"}}
+<article class="card route {{.Role}} is-{{.StatusClass}}" id="{{.ID}}" title="api protocol: {{.APITypes}}">
+  <header>
+    <strong class="wrap">{{.Title}}</strong>
+    <span class="badge quiet">{{.Role}}</span>
+  </header>
+  <p class="route-status">
+    <span class="dot {{.StatusClass}}"></span>{{.StatusText}}
+    {{if .IsProxy}}<span class="badge info">proxy</span>{{end}}
+  </p>
+  <p class="route-url" title="{{.URLTitle}}">{{if .URLText}}{{.URLText}}{{else}}<span class="faint">no url reported</span>{{end}}</p>
+  <dl class="metrics">
+    <div><dt>credentials</dt><dd>{{.Credentials}}</dd></div>
+    <div><dt>models</dt><dd>{{.Models}}</dd></div>
+    <div><dt>weight</dt><dd>{{.Weight}}</dd></div>
+    <div><dt>RPM</dt><dd>{{.RPM}}</dd></div>
+  </dl>
+  <div class="chips" title="{{.ModelNames}}">
+    {{range .Families}}<span class="chip">{{.}}</span>{{end}}
+    {{if .MoreCount}}<span class="chip">+{{.MoreCount}}</span>{{end}}
+  </div>
+  <progress class="{{.StatusClass}}" max="100" value="{{.UsagePct}}"></progress>
+  {{if .DrillPath}}
+  <button type="submit" form="filters" name="focus" value="{{.DrillPath}}" class="link">open this router →</button>
+  {{end}}
+</article>
+{{end}}
+
+{{define "topology"}}
+<li>
+  <div class="node is-{{.StatusClass}}">
+    <div class="node-head">
+      {{if .Via}}<span class="edge">via {{.Via}}{{if .EdgeRPM}} · {{.EdgeRPM}}{{end}}</span>{{end}}
+      <strong class="wrap">{{.RouterID}}</strong>
+      {{if .Error}}
+      <span class="badge bad" title="{{.Error}}">unreachable</span>
+      {{else}}
+      {{template "badge" (badge .StatusClass .Status)}}
+      <span class="muted">{{.OK}}/{{.Total}} ok</span>
+      {{end}}
+      {{if .Cut}}<span class="muted">· routers behind it are not drawn</span>{{end}}
+    </div>
+    {{if .Leaves}}
+    <ul class="leaves">
+      {{range .Leaves}}
+      <li>
+        <span class="dot {{if .IsBanned}}bad{{else}}ok{{end}}"></span>
+        <span class="wrap">{{.Name}}</span>
+        <span class="muted">{{.Type}}</span>
+        {{if .RPM}}<span class="muted">{{.RPM}}</span>{{end}}
+        {{if .IsBanned}}<span class="bad-text">banned{{if .Errors}} · {{.Errors}}{{end}}</span>{{end}}
+      </li>
+      {{end}}
+    </ul>
+    {{end}}
+  </div>
+  {{if .Children}}
+  <ul>{{range .Children}}{{template "topology" .}}{{end}}</ul>
+  {{end}}
+</li>
+{{end}}

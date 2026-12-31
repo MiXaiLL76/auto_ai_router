@@ -80,7 +80,3 @@ func (r *Router) handleReadiness(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 }
-
-func (r *Router) handleVisualHealth(w http.ResponseWriter, req *http.Request) {
-	r.proxy.VisualHealthCheck(w, req)
-}

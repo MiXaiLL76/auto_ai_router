@@ -371,10 +371,6 @@ func TestHandleTrace_DepthParam_Missing(t *testing.T) {
 	assert.NotEmpty(t, resp.Status)
 }
 
-// ============================================================================
-// HandleVisualTrace HTTP handler tests
-// ============================================================================
-
 // TestTraceCheck_MultipleUpstreams_Parallel verifies that multiple proxy credentials
 // are fetched concurrently. Each upstream introduces a 100ms delay; with sequential
 // fetching 3 upstreams would take ≥300ms, but parallel fetching finishes in ~100ms.
@@ -420,26 +416,3 @@ func TestTraceCheck_MultipleUpstreams_Parallel(t *testing.T) {
 	}
 }
 
-// TestHandleVisualTrace_HTML verifies that HandleVisualTrace responds with HTTP 200,
-// Content-Type text/html, and a non-empty body.
-func TestHandleVisualTrace_HTML(t *testing.T) {
-	prx := buildTraceProxy("r", openaiCredential("c"))
-
-	req := httptest.NewRequest("GET", "/vtrace", nil)
-	w := httptest.NewRecorder()
-	prx.HandleVisualTrace(w, req)
-
-	assert.Equal(t, http.StatusOK, w.Code)
-	assert.Contains(t, w.Header().Get("Content-Type"), "text/html",
-		"Content-Type must be text/html for visual trace endpoint")
-	body := w.Body.String()
-	assert.NotEmpty(t, body, "visual trace response body must not be empty")
-	assert.Contains(t, body, "route diagram")
-	assert.Contains(t, body, "chain diagram")
-	assert.Contains(t, body, "providerFilters")
-	assert.Contains(t, body, "route-provider-url")
-	assert.Contains(t, body, "chainDiagramWrap")
-	assert.Contains(t, body, "mermaid@11")
-	assert.Contains(t, body, "CHAIN_ZOOM_MAX = 20")
-	assert.NotContains(t, body, "Downstream routers")
-}

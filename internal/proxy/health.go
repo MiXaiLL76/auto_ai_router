@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"context"
-	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -10,7 +9,6 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/fail2ban"
 	"github.com/mixaill76/auto_ai_router/internal/httputil"
-	"github.com/mixaill76/auto_ai_router/internal/proxy/webui"
 	"github.com/mixaill76/auto_ai_router/internal/ratelimit"
 	"github.com/mixaill76/auto_ai_router/internal/scope"
 )
@@ -504,9 +502,4 @@ func findCredential(creds []config.CredentialConfig, credentialName string) (con
 		}
 	}
 	return config.CredentialConfig{}, false
-}
-
-// VisualHealthCheck serves the static health dashboard HTML.
-func (p *Proxy) VisualHealthCheck(w http.ResponseWriter, r *http.Request) {
-	webui.ServeHealth(w, r)
 }

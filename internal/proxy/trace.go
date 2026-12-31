@@ -11,7 +11,6 @@ import (
 
 	"github.com/mixaill76/auto_ai_router/internal/config"
 	"github.com/mixaill76/auto_ai_router/internal/httputil"
-	"github.com/mixaill76/auto_ai_router/internal/proxy/webui"
 	"github.com/mixaill76/auto_ai_router/internal/scope"
 )
 
@@ -114,17 +113,7 @@ func (p *Proxy) HandleTrace(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Proxy) HandleTraceScoped(w http.ResponseWriter, r *http.Request, visibility scope.Context) {
-	depth := defaultTraceDepth
-	if d := r.URL.Query().Get("depth"); d != "" {
-		if n, err := strconv.Atoi(d); err == nil && n >= 0 && n <= 10 {
-			depth = n
-		}
-	}
-
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-
-	trace := p.TraceCheckScoped(ctx, depth, visibility)
+	trace := p.TraceForRequest(r, visibility)
 
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(trace); err != nil {
@@ -132,7 +121,23 @@ func (p *Proxy) HandleTraceScoped(w http.ResponseWriter, r *http.Request, visibi
 	}
 }
 
-// HandleVisualTrace serves the static trace dashboard HTML.
-func (p *Proxy) HandleVisualTrace(w http.ResponseWriter, r *http.Request) {
-	webui.ServeTrace(w, r)
+// traceTimeout bounds a whole chain trace, however many routers it spans.
+const traceTimeout = 15 * time.Second
+
+// TraceForRequest builds the trace a request asks for: the chain is followed
+// to the depth given by ?depth= (0..10; the default when absent or invalid)
+// and limited to what visibility may see. Shared by the /trace JSON endpoint
+// and the web console's trace page, so both show the same thing.
+func (p *Proxy) TraceForRequest(r *http.Request, visibility scope.Context) *httputil.ProxyTraceResponse {
+	depth := defaultTraceDepth
+	if d := r.URL.Query().Get("depth"); d != "" {
+		if n, err := strconv.Atoi(d); err == nil && n >= 0 && n <= 10 {
+			depth = n
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), traceTimeout)
+	defer cancel()
+
+	return p.TraceCheckScoped(ctx, depth, visibility)
 }

@@ -1,0 +1,63 @@
+/* Router chain trace: templates/pages/trace.html. */
+
+.tabs + .chips { margin-bottom: var(--gap); }
+
+/* The router in focus. */
+.route-root {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 32px;
+  padding: 14px 18px;
+  margin-bottom: var(--gap);
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--faint);
+  border-radius: var(--radius-lg);
+}
+.route-root.ok { border-left-color: var(--ok); }
+.route-root.warn { border-left-color: var(--warn); }
+.route-root.bad { border-left-color: var(--bad); }
+.route-root > div { display: flex; flex-direction: column; min-width: 0; }
+.route-root strong { font-size: var(--text-lg); }
+
+/* A lane is one line of routes: primary or fallback. */
+.lane { padding: 14px; border: 1px solid var(--line); border-radius: var(--radius-lg); }
+.lane.fallback { border-style: dashed; }
+.lane > header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin-bottom: 12px; }
+.lane > header p { margin: 0; font-size: var(--text-sm); color: var(--muted); }
+.grid.routes { gap: 12px; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); }
+
+.fallback-rule { margin: 10px 0; text-align: center; font-size: var(--text-xs); color: var(--muted); }
+.fallback-rule b { margin-left: 4px; padding: 0 6px; font-weight: 400; color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent); border-radius: var(--radius); }
+
+.route { display: flex; flex-direction: column; gap: 10px; padding: 14px; }
+.route > header { margin: 0; }
+.route p { margin: 0; }
+.route-status { display: flex; align-items: center; gap: 8px; font-size: var(--text-sm); color: var(--strong); }
+.route-url { font-size: var(--text-xs); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.route button.link { align-self: flex-start; font-size: var(--text-xs); }
+
+/* The chain as a tree: each router is a box, each proxy credential a branch. */
+.tree,
+.tree ul:not(.leaves) { display: flex; flex-direction: column; gap: 10px; }
+.tree ul:not(.leaves) { margin: 10px 0 0 18px; padding-left: 22px; border-left: 1px solid var(--line-strong); }
+.tree ul:not(.leaves) > li { position: relative; }
+.tree ul:not(.leaves) > li::before { content: ""; position: absolute; left: -22px; top: 20px; width: 22px; border-top: 1px solid var(--line-strong); }
+
+.node { display: inline-flex; flex-direction: column; gap: 8px; max-width: 100%; padding: 10px 14px; background: var(--raised); border: 1px solid var(--line); border-left: 2px solid var(--faint); border-radius: var(--radius-lg); }
+.node.is-ok { border-left-color: var(--ok); }
+.node.is-warn { border-left-color: var(--warn); }
+.node.is-bad { border-left-color: var(--bad); }
+.node-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: var(--text-sm); }
+.node .edge { flex-basis: 100%; font-size: var(--text-xs); color: var(--faint); }
+.leaves { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 2px 20px; min-width: min(560px, 100%); font-size: var(--text-xs); }
+.leaves li { display: flex; align-items: baseline; gap: 8px; }
+.leaves .dot { align-self: center; }
+
+/* One router's credentials, folded away until asked for. */
+details.router { margin-bottom: 8px; }
+details.router > summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 10px 14px; font-size: var(--text-sm); }
+details.router[open] > summary { border-bottom: 1px solid var(--line); }
+details.router td { white-space: nowrap; }

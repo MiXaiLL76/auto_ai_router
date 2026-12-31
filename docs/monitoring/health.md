@@ -41,6 +41,16 @@ http://localhost:8080/vhealth
 
 ![vhealth dashboard](vhealth.png)
 
+The page appears at once and then loads its data, refreshing it every 30 seconds. It shows the same scoped view as `/health`: enter an API key in the sidebar to see what that key may see (the key stays in the browser tab and is sent to this router only).
+
+The model filter and the sort order are part of the address, so a view can be bookmarked or shared:
+
+```
+http://localhost:8080/vhealth?q=claude&sort=traffic
+```
+
+The console is served entirely from the router binary — pages, styles and scripts — and makes no request to any other host, so it works on a network with no internet access.
+
 ## Notes
 
 - Health endpoints do not require authentication. Missing, invalid, or temporarily unverifiable API keys use the public view, which only includes credentials without `scopes`
