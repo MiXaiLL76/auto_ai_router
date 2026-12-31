@@ -212,6 +212,8 @@ func (p *Proxy) orchestrateRequest(
 	markerPresent := credentialDenylistState(r.Context()).markerPresent
 	masterKeyAuthenticated := p.isMasterKey(logCtx.Token)
 	logCtx.IsProxyRequest = markerPresent && masterKeyAuthenticated
+	// Read here: r.URL.Path becomes the upstream's path below.
+	logCtx.refusalIsError = refusalIsErrorOnPath(r.URL.Path)
 	logCtx.costInBody = p.responseCostInBody && !logCtx.IsProxyRequest && isCostInBodyPath(r.URL.Path)
 	if markerPresent && !masterKeyAuthenticated {
 		p.logger.WarnContext(r.Context(), "Ignoring untrusted AIR proxy marker",
@@ -322,6 +324,20 @@ func (p *Proxy) orchestrateRequest(
 			routingExclusions = make(map[string]bool)
 		}
 		routingExclusions[name] = true
+	}
+	imageEditExcluded, ok := p.admitImageEdit(w, r, logCtx, modelID, body, routingExclusions)
+	if !ok {
+		return nil, false
+	}
+	for _, name := range imageEditExcluded {
+		if routingExclusions == nil {
+			routingExclusions = make(map[string]bool)
+		}
+		if reasoningExcluded == nil {
+			reasoningExcluded = make(map[string]bool)
+		}
+		routingExclusions[name] = true
+		reasoningExcluded[name] = true
 	}
 	if r.URL.Path == "/v1/messages" {
 		thinkingDisabled := anthropicconv.MessagesThinkingDisabled(bodyTop)

@@ -907,6 +907,16 @@ func costBreakdownMap(costs *converter.TokenCosts) map[string]interface{} {
 	}
 }
 
+// addErrorInformation records a failure in the shape every SpendLogs row uses.
+func addErrorInformation(metadata map[string]interface{}, errorMsg string, httpStatus int, errorClass string) {
+	metadata["error_information"] = map[string]interface{}{
+		"error_message": errorMsg,
+		"error_code":    httpStatus,
+		"error_class":   errorClass,
+	}
+	metadata["status"] = "failure"
+}
+
 // spendStopInfo is the stop reason the spend row records next to its usage.
 type spendStopInfo struct {
 	reason, category string
@@ -1125,12 +1135,7 @@ func buildMetadata(hashedToken string, tokenInfo *litellmdb.TokenInfo, errorMsg 
 		// its own error_code back through mapHTTPStatusToErrorClass returns this
 		// exact value. Deriving it here as well would let the row drift from the
 		// Kafka events describing the same request.
-		metadata["error_information"] = map[string]interface{}{
-			"error_message": errorMsg,
-			"error_code":    httpStatus,
-			"error_class":   errorClass,
-		}
-		metadata["status"] = "failure"
+		addErrorInformation(metadata, errorMsg, httpStatus, errorClass)
 	}
 
 	// kafkaFallbackReason is set by the caller when publishing this event's

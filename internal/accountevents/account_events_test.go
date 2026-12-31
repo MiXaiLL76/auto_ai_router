@@ -112,3 +112,29 @@ func TestNewEventRetryAfterOmittedWhenZero(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(raw), `"retry_after_seconds":3`)
 }
+
+func TestPublisherUsesTheQueueFullTimeout(t *testing.T) {
+	p, err := New(&config.AccountEventsConfig{Enabled: true, Topic: "account-events"}, &config.KafkaConfig{
+		Brokers:             []string{"127.0.0.1:1"},
+		LogQueueSize:        1,
+		LogBatchSize:        1,
+		LogFlushInterval:    time.Second,
+		LogWorkers:          1,
+		LogQueueFullTimeout: 200 * time.Millisecond,
+	}, slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		defer cancel()
+		_ = p.Shutdown(ctx)
+	})
+
+	start := time.Now()
+	for i := 0; i < 10 && p.logger.Stats().Dropped == 0; i++ {
+		p.Report("credential", "openai", "model", 200, 0, "", 0, "")
+	}
+	elapsed := time.Since(start)
+	assert.NotZero(t, p.logger.Stats().Dropped)
+	assert.GreaterOrEqual(t, elapsed, 200*time.Millisecond)
+	assert.Less(t, elapsed, 2*time.Second)
+}

@@ -17,7 +17,7 @@ import (
 //go:embed migrations/*.sql
 var migrationFiles embed.FS
 
-const schemaVersion = 1
+const schemaVersion = 2
 
 // MigrateDatabase applies the video schema before the server deployment.
 func MigrateDatabase(ctx context.Context, databaseURL string) error {

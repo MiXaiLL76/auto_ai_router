@@ -105,7 +105,12 @@ type ModerationBackendConfig struct {
 	ProxyURL            string        `yaml:"proxy_url,omitempty"`
 }
 
-var moderationPaths = []string{"/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"}
+// The paths moderation can screen. /v1/images/generations carries its request in
+// `prompt`, the same field /v1/completions uses, so the existing extraction reads
+// it (internal/moderation/input.go). /v1/images/edits is absent on purpose: its
+// body is multipart/form-data, which that extraction does not parse -- screening
+// it needs the multipart prompt and image plumbed through first.
+var moderationPaths = []string{"/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses", "/v1/images/generations"}
 var googleProjectID = regexp.MustCompile(`^[a-z][a-z0-9-]*[a-z0-9]$`)
 
 func (c ModerationConfig) AppliesTo(path string) bool {

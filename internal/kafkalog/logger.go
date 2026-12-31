@@ -70,10 +70,11 @@ type deadLetterBatch[T Keyed] struct {
 // *RawBodyEvent) so the spend-log and raw-body write-paths share one
 // tested queue/batch/retry/DLQ implementation instead of two copies of it.
 //
-// Mirrors internal/litellmdb/spendlog.Logger: non-blocking Log(), batching,
+// Mirrors internal/litellmdb/spendlog.Logger: queueing Log(), batching,
 // retry with exponential backoff, an in-memory Dead Letter Queue, and
-// graceful shutdown. Unlike spendlog, broker unavailability never blocks
-// callers or drops the process — see Manager.IsHealthy.
+// graceful shutdown. Unlike spendlog, broker unavailability never drops the
+// process — see Manager.IsHealthy. It holds callers only once the queue is
+// full, for at most log_queue_full_timeout.
 type Logger[T Keyed] struct {
 	client *kgo.Client
 	topic  string
@@ -195,7 +196,7 @@ func (l *Logger[T]) Start() {
 }
 
 // Log adds an event to the queue with backpressure handling.
-// BLOCKING: waits up to 5 seconds for queue space if full.
+// BLOCKING: waits up to log_queue_full_timeout (5s by default) for queue space if full; 0 does not wait.
 // Returns ErrQueueFull if the timeout is reached (event not queued).
 //
 // Callers are expected to have already nil-checked event: a generic T
@@ -211,24 +212,27 @@ func (l *Logger[T]) Log(event T) error {
 	default:
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	timeout := l.config.QueueFullTimeout()
+	if timeout > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
 
-	select {
-	case l.queue <- event:
-		atomic.AddUint64(&l.queued, 1)
-		return nil
-	case <-ctx.Done():
-		atomic.AddUint64(&l.dropped, 1)
-		atomic.AddUint64(&l.queueFullCount, 1)
-		l.logger.Error("[Kafka] Event dropped: queue full timeout",
-			"request_id", string(event.Key()),
-			"queue_len", len(l.queue),
-			"queue_cap", cap(l.queue),
-			"timeout_sec", 5,
-		)
-		return ErrQueueFull
+		select {
+		case l.queue <- event:
+			atomic.AddUint64(&l.queued, 1)
+			return nil
+		case <-ctx.Done():
+		}
 	}
+	atomic.AddUint64(&l.dropped, 1)
+	atomic.AddUint64(&l.queueFullCount, 1)
+	l.logger.Error("[Kafka] Event dropped: queue full timeout",
+		"request_id", string(event.Key()),
+		"queue_len", len(l.queue),
+		"queue_cap", cap(l.queue),
+		"timeout_sec", timeout.Seconds(),
+	)
+	return ErrQueueFull
 }
 
 // IsHealthy reports the last known broker connectivity state.

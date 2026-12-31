@@ -697,6 +697,11 @@ type RequestLogContext struct {
 	// reads a snapshot once, at the end. Read it through stops(), which is safe
 	// on a nil context.
 	stopSink *stopinfo.Sink
+	// refusedBeforeOutput: Claude declined the request before any output.
+	// refusalIsError: the client's API answers that with a 400 (see
+	// answerRefusalWithError).
+	refusedBeforeOutput bool
+	refusalIsError      bool
 	// outputChars is the length of the answer text in characters, taken from the
 	// completion accumulator where its token count is read. It tells an answer
 	// the provider billed as zero output tokens apart from a request that
@@ -1830,8 +1835,9 @@ func (p *Proxy) bindSessionAfterSuccess(logCtx *RequestLogContext, modelID, cred
 
 // shouldClearSessionBindingOnFailure decides whether an incomplete request may
 // drop the session binding. A client that hung up (499) says nothing about the
-// bound credential, and a binding held while its credential was busy must
-// survive the failure of the substitute.
+// bound credential, neither does a request the router refused before sending it
+// upstream, and a binding held while its credential was busy must survive the
+// failure of the substitute.
 func shouldClearSessionBindingOnFailure(ctx context.Context, logCtx *RequestLogContext) bool {
 	if logCtx.StickyHeldCredential != "" || logCtx.ErrorOrigin == ErrorOriginImagePolicyCache {
 		return false
@@ -1840,7 +1846,10 @@ func shouldClearSessionBindingOnFailure(ctx context.Context, logCtx *RequestLogC
 		logCtx.StreamOutcome == "client_aborted" {
 		return false
 	}
-	return ctx == nil || !errors.Is(ctx.Err(), context.Canceled)
+	if ctx == nil {
+		return true
+	}
+	return httputil.AttemptsFrom(ctx).Count() > 0 && !errors.Is(ctx.Err(), context.Canceled)
 }
 
 // GetMasterKey returns the proxy master key.
@@ -2461,10 +2470,11 @@ func (p *Proxy) sendToCredential(
 		// Use realModelID for URL construction and body conversion (provider-facing name).
 		// modelID (alias) is used for credential selection and rate limiting.
 		conv = converter.New(cred.EffectiveProviderType(), converter.RequestMode{
-			ImageBudget:       prepared.imageBudget,
-			IsImageGeneration: logCtx.IsImageGeneration,
-			IsImageEdit:       isImageEdit,
-			IsEmbeddings:      isEmbeddings,
+			ImageBudget:              prepared.imageBudget,
+			IsImageGeneration:        logCtx.IsImageGeneration,
+			IsImageEdit:              isImageEdit,
+			ImageEditsViaGenerations: cred.ImageEditsViaGenerations,
+			IsEmbeddings:             isEmbeddings,
 			// forcedChatNonStream: force_stream_for_ttft forced a non-streaming
 			// chat request to stream upstream. For Vertex/Gemini the streaming
 			// switch lives in the URL, not the body, so IsStreaming must be true
@@ -2541,6 +2551,9 @@ func (p *Proxy) sendToCredential(
 	if targetURL == "" {
 		baseURL := strings.TrimSuffix(cred.BaseURL, "/")
 		urlPath := r.URL.Path
+		if conv != nil && conv.SendsImageEditAsGeneration() {
+			urlPath = "/v1/images/generations"
+		}
 
 		// Strip version prefix from urlPath if baseURL already ends with a version.
 		// This prevents double-versioning like /v4/v1/... when baseURL contains /v4
@@ -2693,6 +2706,10 @@ func (p *Proxy) sendToCredential(
 
 	// Copy headers and set auth
 	copyHeadersSkipAuth(proxyReq, r)
+	if conv != nil && conv.SendsImageEditAsGeneration() {
+		// A digest of the client's body does not match the converted one.
+		dropRepresentationIntegrityHeaders(proxyReq.Header)
+	}
 	if cred.Type == config.ProviderTypeAnthropic {
 		// Client Origin would trigger Anthropic browser CORS authentication.
 		proxyReq.Header.Del("Origin")
@@ -3542,6 +3559,12 @@ dispatch:
 		// with proxyResp.StatusCode would record the pre-remap status instead of
 		// what the client actually received.
 
+		logCtx.noteRelayedRefusal(cred, proxyResp)
+		refusedWithError := logCtx.answerRefusalWithError(w)
+		if refusedWithError {
+			saveResponseFn = nil // the client never learns this response's id
+		}
+
 		// Write response (streaming or non-streaming)
 		tokenUsageOptions := tokenUsageExtractionOptionsForResponse(modelID, realModelID, cred, proxyResp.Headers)
 		// Populated in the non-streaming branch below via extractOpenAITokensAndUsage
@@ -3777,6 +3800,9 @@ dispatch:
 			if proxyResp.StatusCode >= http.StatusOK && proxyResp.StatusCode < http.StatusMultipleChoices {
 				logCtx.stops().ObserveBody(proxyResp.Body)
 				logCtx.outputChars = outputCharsFromBody(proxyResp.Body, endpointFromLogContext(logCtx))
+			}
+			if refusedWithError {
+				proxyResp.StatusCode, proxyResp.Body = http.StatusBadRequest, []byte(refusalErrorBody)
 			}
 			p.writeProxyResponse(w, proxyResp, r, cred, modelID, logCtx, usage, tokenUsageOptions)
 			tokens, usage = p.systemOneUsage(r.Context(), logCtx, cred.Name, proxyResp.StatusCode, proxyBody, realModelID, tokens, usage)
@@ -4830,7 +4856,18 @@ func (p *Proxy) writeDirectStreamingResponse(
 		logCtx.TargetURL = targetURL
 		return
 	}
+	if logCtx.noteStreamRefusal(resp, cred, realModelID, p.requestTimeout) {
+		err := fmt.Errorf("upstream stream stalled before its first output for %s: %w", p.requestTimeout, context.DeadlineExceeded)
+		p.logStreamHandlerError(r.Context(), "Upstream stream stalled", err,
+			"credential", cred.Name, "model", modelID, "request_id", logCtx.RequestID)
+		markStreamFailure(logCtx, err)
+		p.writeSimulatedError(w, cred, logCtx, http.StatusGatewayTimeout, targetURL)
+		return
+	}
 	setSuccessfulSSEHeaders(w.Header(), resp.StatusCode)
+	if logCtx.answerRefusalWithError(w) {
+		saveResponseFn = nil // the client never learns this response's id
+	}
 
 	// Arms the lazy fallback estimate; the actual json-decode + tiktoken pass only
 	// runs later, inside finalizeStreamingLog, and only if the provider never sent
@@ -5226,6 +5263,11 @@ func (p *Proxy) prepareDirectBufferedResponse(
 		if changed {
 			dropRepresentationIntegrityHeaders(resp.Header)
 		}
+		logCtx.refusedBeforeOutput = messageRefusedBeforeOutput(clean)
+	}
+	refusedWithError := logCtx.answerRefusalWithError(w)
+	if refusedWithError {
+		saveResponseFn = nil // the client never learns this response's id
 	}
 	// deepSeekToolUsage carries the tool counters of the router-run
 	// search/fetch loop. They are applied to the request's own usage
@@ -5394,6 +5436,9 @@ func (p *Proxy) prepareDirectBufferedResponse(
 		}
 	}
 
+	if refusedWithError {
+		finalResponseBody = []byte(refusalErrorBody)
+	}
 	if mappedStatus, ok := statusCodeFromProviderBodyError(resp.StatusCode, finalResponseBody); ok {
 		resp.StatusCode = mappedStatus
 	}
@@ -5401,7 +5446,10 @@ func (p *Proxy) prepareDirectBufferedResponse(
 	clientBody, clientBodyChanged, clientBodyMasked := clientResponseBodyForCredential(resp.StatusCode, finalResponseBody, cred, modelID, logCtx.RequestID)
 	if clientBodyChanged {
 		finalResponseBody = clientBody
-		bodyForTokenExtraction = clientBody
+		// A refusal is billed from the provider's answer, not from the error.
+		if !refusedWithError {
+			bodyForTokenExtraction = clientBody
+		}
 	}
 	if logCtx.HideWebSearchResults && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
 		if stripped, ok := stripWebSearchResults(finalResponseBody); ok {
@@ -5990,10 +6038,12 @@ func (p *Proxy) reportHealthStatus(ctx context.Context, attempt int, cred *confi
 // blocked) is NOT a refusal -- a different credential answers the same request
 // fine -- so it keeps the provider's status and stays bannable.
 func statusForHealthWorker(statusCode int, body []byte) (int, bool) {
-	if len(body) == 0 {
+	// The body of a successful answer is the model's output: words about a
+	// content policy in it are not a refusal.
+	if len(body) == 0 || statusCode < http.StatusBadRequest {
 		return 0, false
 	}
-	// Any status may carry a refusal: the provider's own status is not
+	// Any error status may carry a refusal: the provider's own status is not
 	// evidence either way -- Azure answers content_filter with a 403, an
 	// aggregator forwards the upstream provider's numeric code verbatim, and a
 	// provider that states the failure in its own message may answer 500. The

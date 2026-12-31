@@ -332,8 +332,11 @@ func (p *ModelPrice) outputImageCost(imageCount int, details *converter.ImageBil
 	total := 0.0
 	for i := 0; i < imageCount; i++ {
 		var pixels int64
-		if details != nil && i < len(details.OutputPixels) {
-			pixels = details.OutputPixels[i]
+		if details != nil {
+			pixels = details.BatchPixels
+			if i < len(details.OutputPixels) && details.OutputPixels[i] > 0 {
+				pixels = details.OutputPixels[i]
+			}
 		}
 		total += p.outputCostPerImage(details, pixels)
 	}

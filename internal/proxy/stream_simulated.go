@@ -135,6 +135,7 @@ func (p *Proxy) attemptSimulatedBufferedNonStream(
 		resp.Header.Del("Content-Encoding")
 		resp.Header.Del("Content-Length")
 	}
+	logCtx.refusedBeforeOutput = isAnthropicResponse(cred, realModelID, "") && messageRefusedBeforeOutput(body)
 
 	failConversion := func(err error) simulatedNonStreamAttemptResult {
 		markStreamFailure(logCtx, err)
@@ -793,6 +794,7 @@ func (p *Proxy) handleSimulatedNonStream(
 			conv = sendOutcome.conv
 		}
 
+		logCtx.noteStreamRefusal(resp, cred, realModelID, p.requestTimeout)
 		result = p.readSimulatedResponse(resp, prepared, cred, provResponses, conv, modelID, logCtx)
 		if closeErr := resp.Body.Close(); closeErr != nil {
 			p.logger.WarnContext(respCtx(resp), "Failed to close simulated non-stream response body", "error", closeErr)
@@ -890,6 +892,9 @@ func (p *Proxy) handleSimulatedNonStream(
 		}
 	}
 
+	if result.streamErr == nil && result.httpStatus == 0 && logCtx.answerRefusalWithError(w) {
+		result.httpStatus, result.httpBody = http.StatusBadRequest, []byte(refusalErrorBody)
+	}
 	p.finishSimulatedNonStream(w, r, resp, prepared, cred, modelID, realModelID, logCtx, saveResponseFn, targetURL, requestBody, result, rateLimitExhausted)
 }
 
@@ -1428,14 +1433,6 @@ func (p *Proxy) attemptSimulatedPassthroughNonStream(
 		if tokens := extractTokensFromPayloads(splitSSEPayloads(chunk, nil)); tokens > 0 {
 			totalTokens = tokens
 		}
-		if usage := extractTokenUsageFromPayloads(splitSSEPayloads(chunk, nil), tokenUsageOptions); usage != nil {
-			if logCtx != nil {
-				if logCtx.TokenUsage == nil {
-					logCtx.TokenUsage = &converter.TokenUsage{}
-				}
-				logCtx.TokenUsage.MergeNonZero(usage)
-			}
-		}
 		rememberLastStreamDataChunk(&lastChunk, chunk)
 		// Walk complete SSE lines for the terminal Responses event.
 		lines.Observe(chunk, func(line []byte) {
@@ -1459,6 +1456,14 @@ func (p *Proxy) attemptSimulatedPassthroughNonStream(
 			completedEvent = bytes.Clone(jsonData) // line is only valid during this call
 			completedEventParse = event.finalChunkParse(completedEvent, true, tokenUsageOptions.TrustDeepSeekNativeUsage)
 			finalBody = terminalResponseJSON(completedEvent)
+			// Read from the whole event: one network read may hold only a part of it,
+			// and the early events already report zero built-in tool calls.
+			if usage := converter.ExtractTokenUsageWithOptions(completedEvent, tokenUsageOptions); usage != nil && logCtx != nil {
+				if logCtx.TokenUsage == nil {
+					logCtx.TokenUsage = &converter.TokenUsage{}
+				}
+				logCtx.TokenUsage.MergeNonZero(usage)
+			}
 		})
 	})
 	lastReadErr = deadline.stop(lastReadErr)

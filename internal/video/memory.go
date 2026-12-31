@@ -72,12 +72,16 @@ func (s *MemoryStore) RejectJob(_ context.Context, claimed *Job, code, message s
 	if j == nil || j.Version != claimed.Version || j.State != StateReserving {
 		return nil, ErrStateChanged
 	}
-	j.State = StateFailed
+	j.State = StateReleasing
 	j.Status = StatusFailed
 	j.ErrorCode = code
 	j.ErrorMessage = message
 	j.Version++
-	j.UpdatedAt = time.Now().UTC()
+	j.NextRunAt = time.Now().UTC()
+	j.Attempts = 0
+	j.LeaseOwner = ""
+	j.LeaseExpiresAt = nil
+	j.UpdatedAt = j.NextRunAt
 	return cloneJob(j), nil
 }
 
@@ -167,6 +171,8 @@ func (s *MemoryStore) Transition(_ context.Context, claimed *Job, to State, u Jo
 	set(u.ReservationHandle, &j.ReservationHandle)
 	set(u.QuotedAmount, &j.QuotedAmount)
 	set(u.Currency, &j.Currency)
+	set(u.ProviderCost, &j.ProviderCost)
+	set(u.ProviderCostReason, &j.ProviderCostReason)
 	set(u.ErrorCode, &j.ErrorCode)
 	set(u.ErrorMessage, &j.ErrorMessage)
 	if u.ResultSize != nil {
@@ -186,8 +192,10 @@ func (s *MemoryStore) Transition(_ context.Context, claimed *Job, to State, u Jo
 	} else if j.State != actualTo {
 		j.Attempts = 0
 	}
+	if j.State != actualTo { // a rejected job stays failed while its release is retried
+		j.Status = publicStatus(actualTo)
+	}
 	j.State = actualTo
-	j.Status = publicStatus(actualTo)
 	j.Version++
 	if !u.RetainLease {
 		j.LeaseOwner = ""

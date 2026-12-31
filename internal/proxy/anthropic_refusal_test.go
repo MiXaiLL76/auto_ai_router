@@ -19,7 +19,8 @@ import (
 )
 
 // Exercise the real proxy response/stream dispatch, including native Messages
-// passthrough. A classifier refusal is terminal model output, not a transport
+// passthrough. A refusal after output (refusal_error_test.go covers one before
+// any output) is terminal model output, not a transport
 // failure to retry or a reason to ban the credential.
 func TestProxyRequest_AnthropicRefusal(t *testing.T) {
 	for _, compatible := range []bool{false, true} {
@@ -49,7 +50,7 @@ func testProxyAnthropicRefusal(t *testing.T, compatible bool) {
 							}
 							for _, event := range []string{
 								`{"type":"message_start","message":{"id":"msg_fixture","type":"message","role":"assistant","content":[],"usage":{"input_tokens":17,"output_tokens":0}}}`,
-								`{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":` + details + `},"usage":{"output_tokens":0}}`,
+								`{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":` + details + `},"usage":{"output_tokens":3}}`,
 								`{"type":"message_stop"}`,
 							} {
 								if provider == config.ProviderTypeBedrock {
@@ -61,7 +62,7 @@ func testProxyAnthropicRefusal(t *testing.T, compatible bool) {
 							return
 						}
 						w.Header().Set("Content-Type", "application/json")
-						_, _ = fmt.Fprint(w, `{"id":"msg_fixture","type":"message","role":"assistant","content":[],"stop_reason":"refusal","stop_details":`+details+`,"usage":{"input_tokens":17,"output_tokens":0}}`)
+						_, _ = fmt.Fprint(w, `{"id":"msg_fixture","type":"message","role":"assistant","content":[],"stop_reason":"refusal","stop_details":`+details+`,"usage":{"input_tokens":17,"output_tokens":3}}`)
 					}))
 					defer upstream.Close()
 					builder := NewTestProxyBuilder().WithSingleCredential("refusal-fixture", provider, upstream.URL, "fixture-key")
@@ -129,7 +130,7 @@ func testProxyAnthropicRefusal(t *testing.T, compatible bool) {
 					require.Len(t, db.loggedEntries, 1)
 					assert.Equal(t, 17, db.loggedEntries[0].PromptTokens)
 					if endpoint != "/v1/messages" {
-						assert.Zero(t, db.loggedEntries[0].CompletionTokens)
+						assert.Equal(t, 3, db.loggedEntries[0].CompletionTokens)
 					}
 				})
 			}

@@ -1517,6 +1517,10 @@ type CredentialConfig struct {
 	RoutingID string `yaml:"routing_id,omitempty" json:"-"`
 	// InlineImageURLs embeds remote images for OpenAI endpoints that require data URLs.
 	InlineImageURLs bool `yaml:"inline_image_urls,omitempty"`
+	// ImageEditsViaGenerations is for OpenAI-compatible endpoints that have no
+	// /v1/images/edits and edit the images given in the "image" field of
+	// /v1/images/generations: an image edit is sent there as JSON.
+	ImageEditsViaGenerations bool `yaml:"image_edits_via_generations,omitempty"`
 	// OpenAIProtocol switches a cometapi credential from CometAPI's
 	// Anthropic-compatible wire protocol (/v1/messages) to its
 	// OpenAI-compatible one (/v1/chat/completions). Only valid when
@@ -1799,6 +1803,7 @@ func (c *CredentialConfig) UnmarshalYAML(value *yaml.Node) error {
 		APIKey                string           `yaml:"api_key"`
 		BaseURL               string           `yaml:"base_url"`
 		InlineImageURLs       string           `yaml:"inline_image_urls,omitempty"`
+		ImageEditsViaGens     string           `yaml:"image_edits_via_generations,omitempty"`
 		ProxyURL              string           `yaml:"proxy_url,omitempty"`
 		AuthType              string           `yaml:"auth_type,omitempty"`
 		OpenAIProtocol        string           `yaml:"openai_proto,omitempty"`
@@ -1925,6 +1930,9 @@ func (c *CredentialConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if c.InlineImageURLs, err = parseField(temp.InlineImageURLs, false, strconv.ParseBool, "inline_image_urls for credential '"+c.Name+"'"); err != nil {
+		return err
+	}
+	if c.ImageEditsViaGenerations, err = parseField(temp.ImageEditsViaGens, false, strconv.ParseBool, "image_edits_via_generations for credential '"+c.Name+"'"); err != nil {
 		return err
 	}
 	if c.OpenAIProtocol, err = parseField(temp.OpenAIProtocol, false, strconv.ParseBool, "openai_proto for credential '"+c.Name+"'"); err != nil {
@@ -2206,6 +2214,8 @@ type KafkaConfig struct {
 	LogQueueSize     int           `yaml:"log_queue_size"`     // default: 5000
 	LogBatchSize     int           `yaml:"log_batch_size"`     // default: 100
 	LogFlushInterval time.Duration `yaml:"log_flush_interval"` // default: 5s
+	// LogQueueFullTimeout is how long a request waits for room in a full queue before its event is dropped.
+	LogQueueFullTimeout time.Duration `yaml:"log_queue_full_timeout"` // default and maximum: 5s; 0 does not wait
 	// LogWorkers is the number of goroutines concurrently draining the queue
 	// and producing to Kafka (mirrors litellm_db.log_workers).
 	LogWorkers int `yaml:"log_workers"` // default: 4
@@ -2669,20 +2679,21 @@ type tempKafkaRouterResponsesConfig struct {
 // UnmarshalYAML implements custom unmarshaling for KafkaConfig with env variable support.
 func (k *KafkaConfig) UnmarshalYAML(value *yaml.Node) error {
 	type tempConfig struct {
-		Enabled          string                   `yaml:"enabled"`
-		Brokers          []string                 `yaml:"brokers"`
-		Topic            string                   `yaml:"topic"`
-		ClientID         string                   `yaml:"client_id"`
-		LogQueueSize     string                   `yaml:"log_queue_size"`
-		LogBatchSize     string                   `yaml:"log_batch_size"`
-		LogFlushInterval string                   `yaml:"log_flush_interval"`
-		LogWorkers       string                   `yaml:"log_workers"`
-		TLSEnabled       string                   `yaml:"tls_enabled,omitempty"`
-		SASLMechanism    string                   `yaml:"sasl_mechanism,omitempty"`
-		SASLUsername     string                   `yaml:"sasl_username,omitempty"`
-		SASLPassword     string                   `yaml:"sasl_password,omitempty"`
-		TLSCACert        string                   `yaml:"tls_ca_cert,omitempty"`
-		RawBodies        tempKafkaRawBodiesConfig `yaml:"raw_bodies,omitempty"`
+		Enabled             string                   `yaml:"enabled"`
+		Brokers             []string                 `yaml:"brokers"`
+		Topic               string                   `yaml:"topic"`
+		ClientID            string                   `yaml:"client_id"`
+		LogQueueSize        string                   `yaml:"log_queue_size"`
+		LogBatchSize        string                   `yaml:"log_batch_size"`
+		LogFlushInterval    string                   `yaml:"log_flush_interval"`
+		LogQueueFullTimeout string                   `yaml:"log_queue_full_timeout"`
+		LogWorkers          string                   `yaml:"log_workers"`
+		TLSEnabled          string                   `yaml:"tls_enabled,omitempty"`
+		SASLMechanism       string                   `yaml:"sasl_mechanism,omitempty"`
+		SASLUsername        string                   `yaml:"sasl_username,omitempty"`
+		SASLPassword        string                   `yaml:"sasl_password,omitempty"`
+		TLSCACert           string                   `yaml:"tls_ca_cert,omitempty"`
+		RawBodies           tempKafkaRawBodiesConfig `yaml:"raw_bodies,omitempty"`
 
 		RouterResponses tempKafkaRouterResponsesConfig `yaml:"router_responses,omitempty"`
 	}
@@ -2722,6 +2733,9 @@ func (k *KafkaConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if k.LogFlushInterval, err = parseField(temp.LogFlushInterval, 5*time.Second, time.ParseDuration, "kafka.log_flush_interval"); err != nil {
+		return err
+	}
+	if k.LogQueueFullTimeout, err = parseField(temp.LogQueueFullTimeout, 5*time.Second, time.ParseDuration, "kafka.log_queue_full_timeout"); err != nil {
 		return err
 	}
 	if k.LogWorkers, err = parseField(temp.LogWorkers, 4, strconv.Atoi, "kafka.log_workers"); err != nil {
@@ -3011,14 +3025,15 @@ func defaultLiteLLMDBConfig() LiteLLMDBConfig {
 
 func defaultKafkaConfig() KafkaConfig {
 	return KafkaConfig{
-		Enabled:          false,
-		Brokers:          nil,
-		Topic:            "air.spend_logs",
-		ClientID:         "auto_ai_router",
-		LogQueueSize:     5000,
-		LogBatchSize:     100,
-		LogFlushInterval: 5 * time.Second,
-		LogWorkers:       4,
+		Enabled:             false,
+		Brokers:             nil,
+		Topic:               "air.spend_logs",
+		ClientID:            "auto_ai_router",
+		LogQueueSize:        5000,
+		LogBatchSize:        100,
+		LogFlushInterval:    5 * time.Second,
+		LogQueueFullTimeout: 5 * time.Second,
+		LogWorkers:          4,
 		RawBodies: KafkaRawBodiesConfig{
 			Enabled:               false,
 			Topic:                 "raw-bodies",

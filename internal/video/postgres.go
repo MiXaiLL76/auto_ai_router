@@ -76,14 +76,13 @@ func (s *PostgresStore) ActivateJob(ctx context.Context, job *Job, r Reservation
 }
 
 func (s *PostgresStore) RejectJob(ctx context.Context, job *Job, code, message string) (*Job, error) {
-	tag, err := s.db.Exec(ctx, `UPDATE air_video_jobs SET state='failed',public_status='failed',error_code=$1,error_message=$2,version=version+1,updated_at=now() WHERE organization_id=$3 AND id=$4 AND version=$5 AND state='reserving'`, code, message, job.OrganizationID, job.ID, job.Version)
-	if err != nil {
-		return nil, err
-	}
-	if tag.RowsAffected() != 1 {
+	rejected, err := scanJob(s.db.QueryRow(ctx, `UPDATE air_video_jobs j SET state='releasing',public_status='failed',error_code=$1,error_message=$2,
+	  next_run_at=now(),attempts=0,lease_owner='',lease_expires_at=NULL,version=version+1,updated_at=now()
+	  WHERE organization_id=$3 AND id=$4 AND version=$5 AND state='reserving' RETURNING `+jobColumns, code, message, job.OrganizationID, job.ID, job.Version))
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrStateChanged
 	}
-	return s.GetJob(ctx, job.OrganizationID, job.ID)
+	return rejected, err
 }
 
 // HasIdempotencyKey reports whether org already has a job created with idem.
@@ -183,22 +182,26 @@ func (s *PostgresStore) Transition(ctx context.Context, job *Job, to State, u Jo
 		}
 		return old
 	}
+	status := publicStatus(to)
+	if to == job.State {
+		status = job.Status // a rejected job stays failed while its release is retried
+	}
 	resultSize := job.ResultSize
 	if u.ResultSize != nil {
 		resultSize = *u.ResultSize
 	}
 	tag, err := s.db.Exec(ctx, `UPDATE air_video_jobs SET state=CASE WHEN $1='submitted' AND cancel_requested THEN 'cancel_requested' ELSE $1 END,public_status=$2,version=version+1,
       provider_job_id=$3,result_url=$4,result_content_type=$5,result_size=$6,result_etag=$7,
-      reservation_id=$8,reservation_handle=$9,quoted_amount=$10,currency=$11,error_code=$12,error_message=$13,
+      reservation_id=$8,reservation_handle=$9,quoted_amount=$10,currency=$11,error_code=$12,error_message=$13,provider_cost=$22,provider_cost_reason=$23,
 	  next_run_at=$14,attempts=CASE WHEN $20 THEN attempts+1 WHEN state<>$1 THEN 0 ELSE attempts END,
 	  lease_owner=CASE WHEN $21 THEN lease_owner ELSE '' END,
 	  lease_expires_at=CASE WHEN $21 THEN lease_expires_at ELSE NULL END,updated_at=now()
       WHERE organization_id=$15 AND id=$16 AND version=$17 AND state=$18 AND lease_owner=$19`,
-		to, publicStatus(to), values(u.ProviderJobID, job.ProviderJobID), values(u.ResultURL, job.ResultURL),
+		to, status, values(u.ProviderJobID, job.ProviderJobID), values(u.ResultURL, job.ResultURL),
 		values(u.ResultContentType, job.ResultContentType), resultSize, values(u.ResultETag, job.ResultETag),
 		values(u.ReservationID, job.ReservationID), values(u.ReservationHandle, job.ReservationHandle), values(u.QuotedAmount, job.QuotedAmount), values(u.Currency, job.Currency),
 		values(u.ErrorCode, job.ErrorCode), values(u.ErrorMessage, job.ErrorMessage), next,
-		job.OrganizationID, job.ID, job.Version, job.State, job.LeaseOwner, u.IncrementAttempts, u.RetainLease)
+		job.OrganizationID, job.ID, job.Version, job.State, job.LeaseOwner, u.IncrementAttempts, u.RetainLease, values(u.ProviderCost, job.ProviderCost), values(u.ProviderCostReason, job.ProviderCostReason))
 	if err != nil {
 		return nil, err
 	}
@@ -277,7 +280,7 @@ func (s *PostgresStore) ExpireUpload(ctx context.Context, org, id string) error 
 }
 
 const jobColumns = `j.id,j.organization_id,j.idempotency_key,j.request_hash,j.request,j.principal,j.public_status,j.state,j.version,
- j.provider_job_id,j.cancel_requested,j.result_url,j.result_content_type,j.result_size,j.result_etag,j.reservation_id,j.reservation_handle,j.quoted_amount,j.currency,
+ j.provider_job_id,j.cancel_requested,j.result_url,j.result_content_type,j.result_size,j.result_etag,j.reservation_id,j.reservation_handle,j.quoted_amount,j.currency,j.provider_cost,j.provider_cost_reason,
  j.error_code,j.error_message,j.lease_owner,j.lease_expires_at,j.next_run_at,j.attempts,j.created_at,j.updated_at`
 const jobSelect = `SELECT ` + jobColumns + ` FROM air_video_jobs j`
 const uploadSelect = `SELECT id,organization_id,purpose,mime,size_bytes,sha256,object_key,state,created_at,expires_at FROM air_video_uploads`
@@ -288,7 +291,7 @@ func scanJob(row rowScanner) (*Job, error) {
 	j := new(Job)
 	var raw, principalRaw []byte
 	err := row.Scan(&j.ID, &j.OrganizationID, &j.IdempotencyKey, &j.RequestHash, &raw, &principalRaw, &j.Status, &j.State, &j.Version,
-		&j.ProviderJobID, &j.CancelRequested, &j.ResultURL, &j.ResultContentType, &j.ResultSize, &j.ResultETag, &j.ReservationID, &j.ReservationHandle, &j.QuotedAmount, &j.Currency,
+		&j.ProviderJobID, &j.CancelRequested, &j.ResultURL, &j.ResultContentType, &j.ResultSize, &j.ResultETag, &j.ReservationID, &j.ReservationHandle, &j.QuotedAmount, &j.Currency, &j.ProviderCost, &j.ProviderCostReason,
 		&j.ErrorCode, &j.ErrorMessage, &j.LeaseOwner, &j.LeaseExpiresAt, &j.NextRunAt, &j.Attempts, &j.CreatedAt, &j.UpdatedAt)
 	if err != nil {
 		return nil, err

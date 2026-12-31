@@ -92,6 +92,10 @@ func (s *Service) Create(ctx context.Context, p Principal, idem string, request 
 	if errors.Is(err, ErrStateChanged) {
 		// Report the job's current state: a concurrent cancel may have moved it on.
 		if current, getErr := s.store.GetJob(ctx, p.Scope(), job.ID); getErr == nil {
+			if current.ErrorCode == "insufficient_quota" {
+				// The refusal was saved, though its confirmation was lost.
+				return nil, false, ErrQuota
+			}
 			return current, false, nil
 		}
 	}

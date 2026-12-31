@@ -34,7 +34,10 @@ func inputForRequest(ctx context.Context, path string, body []byte) ([]InputBloc
 	if err := json.Unmarshal(body, &request); err != nil {
 		return nil, nil, err
 	}
-	if path == "/v1/completions" {
+	// Both carry the request in `prompt`, a string or a list of them: the legacy
+	// completions body and an image generation. An image request has no message
+	// history and no attachment of its own -- what it asks for is the prompt.
+	if path == "/v1/completions" || path == "/v1/images/generations" {
 		texts, err := legacyPrompts(body)
 		var blocks []InputBlock
 		for _, text := range texts {

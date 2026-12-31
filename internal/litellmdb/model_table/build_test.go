@@ -398,13 +398,15 @@ func TestMapProviderType_VLLM(t *testing.T) {
 	}
 }
 
-func TestBuildAIRModelsInlineImagesRequiresOpenAI(t *testing.T) {
+func TestBuildAIRModelsImageSettingsRequireOpenAI(t *testing.T) {
 	enabled := true
 	for _, provider := range []string{"openai", "hosted_vllm"} {
 		row := credentialRow(t, "images", provider, "https://images.example")
 		row.CredentialInfo.AirInlineImageURLs = &enabled
+		row.CredentialInfo.AirImageEditsViaGen = &enabled
 		creds, _, _, _ := buildAIRModels(testhelpers.NewTestLogger(), []queries.CredentialTable{row}, nil, queries.RouterSettings{}, fixtureSigningKey)
 		require.Len(t, creds, 1)
 		assert.Equal(t, provider == "openai", creds[0].InlineImageURLs)
+		assert.Equal(t, provider == "openai", creds[0].ImageEditsViaGenerations)
 	}
 }

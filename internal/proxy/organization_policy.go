@@ -691,3 +691,24 @@ func (p *Proxy) isAnyModelAllowedForToken(tokenInfo *dbmodels.TokenInfo, candida
 		StrictAllTeamModelsACL: true,
 	})
 }
+
+// YandexSearchPrice reads final USD per successful call from one active profile,
+// plus that profile's identity (id, version, sha256) for the caller's audit trail -
+// the same triple applyPriceSourceToLogCtx records for the LLM path's billing_profile_*
+// spend fields. A missing binding or incomplete publication must never create a free
+// request, so a zero price here always comes with an empty identity too.
+func (p *Proxy) YandexSearchPrice(info *dbmodels.TokenInfo, period string) (usd float64, profileID, version, sha256 string) {
+	policy, org, dangling := p.effectiveOrganizationPolicy(info)
+	if dangling || policy == nil || org == "" || org != info.OrganizationID || policy.PriceProfileID == "" || p.priceProfileStore == nil {
+		return 0, "", "", ""
+	}
+	profile, ok := p.priceProfileStore.Profile(policy.PriceProfileID)
+	if !ok || profile.Stale {
+		return 0, "", "", ""
+	}
+	row, ok := profile.Price("yandex-search")
+	if !ok || row == nil || !(row.ToolCostPerCall["web_sync_day"] > 0 && row.ToolCostPerCall["web_sync_night"] > 0) {
+		return 0, "", "", ""
+	}
+	return row.ToolCostPerCall["web_sync_"+period], policy.PriceProfileID, profile.Version, profile.SHA256
+}

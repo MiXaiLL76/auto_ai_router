@@ -46,6 +46,12 @@ func TestModerationInput(t *testing.T) {
 		{"legacy prompt", "/v1/completions", `{"prompt":"prompt"}`, []string{"prompt"}},
 		{"legacy prompt batch", "/v1/completions", `{"prompt":["one","two"]}`, []string{"one", "two"}},
 		{"legacy token IDs", "/v1/completions", `{"prompt":[[1,2],[3,4]]}`, nil},
+		// An image generation asks in `prompt` as well: what it requests is that
+		// text, and the provider refuses it on its own content policy if nobody
+		// screened it first.
+		{"image prompt", "/v1/images/generations", `{"model":"m","prompt":"a picture of"}`, []string{"a picture of"}},
+		{"image prompt batch", "/v1/images/generations", `{"prompt":["one","two"]}`, []string{"one", "two"}},
+		{"image without a prompt", "/v1/images/generations", `{"model":"m","n":1}`, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			blocks, _, err := inputForRequest(t.Context(), tc.path, []byte(tc.body))
