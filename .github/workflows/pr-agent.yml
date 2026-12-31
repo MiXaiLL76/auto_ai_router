@@ -61,6 +61,7 @@ jobs:
           fi
 
       - name: Review pull request
+        id: review
         if: github.event_name == 'pull_request' || steps.fork.outputs.url != ''
         shell: bash
         env:
@@ -70,6 +71,7 @@ jobs:
           PR_AGENT_LLM_BASE_URL: ${{ secrets.PR_AGENT_API_BASE }}
           PR_AGENT_LLM_API_KEY: ${{ secrets.PR_AGENT_LLM_KEY }}
           PR_AGENT_MODEL: ${{ secrets.PR_AGENT_MODEL }}
+          PR_AGENT_LOG_OPENCODE_STREAM: 'true'
           PR_AGENT_USE_CODE_REVIEW_SKILL: ${{ vars.PR_AGENT_USE_CODE_REVIEW_SKILL }}
           PR_REVIEWER__FULL_REPOSITORY_CHECKOUT: 'true'
           PR_REVIEWER__INLINE_KEY_ISSUES: 'true'
@@ -110,10 +112,28 @@ jobs:
 
           docker run "${docker_args[@]}" --entrypoint pr_agent "$image_id" doctor
 
+          log="$RUNNER_TEMP/pr-agent-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.log"
+          command_marker="$(cat /proc/sys/kernel/random/uuid)"
+          echo "::stop-commands::$command_marker"
+          trap 'echo "::$command_marker::"' EXIT
           docker run "${docker_args[@]}" \
             -e PR_URL -e GITHUB_ACTIONS -e GITHUB_EVENT_NAME -e GITHUB__USER_TOKEN \
-            -e GITHUB__THREAD_RESOLVE_TOKEN \
+            -e PR_AGENT_LOG_OPENCODE_STREAM -e GITHUB__THREAD_RESOLVE_TOKEN \
             -e PR_AGENT_ALLOW_PROJECT_OPENCODE_CONFIG=false \
             -e PR_REVIEWER__FULL_REPOSITORY_CHECKOUT \
             -e PR_REVIEWER__INLINE_KEY_ISSUES -e PR_REVIEWER__EXTRA_INSTRUCTIONS \
-            "$image_id"
+            "$image_id" 2>&1 | tee "$log"
+          echo "::$command_marker::"
+          trap - EXIT
+          if awk '/^\[opencode (stdout|stderr)\]/ { next } /Failed to (review|process)/ { failed = 1 } END { exit !failed }' "$log"; then
+            echo '::error::open-pr-agent could not complete the review; see the log above.'
+            exit 1
+          fi
+
+      - name: Upload failed review log
+        if: ${{ failure() && steps.review.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pr-agent-review-log
+          path: ${{ runner.temp }}/pr-agent-${{ github.run_id }}-${{ github.run_attempt }}.log
+          if-no-files-found: ignore
