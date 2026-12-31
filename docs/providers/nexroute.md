@@ -55,13 +55,16 @@ credentials:
 The free tier is permanent and resets at 00:00 UTC. It covers chat with the
 `granite-4.0-h-micro` model and embeddings with `bge-base-en-v1.5`.
 
-| Allowance          | By e-mail sign-up   | With a linked Telegram account   |
-| ----------------- | ------------------ | ------------------------------- |
-| Tokens per day     | 10,000              | 30,000                           |
-| Requests per day   | 20                  | 60                               |
+| Allowance        | Value    |
+| --------------- | -------- |
+| Tokens per day   | 100,000  |
+| Requests per day | 200      |
 
-Linking a Telegram account also adds a one-time $0.30 credit, usable for any
-model.
+The allowance is the same for every account right after e-mail sign-up: no
+Telegram, phone or KYC is required. A linked Telegram account is optional, does
+not change the quota and pays only a one-time $0.30 credit, usable for any
+model. One request at a time; `max_tokens` above 2048 (or absent) is treated
+as 2048 for free requests.
 
 ## Pricing
 
