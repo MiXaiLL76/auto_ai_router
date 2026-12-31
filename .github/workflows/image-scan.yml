@@ -17,6 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write  # dependency submission API
+      issues: write  # report of the scheduled scan
     steps:
       # Pin the digest so the SBOM and the scan describe the same image even if
       # `latest` is re-pushed in the middle of the run.
@@ -66,18 +67,72 @@ jobs:
 
       # Runs even if the SBOM steps failed: they must not hide vulnerabilities.
       - name: trivy image
+        id: scan
         if: ${{ !cancelled() && steps.image.outcome == 'success' }}
         env:
           IMAGE: ${{ steps.image.outputs.ref }}
         run: |
           status=0
           docker run --rm aquasec/trivy:latest image \
-            --no-progress --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed \
+            --no-progress --exit-code 10 --severity HIGH,CRITICAL --ignore-unfixed \
             "$IMAGE" > trivy-image.log 2>&1 || status=$?
           cat trivy-image.log
+          # 10 = findings; anything else is a failure of trivy itself
+          case "$status" in
+            0) echo "result=clean" >> "$GITHUB_OUTPUT" ;;
+            10) echo "result=found" >> "$GITHUB_OUTPUT" ;;
+          esac
           if [ "$status" -ne 0 ]; then
             { echo "### ❌ trivy image: HIGH/CRITICAL"; echo '```'; cat trivy-image.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
             echo "::error title=trivy image::HIGH/CRITICAL findings in the published image (or trivy failed) — bump the base image / Go version / deps and release; see log"
             exit 1
           fi
           echo "### ✅ trivy image" >> "$GITHUB_STEP_SUMMARY"
+
+      # One open issue per repository: created on the first finding, updated
+      # when the list changes, closed when the image is clean again.
+      - name: Report to issue
+        if: ${{ !cancelled() && github.event_name == 'schedule' && steps.scan.outputs.result != '' }}
+        env:
+          IMAGE: ${{ steps.image.outputs.ref }}
+          RESULT: ${{ steps.scan.outputs.result }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          LABEL: image-scan
+        run: |
+          number=$(gh issue list --label "$LABEL" --state open --limit 1 --json number --jq '.[0].number // empty')
+
+          if [ "$RESULT" = clean ]; then
+            if [ -n "$number" ]; then
+              gh issue close "$number" --comment "No HIGH/CRITICAL findings with a fix in \`${IMAGE}\`: ${RUN_URL}"
+            fi
+            exit 0
+          fi
+
+          docker run --rm aquasec/trivy:latest image --quiet --format json \
+            --severity HIGH,CRITICAL --ignore-unfixed "$IMAGE" > trivy-image.json
+          jq -r '
+            [.Results[]? | (if .Class == "os-pkgs" then "base image" else .Target end) as $where
+              | .Vulnerabilities[]? | . + {where: $where}]
+            | group_by([.Severity, .VulnerabilityID, .PkgName, .InstalledVersion])[]
+            | "| \(.[0].Severity) | [\(.[0].VulnerabilityID)](\(.[0].PrimaryURL // "")) | \(.[0].PkgName) | \(.[0].InstalledVersion) | \(.[0].FixedVersion) | \(map(.where) | unique | join(", ")) |"
+          ' trivy-image.json > rows.md
+          # No run link or digest here: the text must change only with the list
+          {
+            echo "The scheduled scan found HIGH/CRITICAL problems with an available fix in the published \`latest\` image."
+            echo
+            echo "| Severity | Vulnerability | Package | Installed | Fixed in | Where |"
+            echo "| --- | --- | --- | --- | --- | --- |"
+            head -n 200 rows.md
+            echo
+            echo "Bump the base image / Go version / dependencies and publish a new image. The issue is closed automatically once the scan is clean. If the table is empty, see the scan log."
+          } > issue.md
+
+          if [ -z "$number" ]; then
+            gh label create "$LABEL" --color B60205 --description "Findings of the scheduled image scan" --force
+            gh issue create --title "Vulnerabilities in the published image" --label "$LABEL" --body-file issue.md
+          elif [ "$(gh issue view "$number" --json body --jq .body | tr -d '\r')" != "$(cat issue.md)" ]; then
+            gh issue edit "$number" --body-file issue.md
+            gh issue comment "$number" --body "The list of findings has changed: ${RUN_URL}"
+          fi
