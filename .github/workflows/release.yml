@@ -200,6 +200,8 @@ jobs:
     needs: publish-docker
     name: SBOM
     uses: ./.github/workflows/image-scan.yml
+    with:
+      sbom_only: true  # этот же образ уже проверен в scan-image
     permissions:  # не меньше, чем просит image-scan.yml, иначе весь workflow не запустится
       contents: write
       issues: write
@@ -228,8 +230,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
 
-  # Отдельно от upload-assets: сбой SBOM или скана не должен блокировать бинарники,
-  # а упавший скан не должен мешать приложить уже сгенерированный SBOM
+  # Отдельно от upload-assets: сбой SBOM не должен блокировать бинарники, а сбой
+  # отправки в Dependency graph не должен мешать приложить уже готовый SBOM
   upload-sbom:
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') && needs.publish-docker.result == 'success' }}
     needs: [publish-docker, sbom]

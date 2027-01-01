@@ -1,19 +1,25 @@
 name: Image Scan
 
-# Scan of the published `latest` image plus its SBOM. Runs on schedule (new
-# CVEs keep appearing after the release) and from release.yml right after
-# every image build from main / a release tag is pushed.
+# Scan of the published `latest` image plus its SBOM. Runs on schedule: new
+# CVEs keep appearing after the release. release.yml calls it with sbom_only
+# right after every image build from main / a release tag is pushed: that image
+# has just passed the same scan there, before the push.
 on:
   schedule:
     - cron: '0 9,21 * * *'  # 12:00 and 00:00 Moscow time (UTC+3)
   workflow_call:
+    inputs:
+      sbom_only:
+        description: Publish the SBOM without scanning
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions: {}
 
 jobs:
   image:
-    name: Scan latest image
+    name: ${{ inputs.sbom_only && 'SBOM of latest image' || 'Scan latest image' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write  # dependency submission API
@@ -69,7 +75,7 @@ jobs:
       # Runs even if the SBOM steps failed: they must not hide vulnerabilities.
       - name: trivy image
         id: scan
-        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        if: ${{ !cancelled() && !inputs.sbom_only && steps.image.outcome == 'success' }}
         env:
           IMAGE: ${{ steps.image.outputs.ref }}
         run: |
@@ -90,8 +96,7 @@ jobs:
           fi
           echo "### ✅ trivy image" >> "$GITHUB_STEP_SUMMARY"
 
-      # Scheduled runs only, on purpose: release.yml has just scanned the same image
-      # before the push, and a CVE published in between is reported within 12 hours.
+      # Scheduled runs only: a manual run just shows the result.
       # One open issue per repository: created on the first finding, updated
       # when the list changes, closed when the image is clean again.
       - name: Report to issue
