@@ -101,6 +101,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           LABEL: image-scan
+          MAX_ROWS: 200  # GitHub limits the body to 65536 characters
         run: |
           number=$(gh issue list --label "$LABEL" --state open --limit 1 --json number --jq '.[0].number // empty')
 
@@ -119,23 +120,49 @@ jobs:
             | group_by([.Severity, .VulnerabilityID, .PkgName, .InstalledVersion])[]
             | "| \(.[0].Severity) | [\(.[0].VulnerabilityID)](\(.[0].PrimaryURL // "")) | \(.[0].PkgName) | \(.[0].InstalledVersion) | \(.[0].FixedVersion) | \(map(.where) | unique | join(", ")) |"
           ' trivy-image.json > rows.md
-          # No run link or digest here: the text must change only with the list
+          total=$(wc -l < rows.md)
+          # The hash covers the full list, also the rows that are not shown
+          hash=$(sha256sum rows.md | cut -d' ' -f1)
           {
-            echo "The scheduled scan found HIGH/CRITICAL problems with an available fix in the published \`latest\` image."
+            echo "<!-- findings:start ${hash} -->"
+            echo "**Total: ${total}**"
             echo
             echo "| Severity | Vulnerability | Package | Installed | Fixed in | Where |"
             echo "| --- | --- | --- | --- | --- | --- |"
-            head -n 200 rows.md
-            echo
-            echo "Bump the base image / Go version / dependencies and publish a new image. The issue is closed automatically once the scan is clean. If the table is empty, see the scan log."
-          } > issue.md
+            head -n "$MAX_ROWS" rows.md
+            if [ "$total" -gt "$MAX_ROWS" ]; then
+              echo
+              echo "Only the first ${MAX_ROWS} of ${total} findings are shown, CRITICAL first. The full list is in the log of the latest scheduled run."
+            fi
+            echo "<!-- findings:end -->"
+          } > findings.md
 
           if [ -z "$number" ]; then
+            {
+              echo "The scheduled scan found HIGH/CRITICAL problems with an available fix in the published \`latest\` image."
+              echo
+              cat findings.md
+              echo
+              echo "Bump the base image / Go version / dependencies and publish a new image. The table is updated automatically, the rest of the text is not touched. The issue is closed once the scan is clean. If the table is empty, see the scan log."
+            } > issue.md
             gh label create "$LABEL" --color B60205 --description "Findings of the scheduled image scan" --force
             gh issue create --title "Vulnerabilities in the published image" --label "$LABEL" --body-file issue.md
             gh workflow run image-fix.yml --ref main
-          elif [ "$(gh issue view "$number" --json body --jq .body | tr -d '\r')" != "$(cat issue.md)" ]; then
-            gh issue edit "$number" --body-file issue.md
-            gh issue comment "$number" --body "The list of findings has changed: ${RUN_URL}"
-            gh workflow run image-fix.yml --ref main
+            exit 0
           fi
+
+          gh issue view "$number" --json body --jq .body | tr -d '\r' > old.md
+          if grep -qF "<!-- findings:start ${hash} -->" old.md; then exit 0; fi
+          # Replace only the generated block: people may have added notes around it
+          if grep -q '^<!-- findings:start' old.md && grep -q '^<!-- findings:end' old.md; then
+            awk '
+              /^<!-- findings:start/ { while ((getline line < "findings.md") > 0) print line; skip = 1 }
+              !skip { print }
+              /^<!-- findings:end/ { skip = 0 }
+            ' old.md > issue.md
+          else
+            { cat old.md; echo; cat findings.md; } > issue.md
+          fi
+          gh issue edit "$number" --body-file issue.md
+          gh issue comment "$number" --body "The list of findings has changed, total: ${total}. ${RUN_URL}"
+          gh workflow run image-fix.yml --ref main

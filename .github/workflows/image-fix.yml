@@ -61,7 +61,8 @@ jobs:
           jq '[.Results[]? | (if .Class == "os-pkgs" then "base image" else .Target end) as $where
                | .Vulnerabilities[]? | {id: .VulnerabilityID, severity: .Severity, package: .PkgName,
                    installed: .InstalledVersion, fixed: .FixedVersion, url: (.PrimaryURL // ""), where: $where}]
-              | group_by([.id, .package, .installed]) | map(.[0] + {where: (map(.where) | unique)})' \
+              | group_by([.id, .package, .installed]) | map(.[0] + {where: (map(.where) | unique)})
+              | sort_by(.severity, .id)' \
             trivy.json > findings.json
           count=$(jq length findings.json)
           echo "count=${count}" >> "$GITHUB_OUTPUT"
@@ -160,6 +161,8 @@ jobs:
           key=$LLM_API_KEY; base=$LLM_BASE_URL
           export OPENCODE_CONFIG=/tmp/opencode.json
           trap 'rm -f "$OPENCODE_CONFIG"' EXIT
+          # cgo can include any file into a compiler error, -toolexec runs any program
+          export CGO_ENABLED=0
           # The last matching rule wins. Same provider setup as in open-pr-agent.
           jq -n --arg model "${LLM_MODEL##*/}" '{
             update: "disable", share: "disabled", compaction: {auto: true},
@@ -178,9 +181,10 @@ jobs:
                 ["external_directory", "/go/pkg/mod/*", "allow"],
                 ["edit", "*", "allow"], ["edit", ".github/*", "deny"], ["edit", ".git/*", "deny"],
                 ["shell", "go get *", "allow"], ["shell", "go mod tidy", "allow"],
-                ["shell", "go list *", "allow"], ["shell", "go mod why *", "allow"],
+                ["shell", "go list -m *", "allow"], ["shell", "go mod why *", "allow"],
                 ["shell", "go build ./...", "allow"], ["shell", "go vet ./...", "allow"],
-                ["shell", "git diff", "allow"], ["shell", "git status", "allow"]
+                ["shell", "git diff", "allow"], ["shell", "git status", "allow"],
+                ["shell", "*>*", "deny"], ["shell", "*exec*", "deny"], ["shell", "*-overlay*", "deny"]
               ] | map({action: .[0], resource: .[1], effect: .[2]}))
             }}
           }' > "$OPENCODE_CONFIG"
@@ -290,7 +294,14 @@ jobs:
             echo
             echo "| Уязвимость | Серьёзность | Пакет | Было | Исправлено в |"
             echo "| --- | --- | --- | --- | --- |"
+            total=$(jq length "$in/findings.json")
             jq -r '.[:100][] | "| [\(.id)](\(.url)) | \(.severity) | \(.package) | \(.installed) | \(.fixed) |"' "$in/findings.json"
+            echo
+            if [ "$total" -gt 100 ]; then
+              echo "Показаны первые 100 из ${total}, сначала CRITICAL. Полный список — в артефакте \`findings\` [запуска](${RUN_URL})."
+            else
+              echo "Всего: ${total}"
+            fi
             echo
             echo "**Проверки**"
             echo
