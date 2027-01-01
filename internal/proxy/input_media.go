@@ -184,13 +184,28 @@ func imageBytesForHash(image inputImagePart) ([]byte, bool) {
 }
 
 // analyzeInputMedia reads the images and documents a client request carries.
-// It understands the three body shapes the router accepts:
+// It is a thin wrapper around analyzeRequestMedia for the one caller
+// (inline_images.go) that has no use for mediaNeeds; see analyzeRequestMedia
+// for the walk itself.
+func analyzeInputMedia(body []byte, format visionBodyFormat) *inputMediaInfo {
+	media, _ := analyzeRequestMedia(body, format)
+	return media
+}
+
+// analyzeRequestMedia walks a client request once for both of its callers:
+// the media the spend log describes (images and documents -- inputMediaInfo)
+// and what the request requires of the serving credential (audio, client/server
+// video -- mediaNeeds, media_routing.go). It understands the three body
+// shapes the router accepts:
 //
 //   - /v1/chat/completions: messages[].content[] with image_url / image /
-//     file / document parts;
-//   - /v1/responses: input[].content[] with input_image / input_file;
-//   - /v1/messages: messages[].content[] with image / document blocks
-//     (including nested tool_result content).
+//     file / document / input_audio / video_url parts;
+//   - /v1/responses: input[].content[] with input_image / input_file /
+//     input_audio / video_url parts, plus the video history item types
+//     (video_metadata_call(_output), video_read_call(_output),
+//     input_video_reference) and a top-level input_audio item;
+//   - /v1/messages: messages[].content[] with image / document / video
+//     blocks (including nested tool_result content).
 //
 // Only messages[]/input[] is scanned, and only each item's own content/output
 // array and each part's own fields -- tool definitions and everything else
@@ -199,63 +214,115 @@ func imageBytesForHash(image inputImagePart) ([]byte, bool) {
 // how the scan knows where one part ends and the next begins) but allocates
 // nothing for it, unlike a map[string]any decode of the whole body.
 //
+// instructions (structured instructions RequestToChat also accepts as input
+// items) and tools (a video_read tool declaring its execution mode) are
+// comparatively small and read separately, with detectMediaNeeds's own
+// scanMediaInput/scanMediaTools -- unlike messages[]/input[], folding them in
+// here would not save a second walk of the conversation's own bytes.
+//
 // A multipart image edit (`/v1/images/edits`) is not analyzed here: its
 // pictures are the request's own operation inputs rather than conversation
 // media, and its base64 rarely repeats across requests.
-func analyzeInputMedia(body []byte, format visionBodyFormat) *inputMediaInfo {
+func analyzeRequestMedia(body []byte, format visionBodyFormat) (*inputMediaInfo, mediaNeeds) {
+	var needs mediaNeeds
 	if len(body) == 0 {
-		return nil
+		return nil, needs
 	}
 	top, ok := jsonscan.ScanTop(body)
 	if !ok {
-		return nil
+		return nil, needs
+	}
+	if raw, ok := top.Raw("instructions"); ok {
+		scanMediaInput(raw, &needs)
+		needs.instructionsMedia = needs.any()
+	}
+	if raw, ok := top.Raw("tools"); ok {
+		scanMediaTools(raw, &needs)
 	}
 	itemsRaw, ok := top.Raw(visionItemsKey(format))
 	if !ok {
-		return nil
+		return nil, needs
 	}
 	media := &inputMediaInfo{}
-	collectInputMediaItems(itemsRaw, format, media)
+	collectRequestMediaItems(itemsRaw, format, media, &needs)
 	if len(media.images) == 0 && media.documents == 0 && media.imageURLs == 0 && media.imageFiles == 0 {
-		return nil
+		media = nil
 	}
-	return media
+	return media, needs
 }
 
-// collectInputMediaItems walks the request's conversation items once,
-// gathering the image and document parts of every turn (history included: the
-// whole request carried them).
-func collectInputMediaItems(itemsRaw []byte, format visionBodyFormat, media *inputMediaInfo) {
+// collectRequestMediaItems walks the request's conversation items once,
+// gathering the image/document parts of every turn (history included: the
+// whole request carried them) and, on /v1/responses, the video history item
+// types.
+func collectRequestMediaItems(itemsRaw []byte, format visionBodyFormat, media *inputMediaInfo, needs *mediaNeeds) {
 	if elements, ok := jsonscan.ScanArray(itemsRaw); ok {
 		for _, raw := range elements {
-			collectInputMediaItem(raw, format, media)
+			collectRequestMediaItem(raw, format, media, needs)
 		}
 		return
 	}
 	// A Responses request may give a single item as an object instead of a
 	// one-element array; the converter accepts that shape, so this pass has
-	// to read it too. ScanTop (inside collectInputMediaItem) rejects anything
-	// that is neither an object nor reaches here from the array branch above,
-	// so a malformed items value (null, a string, a number) is simply skipped.
-	collectInputMediaItem(itemsRaw, format, media)
+	// to read it too. ScanTop (inside collectRequestMediaItem) rejects
+	// anything that is neither an object nor reaches here from the array
+	// branch above, so a malformed items value (null, a string, a number) is
+	// simply skipped.
+	collectRequestMediaItem(itemsRaw, format, media, needs)
 }
 
-// collectInputMediaItem reads one conversation item's content/output array.
-func collectInputMediaItem(raw []byte, format visionBodyFormat, media *inputMediaInfo) {
+// collectRequestMediaItem reads one conversation item's content/output array,
+// and -- only for /v1/responses, the one shape that has them -- the item's
+// own type for a top-level input_audio item or a video history item.
+// Chat/Messages messages[] items carry neither, matching
+// detectMediaNeeds's own scanMediaMessages (no item-type check there either).
+func collectRequestMediaItem(raw []byte, format visionBodyFormat, media *inputMediaInfo, needs *mediaNeeds) {
 	item, ok := jsonscan.ScanTop(raw)
 	if !ok {
 		return
 	}
-	for _, field := range [...]string{"content", "output"} {
-		if parts, ok := item.Raw(field); ok {
-			collectInputMediaParts(parts, format, media)
+	itemType := rawTopString(item, "type")
+	if format == visionFormatResponses {
+		switch itemType {
+		case "input_audio":
+			needs.audio = true
+		case "input_video_reference":
+			markVideoExecution(rawTopString(item, "execution"), needs)
+		case "video_url", "input_video":
+			needs.videoInputClient = true
+		case "video_metadata_call", "video_metadata_call_output", "video_read_call", "video_read_call_output":
+			markVideoExecution(rawTopString(item, "execution"), needs)
 		}
+	}
+	if content, ok := item.Raw("content"); ok {
+		collectRequestMediaParts(content, format, media, needs, 0)
+	}
+	// A function_call_output item's "output" array is a tool result, not the
+	// conversation turn itself: audio there only requires passthrough
+	// (toolOutputAudio), and only on /v1/responses -- scanMediaMessages's
+	// Chat/Messages items have no "output" field to begin with.
+	if output, ok := item.Raw("output"); ok {
+		if format != visionFormatResponses {
+			collectRequestMediaParts(output, format, media, needs, 0)
+			return
+		}
+		var outNeeds mediaNeeds
+		collectRequestMediaParts(output, format, media, &outNeeds, 0)
+		needs.audio = needs.audio || outNeeds.audio
+		needs.toolOutputAudio = needs.toolOutputAudio || (itemType == "function_call_output" && outNeeds.audio)
+		needs.videoReadClient = needs.videoReadClient || outNeeds.videoReadClient
+		needs.videoInputClient = needs.videoInputClient || outNeeds.videoInputClient
+		needs.videoServer = needs.videoServer || outNeeds.videoServer
 	}
 }
 
-// collectInputMediaParts reads one content array, descending into nested
-// tool-result content.
-func collectInputMediaParts(partsRaw []byte, format visionBodyFormat, media *inputMediaInfo) {
+// collectRequestMediaParts reads one content array, descending into nested
+// tool-result content (depth-capped, like detectMediaNeeds's own
+// scanMediaParts: a conversation nests a handful of levels deep at most).
+func collectRequestMediaParts(partsRaw []byte, format visionBodyFormat, media *inputMediaInfo, needs *mediaNeeds, depth int) {
+	if depth > 4 {
+		return
+	}
 	elements, ok := jsonscan.ScanArray(partsRaw)
 	if !ok {
 		return
@@ -270,9 +337,19 @@ func collectInputMediaParts(partsRaw []byte, format visionBodyFormat, media *inp
 			addInputImage(part, format, media)
 		case "document", "input_file", "file":
 			media.documents++
+		case "input_audio":
+			needs.audio = true
+		case "input_video_reference":
+			markVideoExecution(rawTopString(part, "execution"), needs)
+		case "video_url", "input_video":
+			needs.videoInputClient = true
+		case "video":
+			// Messages API video block (Anthropic-compatible providers accept
+			// it; MessagesToChat preserves it as a {"type":"video"} part).
+			needs.videoInputClient = true
 		}
 		if nested, ok := part.Raw("content"); ok {
-			collectInputMediaParts(nested, format, media)
+			collectRequestMediaParts(nested, format, media, needs, depth+1)
 		}
 	}
 }

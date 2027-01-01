@@ -484,6 +484,26 @@ func (p *Proxy) orchestrateRequest(
 		return nil, false
 	}
 
+	// Images sent to a model configured with supports_vision: false are handled once
+	// per request on the base body, before a credential is picked, so a rejected
+	// request never takes a rate-limit slot and no slot is held while images are
+	// described.
+	visionFormat := visionFormatChat
+	switch {
+	case isResponsesAPI:
+		visionFormat = visionFormatResponses
+	case isMessagesAPI:
+		visionFormat = visionFormatMessages
+	}
+	// One walk of the base body serves both what follows: the media the
+	// request requires of its serving credential (mediaNeeds, used right
+	// below by applyMediaRouting) and the media the CLIENT sent, for the spend
+	// log (inputMediaInfo, independent of the credential that ends up serving
+	// the request). analyzeRequestMedia is the one jsonscan pass that used to
+	// be two (detectMediaNeeds's own, gated by a substring prefilter, and this
+	// one) -- see its doc comment.
+	inputMedia, requestMediaNeeds := analyzeRequestMedia(baseBody, visionFormat)
+
 	// Media capabilities (audio input, client/server-mode video): a request
 	// that carries such media must not reach a credential of the model that
 	// declared the capability false. Excluded credentials are added to the
@@ -496,7 +516,7 @@ func (p *Proxy) orchestrateRequest(
 	mediaExcluded, ok := p.applyMediaRouting(w, logCtx, mediaRoutingRequest{
 		modelID:             modelID,
 		realModelID:         baseRealModelID,
-		needs:               detectMediaNeeds(baseBody),
+		needs:               requestMediaNeeds,
 		permanentExclusions: routingExclusions,
 		isResponsesAPI:      isResponsesAPI,
 		body:                baseBody,
@@ -519,23 +539,9 @@ func (p *Proxy) orchestrateRequest(
 		r = r.WithContext(SetTried(r.Context(), triedCreds))
 	}
 
-	// Images sent to a model configured with supports_vision: false are handled once
-	// per request on the base body, before a credential is picked, so a rejected
-	// request never takes a rate-limit slot and no slot is held while images are
-	// described.
-	visionFormat := visionFormatChat
-	switch {
-	case isResponsesAPI:
-		visionFormat = visionFormatResponses
-	case isMessagesAPI:
-		visionFormat = visionFormatMessages
-	}
-	// The media the CLIENT sent, read once here from the base body -- before the
-	// vision fallback rewrites the images into placeholders, and independent of
-	// the credential that ends up serving the request. Only the log reads it, so
-	// nothing here waits on the hashes (they are calculated in the background
-	// once the request is on its way).
-	logCtx.inputMedia = analyzeInputMedia(baseBody, visionFormat)
+	// Only the log reads inputMedia, so nothing here waits on the hashes
+	// (they are calculated in the background once the request is on its way).
+	logCtx.inputMedia = inputMedia
 	// The fingerprints start now, before the credential is picked: a request
 	// rejected here (a vision-fallback refusal, a cached image-policy refusal)
 	// never reaches sendToCredential, and a fingerprint cannot be calculated
@@ -1461,8 +1467,21 @@ func (p *Proxy) buildCredentialRequestInner(
 
 	switch p.responsesRoute(modelID, realModelID, cred, body) {
 	case responsesPassthrough:
+		// body and proxyBody differ, if at all, only in the top-level "model"
+		// field set above (a non-AIR credential's own real name for body, or an
+		// AIR fallback's alias for proxyBody) -- everything else reaching here,
+		// the "input" array included, is copied from the same baseBody /
+		// baseProxyBody. PrepareCodexPassthrough is a pure function of its
+		// bytes argument, so when the two are still byte-identical (the common
+		// case: no per-credential real-model override), running it once and
+		// reusing the result is exactly equivalent to running it twice, and
+		// skips walking the same input array a second time.
 		req.body = responses.PrepareCodexPassthrough(body, prevEntryHandled)
-		req.proxyBody = responses.PrepareCodexPassthrough(proxyBody, prevEntryHandled)
+		if bytes.Equal(body, proxyBody) {
+			req.proxyBody = req.body
+		} else {
+			req.proxyBody = responses.PrepareCodexPassthrough(proxyBody, prevEntryHandled)
+		}
 		req.passthroughResponses = true
 		p.logger.DebugContext(r.Context(), "Native Responses API passthrough",
 			"model", modelID, "provider", cred.Type, "streaming", streaming)
