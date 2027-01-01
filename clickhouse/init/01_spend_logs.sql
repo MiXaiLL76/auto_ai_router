@@ -14,8 +14,9 @@
 -- AIR and are left to whoever operates the target ClickHouse/Kafka cluster.
 --
 -- Column list below matches internal/kafkalog.SpendEvent (internal/kafkalog/event.go)
--- field-for-field, but for `attempts`, which air.attempts_kafka reads (at the
--- end of this file). Columns backed by a Go field with `,omitempty` are Nullable,
+-- except for the fields listed in spendFieldsWithoutColumn
+-- (internal/kafkalog/clickhouse_schema_test.go), which are not stored in
+-- air.spend_logs. Columns backed by a Go field with `,omitempty` are Nullable,
 -- since JSONEachRow will see the key entirely absent (not `null`) for a zero value.
 -- ClickHouse's `CREATE TABLE ... (LIKE other_table)` used as a parenthesized column
 -- list is not valid DDL (that's MySQL/Postgres syntax) and fails with
