@@ -90,6 +90,8 @@ jobs:
           fi
           echo "### ✅ trivy image" >> "$GITHUB_STEP_SUMMARY"
 
+      # Scheduled runs only, on purpose: release.yml has just scanned the same image
+      # before the push, and a CVE published in between is reported within 12 hours.
       # One open issue per repository: created on the first finding, updated
       # when the list changes, closed when the image is clean again.
       - name: Report to issue
@@ -151,7 +153,9 @@ jobs:
             exit 0
           fi
 
-          gh issue view "$number" --json body --jq .body | tr -d '\r' > old.md
+          # Not a pipe: a failed request must stop the step, not give an empty body
+          gh issue view "$number" --json body --jq .body > raw.md
+          tr -d '\r' < raw.md > old.md
           if grep -qF "<!-- findings:start ${hash} -->" old.md; then exit 0; fi
           # Replace only the generated block: people may have added notes around it
           if grep -q '^<!-- findings:start' old.md && grep -q '^<!-- findings:end' old.md; then
@@ -161,7 +165,15 @@ jobs:
               /^<!-- findings:end/ { skip = 0 }
             ' old.md > issue.md
           else
-            { cat old.md; echo; cat findings.md; } > issue.md
+            # The markers were edited out: drop the remains of the old block, keep the rest
+            awk '
+              /^<!-- findings:(start|end)/ || /^\*\*Total: [0-9]+\*\*$/ || /^Only the first [0-9]+ of [0-9]+ findings/ { next }
+              /^\| Severity \| Vulnerability \|/ { table = 1 }
+              table && /^\|/ { next }
+              { table = 0; print }
+            ' old.md > issue.md
+            echo >> issue.md
+            cat findings.md >> issue.md
           fi
           gh issue edit "$number" --body-file issue.md
           gh issue comment "$number" --body "The list of findings has changed, total: ${total}. ${RUN_URL}"

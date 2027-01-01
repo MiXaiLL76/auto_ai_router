@@ -90,7 +90,7 @@ jobs:
     needs: findings
     if: needs.findings.outputs.count != '' && needs.findings.outputs.count != '0'
     runs-on: baremetal-mixaill  # the LLM endpoint is used from this host, as in pr-agent.yml
-    timeout-minutes: 50
+    timeout-minutes: 60  # agent 30 + tests 20 + setup
     permissions:
       contents: read
     container:
@@ -219,6 +219,8 @@ jobs:
       # No secrets here: this runs code the agent may have written
       - name: Build and test
         id: tests
+        # A hang must fail this step, not the job: the fix is already uploaded
+        timeout-minutes: 20
         continue-on-error: true
         run: go build ./... && go test ./...
 
