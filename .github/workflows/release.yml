@@ -194,6 +194,19 @@ jobs:
         env:
           IMAGE: ${{ needs.build-docker.outputs.image }}
 
+  # 4. SBOM опубликованного образа. Только main и теги: другие ветки не обновляют latest
+  sbom:
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+    needs: publish-docker
+    name: SBOM
+    uses: ./.github/workflows/image-scan.yml
+    with:
+      sbom_only: true  # этот же образ уже проверен в scan-image
+    permissions:  # не меньше, чем просит image-scan.yml, иначе весь workflow не запустится
+      contents: write
+      issues: write
+      actions: write
+
   upload-assets:
     if: startsWith(github.ref, 'refs/tags/')
     needs: [build-binaries, security-check, scan-image, publish-docker]
@@ -212,6 +225,24 @@ jobs:
           for file in artifacts/**/*; do
             if [ -f "$file" ]; then gh release upload "$TAG" "$file" --clobber; fi
           done
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+
+  # Отдельно от upload-assets: сбой SBOM не должен блокировать бинарники, а сбой
+  # отправки в Dependency graph не должен мешать приложить уже готовый SBOM
+  upload-sbom:
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') && needs.publish-docker.result == 'success' }}
+    needs: [publish-docker, sbom]
+    name: Upload SBOM to Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom
+      - name: Upload SBOM to existing release
+        run: gh release upload "$TAG" sbom.spdx.json --clobber
         env:
           TAG: ${{ github.ref_name }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,185 @@
+name: Image Scan
+
+# Scan of the published `latest` image plus its SBOM. Runs on schedule: new
+# CVEs keep appearing after the release. release.yml calls it with sbom_only
+# right after every image build from main / a release tag is pushed: that image
+# has just passed the same scan there, before the push.
+on:
+  schedule:
+    - cron: '0 9,21 * * *'  # 12:00 and 00:00 Moscow time (UTC+3)
+  workflow_call:
+    inputs:
+      sbom_only:
+        description: Publish the SBOM without scanning
+        type: boolean
+        default: false
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  image:
+    name: ${{ inputs.sbom_only && 'SBOM of latest image' || 'Scan latest image' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # dependency submission API
+      issues: write  # report of the scheduled scan
+      actions: write  # start image-fix.yml
+    steps:
+      # Pin the digest so the SBOM and the scan describe the same image even if
+      # `latest` is re-pushed in the middle of the run.
+      - name: Resolve latest digest
+        id: image
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          digest=$(docker buildx imagetools inspect "${repo}:latest" --format '{{.Manifest.Digest}}')
+          [[ "$digest" == sha256:* ]] || { echo "::error title=image::cannot resolve ${repo}:latest"; exit 1; }
+          echo "ref=${repo}@${digest}" >> "$GITHUB_OUTPUT"
+          echo "Image: \`${repo}:latest\` (\`${digest}\`)" >> "$GITHUB_STEP_SUMMARY"
+
+      # GITHUB_WORKFLOW + GITHUB_JOB identify the Dependency graph snapshot and
+      # a new one replaces the old one. They are fixed because in a called
+      # workflow GITHUB_WORKFLOW is the caller's name. The ref is fixed because
+      # the graph shows only the default branch, and releases run on a tag.
+      - name: Generate SBOM
+        env:
+          IMAGE: ${{ steps.image.outputs.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+        run: |
+          docker pull -q aquasec/trivy:latest
+          docker run --rm aquasec/trivy:latest image --no-progress \
+            --format spdx-json "$IMAGE" > sbom.spdx.json
+          # Same package list in the format of the dependency submission API
+          docker run --rm \
+            -e GITHUB_WORKFLOW="Image Scan" -e GITHUB_JOB=image \
+            -e GITHUB_REF="refs/heads/${DEFAULT_BRANCH}" -e GITHUB_SHA -e GITHUB_RUN_ID \
+            aquasec/trivy:latest image --no-progress \
+            --scanners vuln --format github "$IMAGE" > snapshot.json
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: sbom.spdx.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Submit SBOM to Dependency graph
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/dependency-graph/snapshots" \
+            --input snapshot.json
+          echo "### ✅ SBOM submitted to Dependency graph" >> "$GITHUB_STEP_SUMMARY"
+
+      # Runs even if the SBOM steps failed: they must not hide vulnerabilities.
+      - name: trivy image
+        id: scan
+        if: ${{ !cancelled() && !inputs.sbom_only && steps.image.outcome == 'success' }}
+        env:
+          IMAGE: ${{ steps.image.outputs.ref }}
+        run: |
+          status=0
+          docker run --rm aquasec/trivy:latest image \
+            --no-progress --exit-code 10 --severity HIGH,CRITICAL --ignore-unfixed \
+            "$IMAGE" > trivy-image.log 2>&1 || status=$?
+          cat trivy-image.log
+          # 10 = findings; anything else is a failure of trivy itself
+          case "$status" in
+            0) echo "result=clean" >> "$GITHUB_OUTPUT" ;;
+            10) echo "result=found" >> "$GITHUB_OUTPUT" ;;
+          esac
+          if [ "$status" -ne 0 ]; then
+            { echo "### ❌ trivy image: HIGH/CRITICAL"; echo '```'; cat trivy-image.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error title=trivy image::HIGH/CRITICAL findings in the published image (or trivy failed) — bump the base image / Go version / deps and release; see log"
+            exit 1
+          fi
+          echo "### ✅ trivy image" >> "$GITHUB_STEP_SUMMARY"
+
+      # Scheduled runs only: a manual run just shows the result.
+      # One open issue per repository: created on the first finding, updated
+      # when the list changes, closed when the image is clean again.
+      - name: Report to issue
+        if: ${{ !cancelled() && github.event_name == 'schedule' && steps.scan.outputs.result != '' }}
+        env:
+          IMAGE: ${{ steps.image.outputs.ref }}
+          RESULT: ${{ steps.scan.outputs.result }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          LABEL: image-scan
+          MAX_ROWS: 200  # GitHub limits the body to 65536 characters
+        run: |
+          number=$(gh issue list --label "$LABEL" --state open --limit 1 --json number --jq '.[0].number // empty')
+
+          if [ "$RESULT" = clean ]; then
+            if [ -n "$number" ]; then
+              gh issue close "$number" --comment "No HIGH/CRITICAL findings with a fix in \`${IMAGE}\`: ${RUN_URL}"
+            fi
+            exit 0
+          fi
+
+          docker run --rm aquasec/trivy:latest image --quiet --format json \
+            --severity HIGH,CRITICAL --ignore-unfixed "$IMAGE" > trivy-image.json
+          jq -r '
+            [.Results[]? | (if .Class == "os-pkgs" then "base image" else .Target end) as $where
+              | .Vulnerabilities[]? | . + {where: $where}]
+            | group_by([.Severity, .VulnerabilityID, .PkgName, .InstalledVersion])[]
+            | "| \(.[0].Severity) | [\(.[0].VulnerabilityID)](\(.[0].PrimaryURL // "")) | \(.[0].PkgName) | \(.[0].InstalledVersion) | \(.[0].FixedVersion) | \(map(.where) | unique | join(", ")) |"
+          ' trivy-image.json > rows.md
+          total=$(wc -l < rows.md)
+          # The hash covers the full list, also the rows that are not shown
+          hash=$(sha256sum rows.md | cut -d' ' -f1)
+          {
+            echo "<!-- findings:start ${hash} -->"
+            echo "**Total: ${total}**"
+            echo
+            echo "| Severity | Vulnerability | Package | Installed | Fixed in | Where |"
+            echo "| --- | --- | --- | --- | --- | --- |"
+            head -n "$MAX_ROWS" rows.md
+            if [ "$total" -gt "$MAX_ROWS" ]; then
+              echo
+              echo "Only the first ${MAX_ROWS} of ${total} findings are shown, CRITICAL first. The full list is in the log of the latest scheduled run."
+            fi
+            echo "<!-- findings:end -->"
+          } > findings.md
+
+          if [ -z "$number" ]; then
+            {
+              echo "The scheduled scan found HIGH/CRITICAL problems with an available fix in the published \`latest\` image."
+              echo
+              cat findings.md
+              echo
+              echo "Bump the base image / Go version / dependencies and publish a new image. The table is updated automatically, the rest of the text is not touched. The issue is closed once the scan is clean. If the table is empty, see the scan log."
+            } > issue.md
+            gh label create "$LABEL" --color B60205 --description "Findings of the scheduled image scan" --force
+            gh issue create --title "Vulnerabilities in the published image" --label "$LABEL" --body-file issue.md
+            gh workflow run image-fix.yml --ref main
+            exit 0
+          fi
+
+          # Not a pipe: a failed request must stop the step, not give an empty body
+          gh issue view "$number" --json body --jq .body > raw.md
+          tr -d '\r' < raw.md > old.md
+          if grep -qF "<!-- findings:start ${hash} -->" old.md; then exit 0; fi
+          # Replace only the generated block: people may have added notes around it
+          if grep -q '^<!-- findings:start' old.md && grep -q '^<!-- findings:end' old.md; then
+            awk '
+              /^<!-- findings:start/ { while ((getline line < "findings.md") > 0) print line; skip = 1 }
+              !skip { print }
+              /^<!-- findings:end/ { skip = 0 }
+            ' old.md > issue.md
+          else
+            # The markers were edited out: drop the remains of the old block, keep the rest
+            awk '
+              /^<!-- findings:(start|end)/ || /^\*\*Total: [0-9]+\*\*$/ || /^Only the first [0-9]+ of [0-9]+ findings/ { next }
+              /^\| Severity \| Vulnerability \|/ { table = 1 }
+              table && /^\|/ { next }
+              { table = 0; print }
+            ' old.md > issue.md
+            echo >> issue.md
+            cat findings.md >> issue.md
+          fi
+          gh issue edit "$number" --body-file issue.md
+          gh issue comment "$number" --body "The list of findings has changed, total: ${total}. ${RUN_URL}"
+          gh workflow run image-fix.yml --ref main
