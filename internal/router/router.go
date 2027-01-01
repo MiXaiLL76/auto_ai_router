@@ -27,7 +27,7 @@ type Router struct {
 	videoHandler        http.Handler
 	yandexSearchHandler http.Handler
 	// webui is the built-in web console: /vhealth, /vtrace, /vconfig and
-	// their assets under /webui/.
+	// their assets under /webui/. Nil when monitoring.webui_enabled is false.
 	webui *webui.Handler
 }
 
@@ -145,7 +145,9 @@ func New(p *proxy.Proxy, modelManager *models.Manager, monitoringConfig *config.
 	if appConfig != nil {
 		r.inFlight.Max = int64(appConfig.Server.MaxInFlightRequests)
 	}
-	r.webui = webui.New(webuiBackend{r}, logger)
+	if monitoringConfig.WebUIEnabled {
+		r.webui = webui.New(webuiBackend{r}, logger)
+	}
 	return r
 }
 
@@ -216,7 +218,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 
 	// Web console: pages and their assets.
-	if r.webui.Handles(req.URL.Path) {
+	if r.webui != nil && r.webui.Handles(req.URL.Path) {
 		r.webui.ServeHTTP(w, req)
 		return
 	}

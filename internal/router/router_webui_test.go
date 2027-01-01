@@ -76,3 +76,24 @@ func TestServeHTTP_WebConsoleAssets(t *testing.T) {
 	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/webui/assets/missing.css", nil))
 	assert.Equal(t, http.StatusNotFound, w.Code)
 }
+
+// With the console turned off its paths are unknown ones, and the JSON
+// endpoints behind it keep working.
+func TestServeHTTP_WebConsoleDisabled(t *testing.T) {
+	monitoringConfig := testhelpers.NewTestMonitoringConfig("/health", false, "")
+	monitoringConfig.WebUIEnabled = false
+	r := New(createTestProxy(), nil, monitoringConfig, testhelpers.NewTestLogger(), nil)
+
+	for path, want := range map[string]int{
+		"/vhealth":              http.StatusNotFound,
+		"/vtrace":               http.StatusNotFound,
+		"/vconfig":              http.StatusNotFound,
+		"/webui/assets/app.css": http.StatusNotFound,
+		"/health":               http.StatusOK,
+		"/trace":                http.StatusOK,
+	} {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		assert.Equal(t, want, w.Code, path)
+	}
+}

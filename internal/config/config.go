@@ -2000,6 +2000,10 @@ type MonitoringConfig struct {
 	// the cluster (no Service/Ingress route to PprofPort).
 	PprofEnabled bool `yaml:"pprof_enabled,omitempty"` // default: false
 	PprofPort    int  `yaml:"pprof_port,omitempty"`    // default: 6060
+	// WebUIEnabled serves the built-in web console (/vhealth, /vtrace,
+	// /vconfig and /webui/). When false those paths answer 404; the JSON
+	// endpoints /health and /trace are not affected.
+	WebUIEnabled bool `yaml:"webui_enabled"` // default: true
 	// KeyMetrics exposes per-API-key request counters; see KeyMetricsConfig.
 	KeyMetrics KeyMetricsConfig `yaml:"key_metrics,omitempty"`
 }
@@ -2476,6 +2480,7 @@ func (m *MonitoringConfig) UnmarshalYAML(value *yaml.Node) error {
 		ErrorsLogPath     string    `yaml:"errors_log_path,omitempty"`
 		PprofEnabled      string    `yaml:"pprof_enabled,omitempty"`
 		PprofPort         string    `yaml:"pprof_port,omitempty"`
+		WebUIEnabled      string    `yaml:"webui_enabled,omitempty"`
 		KeyMetrics        yaml.Node `yaml:"key_metrics,omitempty"`
 	}
 
@@ -2496,6 +2501,9 @@ func (m *MonitoringConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	if m.PprofPort, err = parseField(temp.PprofPort, 6060, strconv.Atoi, "pprof_port"); err != nil {
+		return err
+	}
+	if m.WebUIEnabled, err = parseField(temp.WebUIEnabled, true, strconv.ParseBool, "webui_enabled"); err != nil {
 		return err
 	}
 
@@ -2853,8 +2861,12 @@ func Load(path string) (*Config, error) {
 		cfg.Fail2Ban = defaultFail2BanConfig()
 	}
 
-	if mappingValue(&root, "monitoring") == nil {
+	if node := mappingValue(&root, "monitoring"); node == nil {
 		cfg.Monitoring = defaultMonitoringConfig()
+	} else if node.Tag == "!!null" {
+		// "monitoring:" with every child commented out never reaches
+		// MonitoringConfig.UnmarshalYAML; the console must stay on by default.
+		cfg.Monitoring.WebUIEnabled = true
 	}
 
 	if mappingValue(&root, "redis") == nil {
@@ -2968,6 +2980,7 @@ func defaultMonitoringConfig() MonitoringConfig {
 		ErrorsLogPath:     "logs/logs.jsonl",
 		PprofEnabled:      false,
 		PprofPort:         6060,
+		WebUIEnabled:      true,
 		KeyMetrics:        defaultKeyMetricsConfig(),
 	}
 }

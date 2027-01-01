@@ -1,6 +1,7 @@
 # Web console
 
-The router's built-in pages: `/vhealth`, `/vtrace`, `/vconfig`.
+The router's built-in pages: `/vhealth`, `/vtrace`, `/vconfig`. They are on by
+default; `monitoring.webui_enabled: false` in the config turns them off.
 
 Pages are rendered on the server with `html/template` and made live with
 [htmx](https://htmx.org): a page arrives at once as a frame, then loads its data

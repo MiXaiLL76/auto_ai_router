@@ -51,6 +51,13 @@ http://localhost:8080/vhealth?q=claude&sort=traffic
 
 The console is served entirely from the router binary — pages, styles and scripts — and makes no request to any other host, so it works on a network with no internet access.
 
+To turn the console off, set `webui_enabled: false`. `/vhealth`, `/vtrace` and `/vconfig` then return 404, while the JSON endpoints `/health` and `/trace` keep working:
+
+```yaml
+monitoring:
+  webui_enabled: false
+```
+
 ## Notes
 
 - Health endpoints do not require authentication. Missing, invalid, or temporarily unverifiable API keys use the public view, which only includes credentials without `scopes`

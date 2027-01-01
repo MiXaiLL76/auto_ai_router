@@ -479,6 +479,7 @@ The `retry` block decides which upstream errors are replayed on the next credent
 | `prometheus_enabled` | bool   | Enable Prometheus metrics on `/metrics`                                                                                 |
 | `log_errors`         | bool   | Enable error logging to file                                                                                            |
 | `errors_log_path`    | string | Path to error log file                                                                                                  |
+| `webui_enabled`      | bool   | Serve the web console: `/vhealth`, `/vtrace`, `/vconfig` (default: `true`); when `false` they return 404                |
 | `key_metrics`        | object | Opt-in per-API-key request counters (needs `litellm_db`), see [Prometheus](../monitoring/prometheus.md#per-key-metrics) |
 
 !!! note

@@ -134,6 +134,7 @@ monitoring:
   prometheus_enabled: true
   log_errors: false
   errors_log_path: "logs/logs.jsonl"
+  webui_enabled: true  # built-in web console (/vhealth, /vtrace, /vconfig). false = these pages return 404; /health and /trace JSON stay available. Default: true
 
 # Outcome events for the health worker (the shared, Redis-backed view of
 # which upstream accounts are alive/dead). When enabled, every upstream
