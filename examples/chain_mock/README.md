@@ -1,7 +1,7 @@
 # chain_mock — multi-region AIR chain with per-priority-tier grouping
 
 A throwaway 5-container playground for watching **Design B** (per-priority-tier
-grouping of a proxy/AIR credential) actually move traffic, live, on `/vhealth`.
+grouping of a proxy/AIR credential) actually move traffic, live, on `/ui/health`.
 
 It reproduces the shape of a real `edge -> regional-AIR` fleet: one `gateway`
 router fronting three regional routers, each with its own direct leaf
@@ -84,7 +84,7 @@ Under load on `chat-smart`:
    longer run also shows recovery back **up** the tiers.
 
 > The per-tier `current_tpm` / `banned` fields on `/health` come from the last
-> upstream poll, so on `/vhealth` the tiers snap between *serving* / *standby*
+> upstream poll, so on `/ui/health` the tiers snap between *serving* / *standby*
 > on the ~30s poll cadence. The **routing** reacts instantly to the gateway's
 > own send rate — that's the whole point of the local cumulative cap.
 
@@ -104,10 +104,10 @@ builds the image itself.
 
 While `load.sh` runs, open:
 
-- `http://localhost:8080/vhealth` — **gateway**: the "models by priority" cards
+- `http://localhost:8080/ui/health` — **gateway**: the "models by priority" cards
   show `region-alpha` appearing in several tiers for `chat-smart`, moving
   between *serving now* / *standby* as each cap fills.
-- `http://localhost:8081/vhealth`, `:8082`, `:8083` — each region's own view of
+- `http://localhost:8081/ui/health`, `:8082`, `:8083` — each region's own view of
   its leaf credentials burning through their tpm budget and recovering.
 
 `load.sh` prints a live `model -> HTTP status` line per request and a per-model

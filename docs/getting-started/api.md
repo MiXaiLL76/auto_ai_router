@@ -177,7 +177,7 @@ print(response.output_text)
 curl http://localhost:8080/health
 
 # HTML dashboard
-curl http://localhost:8080/vhealth
+curl http://localhost:8080/ui/health
 ```
 
 See [Health Endpoints](../monitoring/health.md) for details on the response format.
@@ -190,4 +190,4 @@ All API requests require the `Authorization` header with the master key:
 Authorization: Bearer sk-your-master-key-here
 ```
 
-Health endpoints (`/health`, `/vhealth`, `/metrics`) do not require authentication. If credential scopes are configured, unauthenticated health views only include unscoped credentials; pass an API key to see that key's scoped view.
+Health endpoints (`/health`, `/ui/health`, `/metrics`) do not require authentication. If credential scopes are configured, unauthenticated health views only include unscoped credentials; pass an API key to see that key's scoped view.

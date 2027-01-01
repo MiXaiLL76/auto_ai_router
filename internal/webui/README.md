@@ -1,7 +1,12 @@
 # Web console
 
-The router's built-in pages: `/vhealth`, `/vtrace`, `/vconfig`. They are on by
+The router's built-in pages: `/ui/health`, `/ui/trace`, `/ui/config`. They are on by
 default; `monitoring.webui_enabled: false` in the config turns them off.
+
+`/ui` and `/ui/` redirect to `/ui/health`. The legacy addresses
+`/vhealth`, `/vtrace`, `/vconfig` and links to assets under `/webui/assets/`
+redirect to their counterparts under `/ui` with HTTP 308 and preserve query
+parameters.
 
 Pages are rendered on the server with `html/template` and made live with
 [htmx](https://htmx.org): a page arrives at once as a frame, then loads its data
@@ -20,15 +25,15 @@ and no Node toolchain — `go build` embeds everything.
 | `templates/layout.html`       | The frame every page shares: sidebar, navigation, API key, theme      |
 | `templates/components.html`   | Pieces used by several pages: badge, meter, usage, …                  |
 | `templates/pages/<name>.html` | One page                                                              |
-| `css/NN-*.css`                | Styles, joined in name order into `/webui/assets/app.css`             |
+| `css/NN-*.css`                | Styles, joined in name order into `/ui/assets/app.css`                |
 | `static/app.js`               | The console's own script: theme, API key, `R` to refresh, local times |
 | `static/htmx.min.js`          | htmx, vendored (see below)                                            |
 
 ## How a live page works
 
-1. The browser asks for `/vhealth`. The server sends the frame with the filter
+1. The browser asks for `/ui/health`. The server sends the frame with the filter
    form and an empty `<div id="view">`. Nothing slow happens here.
-2. The form carries `hx-get="/vhealth"` and `hx-trigger="load, submit, input delay:250ms, every 30s"`. htmx requests the same address with the header
+2. The form carries `hx-get="/ui/health"` and `hx-trigger="load, submit, input delay:250ms, every 30s"`. htmx requests the same address with the header
    `HX-Request: true`, and the server answers with the page's `view` template
    only.
 3. htmx merges the fragment into `#view` (`innerMorph`): the page does not

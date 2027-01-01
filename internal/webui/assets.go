@@ -17,7 +17,7 @@ import (
 //go:embed static css templates
 var embedded embed.FS
 
-const assetsPrefix = "/webui/assets/"
+const assetsPrefix = "/ui/assets/"
 
 // asset is one static file served under assetsPrefix.
 type asset struct {

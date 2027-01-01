@@ -19,7 +19,7 @@ class TestRouterIntegration:
 
     def test_visual_health_endpoint(self, base_url):
         """Test visual health dashboard endpoint"""
-        response = requests.get(f"{base_url.replace('/v1', '')}/vhealth")
+        response = requests.get(f"{base_url.replace('/v1', '')}/ui/health")
         assert response.status_code == 200
         # Should return HTML content
         assert "text/html" in response.headers.get("content-type", "")

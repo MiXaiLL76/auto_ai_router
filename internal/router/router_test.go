@@ -1105,7 +1105,7 @@ func TestServeHTTP_VisualHealth(t *testing.T) {
 	prx := createTestProxy()
 	router := New(prx, nil, testhelpers.NewTestMonitoringConfig("/health", false, ""), testhelpers.NewTestLogger(), nil)
 
-	req := httptest.NewRequest("GET", "/vhealth", nil)
+	req := httptest.NewRequest("GET", "/ui/health", nil)
 	w := httptest.NewRecorder()
 
 	router.ServeHTTP(w, req)

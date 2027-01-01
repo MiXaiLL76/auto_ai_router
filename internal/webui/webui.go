@@ -71,6 +71,16 @@ type Handler struct {
 	now     func() time.Time
 }
 
+const legacyAssetsPrefix = "/webui/assets/"
+
+var pageRedirects = map[string]string{
+	"/vhealth": "/ui/health",
+	"/vtrace":  "/ui/trace",
+	"/vconfig": "/ui/config",
+	"/ui":      "/ui/health",
+	"/ui/":     "/ui/health",
+}
+
 // New builds the console handler.
 func New(backend Backend, logger *slog.Logger) *Handler {
 	h := &Handler{backend: backend, logger: logger, mux: http.NewServeMux(), now: time.Now}
@@ -78,21 +88,21 @@ func New(backend Backend, logger *slog.Logger) *Handler {
 	// To add a page: write templates/pages/<name>.html and add an entry here.
 	h.pages = []page{
 		{
-			Path: "/vhealth", Title: "System health", Nav: "system health", name: "health",
+			Path: "/ui/health", Title: "System health", Nav: "system health", name: "health",
 			frame: func(r *http.Request) any { return parseHealthQuery(r.URL.Query()) },
 			view: func(r *http.Request) liveView {
 				return BuildHealthView(backend.Health(r), parseHealthQuery(r.URL.Query()), h.now())
 			},
 		},
 		{
-			Path: "/vtrace", Title: "Router chain trace", Nav: "router trace", name: "trace",
+			Path: "/ui/trace", Title: "Router chain trace", Nav: "router trace", name: "trace",
 			frame: func(r *http.Request) any { return parseTraceQuery(r.URL.Query()) },
 			view: func(r *http.Request) liveView {
 				return BuildTraceView(backend.Trace(r), parseTraceQuery(r.URL.Query()), h.now())
 			},
 		},
 		{
-			Path: "/vconfig", Title: "Server config", Nav: "server config", name: "config",
+			Path: "/ui/config", Title: "Server config", Nav: "server config", name: "config",
 			frame: func(*http.Request) any { return backend.Config() },
 		},
 	}
@@ -100,13 +110,38 @@ func New(backend Backend, logger *slog.Logger) *Handler {
 	for _, p := range h.pages {
 		h.mux.HandleFunc("GET "+p.Path, h.servePage(p))
 	}
+	for path, target := range pageRedirects {
+		pattern := path
+		if path == "/ui/" {
+			pattern += "{$}"
+		}
+		h.mux.HandleFunc("GET "+pattern, func(w http.ResponseWriter, r *http.Request) {
+			redirect(w, r, target)
+		})
+	}
 	h.mux.HandleFunc("GET "+assetsPrefix+"{name}", serveAsset)
+	h.mux.HandleFunc("GET "+legacyAssetsPrefix+"{name}", func(w http.ResponseWriter, r *http.Request) {
+		name := r.PathValue("name")
+		if _, ok := assets[name]; !ok {
+			http.NotFound(w, r)
+			return
+		}
+		redirect(w, r, assetsPrefix+name)
+	})
 	return h
+}
+
+func redirect(w http.ResponseWriter, r *http.Request, path string) {
+	target := url.URL{Path: path, RawQuery: r.URL.RawQuery, ForceQuery: r.URL.ForceQuery}
+	http.Redirect(w, r, target.String(), http.StatusPermanentRedirect)
 }
 
 // Handles reports whether the console owns a path.
 func (h *Handler) Handles(path string) bool {
-	if strings.HasPrefix(path, "/webui/") {
+	if strings.HasPrefix(path, assetsPrefix) || strings.HasPrefix(path, legacyAssetsPrefix) {
+		return true
+	}
+	if _, ok := pageRedirects[path]; ok {
 		return true
 	}
 	for _, p := range h.pages {

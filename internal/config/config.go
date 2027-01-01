@@ -2000,8 +2000,8 @@ type MonitoringConfig struct {
 	// the cluster (no Service/Ingress route to PprofPort).
 	PprofEnabled bool `yaml:"pprof_enabled,omitempty"` // default: false
 	PprofPort    int  `yaml:"pprof_port,omitempty"`    // default: 6060
-	// WebUIEnabled serves the built-in web console (/vhealth, /vtrace,
-	// /vconfig and /webui/). When false those paths answer 404; the JSON
+	// WebUIEnabled serves the built-in web console (/ui/health, /ui/trace,
+	// /ui/config and /ui/assets/). When false those paths answer 404; the JSON
 	// endpoints /health and /trace are not affected.
 	WebUIEnabled bool `yaml:"webui_enabled"` // default: true
 	// KeyMetrics exposes per-API-key request counters; see KeyMetricsConfig.

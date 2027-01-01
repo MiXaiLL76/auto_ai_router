@@ -21,7 +21,7 @@ func newWebUITestRouter() *Router {
 func TestServeHTTP_WebConsolePages(t *testing.T) {
 	r := newWebUITestRouter()
 
-	for _, path := range []string{"/vhealth", "/vtrace", "/vconfig"} {
+	for _, path := range []string{"/ui/health", "/ui/trace", "/ui/config"} {
 		t.Run(path, func(t *testing.T) {
 			w := httptest.NewRecorder()
 			r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
@@ -40,7 +40,7 @@ func TestServeHTTP_WebConsolePages(t *testing.T) {
 func TestServeHTTP_WebConsoleViews(t *testing.T) {
 	r := newWebUITestRouter()
 
-	for path, want := range map[string]string{"/vhealth": "credentials", "/vtrace": "chain topology"} {
+	for path, want := range map[string]string{"/ui/health": "credentials", "/ui/trace": "chain topology"} {
 		t.Run(path, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, path, nil)
 			req.Header.Set("HX-Request", "true")
@@ -60,9 +60,9 @@ func TestServeHTTP_WebConsoleAssets(t *testing.T) {
 	r := newWebUITestRouter()
 
 	for path, contentType := range map[string]string{
-		"/webui/assets/app.css":     "text/css",
-		"/webui/assets/app.js":      "text/javascript",
-		"/webui/assets/htmx.min.js": "text/javascript",
+		"/ui/assets/app.css":     "text/css",
+		"/ui/assets/app.js":      "text/javascript",
+		"/ui/assets/htmx.min.js": "text/javascript",
 	} {
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
@@ -73,8 +73,30 @@ func TestServeHTTP_WebConsoleAssets(t *testing.T) {
 	}
 
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/webui/assets/missing.css", nil))
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/ui/assets/missing.css", nil))
 	assert.Equal(t, http.StatusNotFound, w.Code)
+}
+
+func TestServeHTTP_WebConsoleRedirects(t *testing.T) {
+	r := newWebUITestRouter()
+
+	for path, target := range map[string]string{
+		"/vhealth?q=claude&sort=traffic":          "/ui/health?q=claude&sort=traffic",
+		"/vtrace?focus=root%2Fcore&mode=problems": "/ui/trace?focus=root%2Fcore&mode=problems",
+		"/vconfig":                    "/ui/config",
+		"/webui/assets/app.css?v=123": "/ui/assets/app.css?v=123",
+		"/ui":                         "/ui/health",
+		"/ui/?login=success":          "/ui/health?login=success",
+	} {
+		t.Run(path, func(t *testing.T) {
+			for _, method := range []string{http.MethodGet, http.MethodHead} {
+				w := httptest.NewRecorder()
+				r.ServeHTTP(w, httptest.NewRequest(method, path, nil))
+				assert.Equal(t, http.StatusPermanentRedirect, w.Code, method)
+				assert.Equal(t, target, w.Header().Get("Location"), method)
+			}
+		})
+	}
 }
 
 // With the console turned off its paths are unknown ones, and the JSON
@@ -85,10 +107,16 @@ func TestServeHTTP_WebConsoleDisabled(t *testing.T) {
 	r := New(createTestProxy(), nil, monitoringConfig, testhelpers.NewTestLogger(), nil)
 
 	for path, want := range map[string]int{
+		"/ui":                   http.StatusNotFound,
+		"/ui/":                  http.StatusNotFound,
 		"/vhealth":              http.StatusNotFound,
 		"/vtrace":               http.StatusNotFound,
 		"/vconfig":              http.StatusNotFound,
 		"/webui/assets/app.css": http.StatusNotFound,
+		"/ui/health":            http.StatusNotFound,
+		"/ui/trace":             http.StatusNotFound,
+		"/ui/config":            http.StatusNotFound,
+		"/ui/assets/app.css":    http.StatusNotFound,
 		"/health":               http.StatusOK,
 		"/trace":                http.StatusOK,
 	} {

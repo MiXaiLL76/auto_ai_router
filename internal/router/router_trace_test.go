@@ -95,7 +95,7 @@ func TestServeHTTP_Trace_NotFound_OtherPaths(t *testing.T) {
 	prx := createTestProxy()
 	r := New(prx, nil, testhelpers.NewTestMonitoringConfig("/health", false, ""), testhelpers.NewTestLogger(), nil)
 
-	paths := []string{"/trace/extra", "/vtrace/extra", "/traces"}
+	paths := []string{"/trace/extra", "/vtrace/extra", "/ui/trace/extra", "/traces"}
 
 	for _, path := range paths {
 		t.Run(path, func(t *testing.T) {

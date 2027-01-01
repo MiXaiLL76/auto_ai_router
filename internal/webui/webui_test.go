@@ -110,7 +110,7 @@ func get(h http.Handler, target string, headers ...string) *httptest.ResponseRec
 func TestPagesServeFrameWithoutFetchingData(t *testing.T) {
 	h, backend := newTestHandler()
 
-	for _, path := range []string{"/vhealth", "/vtrace", "/vconfig"} {
+	for _, path := range []string{"/ui/health", "/ui/trace", "/ui/config"} {
 		t.Run(path, func(t *testing.T) {
 			w := get(h, path)
 
@@ -129,7 +129,7 @@ func TestPagesServeFrameWithoutFetchingData(t *testing.T) {
 func TestLivePageServesViewToHtmx(t *testing.T) {
 	h, backend := newTestHandler()
 
-	w := get(h, "/vhealth?q=gpt", "HX-Request", "true", "Authorization", "Bearer sk-test")
+	w := get(h, "/ui/health?q=gpt", "HX-Request", "true", "Authorization", "Bearer sk-test")
 
 	require.Equal(t, http.StatusOK, w.Code)
 	body := w.Body.String()
@@ -137,7 +137,7 @@ func TestLivePageServesViewToHtmx(t *testing.T) {
 	assert.Contains(t, body, "gpt-4o")
 	assert.NotContains(t, body, "claude-sonnet", "the model filter applies")
 	assert.Contains(t, body, "openai-main")
-	assert.Equal(t, "/vhealth?q=gpt", w.Header().Get("HX-Replace-Url"))
+	assert.Equal(t, "/ui/health?q=gpt", w.Header().Get("HX-Replace-Url"))
 	assert.Equal(t, "HX-Request", w.Header().Get("Vary"))
 	assert.Equal(t, 1, backend.calls)
 	assert.Equal(t, "Bearer sk-test", backend.lastAuth, "the backend sees the caller's key and scopes the data by it")
@@ -146,7 +146,7 @@ func TestLivePageServesViewToHtmx(t *testing.T) {
 func TestHistoryRestoreGetsWholePage(t *testing.T) {
 	h, _ := newTestHandler()
 
-	w := get(h, "/vhealth", "HX-Request", "true", "HX-History-Restore-Request", "true")
+	w := get(h, "/ui/health", "HX-Request", "true", "HX-History-Restore-Request", "true")
 
 	assert.True(t, strings.HasPrefix(w.Body.String(), "<!DOCTYPE html>"))
 }
@@ -154,11 +154,11 @@ func TestHistoryRestoreGetsWholePage(t *testing.T) {
 func TestFrameKeepsFilterStateFromAddress(t *testing.T) {
 	h, _ := newTestHandler()
 
-	health := get(h, "/vhealth?q=claude&sort=traffic").Body.String()
+	health := get(h, "/ui/health?q=claude&sort=traffic").Body.String()
 	assert.Contains(t, health, `name="q" value="claude"`)
 	assert.Regexp(t, `name="sort" value="traffic"\s+checked`, health)
 
-	trace := get(h, "/vtrace?focus=root/core&providers=openai,anthropic&mode=problems").Body.String()
+	trace := get(h, "/ui/trace?focus=root/core&providers=openai,anthropic&mode=problems").Body.String()
 	assert.Contains(t, trace, `name="focus" value="root/core"`)
 	assert.Contains(t, trace, `name="providers" value="anthropic,openai"`)
 	assert.Regexp(t, `value="problems"\s+selected`, trace)
@@ -167,11 +167,11 @@ func TestFrameKeepsFilterStateFromAddress(t *testing.T) {
 func TestTraceViewRenders(t *testing.T) {
 	h, _ := newTestHandler()
 
-	w := get(h, "/vtrace?focus=root/core", "HX-Request", "true")
+	w := get(h, "/ui/trace?focus=root/core", "HX-Request", "true")
 
 	require.Equal(t, http.StatusOK, w.Code)
 	body := w.Body.String()
-	assert.Equal(t, "/vtrace?focus=root%2Fcore", w.Header().Get("HX-Replace-Url"))
+	assert.Equal(t, "/ui/trace?focus=root%2Fcore", w.Header().Get("HX-Replace-Url"))
 	assert.Contains(t, body, `name="focus" value="root/core"`)
 	assert.Contains(t, body, "2 routers · 5 credentials · 4 model routes")
 	assert.Contains(t, body, "anthropic-2", "the topology lists the upstream router's credentials")
@@ -188,7 +188,7 @@ func TestConfigPageMasksSecrets(t *testing.T) {
 		}},
 	}
 
-	body := get(h, "/vconfig").Body.String()
+	body := get(h, "/ui/config").Body.String()
 
 	assert.Contains(t, body, "openai-main")
 	assert.NotContains(t, body, "sk-master-secret-value-1234567890")
@@ -200,7 +200,7 @@ func TestConfigPageWithoutConfig(t *testing.T) {
 	h, backend := newTestHandler()
 	backend.config = nil
 
-	w := get(h, "/vconfig")
+	w := get(h, "/ui/config")
 
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Contains(t, w.Body.String(), "no configuration loaded")
@@ -210,7 +210,7 @@ func TestViewsRenderWithoutData(t *testing.T) {
 	h, backend := newTestHandler()
 	backend.health, backend.trace = nil, nil
 
-	for _, path := range []string{"/vhealth", "/vtrace"} {
+	for _, path := range []string{"/ui/health", "/ui/trace"} {
 		w := get(h, path, "HX-Request", "true")
 		assert.Equal(t, http.StatusOK, w.Code, path)
 		assert.NotEmpty(t, w.Body.String(), path)
@@ -220,10 +220,10 @@ func TestViewsRenderWithoutData(t *testing.T) {
 func TestHandles(t *testing.T) {
 	h, _ := newTestHandler()
 
-	for _, path := range []string{"/vhealth", "/vtrace", "/vconfig", "/webui/assets/app.css"} {
+	for _, path := range []string{"/ui/health", "/ui/trace", "/ui/config", "/ui/assets/app.css"} {
 		assert.True(t, h.Handles(path), path)
 	}
-	for _, path := range []string{"/", "/health", "/trace", "/vtrace/extra", "/vhealthz", "/v1/models"} {
+	for _, path := range []string{"/", "/health", "/trace", "/vtrace/extra", "/ui/trace/extra", "/vhealthz", "/ui/healthz", "/v1/models"} {
 		assert.False(t, h.Handles(path), path)
 	}
 }
@@ -232,7 +232,7 @@ func TestOnlyGetIsAllowed(t *testing.T) {
 	h, _ := newTestHandler()
 
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/vhealth", nil))
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/ui/health", nil))
 
 	assert.Equal(t, http.StatusMethodNotAllowed, w.Code)
 }
@@ -278,7 +278,7 @@ func TestStylesheetJoinsEveryCSSFile(t *testing.T) {
 func TestContentSecurityPolicy(t *testing.T) {
 	h, _ := newTestHandler()
 
-	for _, path := range []string{"/vhealth", "/vtrace", "/vconfig", assetURL("app.js")} {
+	for _, path := range []string{"/ui/health", "/ui/trace", "/ui/config", assetURL("app.js")} {
 		csp := get(h, path).Header().Get("Content-Security-Policy")
 		assert.Contains(t, csp, "default-src 'self'", path)
 		assert.NotContains(t, csp, "unsafe", path)
@@ -319,9 +319,9 @@ func TestRenderedPagesAreSelfContained(t *testing.T) {
 		path    string
 		headers []string
 	}{
-		{path: "/vhealth"}, {path: "/vtrace"}, {path: "/vconfig"},
-		{path: "/vhealth", headers: []string{"HX-Request", "true"}},
-		{path: "/vtrace", headers: []string{"HX-Request", "true"}},
+		{path: "/ui/health"}, {path: "/ui/trace"}, {path: "/ui/config"},
+		{path: "/ui/health", headers: []string{"HX-Request", "true"}},
+		{path: "/ui/trace", headers: []string{"HX-Request", "true"}},
 	}
 	for _, target := range targets {
 		body := get(h, target.path, target.headers...).Body.String()

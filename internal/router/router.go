@@ -26,8 +26,8 @@ type Router struct {
 	inFlight            limit.InFlight
 	videoHandler        http.Handler
 	yandexSearchHandler http.Handler
-	// webui is the built-in web console: /vhealth, /vtrace, /vconfig and
-	// their assets under /webui/. Nil when monitoring.webui_enabled is false.
+	// webui is the built-in web console: /ui/health, /ui/trace, /ui/config and
+	// their assets under /ui/assets/. Nil when monitoring.webui_enabled is false.
 	webui *webui.Handler
 }
 
