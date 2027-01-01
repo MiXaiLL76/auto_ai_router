@@ -11,6 +11,7 @@ import (
 
 // Health page sort orders.
 const (
+	sortCompact   = "compact"
 	sortByName    = "name"
 	sortByTraffic = "traffic"
 )
@@ -19,14 +20,15 @@ const (
 type HealthQuery struct {
 	// Q filters model cards by a substring of the model name.
 	Q string
-	// Sort is sortByName or sortByTraffic.
+	// Sort controls the model card order.
 	Sort string
 }
 
 func parseHealthQuery(v url.Values) HealthQuery {
-	q := HealthQuery{Q: lastValue(v, "q"), Sort: sortByName}
-	if lastValue(v, "sort") == sortByTraffic {
-		q.Sort = sortByTraffic
+	q := HealthQuery{Q: lastValue(v, "q"), Sort: sortCompact}
+	switch order := lastValue(v, "sort"); order {
+	case sortByName, sortByTraffic:
+		q.Sort = order
 	}
 	return q
 }
@@ -38,8 +40,8 @@ func (q HealthQuery) URLQuery() url.Values {
 	if q.Q != "" {
 		v.Set("q", q.Q)
 	}
-	if q.Sort == sortByTraffic {
-		v.Set("sort", sortByTraffic)
+	if q.Sort == sortByName || q.Sort == sortByTraffic {
+		v.Set("sort", q.Sort)
 	}
 	return v
 }
@@ -145,6 +147,15 @@ type ModelCard struct {
 	RPM    int
 	TPM    int
 	Groups []PriorityGroup
+}
+
+// TableRows counts both the credential rows and their tier headings.
+func (m ModelCard) TableRows() int {
+	rows := len(m.Groups)
+	for _, group := range m.Groups {
+		rows += len(group.Rows)
+	}
+	return rows
 }
 
 // PriorityGroup is one tier of a model's credentials. The router tries tiers
@@ -407,10 +418,16 @@ func filterAndSortModels(cards []ModelCard, q HealthQuery) []ModelCard {
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
-		if q.Sort == sortByTraffic {
+		switch q.Sort {
+		case sortByTraffic:
 			ti, tj := out[i].RPM+out[i].TPM, out[j].RPM+out[j].TPM
 			if ti != tj {
 				return ti > tj
+			}
+		case sortCompact, "":
+			ri, rj := out[i].TableRows(), out[j].TableRows()
+			if ri != rj {
+				return ri > rj
 			}
 		}
 		return lessFold(out[i].Model, out[j].Model)

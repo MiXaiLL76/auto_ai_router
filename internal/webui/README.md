@@ -9,26 +9,25 @@ and no Node toolchain — `go build` embeds everything.
 
 ## Layout
 
-| Path | What it holds |
-| --- | --- |
-| `webui.go` | The handler, the list of pages, the security headers |
-| `render.go` | Template loading and the functions templates can call |
-| `assets.go` | Embedded static files and the joined stylesheet |
-| `health.go`, `trace.go` | View models: turn `/health` and `/trace` data into what a page shows |
-| `format.go` | Number, time and text formatting shared by the view models |
-| `templates/layout.html` | The frame every page shares: sidebar, navigation, API key, theme |
-| `templates/components.html` | Pieces used by several pages: badge, meter, usage, … |
-| `templates/pages/<name>.html` | One page |
-| `css/NN-*.css` | Styles, joined in name order into `/webui/assets/app.css` |
-| `static/app.js` | The console's own script: theme, API key, `R` to refresh, local times |
-| `static/htmx.min.js` | htmx, vendored (see below) |
+| Path                          | What it holds                                                         |
+| ----------------------------- | --------------------------------------------------------------------- |
+| `webui.go`                    | The handler, the list of pages, the security headers                  |
+| `render.go`                   | Template loading and the functions templates can call                 |
+| `assets.go`                   | Embedded static files and the joined stylesheet                       |
+| `health.go`, `trace.go`       | View models: turn `/health` and `/trace` data into what a page shows  |
+| `format.go`                   | Number, time and text formatting shared by the view models            |
+| `templates/layout.html`       | The frame every page shares: sidebar, navigation, API key, theme      |
+| `templates/components.html`   | Pieces used by several pages: badge, meter, usage, …                  |
+| `templates/pages/<name>.html` | One page                                                              |
+| `css/NN-*.css`                | Styles, joined in name order into `/webui/assets/app.css`             |
+| `static/app.js`               | The console's own script: theme, API key, `R` to refresh, local times |
+| `static/htmx.min.js`          | htmx, vendored (see below)                                            |
 
 ## How a live page works
 
 1. The browser asks for `/vhealth`. The server sends the frame with the filter
    form and an empty `<div id="view">`. Nothing slow happens here.
-2. The form carries `hx-get="/vhealth"` and `hx-trigger="load, submit, input
-   delay:250ms, every 30s"`. htmx requests the same address with the header
+2. The form carries `hx-get="/vhealth"` and `hx-trigger="load, submit, input delay:250ms, every 30s"`. htmx requests the same address with the header
    `HX-Request: true`, and the server answers with the page's `view` template
    only.
 3. htmx merges the fragment into `#view` (`innerMorph`): the page does not

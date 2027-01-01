@@ -415,4 +415,3 @@ func TestTraceCheck_MultipleUpstreams_Parallel(t *testing.T) {
 		assert.Empty(t, result.Upstreams[key].FetchError)
 	}
 }
-

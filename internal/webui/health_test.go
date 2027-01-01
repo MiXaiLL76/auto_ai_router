@@ -33,12 +33,13 @@ func findModel(t *testing.T, view HealthView, model string) ModelCard {
 }
 
 func TestParseHealthQuery(t *testing.T) {
-	assert.Equal(t, HealthQuery{Sort: sortByName}, parseHealthQuery(url.Values{}))
+	assert.Equal(t, HealthQuery{Sort: sortCompact}, parseHealthQuery(url.Values{}))
 	assert.Equal(t, HealthQuery{Q: "gpt", Sort: sortByTraffic},
 		parseHealthQuery(url.Values{"q": {" gpt "}, "sort": {"traffic"}}))
-	assert.Equal(t, sortByName, parseHealthQuery(url.Values{"sort": {"sideways"}}).Sort)
+	assert.Equal(t, sortCompact, parseHealthQuery(url.Values{"sort": {"sideways"}}).Sort)
 
-	assert.Empty(t, HealthQuery{Sort: sortByName}.URLQuery().Encode(), "defaults stay out of the address")
+	assert.Empty(t, HealthQuery{Sort: sortCompact}.URLQuery().Encode(), "defaults stay out of the address")
+	assert.Equal(t, "sort=name", parseHealthQuery(url.Values{"sort": {"name"}}).URLQuery().Encode())
 	assert.Equal(t, "q=gpt&sort=traffic", HealthQuery{Q: "gpt", Sort: sortByTraffic}.URLQuery().Encode())
 }
 
@@ -160,8 +161,12 @@ func TestModelFilterAndSort(t *testing.T) {
 			"1": {Credential: "c", Model: "gpt-4o", CurrentRPM: 5},
 			"2": {Credential: "c", Model: "Claude-Sonnet", CurrentRPM: 50},
 			"3": {Credential: "c", Model: "gpt-4o-mini", CurrentRPM: 20},
+			"4": {Credential: "other", Model: "gpt-4o", Priority: 1},
 		},
 	}
+
+	compact := BuildHealthView(health, parseHealthQuery(url.Values{}), testNow)
+	assert.Equal(t, []string{"gpt-4o", "Claude-Sonnet", "gpt-4o-mini"}, modelNames(compact.Models))
 
 	byName := BuildHealthView(health, HealthQuery{Sort: sortByName}, testNow)
 	assert.Equal(t, []string{"Claude-Sonnet", "gpt-4o", "gpt-4o-mini"}, modelNames(byName.Models))

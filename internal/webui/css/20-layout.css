@@ -32,7 +32,7 @@ body { display: flex; min-height: 100vh; }
 .sidebar-foot .actions button { flex: 1; padding: 3px 8px; font-size: var(--text-xs); }
 .sidebar-foot button.link { align-self: flex-start; font-size: var(--text-xs); }
 
-main { flex: 1; min-width: 0; max-width: 1680px; padding: 32px 40px 64px; }
+main { flex: 1; min-width: 0; padding: 32px 40px 64px; }
 
 .page-head { margin-bottom: 24px; }
 .page-head .sub { margin: 6px 0 0; color: var(--muted); font-size: var(--text-sm); max-width: 110ch; }

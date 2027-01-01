@@ -128,4 +128,3 @@ func TestHandleTrace_DirectHandler(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	assert.NotEmpty(t, resp.Status)
 }
-

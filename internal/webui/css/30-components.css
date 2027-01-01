@@ -62,10 +62,6 @@ progress.ok { color: var(--ok); }
 
 .grid { display: grid; gap: var(--gap); grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); align-items: start; }
 .grid.compact { gap: 12px; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); }
-.grid.wide { grid-template-columns: repeat(auto-fill, minmax(460px, 1fr)); }
-@media (max-width: 560px) {
-  .grid.wide { grid-template-columns: 1fr; }
-}
 
 /* Lets a wide table scroll sideways instead of stretching the page. */
 .scroll { overflow-x: auto; }
