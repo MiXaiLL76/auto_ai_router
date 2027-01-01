@@ -42,12 +42,41 @@ jobs:
         id: version
         run: echo "VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
       - name: Build
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          VERSION: ${{ steps.version.outputs.VERSION }}
+          COMMIT: ${{ github.sha }}
         run: |
-          BINARY_NAME="auto_ai_router-${{ steps.version.outputs.VERSION }}-${{ matrix.goos }}-${{ matrix.goarch }}"
-          if [ "${{ matrix.goos }}" = "windows" ]; then BINARY_NAME="${BINARY_NAME}.exe"; fi
-          GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} CGO_ENABLED=0 \
-          go build -ldflags="-s -w -X main.Version=${{ steps.version.outputs.VERSION }} -X main.Commit=${{ github.sha }}" -o "${BINARY_NAME}" ./cmd/server
-          if [ "${{ matrix.goos }}" = "windows" ]; then zip "${BINARY_NAME}.zip" "${BINARY_NAME}"; else tar czf "${BINARY_NAME}.tar.gz" "${BINARY_NAME}"; fi
+          binary="auto_ai_router-$VERSION-$GOOS-$GOARCH"
+          ldflags="-s -w -X main.Version=$VERSION -X main.Commit=$COMMIT"
+
+          if [ "$GOARCH" = "arm64" ]; then
+            export CGO_ENABLED=0
+          else
+            curl --proto '=https' --tlsv1.2 -fsSLo "$RUNNER_TEMP/rustup-init.sh" https://sh.rustup.rs
+            sh "$RUNNER_TEMP/rustup-init.sh" -y --profile minimal --default-toolchain 1.90.0 --no-modify-path
+            export PATH="$HOME/.cargo/bin:$PATH"
+
+            if [ "$GOARCH" = "$(go env GOHOSTARCH)" ]; then
+              make jsonscan-rust
+            else
+              apt-get update -qq
+              apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu libc6-dev-amd64-cross
+              rust_target=x86_64-unknown-linux-gnu
+              rustup target add "$rust_target"
+              export CC=x86_64-linux-gnu-gcc
+              crate=internal/jsonscan/rust
+              cargo build --release --locked --manifest-path "$crate/Cargo.toml" --target "$rust_target"
+              mkdir -p "$crate/target/release"
+              cp "$crate/target/$rust_target/release/libjsonscan_native.a" "$crate/target/release/"
+            fi
+            export CGO_ENABLED=1
+            ldflags="$ldflags -linkmode external -extldflags -static"
+          fi
+
+          go build -tags 'netgo osusergo' -ldflags="$ldflags" -o "$binary" ./cmd/server
+          tar czf "$binary.tar.gz" "$binary"
       - name: Upload artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

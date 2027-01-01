@@ -49,3 +49,6 @@ router-api-pytest-*
 AGENTS.md
 /REVIEW_JSON.md
 .idea
+internal/jsonscan/rust/target/
+review_*.md
+examples/dataset_replay

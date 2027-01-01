@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- **Go 1.27** (for building from source)
+- **Go 1.27**, **Rust 1.88 or later**, **Make**, and a **C toolchain with static libc** for a Linux source build
 - **Docker** (alternative)
 
 ## Build from Source
@@ -10,7 +10,7 @@
 ```bash
 git clone https://github.com/MiXaiLL76/auto_ai_router.git
 cd auto_ai_router
-go build -o auto_ai_router ./cmd/server/
+make build
 ```
 
 Run with a config file:

@@ -26,6 +26,22 @@ func TestConvertDocumentParts(t *testing.T) {
 			},
 		},
 		{
+			name: "escaped keys and document type are recognized",
+			body: `{"mess\u0061ges":[{"role":null,"cont\u0065nt":[{"t\u0079pe":"doc\u0075ment","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}}]}]}`,
+			wantPart: map[string]any{
+				"type": "file",
+				"file": map[string]any{"file_data": "data:application/pdf;base64,JVBERi0=", "filename": "document.pdf"},
+			},
+		},
+		{
+			name: "the last type key wins",
+			body: `{"messages":[{"role":"user","content":[{"type":"document","t\u0079pe":"text"}]}]}`,
+		},
+		{
+			name: "malformed body is left alone",
+			body: `{"messages":[{"role":"user","content":[{"type":"document"}]}]} trailing`,
+		},
+		{
 			name: "only the exact type key counts",
 			body: `{"messages":[{"role":"user","content":[{"type":"text","TYPE":"document","text":"keep me","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}}]}]}`,
 		},
