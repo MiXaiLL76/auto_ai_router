@@ -132,8 +132,11 @@ func New(backend Backend, logger *slog.Logger) *Handler {
 }
 
 func redirect(w http.ResponseWriter, r *http.Request, path string) {
+	// Only registered console paths and known asset names reach this helper.
+	// Copy the request query independently of the redirect destination.
 	target := url.URL{Path: path, RawQuery: r.URL.RawQuery, ForceQuery: r.URL.ForceQuery}
-	http.Redirect(w, r, target.String(), http.StatusPermanentRedirect)
+	w.Header().Set("Location", target.String())
+	w.WriteHeader(http.StatusPermanentRedirect)
 }
 
 // Handles reports whether the console owns a path.

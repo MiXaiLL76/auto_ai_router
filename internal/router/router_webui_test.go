@@ -84,6 +84,7 @@ func TestServeHTTP_WebConsoleRedirects(t *testing.T) {
 		"/vhealth?q=claude&sort=traffic":          "/ui/health?q=claude&sort=traffic",
 		"/vtrace?focus=root%2Fcore&mode=problems": "/ui/trace?focus=root%2Fcore&mode=problems",
 		"/vconfig":                    "/ui/config",
+		"/vconfig?next=//example.com": "/ui/config?next=//example.com",
 		"/webui/assets/app.css?v=123": "/ui/assets/app.css?v=123",
 		"/ui":                         "/ui/health",
 		"/ui/?login=success":          "/ui/health?login=success",
