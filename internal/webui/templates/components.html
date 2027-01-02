@@ -1,0 +1,48 @@
+{{/* Pieces shared by several pages. Each takes one value. */}}
+
+{{/* badge: a Badge. */}}
+{{define "badge"}}<span class="badge {{.Class}}" {{if .Title}}title="{{.Title}}" {{end}}>{{.Text}}</span>{{end}}
+
+{{/* meter: a Usage, as a bar with the raw count next to it. */}}
+{{define "meter"}}
+<div class="meter">
+  <progress class="{{.Level}}" max="100" value="{{.Percent}}"></progress>
+  <span>{{.Label}}</span>
+</div>
+{{end}}
+
+{{/* usage: a Usage, as a percentage for a table cell. */}}
+{{define "usage"}}
+{{- if .Limited}}<span class="usage {{.Level}}" title="{{.Label}}">{{.Percent}}%</span>
+{{- else if .Idle}}<span class="usage faint">—</span>
+{{- else}}<span class="usage" title="no limit">{{count .Current}}</span>
+{{- end}}
+{{end}}
+
+{{/* ban-until: a Ban. app.js rewrites the <time> into the viewer's local time. */}}
+{{define "ban-until"}}
+{{- if not .Until}}until unban
+{{- else if .Expiring}}expiring
+{{- else}}until <time datetime="{{.UntilISO}}" data-local="auto">{{.UntilStamp}}</time> · {{.Remaining}} left
+{{- end}}
+{{end}}
+
+{{/* updated: the time a view was built. */}}
+{{define "updated"}}updated <time datetime="{{rfc3339 .}}" data-local="time">{{utcClock .}}</time>{{end}}
+
+{{/* loading: the placeholder a view holds until its first load; takes the text. */}}
+{{define "loading"}}<p class="empty loading">{{.}}</p>{{end}}
+
+{{/*
+  live-form-attrs is not a template: html/template cannot emit attributes
+  from a sub-template. Every live page's filter form carries the same set:
+
+    hx-get="{{.Path}}" hx-target="#view" hx-sync="this:replace"
+    hx-trigger="load, submit, input delay:250ms, every {{.RefreshSeconds}}s"
+
+  load     the first fetch, right after the frame arrives
+  submit   the refresh button, the R key, and any button with form="filters"
+  input    typing in a filter, debounced
+  every    the periodic refresh
+  replace  a newer request cancels the one still in flight
+*/}}

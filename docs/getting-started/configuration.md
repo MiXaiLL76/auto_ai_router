@@ -479,6 +479,7 @@ The `retry` block decides which upstream errors are replayed on the next credent
 | `prometheus_enabled` | bool   | Enable Prometheus metrics on `/metrics`                                                                                 |
 | `log_errors`         | bool   | Enable error logging to file                                                                                            |
 | `errors_log_path`    | string | Path to error log file                                                                                                  |
+| `webui_enabled`      | bool   | Serve the web console: `/ui/health`, `/ui/trace`, `/ui/config` (default: `true`); when `false` they return 404          |
 | `key_metrics`        | object | Opt-in per-API-key request counters (needs `litellm_db`), see [Prometheus](../monitoring/prometheus.md#per-key-metrics) |
 
 !!! note
@@ -928,7 +929,7 @@ For DB-loaded credentials, add the same fields to `LiteLLM_CredentialsTable.cred
 ```
 
 Scope filtering applies to routing, retry/fallback selection, `/health`, `/v1/models`,
-`/trace`, `/vhealth`, and `/vtrace`.
+`/trace`, `/ui/health`, and `/ui/trace`.
 
 In both LiteLLM API-key metadata and `LiteLLM_CredentialsTable.credential_info`,
 `air_forbidden_scopes` is accepted as an alias for `air_denied_scopes`.

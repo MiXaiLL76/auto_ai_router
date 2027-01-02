@@ -1,0 +1,31 @@
+/* System health: templates/pages/health.html. */
+
+.credential { display: flex; flex-direction: column; gap: 10px; padding: 14px; }
+.ban-note { margin: 0; font-size: var(--text-xs); overflow-wrap: anywhere; }
+.ban-note.warn { color: var(--warn); }
+.ban-note.bad { color: var(--bad); }
+
+dl.meters { display: grid; grid-template-columns: auto 1fr; gap: 6px 10px; align-items: center; }
+dl.meters dt { font-size: var(--text-xs); color: var(--faint); }
+
+.model-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, max(460px, calc((100% - 2 * var(--gap)) / 3))), 1fr));
+  align-items: start;
+  gap: var(--gap);
+}
+
+.model:has(.model-expand:not([open])) .model-table { max-height: 12rem; }
+.model-table thead th { position: sticky; top: 0; z-index: 1; background: var(--raised); }
+.model-expand { border-top: 1px solid var(--line); }
+.model-expand summary { padding: 6px 12px; color: var(--link); cursor: pointer; font-size: var(--text-xs); }
+.model-expand[open] .expand-label,
+.model-expand:not([open]) .collapse-label { display: none; }
+
+/* A model card: one table, split into priority tiers. */
+.model header { align-items: center; }
+.model :is(th, td) { padding: 6px 12px; }
+.model .clip { max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model tr.tier > td { padding: 4px 12px; font-size: var(--text-xs); color: var(--faint); background: var(--weak); }
+.model tr.tier.serving > td { color: var(--ok); }
+.model tr.tier.fallback > td { color: var(--warn); }

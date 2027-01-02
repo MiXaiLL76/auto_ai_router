@@ -150,7 +150,7 @@ func TestInFlightCapNeverRefusesHealthOrInternalEndpoints(t *testing.T) {
 	require.Eventually(t, func() bool { return g.entered.Load() == 1 }, 5*time.Second, time.Millisecond)
 	shedBefore := testutil.ToFloat64(monitoring.RequestsShedTotal)
 
-	for _, path := range []string{"/health", "/health/readiness", "/trace", "/vhealth", "/api/bans", "/webui/style.css", "/litellm/.well-known/litellm-ui-config"} {
+	for _, path := range []string{"/health", "/health/readiness", "/trace", "/ui/health", "/api/bans", "/ui/assets/app.css", "/litellm/.well-known/litellm-ui-config"} {
 		response := httptest.NewRecorder()
 		r.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
 		assert.Empty(t, response.Header().Get("Retry-After"), path)

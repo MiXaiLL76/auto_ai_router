@@ -13,5 +13,6 @@ func NewTestMonitoringConfig(healthPath string, logErrors bool, errorsLogPath st
 		HealthCheckPath:   healthPath,
 		LogErrors:         logErrors,
 		ErrorsLogPath:     errorsLogPath,
+		WebUIEnabled:      true,
 	}
 }

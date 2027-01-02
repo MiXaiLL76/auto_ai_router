@@ -13,7 +13,7 @@ import (
 	"github.com/mixaill76/auto_ai_router/internal/limit"
 	"github.com/mixaill76/auto_ai_router/internal/models"
 	"github.com/mixaill76/auto_ai_router/internal/proxy"
-	"github.com/mixaill76/auto_ai_router/internal/proxy/webui"
+	"github.com/mixaill76/auto_ai_router/internal/webui"
 )
 
 type Router struct {
@@ -26,6 +26,9 @@ type Router struct {
 	inFlight            limit.InFlight
 	videoHandler        http.Handler
 	yandexSearchHandler http.Handler
+	// webui is the built-in web console: /ui/health, /ui/trace, /ui/config and
+	// their assets under /ui/assets/. Nil when monitoring.webui_enabled is false.
+	webui *webui.Handler
 }
 
 func (r *Router) SetVideoHandler(handler http.Handler) {
@@ -142,6 +145,9 @@ func New(p *proxy.Proxy, modelManager *models.Manager, monitoringConfig *config.
 	if appConfig != nil {
 		r.inFlight.Max = int64(appConfig.Server.MaxInFlightRequests)
 	}
+	if monitoringConfig.WebUIEnabled {
+		r.webui = webui.New(webuiBackend{r}, logger)
+	}
 	return r
 }
 
@@ -211,33 +217,15 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// WebUI static assets
-	if req.URL.Path == "/webui/style.css" {
-		webui.ServeCSS(w, req)
-		return
-	}
-
-	// Visual config dashboard
-	if req.URL.Path == "/vconfig" {
-		r.handleVisualConfig(w, req)
-		return
-	}
-
-	// Visual health dashboard
-	if req.URL.Path == "/vhealth" {
-		r.handleVisualHealth(w, req)
+	// Web console: pages and their assets.
+	if r.webui != nil && r.webui.Handles(req.URL.Path) {
+		r.webui.ServeHTTP(w, req)
 		return
 	}
 
 	// Router chain trace (JSON)
 	if req.URL.Path == "/trace" {
 		r.handleTrace(w, req)
-		return
-	}
-
-	// Router chain trace (visual HTML)
-	if req.URL.Path == "/vtrace" {
-		r.handleVisualTrace(w, req)
 		return
 	}
 

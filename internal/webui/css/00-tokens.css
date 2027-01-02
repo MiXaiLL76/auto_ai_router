@@ -1,0 +1,63 @@
+/* The console's look: a neutral grey scale, one blue for links, three status
+   colours, monospace type, hairline borders and small corners. System fonts
+   only — nothing is fetched from outside.
+
+   Files in this directory are joined in name order into one stylesheet:
+     00 tokens      colours and sizes, dark and light
+     10 base        bare elements: text, tables, forms
+     20 layout      the page frame
+     30 components  pieces shared by pages
+     4x             one file per page, for what only that page has
+
+   Every colour and size used below comes from these variables. Status
+   colours go by the same names everywhere: ok, warn, bad, info, quiet. */
+:root {
+  color-scheme: dark;
+  --bg: #0c0c0c;
+  --raised: #161616;
+  --weak: #1a1a1a;
+  --weaker: #242424;
+  --line: #2e2e2e;
+  --line-strong: #4b4b4b;
+  --faint: #6a6a6a;
+  --muted: #8f8f8f;
+  --text: #aeaeae;
+  --strong: #fafafa;
+  --inverted: #0c0c0c;
+  --link: #6b8fff;
+  --ok: #30d158;
+  --warn: #ff9f0a;
+  --bad: #ff453a;
+  --info: var(--link);
+
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-md: 14px;
+  --text-lg: 15px;
+  --text-xl: 20px;
+  --radius: 3px;
+  --radius-lg: 5px;
+  --gap: 16px;
+}
+
+/* app.js sets data-theme before the first paint: the saved choice, or the
+   system setting when there is none. */
+[data-theme="light"] {
+  color-scheme: light;
+  --bg: #fbfbfb;
+  --raised: #ffffff;
+  --weak: #f5f5f5;
+  --weaker: #eeeeee;
+  --line: #e0e0e0;
+  --line-strong: #d2d2d2;
+  --faint: #888888;
+  --muted: #6b6b6b;
+  --text: #5c5c5c;
+  --strong: #161616;
+  --inverted: #ffffff;
+  --link: #3b5cf6;
+  --ok: #1a7f37;
+  --warn: #995f06;
+  --bad: #d70015;
+}

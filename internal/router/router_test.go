@@ -1101,27 +1101,11 @@ func TestServeHTTPV1ModelsWithNilProxyFailsClosed(t *testing.T) {
 	assert.Contains(t, w.Body.String(), `"type":"server_error"`)
 }
 
-func TestHandleVisualHealth(t *testing.T) {
-	prx := createTestProxy()
-	router := New(prx, nil, testhelpers.NewTestMonitoringConfig("/health", false, ""), testhelpers.NewTestLogger(), nil)
-
-	req := httptest.NewRequest("GET", "/vhealth", nil)
-	w := httptest.NewRecorder()
-
-	router.handleVisualHealth(w, req)
-
-	assert.Equal(t, http.StatusOK, w.Code)
-	assert.Equal(t, "text/html; charset=utf-8", w.Header().Get("Content-Type"))
-	assert.NotEmpty(t, w.Body.String())
-	// Should return HTML content
-	assert.Contains(t, w.Body.String(), "html")
-}
-
 func TestServeHTTP_VisualHealth(t *testing.T) {
 	prx := createTestProxy()
 	router := New(prx, nil, testhelpers.NewTestMonitoringConfig("/health", false, ""), testhelpers.NewTestLogger(), nil)
 
-	req := httptest.NewRequest("GET", "/vhealth", nil)
+	req := httptest.NewRequest("GET", "/ui/health", nil)
 	w := httptest.NewRecorder()
 
 	router.ServeHTTP(w, req)

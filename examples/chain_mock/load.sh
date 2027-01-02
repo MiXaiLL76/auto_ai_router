@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Drives the gateway across the demo models so you can watch, live on /vhealth,
+# Drives the gateway across the demo models so you can watch, live on /ui/health,
 # the per-tier priority cascade move traffic: within one primary group by SWRR
 # weight, then group -> group as each tier's local cumulative cap fills, then
 # regional AIR credentials getting banned by fail2ban once the sub-routers
@@ -16,7 +16,7 @@ MODELS_STR="${MODELS:-chat-smart chat-fast chat-reason embed-v1}"
 read -r -a MODELS <<< "$MODELS_STR"
 
 echo "hammering $GATEWAY_URL for ${DURATION}s @ ~$(awk "BEGIN{printf \"%.0f\", 1/$SLEEP}")/s across: ${MODELS[*]}"
-echo "watch it live:  $GATEWAY_URL/vhealth   (regions: :8081 :8082 :8083 /vhealth)"
+echo "watch it live:  $GATEWAY_URL/ui/health   (regions: :8081 :8082 :8083 /ui/health)"
 echo
 
 declare -A ok fail

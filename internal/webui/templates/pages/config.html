@@ -1,0 +1,221 @@
+{{/* Secrets never reach this page in full: keys are masked, URLs replaced. */}}
+{{define "content"}}
+<header class="page-head">
+  <h1>{{.Title}}</h1>
+  <p class="sub">The configuration this router is running with. Read-only; secret values are masked.</p>
+</header>
+
+{{with .Data}}
+
+<h2>server</h2>
+<div class="card flush">
+  <table class="kv">
+    <tbody>
+      <tr><th>port</th><td>{{.Server.Port}}</td></tr>
+      <tr><th>max body size</th><td>{{.Server.MaxBodySizeMB}} MB (response ×{{.Server.ResponseBodyMultiplier}})</td></tr>
+      <tr><th>request timeout</th><td>{{duration .Server.RequestTimeout}}</td></tr>
+      <tr><th>write timeout</th><td>{{duration .Server.WriteTimeout}}</td></tr>
+      <tr><th>idle conn timeout</th><td>{{duration .Server.IdleConnTimeout}}</td></tr>
+      <tr><th>max idle conns</th><td>{{.Server.MaxIdleConns}} (per host: {{.Server.MaxIdleConnsPerHost}})</td></tr>
+      <tr><th>logging level</th><td>{{.Server.LoggingLevel}}</td></tr>
+      <tr><th>master key</th><td class="masked">{{maskKey .Server.MasterKey}}</td></tr>
+      <tr><th>max provider retries</th><td>{{.Server.MaxProviderRetries}}</td></tr>
+      <tr>
+        <th>session sticky</th>
+        <td>
+          {{yesNo .Server.SessionStickyEnabled}}
+          {{- if .Server.SessionStickyEnabled}}
+          · auto cache ctrl: {{yesNo .Server.SessionStickyAutoCacheCtrl}}
+          · prompt hash: {{yesNo .Server.SessionStickyPromptHash}}
+          · ttl: {{if .Server.SessionStickyTTL}}{{.Server.SessionStickyTTL}} min{{else}}default (6 min){{end}}
+          {{- end}}
+        </td>
+      </tr>
+      {{if .Server.ModelPricesLink}}
+      <tr><th>model prices link</th><td class="masked">***</td></tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+
+<h2>fail2ban</h2>
+<div class="card flush">
+  <table class="kv">
+    <tbody>
+      <tr><th>max attempts</th><td>{{.Fail2Ban.MaxAttempts}}</td></tr>
+      <tr><th>ban duration</th><td>{{duration .Fail2Ban.BanDuration}}</td></tr>
+      <tr><th>error codes</th><td>{{joinInts .Fail2Ban.ErrorCodes}}</td></tr>
+      {{if .Fail2Ban.ErrorCodeRules}}
+      <tr>
+        <th>per-code rules</th>
+        <td>
+          <table class="plain">
+            <thead>
+              <tr><th>code</th><th>max attempts</th><th>ban duration</th></tr>
+            </thead>
+            <tbody>
+              {{range .Fail2Ban.ErrorCodeRules}}
+              <tr><td>{{.Code}}</td><td>{{.MaxAttempts}}</td><td>{{.BanDuration}}</td></tr>
+              {{end}}
+            </tbody>
+          </table>
+        </td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+
+<h2>credentials <span class="count">{{len .Credentials}}</span></h2>
+{{if .Credentials}}
+<div class="grid wide">
+  {{range .Credentials}}
+  <article class="card">
+    <header>
+      <strong class="wrap">{{.Name}}</strong>
+      <span class="badge {{credentialClass .Type}}">{{.Type}}{{if .IsFallback}} · fallback{{end}}</span>
+    </header>
+    <table class="kv plain">
+      <tbody>
+        {{if .APIKey}}<tr><th>api key</th><td class="masked">{{maskKey .APIKey}}</td></tr>{{end}}
+        {{if .BaseURL}}<tr><th>base url</th><td class="masked">***</td></tr>{{end}}
+        {{if .ProxyURL}}<tr><th>proxy url</th><td class="masked">***</td></tr>{{end}}
+        {{if .ProjectID}}<tr><th>project id</th><td>{{.ProjectID}}</td></tr>{{end}}
+        {{if .Location}}<tr><th>location</th><td>{{.Location}}</td></tr>{{end}}
+        {{if .CredentialsFile}}<tr><th>credentials file</th><td>{{.CredentialsFile}}</td></tr>{{end}}
+        {{if .CredentialsJSON}}<tr><th>credentials json</th><td class="masked">*** set ***</td></tr>{{end}}
+        <tr><th>RPM / TPM</th><td>{{limit .RPM}} / {{limit .TPM}}</td></tr>
+      </tbody>
+    </table>
+    {{if .Models}}
+    <h3>models <span class="count">{{len .Models}}</span></h3>
+    <table class="plain">
+      <thead>
+        <tr><th>name</th><th>model override</th><th class="number">RPM</th><th class="number">TPM</th></tr>
+      </thead>
+      <tbody>
+        {{range .Models}}
+        <tr>
+          <td>{{.Name}}</td>
+          <td class="muted">{{if .Model}}{{.Model}}{{else}}—{{end}}</td>
+          <td class="number muted">{{limit .RPM}}</td>
+          <td class="number muted">{{limit .TPM}}</td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+    {{end}}
+  </article>
+  {{end}}
+</div>
+{{else}}
+<p class="empty">No credentials configured.</p>
+{{end}}
+
+{{if .Models}}
+<h2>global models <span class="count">{{len .Models}}</span></h2>
+<div class="scroll">
+  <table>
+    <thead>
+      <tr><th>name</th><th>model override</th><th>credential</th><th class="number">RPM</th><th class="number">TPM</th></tr>
+    </thead>
+    <tbody>
+      {{range .Models}}
+      <tr>
+        <td>{{.Name}}</td>
+        <td class="muted">{{if .Model}}{{.Model}}{{else}}—{{end}}</td>
+        <td class="muted">{{if .Credential}}{{.Credential}}{{else}}—{{end}}</td>
+        <td class="number muted">{{limit .RPM}}</td>
+        <td class="number muted">{{limit .TPM}}</td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+{{end}}
+
+{{if .ModelAlias}}
+<h2>model aliases <span class="count">{{len .ModelAlias}}</span></h2>
+<div class="scroll">
+  <table>
+    <thead>
+      <tr><th>alias</th><th>real model</th></tr>
+    </thead>
+    <tbody>
+      {{range $alias, $model := .ModelAlias}}
+      <tr><td>{{$alias}}</td><td class="muted">{{$model}}</td></tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+{{end}}
+
+<h2>litellm db</h2>
+<div class="card flush">
+  <table class="kv">
+    <tbody>
+      <tr><th>enabled</th><td>{{yesNo .LiteLLMDB.Enabled}}</td></tr>
+      {{if .LiteLLMDB.Enabled}}
+      <tr><th>required</th><td>{{yesNo .LiteLLMDB.IsRequired}}</td></tr>
+      <tr>
+        <th>load db models</th>
+        <td>{{yesNo .LiteLLMDB.LoadLitellmDBModels}}{{if .LiteLLMDB.LoadLitellmDBModels}} · sync every {{duration .LiteLLMDB.LitellmDBSyncInterval}}{{end}}</td>
+      </tr>
+      <tr><th>database url</th><td class="masked">{{if .LiteLLMDB.DatabaseURL}}***{{else}}not set{{end}}</td></tr>
+      <tr><th>conns</th><td>min {{.LiteLLMDB.MinConns}} / max {{.LiteLLMDB.MaxConns}}</td></tr>
+      <tr>
+        <th>health check</th>
+        <td>every {{duration .LiteLLMDB.HealthCheckInterval}} · connect timeout {{duration .LiteLLMDB.ConnectTimeout}}</td>
+      </tr>
+      <tr><th>auth cache</th><td>ttl {{duration .LiteLLMDB.AuthCacheTTL}} · size {{.LiteLLMDB.AuthCacheSize}}</td></tr>
+      <tr>
+        <th>spend log</th>
+        <td>queue {{.LiteLLMDB.LogQueueSize}} · batch {{.LiteLLMDB.LogBatchSize}} · flush {{duration .LiteLLMDB.LogFlushInterval}}</td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+
+<h2>redis / valkey</h2>
+<div class="card flush">
+  <table class="kv">
+    <tbody>
+      <tr><th>enabled</th><td>{{yesNo .Redis.Enabled}}</td></tr>
+      {{if .Redis.Enabled}}
+      <tr><th>addresses</th><td>{{join .Redis.InitAddresses}}</td></tr>
+      {{if .Redis.Username}}<tr><th>username</th><td>{{.Redis.Username}}</td></tr>{{end}}
+      {{if .Redis.Password}}<tr><th>password</th><td class="masked">{{maskKey .Redis.Password}}</td></tr>{{end}}
+      <tr><th>key prefix</th><td>{{.Redis.KeyPrefix}}</td></tr>
+      <tr><th>key ttl</th><td>{{.Redis.KeyTTL}}s</td></tr>
+      <tr><th>tls</th><td>{{yesNo .Redis.TLSEnabled}}</td></tr>
+      <tr><th>force single client</th><td>{{yesNo .Redis.ForceSingleClient}}</td></tr>
+      <tr>
+        <th>pool</th>
+        <td>idle min {{.Redis.MinIdleConns}} / max {{.Redis.MaxIdleConns}} · lifetime {{duration .Redis.MaxConnLifetime}}</td>
+      </tr>
+      <tr>
+        <th>timeouts</th>
+        <td>connect {{duration .Redis.ConnectTimeout}} · write {{duration .Redis.ConnWriteTimeout}} · cmd {{duration .Redis.CommandTimeout}}</td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+
+<h2>monitoring</h2>
+<div class="card flush">
+  <table class="kv">
+    <tbody>
+      <tr><th>prometheus</th><td>{{yesNo .Monitoring.PrometheusEnabled}}</td></tr>
+      <tr><th>health check path</th><td>{{.Monitoring.HealthCheckPath}}</td></tr>
+      <tr><th>log errors</th><td>{{yesNo .Monitoring.LogErrors}}</td></tr>
+      {{if .Monitoring.ErrorsLogPath}}<tr><th>errors log path</th><td>{{.Monitoring.ErrorsLogPath}}</td></tr>{{end}}
+    </tbody>
+  </table>
+</div>
+
+{{else}}
+<p class="empty">This router has no configuration loaded.</p>
+{{end}}
+{{end}}

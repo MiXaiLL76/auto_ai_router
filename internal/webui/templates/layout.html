@@ -1,0 +1,64 @@
+{{/*
+  The frame every page shares. A page fills it by defining "content".
+
+  No inline scripts or styles anywhere in the templates: the page's
+  Content-Security-Policy blocks them. Behaviour goes into static/app.js,
+  looks into css/.
+*/}}
+{{define "layout"}}<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {{/*
+    innerMorph merges a refreshed view into the page instead of replacing it,
+    so the page does not flicker and keeps its scroll position and text
+    selection. "open" is left alone by the merge: a <details> the user opened
+    stays open across refreshes.
+  */}}
+  <meta name="htmx-config"
+    content='{"defaultSwap":"innerMorph","morphIgnore":["data-htmx-powered","open"],"history":"reload","includeIndicatorCSS":false}'>
+  <title>{{.Title}} · air</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="{{asset "app.css"}}">
+  {{/* app.js is not deferred: it sets the theme before the first paint. */}}
+  <script src="{{asset "app.js"}}"></script>
+  <script src="{{asset "htmx.min.js"}}" defer></script>
+</head>
+
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="/ui/health">
+      <span class="brand-mark"></span>air
+      {{if .Version}}<span class="brand-version">{{.Version}}{{if .Commit}} · {{.Commit}}{{end}}</span>{{end}}
+    </a>
+    <nav>
+      <div class="nav-label">workspace</div>
+      {{range .Nav}}
+      <a href="{{.Path}}" {{if .Active}}class="active" aria-current="page" {{end}}>{{.Label}}</a>
+      {{end}}
+    </nav>
+    <div class="sidebar-foot">
+      <form id="api-key-form" autocomplete="off">
+        <label title="Without a key the pages show only what is public. The key is kept in this browser tab and sent to this router only.">
+          api key
+          <input id="api-key" type="password" placeholder="none · public view" autocomplete="off">
+        </label>
+        <div class="actions">
+          <button type="submit">use key</button>
+          <button type="button" data-action="clear-key">clear</button>
+        </div>
+      </form>
+      <button type="button" class="link" data-action="toggle-theme">switch theme</button>
+    </div>
+  </aside>
+
+  <main>
+    <p class="alert" id="offline" hidden>No answer from the router. This is the last data received; still retrying.</p>
+    {{template "content" .}}
+  </main>
+</body>
+
+</html>
+{{end}}

@@ -89,37 +89,13 @@ func TestServeHTTP_Trace_DepthQueryParam(t *testing.T) {
 	}
 }
 
-// TestServeHTTP_VisualTrace_Route verifies that GET /vtrace is routed to the visual
-// trace handler and returns HTTP 200 with text/html content type.
-func TestServeHTTP_VisualTrace_Route(t *testing.T) {
-	prx := createTestProxy()
-	r := New(prx, nil, testhelpers.NewTestMonitoringConfig("/health", false, ""), testhelpers.NewTestLogger(), nil)
-
-	req := httptest.NewRequest("GET", "/vtrace", nil)
-	w := httptest.NewRecorder()
-
-	r.ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusOK, w.Code, "GET /vtrace must return 200")
-	assert.Contains(t, w.Header().Get("Content-Type"), "text/html",
-		"GET /vtrace must return text/html")
-	body := w.Body.String()
-	assert.NotEmpty(t, body, "GET /vtrace must return a non-empty HTML body")
-	assert.Contains(t, body, `id="diagramViewport"`,
-		"visual trace must include a pannable diagram viewport")
-	assert.Contains(t, body, `id="diagramZoomIn"`,
-		"visual trace must include zoom controls")
-	assert.Contains(t, body, `id="diagramReset"`,
-		"visual trace must include a view reset control")
-}
-
 // TestServeHTTP_Trace_NotFound_OtherPaths verifies that /trace-related paths that
 // were not explicitly registered still return 404 (no accidental broad prefix match).
 func TestServeHTTP_Trace_NotFound_OtherPaths(t *testing.T) {
 	prx := createTestProxy()
 	r := New(prx, nil, testhelpers.NewTestMonitoringConfig("/health", false, ""), testhelpers.NewTestLogger(), nil)
 
-	paths := []string{"/trace/extra", "/vtrace/extra", "/traces"}
+	paths := []string{"/trace/extra", "/vtrace/extra", "/ui/trace/extra", "/traces"}
 
 	for _, path := range paths {
 		t.Run(path, func(t *testing.T) {
@@ -151,20 +127,4 @@ func TestHandleTrace_DirectHandler(t *testing.T) {
 	var resp httputil.ProxyTraceResponse
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	assert.NotEmpty(t, resp.Status)
-}
-
-// TestHandleVisualTrace_DirectHandler verifies that calling r.handleVisualTrace directly
-// returns an HTML response (unit-tests the thin router handler).
-func TestHandleVisualTrace_DirectHandler(t *testing.T) {
-	prx := createTestProxy()
-	r := New(prx, nil, testhelpers.NewTestMonitoringConfig("/health", false, ""), testhelpers.NewTestLogger(), nil)
-
-	req := httptest.NewRequest("GET", "/vtrace", nil)
-	w := httptest.NewRecorder()
-
-	r.handleVisualTrace(w, req)
-
-	assert.Equal(t, http.StatusOK, w.Code)
-	assert.Contains(t, w.Header().Get("Content-Type"), "text/html")
-	assert.NotEmpty(t, w.Body.String())
 }

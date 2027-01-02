@@ -200,7 +200,7 @@ Ban and unban events are exported as Prometheus counters (`auto_ai_router_creden
 
 A credential-wide ban marks every model of the credential as banned in `/health`. If a model also has its own, more specific ban, that one is reported for the model.
 
-The `/vhealth` dashboard reads these fields, so no master key or `/api/bans` call is needed to see manual bans there:
+The `/ui/health` dashboard reads these fields, so no master key or `/api/bans` call is needed to see manual bans there:
 
 - a banned credential card shows the reason and when the ban ends (`until 17:29 · 30m left`, or `until unban` for a permanent ban);
 - manual bans are drawn in the warning colour with a `banned · admin` badge, automatic ones in the error colour with the error counts;
