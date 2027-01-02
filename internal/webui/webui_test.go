@@ -223,7 +223,7 @@ func TestHandles(t *testing.T) {
 	for _, path := range []string{"/ui/health", "/ui/trace", "/ui/config", "/ui/assets/app.css"} {
 		assert.True(t, h.Handles(path), path)
 	}
-	for _, path := range []string{"/", "/health", "/trace", "/vtrace/extra", "/ui/trace/extra", "/vhealthz", "/ui/healthz", "/v1/models"} {
+	for _, path := range []string{"/", "/ui", "/ui/", "/health", "/trace", "/vtrace/extra", "/ui/trace/extra", "/vhealthz", "/ui/healthz", "/v1/models"} {
 		assert.False(t, h.Handles(path), path)
 	}
 }

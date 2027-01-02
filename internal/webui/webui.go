@@ -77,8 +77,6 @@ var pageRedirects = map[string]string{
 	"/vhealth": "/ui/health",
 	"/vtrace":  "/ui/trace",
 	"/vconfig": "/ui/config",
-	"/ui":      "/ui/health",
-	"/ui/":     "/ui/health",
 }
 
 // New builds the console handler.
@@ -111,11 +109,7 @@ func New(backend Backend, logger *slog.Logger) *Handler {
 		h.mux.HandleFunc("GET "+p.Path, h.servePage(p))
 	}
 	for path, target := range pageRedirects {
-		pattern := path
-		if path == "/ui/" {
-			pattern += "{$}"
-		}
-		h.mux.HandleFunc("GET "+pattern, func(w http.ResponseWriter, r *http.Request) {
+		h.mux.HandleFunc("GET "+path, func(w http.ResponseWriter, r *http.Request) {
 			redirect(w, r, target)
 		})
 	}

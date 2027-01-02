@@ -3,7 +3,7 @@
 The router's built-in pages: `/ui/health`, `/ui/trace`, `/ui/config`. They are on by
 default; `monitoring.webui_enabled: false` in the config turns them off.
 
-`/ui` and `/ui/` redirect to `/ui/health`. The legacy addresses
+The legacy addresses
 `/vhealth`, `/vtrace`, `/vconfig` and links to assets under `/webui/assets/`
 redirect to their counterparts under `/ui` with HTTP 308 and preserve query
 parameters.

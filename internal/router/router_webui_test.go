@@ -86,8 +86,6 @@ func TestServeHTTP_WebConsoleRedirects(t *testing.T) {
 		"/vconfig":                    "/ui/config",
 		"/vconfig?next=//example.com": "/ui/config?next=//example.com",
 		"/webui/assets/app.css?v=123": "/ui/assets/app.css?v=123",
-		"/ui":                         "/ui/health",
-		"/ui/?login=success":          "/ui/health?login=success",
 	} {
 		t.Run(path, func(t *testing.T) {
 			for _, method := range []string{http.MethodGet, http.MethodHead} {
